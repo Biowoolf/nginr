@@ -11,7 +11,7 @@
 - Прокси: HTTP/1.1, gRPC по HTTP/2 с пулом соединений, FastCGI, SCGI, uwsgi, memcached; кэш с горячим RAM-слоем и диском; stream TCP/UDP и почта.
 - Наблюдаемость: access log по завершении тела для H1/H2/H3, OTel-спаны с длительностью до конца тела, opt-in JSON-метрики (`NGINR_METRICS_INTERVAL_MS`), счётчики фаз upstream.
 
-Последний прогон на Windows: **269 библиотечных тестов и 3 CLI-теста**, Python-тестов стенда — **73**, clippy чистый. Финальный release-образ — `nginr-bench:iter9`. Ключевые результаты: gRPC — 90 981 запрос без ошибок, pooled proxy — около 99–100% nginx, длинная статика — plain HTTP/1.1 около 94%, TLS около 88,5%, HTTP/2 около 101,5% nginx. Условия и ограничения — в [журнале оптимизаций](docs/optimization-log.md).
+Последний прогон на Windows: **269 библиотечных тестов и 3 CLI-теста**, Python-тестов стенда — **73**, clippy чистый. Финальный release-образ — `nginr-bench:iter10`. Ключевые результаты: gRPC — 90 981 запрос без ошибок, pooled proxy — около 99–100% nginx, длинная статика — plain HTTP/1.1 около 94%, TLS около 88,5%, HTTP/2 около 101,5% nginx. Условия и ограничения — в [журнале оптимизаций](docs/optimization-log.md), проверки зависимостей и кода — в [отчёте о безопасности](docs/security-report.md).
 
 Ссылки: [руководство](docs/user.md), [архитектура](docs/architecture.md), [текущее состояние и правила](docs/context.md), [план](plan.md), [участие в разработке](CONTRIBUTING.md), [безопасность](SECURITY.md).
 

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,7 +11,8 @@ use hyper_util::rt::TokioIo;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use rustls::client::ClientConfig;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 use rustls::{RootCertStore, SupportedProtocolVersion};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -224,10 +224,7 @@ fn generate_pkcs8() -> Result<Vec<u8>, String> {
 
 fn load_pkcs8(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|_| "не прочитан ключ аккаунта".to_string())?;
-    let mut reader = Cursor::new(bytes);
-    let key = rustls_pemfile::pkcs8_private_keys(&mut reader)
-        .next()
-        .ok_or("ключ аккаунта не PKCS8")?
+    let key = PrivatePkcs8KeyDer::from_pem_slice(&bytes)
         .map_err(|_| "ключ аккаунта не PKCS8".to_string())?;
     Ok(key.secret_pkcs8_der().to_vec())
 }

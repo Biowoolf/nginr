@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Проверки безопасности nginr: unsafe в src, cargo audit, Semgrep (по желанию)
     и напоминание про SonarQube.
@@ -90,11 +90,13 @@ if (-not $SkipAudit) {
                 Write-Host "cargo audit: не удалось собрать образ nginr-audit"
                 $failed = $true
             } else {
+                # advisory-db не монтируем в named volume: на Docker Desktop/WSL
+                # git внутри такого тома падает с "Device or resource busy".
+                # База обновляется в контейнере и удаляется вместе с --rm.
                 docker run --rm `
                     -v "${root}:/src" `
                     -v "nginr-cargo-audit-registry:/usr/local/cargo/registry" `
                     -v "nginr-cargo-audit-git:/usr/local/cargo/git" `
-                    -v "nginr-cargo-audit-advisory:/usr/local/cargo/advisory-db" `
                     nginr-audit
                 if ($LASTEXITCODE -ne 0) {
                     Write-Host "cargo audit: код $LASTEXITCODE (уязвимости или ошибка аудита)"

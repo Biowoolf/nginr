@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
@@ -155,17 +155,14 @@ fn finish(
 }
 
 pub(crate) fn certified_from_pem(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, String> {
-    let mut certs_reader = BufReader::new(cert_pem.as_bytes());
-    let certs = rustls_pemfile::certs(&mut certs_reader)
+    let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "сертификат не разобран".to_string())?;
     if certs.is_empty() {
         return Err("сертификат пуст".into());
     }
-    let mut key_reader = BufReader::new(key_pem.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|_| "ключ сертификата не разобран".to_string())?
-        .ok_or_else(|| "ключ сертификата пуст".to_string())?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|_| "ключ сертификата не разобран".to_string())?;
     let signing = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|_| "ключ сертификата не принят".to_string())?;
     Ok(CertifiedKey::new(certs, signing))
@@ -194,8 +191,7 @@ fn client_roots(path: &Path) -> Result<RootCertStore, String> {
 
 fn load_certs(path: &Path, name: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let bytes = read_limited(path, name)?;
-    let mut reader = BufReader::new(bytes.as_slice());
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| format!("{name} не разобран: {}", path.display()))?;
     if certs.is_empty() {
@@ -206,10 +202,8 @@ fn load_certs(path: &Path, name: &str) -> Result<Vec<CertificateDer<'static>>, S
 
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
     let bytes = read_limited(path, "ssl_certificate_key")?;
-    let mut reader = BufReader::new(bytes.as_slice());
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|_| format!("ssl_certificate_key не разобран: {}", path.display()))?
-        .ok_or_else(|| format!("ssl_certificate_key пуст: {}", path.display()))
+    PrivateKeyDer::from_pem_slice(&bytes)
+        .map_err(|_| format!("ssl_certificate_key не разобран: {}", path.display()))
 }
 
 fn read_limited(path: &Path, name: &str) -> Result<Vec<u8>, String> {

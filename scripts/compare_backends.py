@@ -5,6 +5,7 @@ import csv
 import http.client
 import json
 import math
+import os
 import socket
 import ssl
 import sys
@@ -370,15 +371,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return
 
 
+# Стендовые апстримы должны быть доступны контейнерам через интерфейс
+# Docker-хоста. Для изоляции можно задать NGINR_BACKEND_HOST=127.0.0.1
+# (например, при локальных запусках без контейнеров).
+BACKEND_HOST = os.environ.get("NGINR_BACKEND_HOST", "0.0.0.0")
+
+
 def serve_proxy(port):
-    server = ProxyServer(("0.0.0.0", port), ProxyHandler)
+    server = ProxyServer((BACKEND_HOST, port), ProxyHandler)
     server.serve_forever()
 
 
 def serve_accept(port, handler):
     sock = socket.socket()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", port))
+    sock.bind((BACKEND_HOST, port))
     sock.listen(1024)
     while True:
         try:

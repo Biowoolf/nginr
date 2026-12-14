@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::{self, BufReader, ErrorKind};
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -18,7 +18,8 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::client::ClientConfig;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::version::{TLS12, TLS13};
 use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -1204,8 +1205,7 @@ fn load_roots(path: &Path) -> Result<RootCertStore, String> {
     }
     let bytes = std::fs::read(path)
         .map_err(|_| format!("grpc_ssl_trusted_certificate: нет файла {}", path.display()))?;
-    let mut reader = BufReader::new(bytes.as_slice());
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| {
             format!(
@@ -1250,6 +1250,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
@@ -2564,12 +2565,10 @@ mod tests {
     }
 
     fn server_config(cert_pem: &str, key_pem: &str) -> Arc<rustls::ServerConfig> {
-        let mut reader = BufReader::new(cert_pem.as_bytes());
-        let certs = rustls_pemfile::certs(&mut reader)
+        let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let mut reader = BufReader::new(key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut reader).unwrap().unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
         let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::ring_provider())
             .with_protocol_versions(&[&TLS12, &TLS13])
             .unwrap()

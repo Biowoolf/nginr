@@ -313,7 +313,7 @@ PROPFIND с Depth 0 и Depth 1 отдаёт короткий XML с именам
 
 ### 18. Тесты компонентов и сравнение с nginx
 
-**Статус: выполнен.** Функциональные тесты и сравнение с nginx сделаны, оптимизации итераций 1–8 завершены; итоги, замеры и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный прогон на Windows: **269 библиотечных тестов и 3 CLI-теста**, Python-тестов стенда **73**, `cargo clippy --all-targets --locked -- -D warnings` без предупреждений. Финальный release-образ — `nginr-bench:iter9`. Plus не начат.
+**Статус: выполнен.** Функциональные тесты и сравнение с nginx сделаны, оптимизации итераций 1–8 завершены; итоги, замеры и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный прогон на Windows: **269 библиотечных тестов и 3 CLI-теста**, Python-тестов стенда **73**, `cargo clippy --all-targets --locked -- -D warnings` без предупреждений. Финальный release-образ — `nginr-bench:iter10`. Plus не начат.
 
 Первый прогон был выполнен одним проходом после этапа 17. `cargo test` остаётся. Сценарии Locust лежат в `locust/`: http, reply, proxy, pooled proxy, grpc, apps, tls, access, vars, extra, acme. Поток и почта не HTTP: их читает клиент Python в том же `scripts/compare.ps1` (один байт TCP и строка приветствия SMTP). Конфиги в `configs/compare/` слушают только `127.0.0.1` и отличаются портом.
 
@@ -342,7 +342,7 @@ PROPFIND с Depth 0 и Depth 1 отдаёт короткий XML с именам
 
 ### Итоги оптимизаций этапа 18 (итерации 1–8)
 
-Подробности, условия замеров и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный release-образ `nginr-bench:iter9` включает все изменения ниже; числа сняты на release-образах итераций 3–8.
+Подробности, условия замеров и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный release-образ `nginr-bench:iter10` включает все изменения ниже; числа сняты на release-образах итераций 3–8.
 
 - **gRPC:** пул HTTP/2-соединений с поколениями и счётчиками. `nginr-bench:iter3` — **90 981 запрос, 0 ошибок** против 27 285 запросов у nginx; `iter5` — 91 393 запроса, 0 ошибок.
 - **Pooled proxy:** одинаковый `keepalive 32` у обоих серверов. `iter5` — 101 186 против 101 795 запросов у nginx, ошибок 0, **99,4% goodput nginx**; `iter4` — 94 970 против 96 786 (~98%).

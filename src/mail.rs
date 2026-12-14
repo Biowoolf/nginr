@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::FutureExt;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::version::{TLS12, TLS13};
 use rustls::ServerConfig;
@@ -189,8 +190,7 @@ pub(crate) fn server_tls(
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let bytes = read_pem(path, "ssl_certificate")?;
-    let mut reader = std::io::BufReader::new(bytes.as_slice());
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| format!("ssl_certificate не разобран: {}", path.display()))?;
     if certs.is_empty() {
@@ -201,10 +201,8 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
     let bytes = read_pem(path, "ssl_certificate_key")?;
-    let mut reader = std::io::BufReader::new(bytes.as_slice());
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|_| format!("ssl_certificate_key не разобран: {}", path.display()))?
-        .ok_or_else(|| format!("ssl_certificate_key пуст: {}", path.display()))
+    PrivateKeyDer::from_pem_slice(&bytes)
+        .map_err(|_| format!("ssl_certificate_key не разобран: {}", path.display()))
 }
 
 fn read_pem(path: &Path, name: &str) -> Result<Vec<u8>, String> {

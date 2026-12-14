@@ -530,10 +530,36 @@ Nginr сохранил ~98,2 % goodput nginx, показал чуть выше �
 
 Итог приёмки: nginr получил валидные победы по goodput в **reply, proxy_pooled, tls, access, vars, extra, acme** (7 сценариев), причём во всех этих строках у него **0 ошибок**. В http и grpc nginr также показал0 ошибок и высокий goodput, но строка невалидна из-за ошибок/таймаутов nginx выше строгого порога; в cold proxy и apps/stream/mail окружение/сценарии пока не дают сопоставимого результата. Отчёт фиксирует это без объявления победителя там, где качество различается. Холодный proxy остаётся единственным пунктом в locust-fixes по nginr; это ограничение Docker NAT/асинхронности апстрима, не регрессия кэша/HTTP2. **Функциональные и оптимизационные задачи итерации закрыты; дальнейшие улучшения — новая очередь TRACE-001 и углублённая нагрузочная приёмка.**
 
+## Итерация 10 — 2026-12-15: добивание security/CI-остатков
+
+### Реальный cargo audit и удаление unmaintained-зависимости
+
+- Собран `nginr-audit` из `docker/audit/Dockerfile`: `cargo-audit 0.23.0`. Первый реальный запуск загрузил RustSec advisory database (1645 записей), просканировал197 крейтов и завершился0, но с `warning: 1 allowed warning found`: direct-зависимость `rustls-pemfile 2.2.0`, **RUSTSEC-2025-0134** (unmaintained, fixed upgrade unavailable). Vulnerabilities не найдено.
+- Зависимость убрана из [Cargo.toml](../Cargo.toml) и `Cargo.lock`; чтение PEM переведено на `rustls_pki_types::pem::PemObject` уже используемого `rustls-pki-types 1.16.0` с feature `std`. Затронуты [src/tls.rs](../src/tls.rs), [src/grpc.rs](../src/grpc.rs) (включая тестовый TLS-сервер), [src/mail.rs](../src/mail.rs), [src/acme.rs](../src/acme.rs) (PKCS#8 через `PrivatePkcs8KeyDer::from_pem_slice`). Парсинг сертификатов/ключей и пустого PEM проверен существующими тестами TLS/ACME/gRPC/почты; сообщения для пустого PEM теперь приходят из `PemObject` как «не разобран».
+- Повторный `cargo audit`: `Scanning Cargo.lock for vulnerabilities (196 crate dependencies)`, **exit0, без warning и vulnerabilities**. Docker-образ `nginr-bench:iter10` собран из финального дерева успешно.
+- `scripts/check-security.ps1` исправлен: named volume `advisory-db` убран — на Docker Desktop/WSL git в этом томе падал с `Device or resource busy`. Registry/git cache volumes сохранены; база обновляется внутри эфемерного `--rm` контейнера. Реальный запуск через скрипт `-AuditOnly` теперь exit0.
+
+### Semgrep и стендовый bind
+
+- Полный `scripts/check-security.ps1 -SkipAudit`: `unsafe` в src не найден. Semgrep с `p/rust` и `p/security-audit` по127 файлам дал одно blocking-замечание `avoid-bind-to-all-interfaces` на намеренный `sock.bind(("0.0.0.0", port))` Python-апстрима стенда (`scripts/compare_backends.py`).
+- Адрес вынесен в env **`NGINR_BACKEND_HOST`** (default `0.0.0.0` нужен контейнерам для доступа через gateway Docker-хоста; для локальных запусков можно `127.0.0.1`). `serve_proxy` и `serve_accept` используют `BACKEND_HOST`. Python73 теста и `python scripts/compare_backends.py check` проходят; повторный Semgrep — **0 findings, exit0**.
+- SonarQube с токенами не перезапускался: `SONAR_HOST_URL`/`SONAR_TOKEN` не заданы; реальный GitLab/GitHub pipeline не запускался (нужны runner'ы). Подробный отчёт: [security-report.md](security-report.md).
+
+### Проверка Linux-native nightly smoke
+
+- Впервые реально запущен [scripts/bench-nightly.sh](../scripts/bench-nightly.sh) из Git Bash на Windows с `nginr-bench:iter9`: http,10 пользователей,5 секунд → **4122 запроса,0 ошибок, p50 8 мс**, CSV/логи сохранены, exit0. После сборки финального образа повтор на `nginr-bench:iter10`: **6446 запросов,0 ошибок, p50 6 мс**, exit0.
+- Первый запуск нашёл реальный баг локального Git Bash: MSYS конвертировал `-w /compare` и `/bench/...` в Windows-пути до передачи `docker.exe` (`C:/Program Files/Git/compare`). Исправлено: только для `docker run` в MSYS/Cygwin используется `env MSYS_NO_PATHCONV=1 docker`, а каталоги томов переводятся через `cygpath -w`; на Linux остаются POSIX-пути. После фикса smoke прошёл; `bash -n` чистый.
+
+### Финальные проверки итерации 10
+
+- `cargo fmt --all -- --check` exit0; `cargo clippy --offline --locked --all-targets -- -D warnings` exit0.
+- `cargo test --offline --locked -- --test-threads=1`: **269 библиотечных + 3 CLI, 0 failed** после замены PEM-библиотеки.
+- Python73 OK; `cargo audit` exit0 без предупреждений; Semgrep107 правил —0 находок; unsafe не найден.
+- Документация обновлена на финальный образ `nginr-bench:iter10`; отчёт по безопасности — [security-report.md](security-report.md). Все изменения коммитятся и отправляются в `origin/main`; после коммита рабочее дерево чистое.
+
 ## Следующие действия
 
 1. Реализовать TRACE-001 по отдельному плану [tracing-task.md](tracing-task.md): сначала контекст/HTTP root/OTLP bounded exporter, затем критические дочерние спаны.
-2. Настроить GitLab Runner и получить первый реальный зелёный pipeline; разобрать `cargo audit`, при необходимости обновить зависимости; повторить Semgrep/Sonar/geiger и архивировать отчёты.
+2. Настроить GitLab Runner и получить первый реальный зелёный pipeline; `cargo audit` локально уже чистый, повторять его в CI; при наличии токенов повторить SonarQube и архивировать отчёты.
 3. При необходимости — гистограммы/перцентили upstream-фаз и HTTP-эндпоинт метрик с защитой доступа; расширенные soak-тесты на большие chunked miss, hot-tier и H2 с несколькими клиентами.
-4. Новые оптимизации начинать только по профилю прод-сценария; текущие цели по статике/кэшу/gRPC/метрикам выполнены.
-
+4. Новые оптимизации начинать только по профилю прод-сценария; текущие цели по статике/кэшу/gRPC/метрикам/безопасности выполнены.

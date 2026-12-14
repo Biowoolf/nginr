@@ -94,13 +94,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Git Bash/MSYS по умолчанию переписывает «/compare» и «/bench» в Windows-пути
+# ещё до передачи аргументов docker.exe. Для запуска на Windows из Git Bash
+# отключаем эту конвертацию только для docker run и сами передаём тома в
+# Windows-форме; на Linux эти переменные остаются обычными путями.
+DOCKER_RUN=(docker)
+MOUNT_CONFIGS="$ROOT/configs/compare"
+MOUNT_BENCH_DIR="$BENCH_DIR"
+if command -v cygpath >/dev/null 2>&1 && [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]]; then
+    DOCKER_RUN=(env MSYS_NO_PATHCONV=1 docker)
+    MOUNT_CONFIGS="$(cygpath -w "$MOUNT_CONFIGS")"
+    MOUNT_BENCH_DIR="$(cygpath -w "$MOUNT_BENCH_DIR")"
+fi
+
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-docker run -d --name "$CONTAINER" \
+"${DOCKER_RUN[@]}" run -d --name "$CONTAINER" \
     -p "127.0.0.1:${PORT}:8080" \
     -w /compare \
     -e "RUST_LOG=${BENCH_RUST_LOG:-info}" \
-    -v "$ROOT/configs/compare:/compare:ro" \
-    -v "$BENCH_DIR:/bench:ro" \
+    -v "$MOUNT_CONFIGS:/compare:ro" \
+    -v "$MOUNT_BENCH_DIR:/bench:ro" \
     "$IMAGE" "/bench/$SCENARIO.nginr.conf" > "$RUN_DIR/container-id.txt"
 
 ready=0
