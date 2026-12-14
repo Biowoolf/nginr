@@ -1848,15 +1848,14 @@ fn decode_image(bytes: &[u8]) -> Result<DynamicImage, ImageFail> {
     }
     let mut decoder = reader.into_decoder().map_err(|_| ImageFail::NotImage)?;
     let (width, height) = decoder.dimensions();
-    if width == 0
-        || height == 0
-        || u64::from(width) * u64::from(height) > MAX_PIXELS
-    {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(ImageFail::TooBig);
     }
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS.saturating_mul(8));
-    decoder.set_limits(limits).map_err(|_| ImageFail::NotImage)?;
+    decoder
+        .set_limits(limits)
+        .map_err(|_| ImageFail::NotImage)?;
     DynamicImage::from_decoder(decoder).map_err(|_| ImageFail::NotImage)
 }
 
@@ -1883,9 +1882,11 @@ fn crop_box(image: DynamicImage, width: u32, height: u32) -> DynamicImage {
     let x = source_w.saturating_sub(crop_w) / 2;
     let y = source_h.saturating_sub(crop_h) / 2;
     let mut image = image;
-    image
-        .crop(x, y, crop_w, crop_h)
-        .resize_exact(width, height, image::imageops::FilterType::Triangle)
+    image.crop(x, y, crop_w, crop_h).resize_exact(
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    )
 }
 
 fn fit_u32(value: f64, limit: u32) -> u32 {
@@ -2208,10 +2209,12 @@ fn same_directory_file(dir: &Path, href: &str) -> Option<PathBuf> {
     if path.is_absolute() {
         return None;
     }
-    if path
-        .components()
-        .any(|item| matches!(item, std::path::Component::ParentDir | std::path::Component::RootDir))
-    {
+    if path.components().any(|item| {
+        matches!(
+            item,
+            std::path::Component::ParentDir | std::path::Component::RootDir
+        )
+    }) {
         return None;
     }
     let mut names = path
@@ -2295,7 +2298,10 @@ async fn post_span(url: OtelUrl, body: Vec<u8>) -> Result<(), ()> {
     let tcp = TcpStream::connect(addr).await.map_err(|_| ())?;
     if url.https {
         let name = ServerName::try_from(url.host.clone()).map_err(|_| ())?;
-        let tls = TlsConnector::from(https_client()).connect(name, tcp).await.map_err(|_| ())?;
+        let tls = TlsConnector::from(https_client())
+            .connect(name, tcp)
+            .await
+            .map_err(|_| ())?;
         send_post(TokioIo::new(tls), &url, body).await
     } else {
         send_post(TokioIo::new(tcp), &url, body).await
@@ -3161,12 +3167,7 @@ mod tests {
         }
         let mut out = Vec::new();
         image::codecs::png::PngEncoder::new(&mut out)
-            .write_image(
-                &pixels,
-                width,
-                height,
-                image::ExtendedColorType::Rgb8,
-            )
+            .write_image(&pixels, width, height, image::ExtendedColorType::Rgb8)
             .unwrap();
         out
     }
@@ -3289,7 +3290,10 @@ mod tests {
         let xml_entities = load_err(
             "events { worker_connections 8; } http { xml_entities /tmp/a.dtd; server { listen 127.0.0.1:9; } }\n",
         );
-        assert!(xml_entities.contains("ещё не принимается"), "{xml_entities}");
+        assert!(
+            xml_entities.contains("ещё не принимается"),
+            "{xml_entities}"
+        );
         let modified = load_err(
             "events { worker_connections 8; } http { xslt_last_modified on; server { listen 127.0.0.1:9; } }\n",
         );
@@ -3358,7 +3362,11 @@ mod tests {
         let (head, body) = split_raw(&raw);
         let head = String::from_utf8_lossy(head);
         assert!(head.to_ascii_lowercase().contains("image/jpeg"), "{head}");
-        assert!(body.starts_with(&[0xFF, 0xD8]), "{:?}", &body[..body.len().min(8)]);
+        assert!(
+            body.starts_with(&[0xFF, 0xD8]),
+            "{:?}",
+            &body[..body.len().min(8)]
+        );
         assert!(body.len() < png.len(), "{} >= {}", body.len(), png.len());
         let ok = ask_bytes(running.addr, &get("/check/dot.png", &[])).await;
         assert!(status_has(&ok, "204"), "{:?}", &ok[..40]);
@@ -3368,7 +3376,10 @@ mod tests {
         assert!(status_has(&text, "415"), "{:?}", &text[..40]);
         let size = ask(running.addr, &get("/measure/dot.png", &[])).await;
         assert!(size.contains("200"), "{size}");
-        assert!(body_of(&size).contains("{\"width\":64,\"height\":64}"), "{size}");
+        assert!(
+            body_of(&size).contains("{\"width\":64,\"height\":64}"),
+            "{size}"
+        );
         let plain = ask_bytes(running.addr, &get("/plain/dot.png", &[])).await;
         let (_, plain_body) = split_raw(&plain);
         assert_eq!(plain_body, png.as_slice());
@@ -3392,7 +3403,11 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let marker = "SECRET-MARKER";
         std::fs::write(outside.join("secret.txt"), marker).unwrap();
-        std::fs::write(outside.join("secret.xml"), format!("<secret>{marker}</secret>")).unwrap();
+        std::fs::write(
+            outside.join("secret.xml"),
+            format!("<secret>{marker}</secret>"),
+        )
+        .unwrap();
         std::fs::write(
             outside.join("evil.xsl"),
             format!(
@@ -3411,7 +3426,11 @@ mod tests {
             r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:include href="outside/evil.xsl"/></xsl:stylesheet>"#,
         )
         .unwrap();
-        std::fs::write(jail.join("note").join("page.xml"), b"<?xml version=\"1.0\"?><note>hello</note>").unwrap();
+        std::fs::write(
+            jail.join("note").join("page.xml"),
+            b"<?xml version=\"1.0\"?><note>hello</note>",
+        )
+        .unwrap();
         let entity = b"<?xml version=\"1.0\"?>\n<!DOCTYPE note [<!ENTITY secret SYSTEM \"outside/secret.txt\">]>\n<note>&secret;</note>";
         std::fs::write(jail.join("entity").join("page.xml"), entity).unwrap();
         std::fs::write(jail.join("pull").join("page.xml"), b"<note>hello</note>").unwrap();
@@ -3508,9 +3527,7 @@ mod tests {
         let path = slash(&plain);
         write_conf(
             dir.path(),
-            &format!(
-                "geoip_country \"{path}\"; server {{ listen 127.0.0.1:9; root \"{root}\"; }}"
-            ),
+            &format!("geoip_country \"{path}\"; server {{ listen 127.0.0.1:9; root \"{root}\"; }}"),
         );
         let err = crate::config::load(dir.path().join("nginx.conf")).unwrap_err();
         assert!(err.to_string().contains("нужен файл mmdb"), "{err}");

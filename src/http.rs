@@ -54,9 +54,8 @@ const SMALL_FILE: u64 = 64 * 1024;
 /// `SMALL_FILE`. В HTTP/2 размер по-прежнему задаёт `http2_chunk_size` (H2_CHUNK).
 const STREAM_FILE_CHUNK: usize = 64 * 1024;
 
-static ROOTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 pub(crate) fn disable_nagle(socket: &tokio::net::TcpStream) {
     let _ = socket.set_nodelay(true);
@@ -691,7 +690,9 @@ fn note_span(note: Noted<'_>) -> Option<extra::SpanNote> {
     if !location.extra.trace.on {
         return None;
     }
-    let uri = path.parse::<Uri>().unwrap_or_else(|_| Uri::from_static("/"));
+    let uri = path
+        .parse::<Uri>()
+        .unwrap_or_else(|_| Uri::from_static("/"));
     let ask = Ask {
         method: method.clone(),
         uri,
@@ -718,13 +719,23 @@ fn note_span(note: Noted<'_>) -> Option<extra::SpanNote> {
         .trace
         .attrs
         .iter()
-        .map(|attr| (attr.name.clone(), req.expand(&attr.value).unwrap_or_default()))
+        .map(|attr| {
+            (
+                attr.name.clone(),
+                req.expand(&attr.value).unwrap_or_default(),
+            )
+        })
         .collect();
     let resource = http_vars
         .otel
         .resource
         .iter()
-        .map(|attr| (attr.name.clone(), req.expand(&attr.value).unwrap_or_default()))
+        .map(|attr| {
+            (
+                attr.name.clone(),
+                req.expand(&attr.value).unwrap_or_default(),
+            )
+        })
         .collect();
     Some(extra::SpanNote {
         service: http_vars.otel.service.clone(),
@@ -1360,25 +1371,25 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         let response = crate::apps::forward(request, app, &mut req, max_body).await;
         return finish(response, reply, true, guard);
     }
-        let head = ask.method == Method::HEAD;
-        if head || ask.method == Method::GET {
-            drop(carried);
-            let xslt_values = extra::xslt_values(&location.extra, Some(&mut req));
-            let response = static_answer(
-                location,
-                &target_uri,
-                FileRead {
-                    head,
-                    query: ask.uri.query(),
-                    max_body,
-                    xslt: &xslt_values,
-                },
-                &ask.headers,
-                https,
-                live,
-                &reply,
-            )
-            .await;
+    let head = ask.method == Method::HEAD;
+    if head || ask.method == Method::GET {
+        drop(carried);
+        let xslt_values = extra::xslt_values(&location.extra, Some(&mut req));
+        let response = static_answer(
+            location,
+            &target_uri,
+            FileRead {
+                head,
+                query: ask.uri.query(),
+                max_body,
+                xslt: &xslt_values,
+            },
+            &ask.headers,
+            https,
+            live,
+            &reply,
+        )
+        .await;
         return finish(response, reply, false, guard);
     }
     if location.extra.dav.allows(ask.method.as_str()) {
@@ -2606,7 +2617,8 @@ async fn filtered_file(
     };
     let mode = spec.image;
     let quality = spec.jpeg_quality;
-    let outcome = tokio::task::spawn_blocking(move || extra::filter_image(&bytes, mode, quality)).await;
+    let outcome =
+        tokio::task::spawn_blocking(move || extra::filter_image(&bytes, mode, quality)).await;
     match outcome {
         Ok(Ok(extra::ImageOut::Empty)) => empty_status(StatusCode::NO_CONTENT),
         Ok(Ok(extra::ImageOut::Bytes { content_type, body })) => {
@@ -2646,10 +2658,9 @@ async fn transformed_file(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let params = params.to_vec();
-    let outcome = tokio::task::spawn_blocking(move || {
-        extra::transform_xml(&dir, &sheet, &doc, &params)
-    })
-    .await;
+    let outcome =
+        tokio::task::spawn_blocking(move || extra::transform_xml(&dir, &sheet, &doc, &params))
+            .await;
     match outcome {
         Ok(Ok(out)) => bytes_response(
             StatusCode::OK,

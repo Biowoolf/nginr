@@ -215,12 +215,16 @@ impl std::fmt::Debug for GeoIp {
 
 impl GeoIp {
     pub(crate) fn install_country(&mut self, path: &std::path::Path) -> Result<(), ()> {
-        self.country = Some(Arc::new(maxminddb::Reader::open_readfile(path).map_err(|_| ())?));
+        self.country = Some(Arc::new(
+            maxminddb::Reader::open_readfile(path).map_err(|_| ())?,
+        ));
         Ok(())
     }
 
     pub(crate) fn install_city(&mut self, path: &std::path::Path) -> Result<(), ()> {
-        self.city = Some(Arc::new(maxminddb::Reader::open_readfile(path).map_err(|_| ())?));
+        self.city = Some(Arc::new(
+            maxminddb::Reader::open_readfile(path).map_err(|_| ())?,
+        ));
         Ok(())
     }
 
@@ -238,7 +242,9 @@ impl GeoIp {
             return String::new();
         };
         lookup_field(reader, addr, |row: CityRow| {
-            row.city.and_then(|item| item.names).and_then(|names| names.en)
+            row.city
+                .and_then(|item| item.names)
+                .and_then(|names| names.en)
         })
     }
 }

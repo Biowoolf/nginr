@@ -5135,7 +5135,7 @@ fn stream_unready(name: &str) -> bool {
                 | "proxy_session_drop"
                 | "proxy_responses"
                 | "proxy_requests"
-                |             "resolver"
+                | "resolver"
                 | "resolver_timeout"
                 | "geo"
                 | "map"
@@ -6428,10 +6428,22 @@ fn apply_extra(
             return Err(placed.invalid(format!("{name}: ещё не принимается")));
         }
         "geoip_country" => {
-            draft.geo_country = Some(mmdb_path(base, args, placed, name, draft.geo_country.is_some())?);
+            draft.geo_country = Some(mmdb_path(
+                base,
+                args,
+                placed,
+                name,
+                draft.geo_country.is_some(),
+            )?);
         }
         "geoip_city" => {
-            draft.geo_city = Some(mmdb_path(base, args, placed, name, draft.geo_city.is_some())?);
+            draft.geo_city = Some(mmdb_path(
+                base,
+                args,
+                placed,
+                name,
+                draft.geo_city.is_some(),
+            )?);
         }
         "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive" => {
             return Err(placed.invalid(format!("{name}: ещё не принимается")));
@@ -6476,10 +6488,7 @@ fn http_only_extra(name: &str) -> bool {
 }
 
 fn extra_unready(name: &str) -> bool {
-    matches!(
-        name,
-        "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive"
-    )
+    matches!(name, "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive")
 }
 
 fn mmdb_path(
@@ -6496,7 +6505,9 @@ fn mmdb_path(
     if text.is_empty()
         || text.contains('$')
         || text.contains("://")
-        || text.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
+        || text
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
     {
         return Err(placed.invalid(format!("{name}: путь")));
     }
@@ -6542,7 +6553,9 @@ fn otel_literal(args: &[String], placed: &Placed, name: &str) -> Result<String, 
     let text = one_string(args, placed)?;
     if text.is_empty()
         || text.contains('$')
-        || text.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
+        || text
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
         || text.len() > 128
     {
         return Err(placed.invalid(name));
@@ -6583,7 +6596,8 @@ fn secret_var(text: &str) -> bool {
             name
         } else {
             let start = index;
-            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
             {
                 index += 1;
             }
@@ -6652,7 +6666,10 @@ fn parse_otel_exporter(body: &[Stmt]) -> Result<Option<OtelUrl>, ConfigError> {
 
 fn parse_otel_url(text: &str, placed: &Placed) -> Result<OtelUrl, ConfigError> {
     let bad = || placed.invalid("otel_exporter: адрес");
-    if text.is_empty() || text.contains('$') || text.contains('@') || text.bytes().any(|byte| byte.is_ascii_control())
+    if text.is_empty()
+        || text.contains('$')
+        || text.contains('@')
+        || text.bytes().any(|byte| byte.is_ascii_control())
     {
         return Err(bad());
     }
@@ -6681,7 +6698,11 @@ fn parse_otel_url(text: &str, placed: &Placed) -> Result<OtelUrl, ConfigError> {
         let port = if let Some(raw) = tail.strip_prefix(':') {
             parse_port(raw).ok_or_else(bad)?
         } else if tail.is_empty() {
-            if https { 443 } else { 80 }
+            if https {
+                443
+            } else {
+                80
+            }
         } else {
             return Err(bad());
         };
@@ -6793,9 +6814,10 @@ fn parse_xslt_param(
     let ok = {
         let mut chars = name.chars();
         match chars.next() {
-            Some(first) if first.is_ascii_alphabetic() || first == '_' => chars
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
-                && name.len() <= 64,
+            Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+                chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
+                    && name.len() <= 64
+            }
             _ => false,
         }
     };
@@ -6812,7 +6834,12 @@ fn parse_xslt_types(args: &[String], placed: &Placed) -> Result<Vec<String>, Con
     }
     let mut out = Vec::new();
     for arg in args {
-        let base = arg.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let base = arg
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if base.is_empty()
             || !base.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+')
