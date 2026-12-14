@@ -1,0 +1,678 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html><head><meta charset="utf-8"><title>Module ngx_http_acme_module</title><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="../../../css/style_en.css"></head><body><div id="banner"><div id="banner-content">
+
+Interested in NGINX's open source Kubernetes ecosystem? Looking to migrate
+off Ingress-NGINX to a maintained NGINX Ingress Controller or Gateway API
+implementation? Start here:
+<a href="https://kubernetes.nginx.org">kubernetes.nginx.org</a>
+
+</div></div><div id="main"><div id="menu"><input class="side-menu" type="checkbox" id="side-menu"><label class="hamb" for="side-menu"><span class="hamb-line"></span></label><nav class="nav"><h1><a href="/"><img src="/img/nginx_logo.svg" alt="NGINX" class="lightimage" style="display: block; height: auto;"><div class="darkimageWrapper" style="mso-hide: all; display: none"><img src="/img/nginx_logo_dark.svg" alt="NGINX" class="darkimage" style="display: none;"></div></a></h1><div><ul class="mobilemenu"><li>english<br></li><li><a class="notrans">русский</a></li><li><br></li><li><a href="../../../news.html">news</a></li><li><a href="../../../en/">about</a></li><li><a href="../../../en/download.html">download</a></li><li><a href="../../../en/security_advisories.html">security</a></li><li><a href="../../../en/docs/">documentation</a></li><li><a href="../../../en/docs/faq.html">faq</a></li><li><a href="../../../en/books.html">books</a></li><li><a href="../../../en/community.html">community</a></li><li><a href="../../../en/enterprise.html">enterprise</a></li><li><br></li><li><a href="https://community.nginx.org">community forum (new)</a></li><li><a href="https://x.com/nginxorg">x.com</a></li><li><a href="https://blog.nginx.org/">blog</a></li><li><br></li><li><a href="../../../en/docs/njs/">njs</a></li><li><a href="https://github.com/nginx/kubernetes-ingress">ingress controller</a></li><li><a href="https://github.com/nginx/nginx-gateway-fabric">gateway fabric</a></li></ul></div></nav></div><div id="content"><h2>Module ngx_http_acme_module</h2><table width="100%"><tr><td align="left"><a href="#example">Example Configuration</a><br><a href="#directives">Directives</a><br>     <a href="#acme_issuer">acme_issuer</a><br>     <a href="#uri">uri</a><br>     <a href="#account_key">account_key</a><br>     <a href="#challenge">challenge</a><br>     <a href="#common_name_in_csr">common_name_in_csr</a><br>     <a href="#contact">contact</a><br>     <a href="#external_account_key">external_account_key</a><br>     <a href="#preferred_chain">preferred_chain</a><br>     <a href="#profile">profile</a><br>     <a href="#ssl_trusted_certificate">ssl_trusted_certificate</a><br>     <a href="#ssl_verify">ssl_verify</a><br>     <a href="#state_path">state_path</a><br>     <a href="#accept_terms_of_service">accept_terms_of_service</a><br>     <a href="#acme_shared_zone">acme_shared_zone</a><br>     <a href="#acme_certificate">acme_certificate</a><br><a href="#variables">Embedded Variables</a><br></td></tr></table>
+
+<a name="summary"></a><p>
+The <code>ngx_http_acme_module</code> module implements
+the automatic certificate management
+(<a href="https://datatracker.ietf.org/doc/html/rfc8555">ACMEv2</a>)
+protocol.
+</p><p>
+The source code of the module is available
+<a href="https://github.com/nginx/nginx-acme">here</a>.
+Download and install instructions are available
+<a href="https://github.com/nginx/nginx-acme/blob/main/README.md">here</a>.
+</p><p>
+The module is also available in a prebuilt
+<code>nginx-module-acme</code>
+<a href="../../linux_packages.html#dynmodules">package</a>
+and in <code>nginx-plus-module-acme</code> package
+as part of our
+<a href="https://www.f5.com/products/nginx">commercial subscription</a> since 1.29.0.
+</p>
+
+
+<a name="example"></a><center><h4>Example Configuration</h4></center><p>
+</p> <blockquote class="example"><pre>
+resolver 127.0.0.1:53;
+
+acme_issuer example {
+    uri         https://acme.example.com/directory;
+    contact     admin@example.test;
+    state_path  /var/cache/nginx/acme-example;
+    accept_terms_of_service;
+}
+
+acme_shared_zone zone=ngx_acme_shared:1M;
+
+server {
+    listen 443 ssl;
+    server_name  .example.test;
+
+    acme_certificate example;
+
+    ssl_certificate       $acme_certificate;
+    ssl_certificate_key   $acme_certificate_key;
+
+    # do not parse the certificate on each request
+    ssl_certificate_cache max=2;
+}
+
+server {
+    # listener on port 80 is required to process ACME HTTP-01 challenges
+    listen 80;
+
+    location / {
+        return 404;
+    }
+}
+</pre></blockquote><p> 
+</p>
+
+
+<a name="directives"></a><center><h4>Directives</h4></center><a name="acme_issuer"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>acme_issuer</strong> <code><i>name</i></code> { ... }</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>http</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Defines an ACME certificate issuer object.
+</p><a name="uri"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>uri</strong> <code><i>uri</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+The
+<a href="https://datatracker.ietf.org/doc/html/rfc8555#section-7.1.1">directory URL</a>
+of the ACME server.
+This directive is mandatory.
+</p><a name="account_key"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>account_key</strong> <code><i>alg</i></code>[:<code><i>size</i></code>] | <code><i>file</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+The account's private key used for request authentication.
+</p><p>
+Accepted values:
+</p> <ul class="compact">
+
+<li>
+<code>ecdsa</code>:<code><i>256</i></code>/<code><i>384</i></code>/<code><i>521</i></code>
+for ES256, ES384, or ES512 JSON Web Signature algorithms
+</li>
+
+<li>
+<code>rsa</code>:<code><i>2048</i></code>/<code><i>3072</i></code>/<code><i>4096</i></code>
+for RS256.
+</li>
+
+<li>
+File path for an existing key, using one of the algorithms above.
+</li>
+
+</ul><p> 
+</p><p>
+The generated account keys are preserved across reloads,
+but will be lost on restart unless <a href="#state_path">state_path</a> is configured.
+</p><a name="challenge"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>challenge</strong> <code><i>type</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>challenge http-01;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 0.2.0.
+            </p></div><p>
+Specifies the ACME challenge type to be used for the issuer.
+</p><p>
+Accepted values:
+</p> <ul class="compact">
+
+<li>
+<code>http-01</code> (<code>http</code>)
+</li>
+
+<li>
+<code>tls-alpn-01</code> (<code>tls-alpn</code>)
+</li>
+
+</ul><p> 
+</p><p>
+</p> <blockquote class="note">
+ACME challenges are versioned.
+If an unversioned name is specified,
+the module automatically selects the latest implemented version.
+</blockquote><p> 
+</p><a name="common_name_in_csr"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>common_name_in_csr</strong> <code>on</code> | <code>off</code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>common_name_in_csr off;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 0.4.0.
+            </p></div><p>
+If enabled, sets the Subject Common Name in the certificate request
+to the first DNS name or the first IP address provided.
+</p><p>
+</p> <blockquote class="note">
+Enabling this option may result in rejected certificate requests.
+</blockquote><p> 
+</p> <blockquote class="note">
+Prior to version 0.4.0, the Subject Common Name was always set.
+</blockquote><p> 
+</p><a name="contact"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>contact</strong> <code><i>URL</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Sets an array of URLs that the ACME server can use
+to contact the client regarding account issues.
+The <code>mailto:</code> scheme will be used
+unless specified explicitly.
+</p><a name="external_account_key"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>external_account_key</strong> <code><i>kid</i></code> <code><i>file</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 0.2.0.
+            </p></div><p>
+Specifies a key identifier <code><i>kid</i></code> and a <code><i>file</i></code>
+with the MAC key for
+<a href="https://datatracker.ietf.org/doc/html/rfc8555#section-7.3.4">
+external account authorization</a>.
+</p><p>
+The value <code>data</code>:<code><i>key</i></code> can be specified
+instead of the <code><i>file</i></code>, which loads a key directly from
+the configuration without using intermediate files.
+</p><p>
+In both cases, the key is expected to be encoded in
+<a href="https://datatracker.ietf.org/doc/html/rfc4648#section-5">
+base64url</a>.
+</p><a name="preferred_chain"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>preferred_chain</strong> <code><i>name</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 0.3.0.
+            </p></div><p>
+Specifies the preferred certificate chain.
+</p><p>
+If the ACME server offers multiple certificate chains,
+prefer the chain with the topmost certificate issued from the
+Subject Common Name <code><i>name</i></code>.
+If there are no matches, the default chain will be used.
+</p><a name="profile"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>profile</strong> <code><i>name</i></code> [<code>require</code>];</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 0.3.0.
+            </p></div><p>
+Requests the
+<a href="https://datatracker.ietf.org/doc/html/draft-ietf-acme-profiles">
+certificate profile</a> <code><i>name</i></code> from the ACME server.
+</p><p>
+The <code>require</code> parameter will cause certificate renewals
+to fail if the server does not support the specified profile.
+</p><a name="ssl_trusted_certificate"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>ssl_trusted_certificate</strong> <code><i>file</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Specifies a <code><i>file</i></code> with trusted CA certificates in the PEM format
+used to <a href="#ssl_verify">verify</a> the certificate
+of the ACME server.
+</p><a name="ssl_verify"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>ssl_verify</strong> 
+    <code>on</code> | <code>off</code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>ssl_verify on;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Enables or disables verification of the ACME server certificate.
+</p><a name="state_path"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>state_path</strong> <code><i>path</i></code> | <code>off</code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>state_path acme_&lt;issuer&gt;;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Defines a directory for storing the module data
+that can be persisted across restarts.
+This can improve the load time by skipping some requests on startup,
+and avoid hitting request rate limits on the ACME server.
+</p><p>
+The directory contains sensitive content, such as
+the account key, issued certificates, and private keys.
+</p><p>
+The <code>off</code> parameter (0.2.0) disables storing the account
+information and issued certificates on disk.
+</p><p>
+</p> <blockquote class="note">
+Prior to version 0.2.0, the state directory was not created by default.
+</blockquote><p> 
+</p><a name="accept_terms_of_service"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>accept_terms_of_service</strong>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>acme_issuer</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Agrees to the terms of service under which the ACME server will be used.
+Some servers require accepting the terms of service
+before account registration.
+The terms are usually available on the ACME server's website,
+and the URL will be printed to the error log if necessary.
+</p><a name="acme_shared_zone"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>acme_shared_zone</strong> 
+    <code>zone</code>=<code><i>name</i></code>:<code><i>size</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>acme_shared_zone zone=ngx_acme_shared:256k;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>http</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Allows increasing the size of in-memory storage of the module.
+The shared memory zone will be used to store the issued certificates,
+keys and challenge data for all the configured certificate issuers.
+</p><p>
+The default zone size is sufficient to hold approximately
+50 ECDSA prime256v1 keys or 35 RSA 2048 keys.
+</p><a name="acme_certificate"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>acme_certificate</strong> 
+    <code><i>issuer</i></code>
+    [<code><i>identifier</i></code> ...]
+    [<code>key</code>=<code><i>alg</i></code>[:<code><i>size</i></code>]];</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>server</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Defines a certificate with the list of <code>identifiers</code>
+requested from issuer <code>issuer</code>.
+</p><p>
+The explicit list of identifiers can be omitted.
+In this case, the identifiers will be taken from the
+<a href="ngx_http_core_module.html#server_name">server_name</a> directive
+in the same <a href="ngx_http_core_module.html#server">server</a> block.
+Not all values accepted in the <code>server_name</code>
+are valid certificate identifiers:
+regular expressions and wildcards are not supported.
+</p><p>
+The key parameter sets the type of a generated private key.
+Supported key algorithms and sizes:
+<code>ecdsa:256</code> (default),
+<code>ecdsa:384</code>,
+<code>ecdsa:521</code>,
+<code>rsa:2048</code>,
+<code>rsa:3072</code>,
+<code>rsa:4096</code>.
+</p>
+
+
+<a name="variables"></a><center><h4>Embedded Variables</h4></center><p>
+The <code>ngx_http_acme_module</code> module supports embedded variables,
+valid in the
+<a href="ngx_http_core_module.html#server">server</a> block with the
+<a href="#acme_certificate">acme_certificate</a> directive:
+</p><p>
+</p> <dl class="compact">
+
+<dt id="var_acme_certificate"><code>$acme_certificate</code></dt>
+<dd>
+SSL certificate that can be passed to the
+<a href="ngx_http_ssl_module.html#ssl_certificate">ssl_certificate</a>
+</dd>
+
+<dt id="var_acme_certificate_key"><code>$acme_certificate_key</code></dt>
+<dd>
+SSL certificate private key that can be passed to
+<a href="ngx_http_ssl_module.html#ssl_certificate_key">ssl_certificate_key</a>
+</dd>
+
+</dl><p> 
+</p>
+
+</div><div id="footer">© F5, Inc. All rights reserved.</div></div></body></html>

@@ -1,0 +1,8 @@
+target
+.git
+docs
+locust
+raw
+scripts
+configs
+docker

@@ -1,0 +1,8 @@
+target/
+.scannerwork/
+.sonarqube/
+tmp/
+__pycache__/
+*.pyc
+.rnd
+configs/compare/pki/

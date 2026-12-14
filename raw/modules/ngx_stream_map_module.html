@@ -1,0 +1,233 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html><head><meta charset="utf-8"><title>Module ngx_stream_map_module</title><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="../../../css/style_en.css"></head><body><div id="banner"><div id="banner-content">
+
+Interested in NGINX's open source Kubernetes ecosystem? Looking to migrate
+off Ingress-NGINX to a maintained NGINX Ingress Controller or Gateway API
+implementation? Start here:
+<a href="https://kubernetes.nginx.org">kubernetes.nginx.org</a>
+
+</div></div><div id="main"><div id="menu"><input class="side-menu" type="checkbox" id="side-menu"><label class="hamb" for="side-menu"><span class="hamb-line"></span></label><nav class="nav"><h1><a href="/"><img src="/img/nginx_logo.svg" alt="NGINX" class="lightimage" style="display: block; height: auto;"><div class="darkimageWrapper" style="mso-hide: all; display: none"><img src="/img/nginx_logo_dark.svg" alt="NGINX" class="darkimage" style="display: none;"></div></a></h1><div><ul class="mobilemenu"><li>english<br></li><li><a href="../../../ru/docs/stream/ngx_stream_map_module.html">русский</a></li><li><br></li><li><a href="../../../news.html">news</a></li><li><a href="../../../en/">about</a></li><li><a href="../../../en/download.html">download</a></li><li><a href="../../../en/security_advisories.html">security</a></li><li><a href="../../../en/docs/">documentation</a></li><li><a href="../../../en/docs/faq.html">faq</a></li><li><a href="../../../en/books.html">books</a></li><li><a href="../../../en/community.html">community</a></li><li><a href="../../../en/enterprise.html">enterprise</a></li><li><br></li><li><a href="https://community.nginx.org">community forum (new)</a></li><li><a href="https://x.com/nginxorg">x.com</a></li><li><a href="https://blog.nginx.org/">blog</a></li><li><br></li><li><a href="../../../en/docs/njs/">njs</a></li><li><a href="https://github.com/nginx/kubernetes-ingress">ingress controller</a></li><li><a href="https://github.com/nginx/nginx-gateway-fabric">gateway fabric</a></li></ul></div></nav></div><div id="content"><h2>Module ngx_stream_map_module</h2><table width="100%"><tr><td align="left"><a href="#example">Example Configuration</a><br><a href="#directives">Directives</a><br>     <a href="#map">map</a><br>     <a href="#map_hash_bucket_size">map_hash_bucket_size</a><br>     <a href="#map_hash_max_size">map_hash_max_size</a><br></td></tr></table>
+
+<a name="summary"></a><p>
+The <code>ngx_stream_map_module</code> module (1.11.2) creates variables
+whose values depend on values of other variables.
+</p>
+
+
+<a name="example"></a><center><h4>Example Configuration</h4></center><p>
+</p> <blockquote class="example"><pre>
+map $remote_addr $limit {
+    127.0.0.1    "";
+    default      $binary_remote_addr;
+}
+
+limit_conn_zone $limit zone=addr:10m;
+limit_conn addr 1;
+</pre></blockquote><p> 
+</p>
+
+
+<a name="directives"></a><center><h4>Directives</h4></center><a name="map"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>map</strong> 
+    <code><i>string</i></code>
+    <code><i>$variable</i></code> { ... }</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>stream</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Creates a new variable whose value
+depends on values of one or more of the source variables
+specified in the first parameter.
+</p><p>
+</p> <blockquote class="note">
+Since variables are evaluated only when they are used, the mere declaration
+even of a large number of “<code>map</code>” variables
+does not add any extra costs to connection processing.
+</blockquote><p> 
+</p><p>
+Parameters inside the <code>map</code> block specify a mapping
+between source and resulting values.
+</p><p>
+Source values are specified as strings or regular expressions.
+</p><p>
+Strings are matched ignoring the case.
+</p><p>
+A regular expression should either start from the “<code>~</code>”
+symbol for a case-sensitive matching, or from the “<code>~*</code>”
+symbols for case-insensitive matching.
+A regular expression can contain named and positional captures
+that can later be used in other directives along with the
+resulting variable.
+The regular expressions are matched when the resulting variable is
+evaluated, and a successful match replaces the positional captures
+“<code>$1</code>”...“<code>$9</code>”
+set by previously matched regular expressions, see
+<a href="../regex_captures.html">Regular expression captures</a>.
+</p><p>
+If a source value matches one of the names of special parameters
+described below, it should be prefixed with the “<code>\</code>” symbol.
+</p><p>
+The resulting value can contain text,
+variable, and their combination.
+</p><p>
+The following special parameters are also supported:
+</p> <dl class="compact">
+<dt><code>default</code> <code><i>value</i></code></dt>
+<dd>
+sets the resulting value if the source value matches none
+of the specified variants.
+When <code>default</code> is not specified, the default
+resulting value will be an empty string.
+</dd>
+
+<dt><code>hostnames</code></dt>
+<dd>
+indicates that source values can be hostnames with a prefix or suffix mask:
+<blockquote class="example"><pre>
+*.example.com 1;
+example.*     1;
+</pre></blockquote>
+The following two records
+<blockquote class="example"><pre>
+example.com   1;
+*.example.com 1;
+</pre></blockquote>
+can be combined:
+<blockquote class="example"><pre>
+.example.com  1;
+</pre></blockquote>
+This parameter should be specified before the list of values.
+</dd>
+
+<dt><code>include</code> <code><i>file</i></code></dt>
+<dd>
+includes a file with values.
+There can be several inclusions.
+</dd>
+
+<dt id="volatile"><code>volatile</code></dt>
+<dd>
+indicates that the variable is not cacheable (1.11.7).
+</dd>
+
+</dl><p> 
+</p><p>
+The search is performed in the following order of priority
+and terminates on the first matching variant:
+</p> <ol class="compact">
+
+<li>
+the string value without a mask
+</li>
+
+<li>
+the longest string value with a prefix mask,
+e.g. “<code>*.example.com</code>”
+</li>
+
+<li>
+the longest string value with a suffix mask,
+e.g. “<code>mail.*</code>”
+</li>
+
+<li>
+the first matching regular expression
+(in order of appearance in the configuration file)
+</li>
+
+<li>
+the default value
+</li>
+
+</ol><p> 
+</p><a name="map_hash_bucket_size"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>map_hash_bucket_size</strong> <code><i>size</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>map_hash_bucket_size 32|64|128;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>stream</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Sets the bucket size for the <a href="#map">map</a> variables hash tables.
+Default value depends on the processor’s cache line size.
+The details of setting up hash tables are provided in a separate
+<a href="../hash.html">document</a>.
+</p><a name="map_hash_max_size"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>map_hash_max_size</strong> <code><i>size</i></code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>map_hash_max_size 2048;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>stream</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Sets the maximum <code><i>size</i></code> of the <a href="#map">map</a> variables
+hash tables.
+The details of setting up hash tables are provided in a separate
+<a href="../hash.html">document</a>.
+</p>
+
+</div><div id="footer">© F5, Inc. All rights reserved.</div></div></body></html>

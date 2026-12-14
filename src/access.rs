@@ -1,0 +1,968 @@
+//! Доступ: адрес, Basic, лимиты соединений и частоты, подмена адреса клиента.
+//! Состояние зон живёт в процессе и не выделяет `size` байт заранее.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hyper::header::{self, HeaderMap, HeaderValue};
+
+const MAX_ZONE_KEYS: usize = 100_000;
+const MAX_USER_FILE: u64 = 1024 * 1024;
+const MAX_BASIC_TOKEN: usize = 16 * 1024;
+const MAX_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Satisfy {
+    All,
+    Any,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    Binary,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealHeader {
+    XRealIp,
+    XForwardedFor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    All,
+    Net(Net),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Net {
+    V4 { addr: Ipv4Addr, prefix: u8 },
+    V6 { addr: Ipv6Addr, prefix: u8 },
+}
+
+impl Net {
+    pub fn contains(self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Self::V4 { addr, prefix }, IpAddr::V4(ip)) => v4_match(ip, addr, prefix),
+            (Self::V6 { addr, prefix }, IpAddr::V6(ip)) => v6_match(ip, addr, prefix),
+            _ => false,
+        }
+    }
+}
+
+fn v4_match(ip: Ipv4Addr, addr: Ipv4Addr, prefix: u8) -> bool {
+    if prefix > 32 {
+        return false;
+    }
+    if prefix == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    (u32::from(ip) & mask) == (u32::from(addr) & mask)
+}
+
+fn v6_match(ip: Ipv6Addr, addr: Ipv6Addr, prefix: u8) -> bool {
+    if prefix > 128 {
+        return false;
+    }
+    if prefix == 0 {
+        return true;
+    }
+    let mask = u128::MAX << (128 - prefix);
+    (u128::from(ip) & mask) == (u128::from(addr) & mask)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub allow: bool,
+    pub target: Target,
+}
+
+#[derive(Clone)]
+pub struct BasicUser {
+    pub name: String,
+    pub hash: [u8; 20],
+}
+
+impl std::fmt::Debug for BasicUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicUser")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BasicAuth {
+    pub realm: String,
+    pub users: Arc<Vec<BasicUser>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RealIp {
+    pub from: Vec<Net>,
+    pub header: RealHeader,
+    pub recursive: bool,
+}
+
+impl Default for RealIp {
+    fn default() -> Self {
+        Self {
+            from: Vec::new(),
+            header: RealHeader::XRealIp,
+            recursive: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnLimit {
+    pub zone: Arc<ConnZone>,
+    pub limit: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReqLimit {
+    pub zone: Arc<ReqZone>,
+    pub burst: u32,
+    pub nodelay: bool,
+}
+
+#[derive(Clone)]
+pub struct Access {
+    pub rules: Vec<Rule>,
+    pub satisfy: Satisfy,
+    pub basic: Option<BasicAuth>,
+    pub auth_request: Option<String>,
+    pub real_ip: RealIp,
+    pub conn: Vec<ConnLimit>,
+    pub req: Vec<ReqLimit>,
+    pub conn_status: u16,
+    pub conn_dry_run: bool,
+    pub req_status: u16,
+}
+
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Access")
+            .field("rules", &self.rules.len())
+            .field("satisfy", &self.satisfy)
+            .field("basic", &self.basic.is_some())
+            .field("auth_request", &self.auth_request)
+            .field("conn", &self.conn.len())
+            .field("req", &self.req.len())
+            .finish()
+    }
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            satisfy: Satisfy::All,
+            basic: None,
+            auth_request: None,
+            real_ip: RealIp::default(),
+            conn: Vec::new(),
+            req: Vec::new(),
+            conn_status: 503,
+            conn_dry_run: false,
+            req_status: 503,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Zones {
+    conn: HashMap<String, Arc<ConnZone>>,
+    req: HashMap<String, Arc<ReqZone>>,
+}
+
+impl Zones {
+    pub fn insert_conn(&mut self, name: String, kind: KeyKind, declared: u64) {
+        self.conn
+            .insert(name, Arc::new(ConnZone::new(kind, declared)));
+    }
+
+    pub fn insert_req(&mut self, name: String, kind: KeyKind, declared: u64, rate: i64) {
+        self.req
+            .insert(name, Arc::new(ReqZone::new(kind, declared, rate)));
+    }
+
+    pub fn conn(&self, name: &str) -> Option<Arc<ConnZone>> {
+        self.conn.get(name).cloned()
+    }
+
+    pub fn req(&self, name: &str) -> Option<Arc<ReqZone>> {
+        self.req.get(name).cloned()
+    }
+}
+
+pub struct ConnZone {
+    kind: KeyKind,
+    declared: u64,
+    slots: Mutex<HashMap<String, u64>>,
+}
+
+impl std::fmt::Debug for ConnZone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnZone")
+            .field("kind", &self.kind)
+            .field("declared", &self.declared)
+            .finish()
+    }
+}
+
+impl ConnZone {
+    fn new(kind: KeyKind, declared: u64) -> Self {
+        Self {
+            kind,
+            declared,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn declared(&self) -> u64 {
+        self.declared
+    }
+
+    fn key(&self, ip: IpAddr) -> String {
+        address_key(self.kind, ip)
+    }
+}
+
+pub struct ReqZone {
+    kind: KeyKind,
+    declared: u64,
+    rate: i64,
+    slots: Mutex<HashMap<String, ReqSlot>>,
+}
+
+struct ReqSlot {
+    excess: i64,
+    last: Instant,
+}
+
+impl std::fmt::Debug for ReqZone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReqZone")
+            .field("kind", &self.kind)
+            .field("declared", &self.declared)
+            .field("rate", &self.rate)
+            .finish()
+    }
+}
+
+impl ReqZone {
+    fn new(kind: KeyKind, declared: u64, rate: i64) -> Self {
+        Self {
+            kind,
+            declared,
+            rate,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn declared(&self) -> u64 {
+        self.declared
+    }
+}
+
+pub enum ReqPause {
+    Go,
+    Wait(Duration),
+}
+
+struct ConnLease {
+    zone: Arc<ConnZone>,
+    key: String,
+}
+
+impl Drop for ConnLease {
+    fn drop(&mut self) {
+        let mut slots = lock(&self.zone.slots);
+        let Some(count) = slots.get_mut(&self.key) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            slots.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SlotGuard {
+    leases: Vec<ConnLease>,
+}
+
+impl SlotGuard {
+    pub fn is_empty(&self) -> bool {
+        self.leases.is_empty()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn address_key(kind: KeyKind, ip: IpAddr) -> String {
+    match kind {
+        KeyKind::Text => ip.to_string(),
+        KeyKind::Binary => match ip {
+            IpAddr::V4(addr) => format!("4:{:08x}", u32::from(addr)),
+            IpAddr::V6(addr) => format!("6:{:032x}", u128::from(addr)),
+        },
+    }
+}
+
+/// Берёт слот в каждой зоне. При отказе уже взятые слоты отпускаются вместе с guard.
+pub fn acquire_conn(access: &Access, ip: IpAddr) -> Result<SlotGuard, ()> {
+    let mut guard = SlotGuard::default();
+    for limit in &access.conn {
+        let key = limit.zone.key(ip);
+        let mut slots = lock(&limit.zone.slots);
+        let count = slots.get(&key).copied().unwrap_or(0);
+        let over = count >= limit.limit;
+        if over && !access.conn_dry_run {
+            return Err(());
+        }
+        if !slots.contains_key(&key) && slots.len() >= MAX_ZONE_KEYS {
+            return Err(());
+        }
+        *slots.entry(key.clone()).or_insert(0) = count.saturating_add(1);
+        drop(slots);
+        guard.leases.push(ConnLease {
+            zone: Arc::clone(&limit.zone),
+            key,
+        });
+    }
+    Ok(guard)
+}
+
+/// Дырявое ведро. `Err` — отказ без учёта этого запроса. Пауза не длиннее секунды.
+pub fn charge_req(access: &Access, ip: IpAddr) -> Result<Vec<Duration>, ()> {
+    let mut waits = Vec::new();
+    for limit in &access.req {
+        match charge_one(limit, ip)? {
+            ReqPause::Go => {}
+            ReqPause::Wait(pause) => waits.push(pause),
+        }
+    }
+    Ok(waits)
+}
+
+fn charge_one(limit: &ReqLimit, ip: IpAddr) -> Result<ReqPause, ()> {
+    let key = address_key(limit.zone.kind, ip);
+    let burst = i64::from(limit.burst).saturating_mul(1000);
+    let now = Instant::now();
+    let mut slots = lock(&limit.zone.slots);
+    if let Some(slot) = slots.get_mut(&key) {
+        let elapsed =
+            i64::try_from(now.saturating_duration_since(slot.last).as_millis()).unwrap_or(i64::MAX);
+        let leaked = limit.zone.rate.saturating_mul(elapsed) / 1000;
+        let excess = slot.excess.saturating_sub(leaked).saturating_add(1000);
+        if excess > burst {
+            return Err(());
+        }
+        let delay_ms = if excess == 0 || limit.nodelay {
+            0
+        } else if limit.zone.rate <= 0 {
+            return Err(());
+        } else {
+            excess.saturating_mul(1000) / limit.zone.rate
+        };
+        if delay_ms > i64::try_from(MAX_DELAY.as_millis()).unwrap_or(1000) {
+            return Err(());
+        }
+        slot.excess = excess;
+        slot.last = now;
+        if delay_ms == 0 {
+            Ok(ReqPause::Go)
+        } else {
+            Ok(ReqPause::Wait(Duration::from_millis(delay_ms as u64)))
+        }
+    } else {
+        if slots.len() >= MAX_ZONE_KEYS {
+            return Err(());
+        }
+        slots.insert(
+            key,
+            ReqSlot {
+                excess: 0,
+                last: now,
+            },
+        );
+        Ok(ReqPause::Go)
+    }
+}
+
+pub fn client_ip(peer: IpAddr, real: &RealIp, headers: &HeaderMap) -> IpAddr {
+    if real.from.is_empty() || !real.from.iter().any(|net| net.contains(peer)) {
+        return peer;
+    }
+    let Some(addrs) = header_addrs(headers, real.header) else {
+        return peer;
+    };
+    if addrs.is_empty() {
+        return peer;
+    }
+    if !real.recursive {
+        return addrs[addrs.len() - 1];
+    }
+    for addr in addrs.iter().rev() {
+        if !real.from.iter().any(|net| net.contains(*addr)) {
+            return *addr;
+        }
+    }
+    peer
+}
+
+fn header_addrs(headers: &HeaderMap, which: RealHeader) -> Option<Vec<IpAddr>> {
+    let name = match which {
+        RealHeader::XRealIp => "x-real-ip",
+        RealHeader::XForwardedFor => "x-forwarded-for",
+    };
+    let mut out = Vec::new();
+    let mut seen = false;
+    for value in headers.get_all(name) {
+        seen = true;
+        let text = value.to_str().ok()?;
+        if which == RealHeader::XRealIp {
+            out.push(parse_ip_token(text.trim())?);
+            continue;
+        }
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            out.push(parse_ip_token(part)?);
+        }
+    }
+    if !seen {
+        return None;
+    }
+    Some(out)
+}
+
+fn parse_ip_token(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    if text.is_empty() || text.contains('/') {
+        return None;
+    }
+    let text = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(text);
+    text.parse().ok()
+}
+
+pub fn rules_allow(rules: &[Rule], ip: IpAddr) -> Option<bool> {
+    if rules.is_empty() {
+        return None;
+    }
+    for rule in rules {
+        let hit = match &rule.target {
+            Target::All => true,
+            Target::Net(net) => net.contains(ip),
+        };
+        if hit {
+            return Some(rule.allow);
+        }
+    }
+    Some(true)
+}
+
+pub fn basic_ok(auth: &BasicAuth, headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    let Some((_, token)) = split_basic(text) else {
+        return false;
+    };
+    if token.len() > MAX_BASIC_TOKEN {
+        return false;
+    }
+    let Some(raw) = base64_decode(token) else {
+        return false;
+    };
+    if raw.len() > MAX_BASIC_TOKEN {
+        return false;
+    }
+    let Ok(pair) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    let Some((user, password)) = pair.split_once(':') else {
+        let _ = sha1(pair.as_bytes());
+        return false;
+    };
+    let digest = sha1(password.as_bytes());
+    let Some(found) = auth.users.iter().find(|item| item.name == user) else {
+        return false;
+    };
+    same_hash(&digest, &found.hash)
+}
+
+fn split_basic(text: &str) -> Option<(&str, &str)> {
+    let (scheme, token) = text.split_once(|ch: char| ch.is_whitespace())?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some((scheme, token))
+}
+
+pub fn load_users(path: &Path) -> Result<Vec<BasicUser>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("не удалось прочитать {}: {err}", path.display()))?;
+    let mut limited = std::io::Read::take(file, MAX_USER_FILE + 1);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut limited, &mut buf)
+        .map_err(|err| format!("не удалось прочитать {}: {err}", path.display()))?;
+    if buf.len() as u64 > MAX_USER_FILE {
+        return Err(format!(
+            "auth_basic_user_file больше 1m: {}",
+            path.display()
+        ));
+    }
+    parse_users(&buf)
+}
+
+fn parse_users(buf: &[u8]) -> Result<Vec<BasicUser>, String> {
+    let text = String::from_utf8(buf.to_vec())
+        .map_err(|_| "auth_basic_user_file: не utf-8".to_string())?;
+    let mut users: Vec<BasicUser> = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim().trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, secret)) = line.split_once(':') else {
+            return Err("auth_basic_user_file: строка".into());
+        };
+        if name.is_empty() || name.contains(':') {
+            return Err("auth_basic_user_file: пользователь".into());
+        }
+        let hash = password_hash(secret)?;
+        if let Some(existing) = users.iter_mut().find(|user| user.name == name) {
+            existing.hash = hash;
+        } else {
+            users.push(BasicUser {
+                name: name.to_string(),
+                hash,
+            });
+        }
+    }
+    Ok(users)
+}
+
+fn password_hash(secret: &str) -> Result<[u8; 20], String> {
+    if let Some(rest) = secret.strip_prefix("{SHA}") {
+        let bytes = base64_decode(rest).ok_or_else(|| "auth_basic_user_file: {SHA}".to_string())?;
+        let hash: [u8; 20] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "auth_basic_user_file: {SHA}".to_string())?;
+        return Ok(hash);
+    }
+    if secret.starts_with('{') {
+        let end = secret
+            .find('}')
+            .ok_or_else(|| "схема ещё не принимается".to_string())?;
+        let scheme = &secret[..=end];
+        if scheme.len() > 32
+            || scheme
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte == b':')
+        {
+            return Err("схема ещё не принимается".into());
+        }
+        return Err(format!("схема {scheme} ещё не принимается"));
+    }
+    if let Some(rest) = secret.strip_prefix('$') {
+        let name = rest.split('$').next().unwrap_or("");
+        if name.is_empty()
+            || name.len() > 16
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return Err("схема ещё не принимается".into());
+        }
+        return Err(format!("схема {name} ещё не принимается"));
+    }
+    Err("открытый пароль ещё не принимается".into())
+}
+
+fn same_hash(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (one, other) in left.iter().zip(right.iter()) {
+        diff |= one ^ other;
+    }
+    diff == 0
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+pub fn realm_ok(realm: &str) -> bool {
+    realm
+        .bytes()
+        .all(|byte| (32..127).contains(&byte) && byte != b'"' && byte != b'\\')
+}
+
+pub fn www_authenticate(realm: &str) -> HeaderValue {
+    let value = format!("Basic realm=\"{realm}\"");
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("Basic realm=\"\""))
+}
+
+pub fn parse_net(text: &str) -> Result<Net, ()> {
+    let text = strip_brackets(text);
+    if let Some((addr, prefix)) = text.rsplit_once('/') {
+        let prefix: u8 = prefix.parse().map_err(|_| ())?;
+        if let Ok(addr) = addr.parse::<Ipv4Addr>() {
+            if prefix > 32 {
+                return Err(());
+            }
+            return Ok(Net::V4 { addr, prefix });
+        }
+        if let Ok(addr) = strip_brackets(addr).parse::<Ipv6Addr>() {
+            if prefix > 128 {
+                return Err(());
+            }
+            return Ok(Net::V6 { addr, prefix });
+        }
+        return Err(());
+    }
+    if let Ok(addr) = text.parse::<Ipv4Addr>() {
+        return Ok(Net::V4 { addr, prefix: 32 });
+    }
+    if let Ok(addr) = text.parse::<Ipv6Addr>() {
+        return Ok(Net::V6 { addr, prefix: 128 });
+    }
+    Err(())
+}
+
+fn strip_brackets(text: &str) -> &str {
+    text.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(text)
+}
+
+pub fn parse_rate(text: &str) -> Result<i64, ()> {
+    let Some(rest) = text
+        .strip_suffix("r/s")
+        .or_else(|| text.strip_suffix("r/m"))
+    else {
+        return Err(());
+    };
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    let number: i64 = rest.parse().map_err(|_| ())?;
+    if number <= 0 {
+        return Err(());
+    }
+    if text.ends_with("r/s") {
+        number.checked_mul(1000).ok_or(())
+    } else {
+        number
+            .checked_mul(1000)
+            .ok_or(())?
+            .checked_div(60)
+            .filter(|rate| *rate > 0)
+            .ok_or(())
+    }
+}
+
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut bytes: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return None;
+    }
+    let rem = bytes.len() % 4;
+    if rem == 1 {
+        return None;
+    }
+    if rem > 0 {
+        bytes.extend(std::iter::repeat_n(b'=', 4 - rem));
+    }
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let mut chunk = [0u8; 4];
+        let mut pads = 0;
+        for (slot, cell) in chunk.iter_mut().enumerate() {
+            if index >= bytes.len() {
+                if slot == 0 {
+                    break;
+                }
+                return None;
+            }
+            let byte = bytes[index];
+            index += 1;
+            if byte == b'=' {
+                if slot < 2 {
+                    return None;
+                }
+                pads += 1;
+            } else if pads > 0 {
+                return None;
+            } else {
+                *cell = val(byte)?;
+            }
+        }
+        if index < bytes.len() && pads > 0 {
+            return None;
+        }
+        let packed = (u32::from(chunk[0]) << 18)
+            | (u32::from(chunk[1]) << 12)
+            | (u32::from(chunk[2]) << 6)
+            | u32::from(chunk[3]);
+        out.push((packed >> 16) as u8);
+        if pads < 2 {
+            out.push((packed >> 8) as u8);
+        }
+        if pads < 1 {
+            out.push(packed as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index + 3 <= input.len() {
+        let packed = (u32::from(input[index]) << 16)
+            | (u32::from(input[index + 1]) << 8)
+            | u32::from(input[index + 2]);
+        for shift in [18, 12, 6, 0] {
+            out.push(ALPHA[((packed >> shift) & 0x3f) as usize] as char);
+        }
+        index += 3;
+    }
+    let rest = input.len() - index;
+    if rest == 1 {
+        let packed = u32::from(input[index]) << 16;
+        out.push(ALPHA[((packed >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHA[((packed >> 12) & 0x3f) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rest == 2 {
+        let packed = (u32::from(input[index]) << 16) | (u32::from(input[index + 1]) << 8);
+        out.push(ALPHA[((packed >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHA[((packed >> 12) & 0x3f) as usize] as char);
+        out.push(ALPHA[((packed >> 6) & 0x3f) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn cidr_matches_family_only() {
+        let v4 = parse_net("10.0.0.0/8").unwrap();
+        assert!(v4.contains(ip("10.1.2.3")));
+        assert!(!v4.contains(ip("11.0.0.1")));
+        assert!(!v4.contains(ip("2001:db8::1")));
+        let host = parse_net("127.0.0.1").unwrap();
+        assert!(host.contains(ip("127.0.0.1")));
+        assert!(!host.contains(ip("127.0.0.2")));
+        let v6 = parse_net("2001:db8::/32").unwrap();
+        assert!(v6.contains(ip("2001:db8::1")));
+        assert!(!v6.contains(ip("2001:db9::1")));
+    }
+
+    #[test]
+    fn sha_password_matches_and_other_schemes_hide_the_secret() {
+        let hash = sha1(b"password");
+        let line = format!("alice:{{SHA}}{}", base64_encode(&hash));
+        let users = parse_users(line.as_bytes()).unwrap();
+        assert_eq!(users[0].name, "alice");
+        assert_eq!(users[0].hash, hash);
+        let ssha = parse_users(b"alice:{SSHA}secretvalue\n").unwrap_err();
+        assert!(ssha.contains("{SSHA}"), "{ssha}");
+        assert!(!ssha.contains("secretvalue"), "{ssha}");
+        let apr = parse_users(b"bob:$apr1$salt$hash\n").unwrap_err();
+        assert!(apr.contains("apr1"), "{apr}");
+        assert!(!apr.contains("salt"), "{apr}");
+        assert!(!apr.contains("hash"), "{apr}");
+        let plain = parse_users(b"carol:s3cret\n").unwrap_err();
+        assert!(!plain.contains("s3cret"), "{plain}");
+    }
+
+    #[test]
+    fn conn_slot_drops_when_the_guard_is_dropped() {
+        let zone = Arc::new(ConnZone::new(KeyKind::Binary, 1024));
+        let access = Access {
+            conn: vec![ConnLimit {
+                zone: Arc::clone(&zone),
+                limit: 1,
+            }],
+            ..Access::default()
+        };
+        let client = ip("1.2.3.4");
+        let held = acquire_conn(&access, client).unwrap();
+        assert!(acquire_conn(&access, client).is_err());
+        assert!(acquire_conn(&access, ip("5.6.7.8")).is_ok());
+        drop(held);
+        assert!(acquire_conn(&access, client).is_ok());
+    }
+
+    #[test]
+    fn req_limits_one_key_and_rejects_a_long_delay() {
+        let zone = Arc::new(ReqZone::new(KeyKind::Binary, 1024, 1000));
+        let access = Access {
+            req: vec![ReqLimit {
+                zone: Arc::clone(&zone),
+                burst: 0,
+                nodelay: true,
+            }],
+            ..Access::default()
+        };
+        let a = ip("1.2.3.4");
+        let b = ip("5.6.7.8");
+        assert!(charge_req(&access, a).is_ok());
+        assert!(charge_req(&access, a).is_err());
+        assert!(charge_req(&access, b).is_ok());
+
+        let slow = Arc::new(ReqZone::new(KeyKind::Text, 1024, 16));
+        let delayed = Access {
+            req: vec![ReqLimit {
+                zone: slow,
+                burst: 5,
+                nodelay: false,
+            }],
+            ..Access::default()
+        };
+        assert!(charge_req(&delayed, a).is_ok());
+        assert!(charge_req(&delayed, a).is_err());
+    }
+
+    #[test]
+    fn dry_run_does_not_reject_the_extra_connection() {
+        let zone = Arc::new(ConnZone::new(KeyKind::Binary, 1024));
+        let access = Access {
+            conn: vec![ConnLimit {
+                zone: Arc::clone(&zone),
+                limit: 1,
+            }],
+            conn_dry_run: true,
+            ..Access::default()
+        };
+        let client = ip("1.2.3.4");
+        let held = acquire_conn(&access, client).unwrap();
+        assert!(acquire_conn(&access, client).is_ok());
+        drop(held);
+        let strict = Access {
+            conn_dry_run: false,
+            ..access
+        };
+        let held = acquire_conn(&strict, client).unwrap();
+        assert!(acquire_conn(&strict, client).is_err());
+        drop(held);
+    }
+
+    #[test]
+    fn untrusted_peer_ignores_a_bad_header() {
+        let real = RealIp {
+            from: vec![parse_net("10.0.0.0/8").unwrap()],
+            header: RealHeader::XForwardedFor,
+            recursive: false,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert_eq!(client_ip(ip("127.0.0.1"), &real, &headers), ip("127.0.0.1"));
+        let trusted = RealIp {
+            from: vec![parse_net("127.0.0.1").unwrap()],
+            header: RealHeader::XForwardedFor,
+            recursive: true,
+        };
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 10.0.0.8"),
+        );
+        let trusted = RealIp {
+            from: vec![
+                parse_net("127.0.0.1").unwrap(),
+                parse_net("10.0.0.0/8").unwrap(),
+            ],
+            ..trusted
+        };
+        assert_eq!(
+            client_ip(ip("127.0.0.1"), &trusted, &headers),
+            ip("1.2.3.4")
+        );
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4/32"));
+        assert_eq!(
+            client_ip(ip("127.0.0.1"), &trusted, &headers),
+            ip("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn first_match_wins_and_no_match_allows() {
+        let rules = vec![
+            Rule {
+                allow: false,
+                target: Target::Net(parse_net("10.1.2.3").unwrap()),
+            },
+            Rule {
+                allow: true,
+                target: Target::Net(parse_net("10.1.0.0/16").unwrap()),
+            },
+        ];
+        assert_eq!(rules_allow(&rules, ip("10.1.2.3")), Some(false));
+        assert_eq!(rules_allow(&rules, ip("10.1.2.4")), Some(true));
+        assert_eq!(rules_allow(&rules, ip("127.0.0.1")), Some(true));
+        assert_eq!(rules_allow(&[], ip("127.0.0.1")), None);
+    }
+
+    #[test]
+    fn one_gibibyte_zone_stores_the_size_not_a_buffer() {
+        let mut zones = Zones::default();
+        zones.insert_conn("big".into(), KeyKind::Binary, 1024 * 1024 * 1024);
+        let zone = zones.conn("big").unwrap();
+        assert_eq!(zone.declared(), 1024 * 1024 * 1024);
+        assert!(lock(&zone.slots).is_empty());
+    }
+}

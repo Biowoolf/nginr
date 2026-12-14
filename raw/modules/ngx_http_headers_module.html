@@ -1,0 +1,308 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html><head><meta charset="utf-8"><title>Module ngx_http_headers_module</title><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="../../../css/style_en.css"></head><body><div id="banner"><div id="banner-content">
+
+Interested in NGINX's open source Kubernetes ecosystem? Looking to migrate
+off Ingress-NGINX to a maintained NGINX Ingress Controller or Gateway API
+implementation? Start here:
+<a href="https://kubernetes.nginx.org">kubernetes.nginx.org</a>
+
+</div></div><div id="main"><div id="menu"><input class="side-menu" type="checkbox" id="side-menu"><label class="hamb" for="side-menu"><span class="hamb-line"></span></label><nav class="nav"><h1><a href="/"><img src="/img/nginx_logo.svg" alt="NGINX" class="lightimage" style="display: block; height: auto;"><div class="darkimageWrapper" style="mso-hide: all; display: none"><img src="/img/nginx_logo_dark.svg" alt="NGINX" class="darkimage" style="display: none;"></div></a></h1><div><ul class="mobilemenu"><li>english<br></li><li><a href="../../../ru/docs/http/ngx_http_headers_module.html">русский</a></li><li><br></li><li><a href="../../../news.html">news</a></li><li><a href="../../../en/">about</a></li><li><a href="../../../en/download.html">download</a></li><li><a href="../../../en/security_advisories.html">security</a></li><li><a href="../../../en/docs/">documentation</a></li><li><a href="../../../en/docs/faq.html">faq</a></li><li><a href="../../../en/books.html">books</a></li><li><a href="../../../en/community.html">community</a></li><li><a href="../../../en/enterprise.html">enterprise</a></li><li><br></li><li><a href="https://community.nginx.org">community forum (new)</a></li><li><a href="https://x.com/nginxorg">x.com</a></li><li><a href="https://blog.nginx.org/">blog</a></li><li><br></li><li><a href="../../../en/docs/njs/">njs</a></li><li><a href="https://github.com/nginx/kubernetes-ingress">ingress controller</a></li><li><a href="https://github.com/nginx/nginx-gateway-fabric">gateway fabric</a></li></ul></div></nav></div><div id="content"><h2>Module ngx_http_headers_module</h2><table width="100%"><tr><td align="left"><a href="#example">Example Configuration</a><br><a href="#directives">Directives</a><br>     <a href="#add_header">add_header</a><br>     <a href="#add_header_inherit">add_header_inherit</a><br>     <a href="#add_trailer">add_trailer</a><br>     <a href="#add_trailer_inherit">add_trailer_inherit</a><br>     <a href="#expires">expires</a><br></td></tr></table>
+
+<a name="summary"></a><p>
+The <code>ngx_http_headers_module</code> module allows adding
+the “Expires” and “Cache-Control” header
+fields, and arbitrary fields, to a response header.
+</p>
+
+
+<a name="example"></a><center><h4>Example Configuration</h4></center><p>
+</p> <blockquote class="example"><pre>
+expires    24h;
+expires    modified +24h;
+expires    @24h;
+expires    0;
+expires    -1;
+expires    epoch;
+expires    $expires;
+add_header Cache-Control private;
+</pre></blockquote><p> 
+</p>
+
+
+<a name="directives"></a><center><h4>Directives</h4></center><a name="add_header"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>add_header</strong> 
+<code><i>name</i></code> <code><i>value</i></code>
+[<code>always</code>];</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>http</code>, <code>server</code>, <code>location</code>, <code>if in location</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Adds the specified field to a response header provided that
+the response code equals 200, 201 (1.3.10), 204, 206, 301, 302, 303, 304,
+307 (1.1.16, 1.0.13), or 308 (1.13.0).
+Parameter value can contain variables.
+</p><a name="add_header_default_inherit"></a><p>
+There could be several <code>add_header</code> directives.
+These directives are inherited from the previous configuration level
+if and only if there are no <code>add_header</code> directives
+defined on the current level.
+Inheritance rules can be redefined with the
+<a href="#add_header_inherit">add_header_inherit</a> directive (1.29.3).
+</p><p>
+If the <code>always</code> parameter is specified (1.7.5),
+the header field will be added regardless of the response code.
+</p><a name="add_header_inherit"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>add_header_inherit</strong> 
+    <code>on</code> |
+    <code>off</code> |
+    <code>merge</code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>add_header_inherit on;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>http</code>, <code>server</code>, <code>location</code>, <code>if in location</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 1.29.3.
+            </p></div><p>
+Allows altering inheritance rules for the values specified in the
+<a href="#add_header">add_header</a> directives.
+By default, the
+<a href="#add_header_default_inherit">standard</a> inheritance model is used.
+</p><p>
+The <code>merge</code> parameter enables appending values
+from the previous level to the values defined at the current level.
+</p><p>
+The <code>off</code> parameter cancels inheritance of the values
+from the previous configuration level.
+</p><p>
+The inheritance rules themselves are inherited in a standard way.
+For example, <code>add_header_inherit merge;</code>
+specified at the top level will
+be inherited in all nested levels recursively unless redefined later.
+</p><a name="add_trailer"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>add_trailer</strong> 
+<code><i>name</i></code> <code><i>value</i></code>
+[<code>always</code>];</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            
+            —
+        
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>http</code>, <code>server</code>, <code>location</code>, <code>if in location</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 1.13.2.
+            </p></div><p>
+Adds the specified field to the end of a response provided that
+the response code equals 200, 201, 206, 301, 302, 303, 307, or 308.
+Parameter value can contain variables.
+</p><a name="add_trailer_default_inherit"></a><p>
+There could be several <code>add_trailer</code> directives.
+These directives are inherited from the previous configuration level
+if and only if there are no <code>add_trailer</code> directives
+defined on the current level.
+Inheritance rules can be redefined with the
+<a href="#add_trailer_inherit">add_trailer_inherit</a> directive (1.29.3).
+</p><p>
+If the <code>always</code> parameter is specified
+the specified field will be added regardless of the response code.
+</p><a name="add_trailer_inherit"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>add_trailer_inherit</strong> 
+    <code>on</code> |
+    <code>off</code> |
+    <code>merge</code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>add_trailer_inherit on;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>http</code>, <code>server</code>, <code>location</code>, <code>if in location</code><br>
+                </td>
+                </tr>
+            </table><p>This directive appeared in version 1.29.3.
+            </p></div><p>
+Allows altering inheritance rules for the values specified in the
+<a href="#add_trailer">add_trailer</a> directives.
+By default, the
+<a href="#add_trailer_default_inherit">standard</a> inheritance model is used.
+</p><p>
+The <code>merge</code> parameter enables appending values
+from the previous level to the values defined at the current level.
+</p><p>
+The <code>off</code> parameter cancels inheritance of the values
+from the previous configuration level.
+</p><p>
+The inheritance rules themselves are inherited in a standard way.
+For example, <code>add_trailer_inherit merge;</code>
+specified at the top level will
+be inherited in all nested levels recursively unless redefined later.
+</p><a name="expires"></a><div class="directive"><table cellspacing="0">
+                <tr>
+                <th>
+            Syntax:
+                </th>
+                <td>
+            <code><strong>expires</strong> [<code>modified</code>] <code><i>time</i></code>;</code><br><code><strong>expires</strong> 
+    <code>epoch</code> |
+    <code>max</code> |
+    <code>off</code>;</code><br>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Default:
+                </th>
+                <td>
+            <pre>expires off;</pre>
+                </td>
+                </tr>
+            
+                <tr>
+                <th>
+            Context:
+                </th>
+                <td>
+            <code>http</code>, <code>server</code>, <code>location</code>, <code>if in location</code><br>
+                </td>
+                </tr>
+            </table></div><p>
+Enables or disables adding or modifying the “Expires”
+and “Cache-Control” response header fields provided that
+the response code equals 200, 201 (1.3.10), 204, 206, 301, 302, 303, 304,
+307 (1.1.16, 1.0.13), or 308 (1.13.0).
+The parameter can be a positive or negative
+<a href="../syntax.html">time</a>.
+</p><p>
+The time in the “Expires” field is computed as a sum of the
+current time and <code><i>time</i></code> specified in the directive.
+If the <code>modified</code> parameter is used (0.7.0, 0.6.32)
+then the time is computed as a sum of the file’s modification time and
+the <code><i>time</i></code> specified in the directive.
+</p><p>
+In addition, it is possible to specify a time of day using
+the “<code>@</code>” prefix (0.7.9, 0.6.34):
+</p> <blockquote class="example"><pre>
+expires @15h30m;
+</pre></blockquote><p> 
+</p><p>
+The contents of the “Cache-Control” field depends
+on the sign of the specified time:
+</p> <ul class="compact">
+
+<li>
+time is negative — “Cache-Control: no-cache”.
+</li>
+
+<li>
+time is positive or zero —
+“Cache-Control: max-age=<code><i>t</i></code>”,
+where <code><i>t</i></code> is a time specified in the directive, in seconds.
+</li>
+
+</ul><p> 
+</p><p>
+The <code>epoch</code> parameter sets “Expires”
+to the value “<code>Thu, 01 Jan 1970 00:00:01 GMT</code>”,
+and “Cache-Control” to “<code>no-cache</code>”.
+</p><p>
+The <code>max</code> parameter sets “Expires”
+to the value “<code>Thu, 31 Dec 2037 23:55:55 GMT</code>”,
+and “Cache-Control” to 10 years.
+</p><p>
+The <code>off</code> parameter disables adding or modifying the
+“Expires” and “Cache-Control” response
+header fields.
+</p><p>
+The last parameter value can contain variables (1.7.9):
+</p> <blockquote class="example"><pre>
+map $sent_http_content_type $expires {
+    default         off;
+    application/pdf 42d;
+    ~image/         max;
+}
+
+expires $expires;
+</pre></blockquote><p> 
+</p>
+
+</div><div id="footer">© F5, Inc. All rights reserved.</div></div></body></html>

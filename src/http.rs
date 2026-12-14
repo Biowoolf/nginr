@@ -1,0 +1,4816 @@
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::stream::Stream;
+use futures_util::TryStreamExt;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::server::conn::http1;
+use hyper::server::conn::http2;
+use hyper::service::service_fn;
+use hyper::{header, HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, Sleep};
+use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::access::{self, Satisfy, SlotGuard};
+use crate::config::{
+    AddHeader, Config, FileBase, Files, GzipStatic, Http2, Location, LocationKind, Reply, Site,
+    TryItem,
+};
+use crate::extra;
+use crate::reply::{self, OutMeta, Ranges};
+use crate::vars::{self, Effect, HttpVars, Op};
+
+pub(crate) type RespBody = BoxBody<Bytes, io::Error>;
+
+/// Как дошло соединение: TLS и один заголовок Alt-Svc, если на этом адресе открыт QUIC.
+pub(crate) struct Transport {
+    pub https: bool,
+    pub alt_svc: Option<header::HeaderValue>,
+    pub live: Arc<extra::Live>,
+}
+
+tokio::task_local! {
+    static H2_CHUNK: usize;
+}
+
+const H2_PENDING_RESET_STREAMS: usize = 20;
+const H2_LOCAL_ERROR_RESET_STREAMS: usize = 10;
+const SMALL_FILE: u64 = 64 * 1024;
+/// Порция потоковой отдачи готового файла вне HTTP/2: 64 КиБ, как и порог
+/// `SMALL_FILE`. В HTTP/2 размер по-прежнему задаёт `http2_chunk_size` (H2_CHUNK).
+const STREAM_FILE_CHUNK: usize = 64 * 1024;
+
+static ROOTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn disable_nagle(socket: &tokio::net::TcpStream) {
+    let _ = socket.set_nodelay(true);
+}
+
+pub async fn serve_connection<IO>(
+    socket: IO,
+    peer: SocketAddr,
+    config: &Config,
+    sites: &[Site],
+    shutdown: CancellationToken,
+    transport: Transport,
+) where
+    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let header_limit = config.max_header_bytes as usize;
+    let max_body = config.max_body_bytes;
+    let sites = sites.to_vec();
+    let pace = Arc::new(Pace {
+        epoch: AtomicU64::new(0),
+        idle_ms: AtomicU64::new(75_000),
+    });
+    let requests = Arc::new(AtomicU32::new(0));
+    let io = LimitedIo::new(
+        socket,
+        config.read_timeout,
+        config.write_timeout,
+        header_limit,
+        Arc::clone(&pace),
+        true,
+    );
+    let io = TokioIo::new(io);
+    let board = config.challenges.clone();
+    let acme_on = !config.acme.is_empty();
+    let http_vars = Arc::clone(&config.http_vars);
+    let https = transport.https;
+    let alt_svc = transport.alt_svc;
+    let live = transport.live;
+    let service = service_fn(move |request| {
+        let sites = sites.clone();
+        let board = board.clone();
+        let pace = Arc::clone(&pace);
+        let requests = Arc::clone(&requests);
+        let http_vars = Arc::clone(&http_vars);
+        let alt_svc = alt_svc.clone();
+        let live = Arc::clone(&live);
+        async move {
+            let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
+            let request_id = live.request();
+            let response = handle(
+                request,
+                Call {
+                    request_id,
+                    peer,
+                    sites: &sites,
+                    challenges: &board,
+                    acme_on,
+                    max_body,
+                    max_header: header_limit,
+                    request_number: n,
+                    pace: &pace,
+                    https,
+                    http_vars: &http_vars,
+                    max_field: 0,
+                    h2_idle_ms: 0,
+                    alt_svc,
+                    live: &live,
+                },
+            )
+            .await;
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
+    let mut builder = http1::Builder::new();
+    builder.max_buf_size(header_limit.max(8 * 1024));
+    let conn = builder.serve_connection(io, service).with_upgrades();
+    tokio::pin!(conn);
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        result = &mut conn => {
+            if let Err(err) = result {
+                tracing::debug!(%peer, %err, "соединение закрыто");
+            }
+        }
+    }
+}
+
+pub async fn serve_h2<IO>(
+    socket: IO,
+    peer: SocketAddr,
+    config: &Config,
+    sites: &[Site],
+    shutdown: CancellationToken,
+    transport: Transport,
+    http2: &Http2,
+) where
+    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let max_body = config.max_body_bytes;
+    let header_limit = config.max_header_bytes as usize;
+    let max_field = http2.max_field_size;
+    let chunk = http2.chunk_size;
+    let max_requests = http2.max_requests;
+    let h2_idle_ms = u64::try_from(http2.idle_timeout.as_millis()).unwrap_or(180_000);
+    let sites = sites.to_vec();
+    let pace = Arc::new(Pace {
+        epoch: AtomicU64::new(0),
+        idle_ms: AtomicU64::new(h2_idle_ms),
+    });
+    let requests = Arc::new(AtomicU32::new(0));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let io = LimitedIo::new(
+        socket,
+        http2.recv_timeout,
+        config.write_timeout,
+        config.max_header_bytes as usize,
+        Arc::clone(&pace),
+        false,
+    );
+    let io = TokioIo::new(io);
+    let board = config.challenges.clone();
+    let acme_on = !config.acme.is_empty();
+    let http_vars = Arc::clone(&config.http_vars);
+    let https = transport.https;
+    let alt_svc = transport.alt_svc;
+    let live = transport.live;
+    let service = service_fn(move |request| {
+        let sites = sites.clone();
+        let board = board.clone();
+        let pace = Arc::clone(&pace);
+        let requests = Arc::clone(&requests);
+        let http_vars = Arc::clone(&http_vars);
+        let stop_tx = stop_tx.clone();
+        let alt_svc = alt_svc.clone();
+        let live = Arc::clone(&live);
+        async move {
+            let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
+            let request_id = live.request();
+            let response = H2_CHUNK
+                .scope(chunk, async move {
+                    handle(
+                        request,
+                        Call {
+                            request_id,
+                            peer,
+                            sites: &sites,
+                            challenges: &board,
+                            acme_on,
+                            max_body,
+                            max_header: header_limit,
+                            request_number: n,
+                            pace: &pace,
+                            https,
+                            http_vars: &http_vars,
+                            max_field,
+                            h2_idle_ms,
+                            alt_svc,
+                            live: &live,
+                        },
+                    )
+                    .await
+                })
+                .await;
+            if n >= max_requests {
+                let _ = stop_tx.send(true);
+            }
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
+    let mut builder = http2::Builder::new(TokioExecutor::new());
+    builder
+        .max_concurrent_streams(http2.max_concurrent_streams)
+        .max_header_list_size(http2.max_header_size)
+        .max_pending_accept_reset_streams(H2_PENDING_RESET_STREAMS)
+        .max_local_error_reset_streams(Some(H2_LOCAL_ERROR_RESET_STREAMS))
+        .timer(TokioTimer::new())
+        .keep_alive_interval(http2.idle_timeout)
+        .keep_alive_timeout(http2.recv_timeout);
+    let conn = builder.serve_connection(io, service);
+    tokio::pin!(conn);
+    tokio::select! {
+        () = shutdown.cancelled() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = (&mut conn).await;
+        }
+        result = &mut conn => {
+            if let Err(err) = result {
+                tracing::debug!(%peer, %err, "соединение закрыто");
+            }
+        }
+        changed = stop_rx.changed() => {
+            if changed.is_ok() {
+                conn.as_mut().graceful_shutdown();
+                let _ = (&mut conn).await;
+            }
+        }
+    }
+}
+
+/// Одно соединение QUIC: файлы того же сайта и того же корня, затем `reply::polish`.
+pub(crate) async fn serve_h3(
+    connection: quinn::Connection,
+    peer: SocketAddr,
+    config: &Config,
+    sites: &[Site],
+    shutdown: CancellationToken,
+    live: Arc<extra::Live>,
+) {
+    let mut h3 = match h3::server::Connection::new(h3_quinn::Connection::new(connection)).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::debug!(%peer, ?err, "http3");
+            return;
+        }
+    };
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            next = h3.accept() => {
+                match next {
+                    Ok(Some(resolver)) => {
+                        let config = config.clone();
+                        let sites = sites.to_vec();
+                        let live = Arc::clone(&live);
+                        tasks.spawn(async move {
+                            let Ok((request, stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let response = answer_h3(request, peer, &config, &sites, &live).await;
+                            let _ = write_h3(stream, response).await;
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::debug!(%peer, ?err, "http3");
+                        break;
+                    }
+                }
+            }
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(err) = joined {
+                    if !err.is_cancelled() {
+                        tracing::debug!(%peer, ?err, "http3");
+                    }
+                }
+            }
+        }
+    }
+    tasks.abort_all();
+}
+
+async fn answer_h3(
+    request: Request<()>,
+    peer: SocketAddr,
+    config: &Config,
+    sites: &[Site],
+    live: &extra::Live,
+) -> Response<AccessBody> {
+    let acme_on = !config.acme.is_empty();
+    let started = Instant::now();
+    let request_id = live.request();
+    let method = request.method().clone();
+    let version = Version::HTTP_3;
+    let path = request.uri().path().to_string();
+    let headers = request.headers().clone();
+    let ask = Ask {
+        method: method.clone(),
+        uri: request.uri().clone(),
+        headers: headers.clone(),
+    };
+    let routed = match check_limits(&headers, config.max_body_bytes) {
+        Err(status) => Routed {
+            response: text_response(status),
+            reply: reply_for(&headers, sites, &path),
+            proxied: false,
+        },
+        Ok(()) => match crate::acme::challenge(&config.challenges, &method, &path) {
+            Some(body) => Routed {
+                response: challenge_response(&method, body),
+                reply: reply_for(&headers, sites, &path),
+                proxied: false,
+            },
+            None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
+                response: text_response(StatusCode::NOT_FOUND),
+                reply: reply_for(&headers, sites, &path),
+                proxied: false,
+            },
+            None => {
+                route(
+                    &ask,
+                    None,
+                    Scope {
+                        peer,
+                        sites,
+                        max_body: config.max_body_bytes,
+                        max_header: config.max_header_bytes as usize,
+                        https: true,
+                        http_vars: &config.http_vars,
+                        files_only: true,
+                        live,
+                    },
+                )
+                .await
+            }
+        },
+    };
+    let reply = routed.reply;
+    let response = reply::polish(
+        routed.response,
+        &OutMeta {
+            method: &method,
+            version,
+            headers: &headers,
+            proxied: routed.proxied,
+        },
+        &reply,
+        config.max_body_bytes,
+    )
+    .await;
+    let status = response.status().as_u16();
+    live.response(status);
+    let span = note_span(Noted {
+        sites,
+        http_vars: &config.http_vars,
+        headers: &headers,
+        peer,
+        https: true,
+        method: &method,
+        path: &path,
+        status,
+    });
+    // H3 тянет тело через write_h3 до EOF и только после успешного FIN
+    // выставляет complete; ошибка тела, send_* или отмена задачи дают error/aborted.
+    let fields = AccessFields {
+        request_id,
+        peer,
+        method,
+        path: AccessPath::new(path),
+        status,
+        started,
+        span,
+    };
+    access_body(response, fields, AccessMode::H3)
+}
+
+fn access_path(path: &str) -> &str {
+    if path.starts_with(ACME_PATH_PREFIX) {
+        ACME_PATH_PREFIX
+    } else {
+        path
+    }
+}
+
+const ACME_PATH_PREFIX: &str = "/.well-known/acme-challenge/";
+
+/// Итог передачи тела ответа для access-лога.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessOutcome {
+    /// Транспорт получил конец тела: `Ready(None)`, trailers, `is_end_stream()`
+    /// после кадра (H1/H2) или успешный FIN после EOF (H3).
+    Complete,
+    /// Тело выбросили до конца: клиент оборвал соединение/поток или запрос отменили.
+    Aborted,
+    /// Тело вернуло ошибку.
+    Error,
+}
+
+impl AccessOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Aborted => "aborted",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Чистая бухгалтерия тела: сколько data-байт отдано транспорту и чем всё кончилось.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AccessStats {
+    bytes_sent: u64,
+    outcome: Option<AccessOutcome>,
+}
+
+impl AccessStats {
+    /// Учитывает только `Frame::data_ref`: trailers и пустые кадры байт не добавляют.
+    fn add_frame(&mut self, frame: &Frame<Bytes>) {
+        if let Some(data) = frame.data_ref() {
+            self.bytes_sent = self.bytes_sent.saturating_add(data.len() as u64);
+        }
+    }
+
+    /// Переводит статистику в итог ровно один раз; `false` — итог уже был.
+    fn finish(&mut self, outcome: AccessOutcome) -> bool {
+        if self.outcome.is_some() {
+            return false;
+        }
+        self.outcome = Some(outcome);
+        true
+    }
+}
+
+/// Путь для access-лога без лишней копии: обычный путь уже принадлежит `handle`,
+/// а ACME-токен схлопывается в статический префикс.
+enum AccessPath {
+    Owned(String),
+    Acme,
+}
+
+impl AccessPath {
+    fn new(path: String) -> Self {
+        if path.starts_with(ACME_PATH_PREFIX) {
+            Self::Acme
+        } else {
+            Self::Owned(path)
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(path) => path,
+            Self::Acme => ACME_PATH_PREFIX,
+        }
+    }
+}
+
+struct AccessFields {
+    request_id: u64,
+    peer: SocketAddr,
+    method: Method,
+    path: AccessPath,
+    status: u16,
+    started: Instant,
+    /// Owned-данные OTel-спана, подготовленные на заголовках, если trace включён.
+    /// `duration_ms` заполняется в `AccessBody::finish` по фактическому завершению.
+    span: Option<extra::SpanNote>,
+}
+
+/// Кто определяет конец тела. hyper (H1/H2) после последнего data-кадра может
+/// выбросить тело, не дождавшись `Ready(None)`, а `write_h3` сам тянет кадры до
+/// EOF и шлёт FIN, поэтому для H3 complete фиксируется только явно после FIN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    Hyper,
+    H3,
+}
+
+/// Обёртка тела, которая пишет access-лог после фактической передачи тела
+/// транспорту: hyper для H1/H2 или `write_h3` для HTTP/3.
+///
+/// Это единственная дополнительная обёртка `BoxBody` на ответ: в `poll_frame`
+/// только длина data-кадра и проверка конца потока, без аллокаций на кадр.
+struct AccessBody {
+    inner: RespBody,
+    fields: Option<AccessFields>,
+    stats: AccessStats,
+    /// Ожидаемый объём тела: Content-Length или точный size_hint. По нему hyper
+    /// заканчивает ответ, не обязательно дожидаясь Ready(None): h1 выбрасывает
+    /// тело, как только записаны все обещанные байты.
+    expected_len: Option<u64>,
+    /// hyper может не опрашивать тело, которого нет (HEAD, 204/304, Content-Length: 0,
+    /// `is_end_stream` уже на заголовках), и просто выбросить его после заголовков.
+    /// Такой Drop — нормальное завершение, а не обрыв.
+    drop_is_complete: bool,
+    mode: AccessMode,
+}
+
+/// Общая для H1/H2/H3 сборка `AccessBody`: одни и те же счётчики, исходы и поля.
+fn access_body(
+    response: Response<RespBody>,
+    fields: AccessFields,
+    mode: AccessMode,
+) -> Response<AccessBody> {
+    let declared_len = content_length(response.headers()).ok().flatten();
+    let expected_len = declared_len.or_else(|| response.body().size_hint().exact());
+    let drop_is_complete = fields.method == Method::HEAD
+        || (fields.method == Method::CONNECT && response.status().is_success())
+        || response.status().is_informational()
+        || matches!(
+            response.status(),
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        )
+        || declared_len == Some(0)
+        || response.body().is_end_stream();
+    let (parts, body) = response.into_parts();
+    let body = AccessBody {
+        inner: body,
+        fields: Some(fields),
+        stats: AccessStats::default(),
+        expected_len,
+        drop_is_complete,
+        mode,
+    };
+    Response::from_parts(parts, body)
+}
+
+/// H1/H2: `RespBody` — это `BoxBody`, поэтому AccessBody прячется в него.
+fn access_logged(response: Response<RespBody>, fields: AccessFields) -> Response<RespBody> {
+    let (parts, body) = access_body(response, fields, AccessMode::Hyper).into_parts();
+    Response::from_parts(parts, body.boxed())
+}
+
+impl AccessBody {
+    /// Все обещанные байты уже отданы hyper (h1 после этого тело не опрашивает).
+    fn handed_all(&self) -> bool {
+        self.expected_len == Some(self.stats.bytes_sent)
+    }
+
+    fn finish(&mut self, outcome: AccessOutcome) {
+        if !self.stats.finish(outcome) {
+            return;
+        }
+        let Some(fields) = self.fields.take() else {
+            return;
+        };
+        let duration_ms = u64::try_from(fields.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "access",
+            request_id = fields.request_id,
+            peer = %fields.peer,
+            method = %fields.method,
+            path = fields.path.as_str(),
+            status = fields.status,
+            bytes_sent = self.stats.bytes_sent,
+            duration_ms,
+            outcome = outcome.as_str(),
+            "доступ"
+        );
+        if let Some(mut span) = fields.span {
+            span.duration_ms = duration_ms;
+            extra::emit_span(span);
+        }
+    }
+}
+
+impl Body for AccessBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.stats.outcome.is_some() {
+            return Pin::new(&mut this.inner).poll_frame(cx);
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                // H3 фиксирует complete явно после успешного stream.finish().
+                if this.mode == AccessMode::Hyper {
+                    this.finish(AccessOutcome::Complete);
+                }
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.finish(AccessOutcome::Error);
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(Some(Ok(frame))) => {
+                this.stats.add_frame(&frame);
+                // trailers завершают тело. После последнего data-кадра hyper
+                // может не звать poll_frame до None, а по is_end_stream сразу
+                // выбросить тело: фиксируем complete здесь.
+                if this.mode == AccessMode::Hyper
+                    && (frame.is_trailers() || this.inner.is_end_stream() || this.handed_all())
+                {
+                    this.finish(AccessOutcome::Complete);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for AccessBody {
+    fn drop(&mut self) {
+        if self.stats.outcome.is_some() {
+            return;
+        }
+        let outcome = if self.mode == AccessMode::Hyper
+            && (self.drop_is_complete || self.inner.is_end_stream() || self.handed_all())
+        {
+            AccessOutcome::Complete
+        } else {
+            AccessOutcome::Aborted
+        };
+        self.finish(outcome);
+    }
+}
+
+struct Noted<'a> {
+    sites: &'a [Site],
+    http_vars: &'a HttpVars,
+    headers: &'a HeaderMap,
+    peer: SocketAddr,
+    https: bool,
+    method: &'a Method,
+    path: &'a str,
+    status: u16,
+}
+
+/// Готовит owned-данные OTel-спана на заголовках, если trace включён.
+/// `duration_ms` здесь 0: его выставит `AccessBody::finish` по фактическому
+/// завершению тела (или Drop). При выключенном trace ничего тяжёлого не хранится.
+fn note_span(note: Noted<'_>) -> Option<extra::SpanNote> {
+    let Noted {
+        sites,
+        http_vars,
+        headers,
+        peer,
+        https,
+        method,
+        path,
+        status,
+    } = note;
+    let logged = access_path(path);
+    let host = host_name(headers);
+    let site = select_site(sites, host.as_deref())?;
+    let decoded = percent_decode(path).unwrap_or_default();
+    let location = select_location(&site.locations, &decoded)?;
+    if !location.extra.trace.on {
+        return None;
+    }
+    let uri = path.parse::<Uri>().unwrap_or_else(|_| Uri::from_static("/"));
+    let ask = Ask {
+        method: method.clone(),
+        uri,
+        headers: headers.clone(),
+    };
+    let mut req = request_state(
+        &ask,
+        peer.ip(),
+        site,
+        https,
+        http_vars,
+        host.as_deref(),
+        &decoded,
+    );
+    let client = access::client_ip(peer.ip(), &location.access.real_ip, headers);
+    req.set_remote(client.to_string());
+    let name = if let Some(template) = &location.extra.trace.name {
+        req.expand(template).unwrap_or_default()
+    } else {
+        format!("{method} {logged}")
+    };
+    let attributes = location
+        .extra
+        .trace
+        .attrs
+        .iter()
+        .map(|attr| (attr.name.clone(), req.expand(&attr.value).unwrap_or_default()))
+        .collect();
+    let resource = http_vars
+        .otel
+        .resource
+        .iter()
+        .map(|attr| (attr.name.clone(), req.expand(&attr.value).unwrap_or_default()))
+        .collect();
+    Some(extra::SpanNote {
+        service: http_vars.otel.service.clone(),
+        name,
+        method: method.as_str().to_string(),
+        path: logged.to_string(),
+        status,
+        duration_ms: 0,
+        attributes,
+        resource,
+        endpoint: http_vars.otel.endpoint.clone(),
+    })
+}
+
+async fn write_h3<S>(
+    mut stream: h3::server::RequestStream<S, Bytes>,
+    response: Response<AccessBody>,
+) -> Result<(), ()>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    let (out, mut body) = h3_parts(response);
+    stream.send_response(out).await.map_err(|_| ())?;
+    while let Some(next) = body.frame().await {
+        let frame = next.map_err(|_| ())?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        stream.send_data(data).await.map_err(|_| ())?;
+    }
+    stream.finish().await.map_err(|_| ())?;
+    // Только успешный FIN превращает H3-ответ в complete; ошибки send_*/finish
+    // и отмена задачи приводят к Drop, который пишет aborted с отданными байтами.
+    body.finish(AccessOutcome::Complete);
+    Ok(())
+}
+
+fn h3_parts<B>(response: Response<B>) -> (Response<()>, B) {
+    let (mut parts, body) = response.into_parts();
+    parts.headers.retain(|name, _| {
+        !matches!(
+            name.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "transfer-encoding"
+                | "upgrade"
+                | "te"
+        )
+    });
+    parts.version = Version::HTTP_3;
+    (Response::from_parts(parts, ()), body)
+}
+
+struct Pace {
+    epoch: AtomicU64,
+    idle_ms: AtomicU64,
+}
+
+struct Call<'a> {
+    request_id: u64,
+    peer: SocketAddr,
+    sites: &'a [Site],
+    challenges: &'a crate::acme::ChallengeBoard,
+    acme_on: bool,
+    max_body: u64,
+    max_header: usize,
+    request_number: u32,
+    pace: &'a Pace,
+    https: bool,
+    http_vars: &'a HttpVars,
+    max_field: usize,
+    h2_idle_ms: u64,
+    alt_svc: Option<header::HeaderValue>,
+    live: &'a extra::Live,
+}
+
+async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody> {
+    let Call {
+        request_id,
+        peer,
+        sites,
+        challenges,
+        acme_on,
+        max_body,
+        max_header,
+        request_number,
+        pace,
+        https,
+        http_vars,
+        max_field,
+        h2_idle_ms,
+        alt_svc,
+        live,
+    } = call;
+    let started = Instant::now();
+    let method = request.method().clone();
+    let version = request.version();
+    let path = request.uri().path().to_string();
+    let headers = request.headers().clone();
+    let ask = Ask {
+        method: method.clone(),
+        uri: request.uri().clone(),
+        headers: headers.clone(),
+    };
+    let routed = if max_field > 0 && field_over(request.headers(), request.uri(), max_field) {
+        drop(request);
+        Routed {
+            response: text_response(StatusCode::BAD_REQUEST),
+            reply: reply_for(&headers, sites, &path),
+            proxied: false,
+        }
+    } else {
+        match check_limits(request.headers(), max_body) {
+            Err(status) => Routed {
+                response: text_response(status),
+                reply: reply_for(&headers, sites, &path),
+                proxied: false,
+            },
+            Ok(()) => match crate::acme::challenge(challenges, &method, &path) {
+                Some(body) => Routed {
+                    response: challenge_response(&method, body),
+                    reply: reply_for(&headers, sites, &path),
+                    proxied: false,
+                },
+                None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
+                    response: text_response(StatusCode::NOT_FOUND),
+                    reply: reply_for(&headers, sites, &path),
+                    proxied: false,
+                },
+                None => {
+                    route(
+                        &ask,
+                        Some(request),
+                        Scope {
+                            peer,
+                            sites,
+                            max_body,
+                            max_header,
+                            https,
+                            http_vars,
+                            files_only: false,
+                            live,
+                        },
+                    )
+                    .await
+                }
+            },
+        }
+    };
+    let reply = routed.reply;
+    let mut response = reply::polish(
+        routed.response,
+        &OutMeta {
+            method: &method,
+            version,
+            headers: &headers,
+            proxied: routed.proxied,
+        },
+        &reply,
+        max_body,
+    )
+    .await;
+    if let Some(value) = alt_svc {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("alt-svc"), value);
+    }
+    apply_connection(&mut response, &headers, version, &reply, request_number);
+    let idle_ms = if version == Version::HTTP_2 && h2_idle_ms > 0 {
+        h2_idle_ms
+    } else {
+        u64::try_from(reply.keepalive_timeout.as_millis()).unwrap_or(75_000)
+    };
+    pace.idle_ms.store(idle_ms, Ordering::Relaxed);
+    pace.epoch.fetch_add(1, Ordering::Relaxed);
+    let status = response.status().as_u16();
+    live.response(status);
+    let span = note_span(Noted {
+        sites,
+        http_vars,
+        headers: &headers,
+        peer,
+        https,
+        method: &method,
+        path: &path,
+        status,
+    });
+    // Access-лог и OTel-спан пишутся из обёртки тела после его завершения или Drop.
+    // Обычный путь переезжает в обёртку без копии, ACME-токен — статический префикс.
+    let fields = AccessFields {
+        request_id,
+        peer,
+        method,
+        path: AccessPath::new(path),
+        status,
+        started,
+        span,
+    };
+    access_logged(response, fields)
+}
+
+struct Routed {
+    response: Response<RespBody>,
+    reply: Reply,
+    proxied: bool,
+}
+
+fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Reply {
+    let host = host_name(headers);
+    let Some(site) = select_site(sites, host.as_deref()) else {
+        return Reply::default();
+    };
+    let Ok(decoded) = percent_decode(path) else {
+        return site.reply.clone();
+    };
+    select_location(&site.locations, &decoded)
+        .map(|location| location.reply.clone())
+        .unwrap_or_else(|| site.reply.clone())
+}
+
+fn apply_connection(
+    response: &mut Response<RespBody>,
+    headers: &HeaderMap,
+    version: hyper::Version,
+    reply: &Reply,
+    request_number: u32,
+) {
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS || version == Version::HTTP_2 {
+        response.headers_mut().remove(header::CONNECTION);
+        return;
+    }
+    let client_close = header_has_token(headers, header::CONNECTION, "close");
+    let http10_close = version == hyper::Version::HTTP_10
+        && !header_has_token(headers, header::CONNECTION, "keep-alive");
+    let close = client_close
+        || http10_close
+        || reply.keepalive_timeout.is_zero()
+        || request_number >= reply.keepalive_requests;
+    if close {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    } else {
+        response.headers_mut().remove(header::CONNECTION);
+    }
+}
+
+fn field_over(headers: &HeaderMap, uri: &Uri, limit: usize) -> bool {
+    let path = uri.path();
+    let path_len = match uri.query() {
+        Some(query) => path.len().saturating_add(1).saturating_add(query.len()),
+        None => path.len(),
+    };
+    if path_len > limit {
+        return true;
+    }
+    if uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().len() > limit)
+    {
+        return true;
+    }
+    headers
+        .iter()
+        .any(|(name, value)| name.as_str().len() > limit || value.len() > limit)
+}
+
+fn header_has_token(headers: &HeaderMap, name: header::HeaderName, token: &str) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value.to_str().ok().is_some_and(|text| {
+            text.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    })
+}
+
+fn challenge_response(method: &Method, body: String) -> Response<RespBody> {
+    let len = body.len();
+    let bytes = if *method == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from(body)
+    };
+    let mut response = Response::new(empty_full(bytes));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain"),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+fn check_limits(headers: &HeaderMap, max_body: u64) -> Result<(), StatusCode> {
+    let length = match content_length(headers) {
+        Err(()) => return Err(StatusCode::BAD_REQUEST),
+        Ok(length) => length,
+    };
+    if length.is_some() && headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(len) = length {
+        if len > max_body {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    Ok(())
+}
+
+fn content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let text = first.to_str().map_err(|_| ())?;
+    if text.is_empty() {
+        return Err(());
+    }
+    text.parse::<u64>().map(Some).map_err(|_| ())
+}
+
+struct Ask {
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+}
+
+struct Scope<'a> {
+    peer: SocketAddr,
+    sites: &'a [Site],
+    max_body: u64,
+    max_header: usize,
+    https: bool,
+    http_vars: &'a HttpVars,
+    files_only: bool,
+    live: &'a extra::Live,
+}
+
+async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'_>) -> Routed {
+    let Scope {
+        peer,
+        sites,
+        max_body,
+        max_header,
+        https,
+        http_vars,
+        files_only,
+        live,
+    } = scope;
+    if sites.is_empty() {
+        return plain(
+            text_response(StatusCode::NOT_FOUND),
+            Reply::default(),
+            false,
+        );
+    }
+    let raw_path = if ask.method == Method::CONNECT && !ask.uri.path().starts_with('/') {
+        "/"
+    } else {
+        ask.uri.path()
+    };
+    let decoded = match percent_decode(raw_path) {
+        Ok(path) if !path.as_bytes().contains(&0) => path,
+        _ => {
+            return plain(
+                text_response(StatusCode::BAD_REQUEST),
+                Reply::default(),
+                false,
+            )
+        }
+    };
+    let host = host_name(&ask.headers);
+    let Some(site) = select_site(sites, host.as_deref()) else {
+        return plain(
+            text_response(StatusCode::NOT_FOUND),
+            Reply::default(),
+            false,
+        );
+    };
+    let gate = Gate {
+        sites,
+        max_body,
+        max_header,
+        live,
+        https,
+    };
+    let mut req = request_state(
+        ask,
+        peer.ip(),
+        site,
+        https,
+        http_vars,
+        host.as_deref(),
+        &decoded,
+    );
+    if let Some(target) = &site.redirect {
+        let screened = screen(&site.access, peer, &ask.headers, gate, true).await;
+        if let Some((status, realm)) = screened.stop {
+            let reply = bake_reply(&site.reply, &mut req);
+            return finish(
+                deny_response(status, realm.as_deref()),
+                reply,
+                false,
+                screened.guard,
+            );
+        }
+        req.set_remote(screened.client.to_string());
+        let effect = vars::run_ops(&[Op::Return(target.clone())], &mut req, site.rewrite_log);
+        let reply = bake_reply(&site.reply, &mut req);
+        let response = effect_response(effect, &req);
+        return finish(response, reply, false, screened.guard);
+    }
+    let server_effect = vars::run_ops(&site.script, &mut req, site.rewrite_log);
+    if matches!(
+        server_effect,
+        Effect::Redirect { .. } | Effect::Body { .. } | Effect::BadRequest
+    ) {
+        let screened = screen(&site.access, peer, &ask.headers, gate, true).await;
+        if let Some((status, realm)) = screened.stop {
+            let reply = bake_reply(&site.reply, &mut req);
+            return finish(
+                deny_response(status, realm.as_deref()),
+                reply,
+                false,
+                screened.guard,
+            );
+        }
+        req.set_remote(screened.client.to_string());
+        let reply = bake_reply(&site.reply, &mut req);
+        return finish(
+            effect_response(server_effect, &req),
+            reply,
+            false,
+            screened.guard,
+        );
+    }
+    let Some(mut index) = location_index(&site.locations, &req.uri) else {
+        return plain(
+            text_response(StatusCode::NOT_FOUND),
+            bake_reply(&site.reply, &mut req),
+            false,
+        );
+    };
+    let screened = screen(
+        &site.locations[index].access,
+        peer,
+        &ask.headers,
+        gate,
+        true,
+    )
+    .await;
+    if let Some((status, realm)) = screened.stop {
+        let reply = bake_reply(&site.locations[index].reply, &mut req);
+        return finish(
+            deny_response(status, realm.as_deref()),
+            reply,
+            false,
+            screened.guard,
+        );
+    }
+    req.set_remote(screened.client.to_string());
+    let client = screened.client;
+    let guard = screened.guard;
+    let server_headers = req.extra.len();
+    let mut hops = 0u8;
+    loop {
+        req.extra.truncate(server_headers);
+        let location = &site.locations[index];
+        let effect = vars::run_ops(
+            &location.script,
+            &mut req,
+            location.rewrite_log || site.rewrite_log,
+        );
+        match effect {
+            Effect::Last => {
+                hops = hops.saturating_add(1);
+                if hops > 10 {
+                    let reply = bake_reply(&location.reply, &mut req);
+                    return finish(
+                        text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                        reply,
+                        false,
+                        guard,
+                    );
+                }
+                let Some(next) = location_index(&site.locations, &req.uri) else {
+                    let reply = bake_reply(&site.reply, &mut req);
+                    return finish(text_response(StatusCode::NOT_FOUND), reply, false, guard);
+                };
+                if next != index
+                    && access::rules_allow(&site.locations[next].access.rules, client)
+                        == Some(false)
+                {
+                    let reply = bake_reply(&site.locations[next].reply, &mut req);
+                    return finish(
+                        deny_response(StatusCode::FORBIDDEN, None),
+                        reply,
+                        false,
+                        guard,
+                    );
+                }
+                index = next;
+            }
+            Effect::BadRequest => {
+                let reply = bake_reply(&site.locations[index].reply, &mut req);
+                return finish(text_response(StatusCode::BAD_REQUEST), reply, false, guard);
+            }
+            Effect::Redirect { .. } | Effect::Body { .. } => {
+                let reply = bake_reply(&site.locations[index].reply, &mut req);
+                return finish(effect_response(effect, &req), reply, false, guard);
+            }
+            Effect::Break | Effect::Fallthrough => break,
+        }
+    }
+    let location = &site.locations[index];
+    let reply = bake_reply(&location.reply, &mut req);
+    let target_uri = req.uri.clone();
+    if let Some(proxy) = &location.proxy {
+        if files_only {
+            return finish(
+                text_response(StatusCode::NOT_IMPLEMENTED),
+                reply,
+                false,
+                guard,
+            );
+        }
+        let Some(request) = carried.take() else {
+            return finish(
+                text_response(StatusCode::NOT_IMPLEMENTED),
+                reply,
+                false,
+                guard,
+            );
+        };
+        if request.method() == Method::CONNECT {
+            let response = crate::apps::connect(request, proxy, max_body).await;
+            return finish(response, reply, true, guard);
+        }
+        let request = match retarget(request, &target_uri, &req.args) {
+            Ok(request) => request,
+            Err(response) => return finish(response, reply, true, guard),
+        };
+        let authorized = request.headers().contains_key(header::AUTHORIZATION);
+        let cache_key = if authorized {
+            None
+        } else {
+            proxy_cache_key(proxy, &mut req)
+        };
+        let mirror = mirror_dest(proxy, &site.locations, &mut req, authorized);
+        let response = crate::proxy::forward(
+            request,
+            &location.kind,
+            proxy,
+            mirror,
+            crate::proxy::Ctx {
+                peer: SocketAddr::new(client, peer.port()),
+                max_body,
+                max_header,
+                cache_key,
+                mirror_hop: false,
+                slice: location.reply.slice,
+            },
+            &target_uri,
+        )
+        .await;
+        return finish(response, reply, true, guard);
+    }
+    if let Some(grpc) = &location.grpc {
+        if files_only {
+            return finish(
+                text_response(StatusCode::NOT_IMPLEMENTED),
+                reply,
+                false,
+                guard,
+            );
+        }
+        let Some(request) = carried.take() else {
+            return finish(
+                text_response(StatusCode::NOT_IMPLEMENTED),
+                reply,
+                false,
+                guard,
+            );
+        };
+        if request.method() == Method::CONNECT {
+            return finish(method_not_allowed(), reply, true, guard);
+        }
+        let http2 = request.version() == Version::HTTP_2;
+        let request = match retarget(request, &target_uri, &req.args) {
+            Ok(request) => request,
+            Err(response) => return finish(response, reply, true, guard),
+        };
+        let response = crate::grpc::forward(
+            request,
+            grpc,
+            crate::grpc::Ctx {
+                peer: SocketAddr::new(client, peer.port()),
+                max_body,
+                http2,
+            },
+        )
+        .await;
+        return finish(response, reply, true, guard);
+    }
+    if let Some(app) = &location.app {
+        if files_only {
+            return finish(
+                text_response(StatusCode::NOT_IMPLEMENTED),
+                reply,
+                false,
+                guard,
+            );
+        }
+        let Some(request) = carried.take() else {
+            return finish(
+                text_response(StatusCode::NOT_IMPLEMENTED),
+                reply,
+                false,
+                guard,
+            );
+        };
+        if request.method() == Method::CONNECT {
+            return finish(method_not_allowed(), reply, false, guard);
+        }
+        let response = crate::apps::forward(request, app, &mut req, max_body).await;
+        return finish(response, reply, true, guard);
+    }
+        let head = ask.method == Method::HEAD;
+        if head || ask.method == Method::GET {
+            drop(carried);
+            let xslt_values = extra::xslt_values(&location.extra, Some(&mut req));
+            let response = static_answer(
+                location,
+                &target_uri,
+                FileRead {
+                    head,
+                    query: ask.uri.query(),
+                    max_body,
+                    xslt: &xslt_values,
+                },
+                &ask.headers,
+                https,
+                live,
+                &reply,
+            )
+            .await;
+        return finish(response, reply, false, guard);
+    }
+    if location.extra.dav.allows(ask.method.as_str()) {
+        let response = dav_answer(location, &target_uri, ask, carried, max_body, https).await;
+        return finish(response, reply, false, guard);
+    }
+    drop(carried);
+    finish(method_denied(location.extra.dav), reply, false, guard)
+}
+
+struct Screened {
+    client: std::net::IpAddr,
+    guard: SlotGuard,
+    stop: Option<(StatusCode, Option<String>)>,
+}
+
+fn finish(response: Response<RespBody>, reply: Reply, proxied: bool, guard: SlotGuard) -> Routed {
+    plain(hold_guard(response, guard), reply, proxied)
+}
+
+fn deny_response(status: StatusCode, realm: Option<&str>) -> Response<RespBody> {
+    let mut response = text_response(status);
+    if let Some(realm) = realm {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, access::www_authenticate(realm));
+    }
+    response
+}
+
+fn hold_guard(response: Response<RespBody>, guard: SlotGuard) -> Response<RespBody> {
+    if guard.is_empty() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let body = Held {
+        inner: Box::pin(body),
+        _guard: guard,
+    }
+    .boxed();
+    Response::from_parts(parts, body)
+}
+
+struct Held {
+    inner: Pin<Box<RespBody>>,
+    _guard: SlotGuard,
+}
+
+impl Body for Held {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        self.get_mut().inner.as_mut().poll_frame(cx)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gate<'a> {
+    sites: &'a [Site],
+    max_body: u64,
+    max_header: usize,
+    live: &'a extra::Live,
+    https: bool,
+}
+
+async fn screen(
+    access: &crate::access::Access,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    gate: Gate<'_>,
+    run_auth: bool,
+) -> Screened {
+    let client = access::client_ip(peer.ip(), &access.real_ip, headers);
+    let guard = match access::acquire_conn(access, client) {
+        Ok(guard) => guard,
+        Err(()) => {
+            return Screened {
+                client,
+                guard: SlotGuard::default(),
+                stop: Some((status_code(access.conn_status), None)),
+            };
+        }
+    };
+    let waits = match access::charge_req(access, client) {
+        Ok(waits) => waits,
+        Err(()) => {
+            return Screened {
+                client,
+                guard,
+                stop: Some((status_code(access.req_status), None)),
+            };
+        }
+    };
+    for pause in waits {
+        tokio::time::sleep(pause).await;
+    }
+    let stop = satisfy(access, client, headers, peer, gate, run_auth).await;
+    Screened {
+        client,
+        guard,
+        stop,
+    }
+}
+
+fn status_code(value: u16) -> StatusCode {
+    StatusCode::from_u16(value).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+enum Check {
+    Off,
+    Pass,
+    Deny(StatusCode, Option<String>),
+}
+
+async fn satisfy(
+    access: &crate::access::Access,
+    client: std::net::IpAddr,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    gate: Gate<'_>,
+    run_auth: bool,
+) -> Option<(StatusCode, Option<String>)> {
+    let mut denial = None;
+    let rules = match access::rules_allow(&access.rules, client) {
+        None => Check::Off,
+        Some(true) => Check::Pass,
+        Some(false) => Check::Deny(StatusCode::FORBIDDEN, None),
+    };
+    if let Some(stop) = fold(access.satisfy, &mut denial, rules) {
+        return stop;
+    }
+    let basic = match &access.basic {
+        None => Check::Off,
+        Some(auth) if access::basic_ok(auth, headers) => Check::Pass,
+        Some(auth) => Check::Deny(StatusCode::UNAUTHORIZED, Some(auth.realm.clone())),
+    };
+    if let Some(stop) = fold(access.satisfy, &mut denial, basic) {
+        return stop;
+    }
+    let sub = if !run_auth {
+        Check::Off
+    } else if let Some(uri) = &access.auth_request {
+        match Box::pin(auth_sub(uri, peer, headers, gate)).await {
+            status if (200..300).contains(&status) => Check::Pass,
+            401 => Check::Deny(StatusCode::UNAUTHORIZED, None),
+            403 => Check::Deny(StatusCode::FORBIDDEN, None),
+            _ => Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
+        }
+    } else {
+        Check::Off
+    };
+    if let Some(stop) = fold(access.satisfy, &mut denial, sub) {
+        return stop;
+    }
+    denial
+}
+
+fn fold(
+    satisfy: Satisfy,
+    denial: &mut Option<(StatusCode, Option<String>)>,
+    check: Check,
+) -> Option<Option<(StatusCode, Option<String>)>> {
+    match check {
+        Check::Off => None,
+        Check::Pass => match satisfy {
+            Satisfy::Any => Some(None),
+            Satisfy::All => None,
+        },
+        Check::Deny(status, realm) => match satisfy {
+            Satisfy::All => Some(Some((status, realm))),
+            Satisfy::Any => {
+                *denial = Some(prefer_unauthorized(denial.take(), status, realm));
+                None
+            }
+        },
+    }
+}
+
+fn prefer_unauthorized(
+    previous: Option<(StatusCode, Option<String>)>,
+    status: StatusCode,
+    realm: Option<String>,
+) -> (StatusCode, Option<String>) {
+    match previous {
+        Some((StatusCode::UNAUTHORIZED, old)) => (StatusCode::UNAUTHORIZED, old.or(realm)),
+        _ => (status, realm),
+    }
+}
+
+async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'_>) -> u16 {
+    let path = uri.split('?').next().unwrap_or("/");
+    let decoded = match percent_decode(path) {
+        Ok(path) if !path.as_bytes().contains(&0) => path,
+        _ => return 400,
+    };
+    let host = host_name(headers);
+    let Some(site) = select_site(gate.sites, host.as_deref()) else {
+        return 404;
+    };
+    if site.redirect.is_some() {
+        return 404;
+    }
+    let Some(location) = select_location(&site.locations, &decoded) else {
+        return 404;
+    };
+    let screened = Box::pin(screen(&location.access, peer, headers, gate, false)).await;
+    if let Some((status, _)) = &screened.stop {
+        return status.as_u16();
+    }
+    let client_peer = SocketAddr::new(screened.client, peer.port());
+    let headers = sub_headers(headers);
+    let response = if let Some(proxy) = &location.proxy {
+        crate::proxy::forward_empty(
+            Method::GET,
+            uri,
+            headers,
+            &location.kind,
+            proxy,
+            crate::proxy::Ctx {
+                peer: client_peer,
+                max_body: gate.max_body,
+                max_header: gate.max_header,
+                cache_key: None,
+                mirror_hop: true,
+                slice: location.reply.slice,
+            },
+            &decoded,
+        )
+        .await
+    } else {
+        sub_file(
+            location,
+            &decoded,
+            &headers,
+            gate.https,
+            gate.live,
+            gate.max_body,
+        )
+        .await
+    };
+    let status = response.status().as_u16();
+    drop(response);
+    drop(screened.guard);
+    status
+}
+
+fn sub_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (name, value) in headers.iter() {
+        if name == header::CONTENT_LENGTH
+            || name == header::TRANSFER_ENCODING
+            || name == header::CONNECTION
+            || name == header::EXPECT
+        {
+            continue;
+        }
+        out.append(name.clone(), value.clone());
+    }
+    out
+}
+
+async fn sub_file(
+    location: &Location,
+    decoded: &str,
+    headers: &HeaderMap,
+    https: bool,
+    live: &extra::Live,
+    max_body: u64,
+) -> Response<RespBody> {
+    let xslt_values = extra::xslt_values(&location.extra, None);
+    static_answer(
+        location,
+        decoded,
+        FileRead {
+            head: false,
+            query: None,
+            max_body,
+            xslt: &xslt_values,
+        },
+        headers,
+        https,
+        live,
+        &location.reply,
+    )
+    .await
+}
+
+fn plain(response: Response<RespBody>, reply: Reply, proxied: bool) -> Routed {
+    Routed {
+        response,
+        reply,
+        proxied,
+    }
+}
+
+fn method_not_allowed() -> Response<RespBody> {
+    method_denied(extra::DavMethods::default())
+}
+
+fn method_denied(dav: extra::DavMethods) -> Response<RespBody> {
+    let mut response = text_response(StatusCode::METHOD_NOT_ALLOWED);
+    if let Ok(value) = header::HeaderValue::from_str(&dav.allow_header()) {
+        response.headers_mut().insert(header::ALLOW, value);
+    }
+    response
+}
+
+fn request_state<'a>(
+    ask: &Ask,
+    peer: std::net::IpAddr,
+    site: &Site,
+    https: bool,
+    http_vars: &'a HttpVars,
+    host: Option<&str>,
+    decoded: &str,
+) -> vars::Req<'a> {
+    let client = access::client_ip(peer, &site.access.real_ip, &ask.headers);
+    let host = host.unwrap_or("").to_string();
+    let server_name = if site.names.iter().any(|name| name == &host) {
+        host.clone()
+    } else {
+        site.names.first().cloned().unwrap_or_default()
+    };
+    let args = ask.uri.query().unwrap_or("").to_string();
+    let mut request_uri = ask.uri.path().to_string();
+    if !args.is_empty() {
+        request_uri.push('?');
+        request_uri.push_str(&args);
+    }
+    let content_length = ask
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    vars::Req::from_parts(
+        vars::Parts {
+            uri: decoded.to_string(),
+            args,
+            request_uri,
+            host,
+            remote_addr: client.to_string(),
+            scheme: if https { "https" } else { "http" }.to_string(),
+            method: ask.method.as_str().to_string(),
+            server_name,
+            content_length,
+        },
+        ask.headers.clone(),
+        http_vars,
+    )
+}
+
+fn location_index(locations: &[Location], path: &str) -> Option<usize> {
+    let chosen = select_location(locations, path)?;
+    locations
+        .iter()
+        .position(|location| std::ptr::eq(location, chosen))
+}
+
+fn effect_response(effect: Effect, req: &vars::Req<'_>) -> Response<RespBody> {
+    match effect {
+        Effect::Redirect { status } => redirect_to(status, &req.redirect_location),
+        Effect::Body { status } => literal_response(status, &req.body_text),
+        Effect::BadRequest => text_response(StatusCode::BAD_REQUEST),
+        Effect::Fallthrough | Effect::Break | Effect::Last => {
+            text_response(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+fn redirect_to(status: u16, location: &str) -> Response<RespBody> {
+    let Ok(status) = StatusCode::from_u16(status) else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let Ok(value) = header::HeaderValue::from_str(location) else {
+        return text_response(StatusCode::BAD_REQUEST);
+    };
+    let bytes = Bytes::from("перенаправление\n");
+    let len = bytes.len();
+    let mut response = Response::new(empty_full(bytes));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::LOCATION, value);
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(length) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, length);
+    }
+    response
+}
+
+fn literal_response(status: u16, body: &str) -> Response<RespBody> {
+    let Ok(status) = StatusCode::from_u16(status) else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let bytes = Bytes::from(body.to_string());
+    let len = bytes.len();
+    let mut response = Response::new(empty_full(bytes));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+fn bake_reply(reply: &Reply, req: &mut vars::Req<'_>) -> Reply {
+    let mut out = reply.clone();
+    let mut headers = Vec::new();
+    let owned: Vec<AddHeader> = reply.headers.clone();
+    let extra = req.extra.clone();
+    for item in &owned {
+        if let Some(header) = bake_header(&item.name, &item.value, item.always, req) {
+            headers.push(header);
+        }
+    }
+    for item in &extra {
+        if let Some(header) = bake_header(&item.name, &item.value, item.always, req) {
+            headers.push(header);
+        }
+    }
+    out.headers = headers;
+    out.body.doc_uri = req.uri.clone();
+    if out.body.sub_search.is_some() {
+        if let Ok(text) = req.expand(&out.body.sub_replacement) {
+            out.body.sub_replacement = vars::Template::literal(text);
+        }
+    }
+    out
+}
+
+fn bake_header(
+    name: &str,
+    value: &vars::Template,
+    always: bool,
+    req: &mut vars::Req<'_>,
+) -> Option<AddHeader> {
+    let text = req.expand(value).ok()?;
+    if text.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+        return None;
+    }
+    if header::HeaderValue::from_str(&text).is_err() {
+        return None;
+    }
+    Some(AddHeader {
+        name: name.to_string(),
+        value: vars::Template::literal(text),
+        always,
+    })
+}
+
+fn retarget(
+    mut request: Request<Incoming>,
+    path: &str,
+    args: &str,
+) -> Result<Request<Incoming>, Response<RespBody>> {
+    let next = if args.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{args}")
+    };
+    let Ok(uri) = next.parse() else {
+        return Err(text_response(StatusCode::BAD_REQUEST));
+    };
+    *request.uri_mut() = uri;
+    Ok(request)
+}
+
+fn host_name(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::HOST)?.to_str().ok()?;
+    let name = if let Some(rest) = value.strip_prefix('[') {
+        rest.split_once(']')?.0
+    } else {
+        value.split_once(':').map(|(host, _)| host).unwrap_or(value)
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+fn select_site<'a>(sites: &'a [Site], host: Option<&str>) -> Option<&'a Site> {
+    if let Some(host) = host {
+        if let Some(site) = sites
+            .iter()
+            .find(|site| site.names.iter().any(|name| name == host))
+        {
+            return Some(site);
+        }
+    }
+    sites.iter().find(|site| site.default)
+}
+
+fn proxy_cache_key(proxy: &crate::proxy::Proxy, req: &mut vars::Req<'_>) -> Option<String> {
+    proxy.cache.as_ref()?;
+    req.bind("proxy_host", proxy.host_label.clone());
+    req.expand(&proxy.cache_key).ok()
+}
+
+fn mirror_dest(
+    proxy: &crate::proxy::Proxy,
+    locations: &[Location],
+    req: &mut vars::Req<'_>,
+    authorized: bool,
+) -> Option<crate::proxy::MirrorDest> {
+    let spec = proxy.mirror.as_ref()?;
+    let path = spec.uri.split('?').next().unwrap_or("/").to_string();
+    let location = select_location(locations, &path)?;
+    let target = location.proxy.clone()?;
+    let raw = if spec.uri.contains('?') {
+        spec.uri.clone()
+    } else if req.args.is_empty() {
+        path.clone()
+    } else {
+        format!("{path}?{}", req.args)
+    };
+    let saved_uri = req.uri.clone();
+    let saved_request = req.request_uri.clone();
+    req.uri = path.clone();
+    req.request_uri = raw.clone();
+    let cache_key = if authorized || target.cache.is_none() {
+        None
+    } else {
+        req.bind("proxy_host", target.host_label.clone());
+        req.expand(&target.cache_key).ok()
+    };
+    req.uri = saved_uri;
+    req.request_uri = saved_request;
+    Some(crate::proxy::MirrorDest {
+        kind: location.kind.clone(),
+        proxy: target,
+        slice: location.reply.slice,
+        cache_key,
+        raw,
+        path,
+    })
+}
+
+pub(crate) fn select_location<'a>(locations: &'a [Location], path: &str) -> Option<&'a Location> {
+    let mut best_prefix: Option<(usize, bool, &Location)> = None;
+    for location in locations {
+        match &location.kind {
+            LocationKind::Exact(exact) if exact == path => return Some(location),
+            LocationKind::Prefix {
+                path: prefix,
+                skip_regex,
+            } if prefix_matches(prefix, path) => {
+                let replace = best_prefix
+                    .map(|(len, _, _)| prefix.len() > len)
+                    .unwrap_or(true);
+                if replace {
+                    best_prefix = Some((prefix.len(), *skip_regex, location));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, true, location)) = best_prefix {
+        return Some(location);
+    }
+    for location in locations {
+        if let LocationKind::Regex { compiled, .. } = &location.kind {
+            if compiled.is_match(path) {
+                return Some(location);
+            }
+        }
+    }
+    best_prefix.map(|(_, _, location)| location)
+}
+
+fn prefix_matches(prefix: &str, path: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    if prefix.ends_with('/') {
+        return path.starts_with(prefix);
+    }
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+fn mapped_path(base: &FileBase, kind: &LocationKind, decoded: &str) -> Result<String, StatusCode> {
+    match base {
+        FileBase::Root(_) => Ok(decoded.to_string()),
+        FileBase::Alias(_) => match kind {
+            LocationKind::Regex { .. } => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            LocationKind::Exact(_) => Ok("/".to_string()),
+            LocationKind::Prefix { path, .. } => {
+                Ok(strip_location_prefix(path, decoded).to_string())
+            }
+        },
+    }
+}
+
+fn strip_location_prefix<'a>(prefix: &str, path: &'a str) -> &'a str {
+    if prefix == "/" {
+        return path;
+    }
+    if path == prefix {
+        return "/";
+    }
+    path.strip_prefix(prefix).unwrap_or("/")
+}
+
+struct FileRead<'a> {
+    head: bool,
+    query: Option<&'a str>,
+    max_body: u64,
+    xslt: &'a [(String, String)],
+}
+
+async fn static_answer(
+    location: &Location,
+    target_uri: &str,
+    read: FileRead<'_>,
+    headers: &HeaderMap,
+    https: bool,
+    live: &extra::Live,
+    reply: &Reply,
+) -> Response<RespBody> {
+    let head = read.head;
+    let referer = match headers.get(header::REFERER) {
+        None => None,
+        Some(value) => Some(value.to_str().unwrap_or("")),
+    };
+    if extra::referer_blocked(&location.extra, referer, host_name(headers).as_deref()) {
+        return text_response(StatusCode::FORBIDDEN);
+    }
+    if location.extra.stub_status {
+        return page_response(
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            extra::stub_body(live),
+            head,
+        );
+    }
+    let path = if let Some(secret) = &location.extra.secure {
+        match extra::unlock_uri(target_uri, secret) {
+            Ok(path) => path,
+            Err(()) => return text_response(StatusCode::FORBIDDEN),
+        }
+    } else {
+        target_uri.to_string()
+    };
+    let Some(files) = &location.files else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let relative = match mapped_path(&files.base, &location.kind, &path) {
+        Ok(relative) => relative,
+        Err(status) => return error_response(files, status, head, reply, headers).await,
+    };
+    let response = open_mapped(
+        files,
+        &relative,
+        &location.extra,
+        &path,
+        read,
+        reply,
+        headers,
+    )
+    .await;
+    stamp_userid(response, &location.extra, https, headers)
+}
+
+async fn open_mapped(
+    files: &Files,
+    relative: &str,
+    spec: &extra::Extra,
+    uri: &str,
+    read: FileRead<'_>,
+    reply: &Reply,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
+    let FileRead {
+        head,
+        query,
+        max_body,
+        xslt,
+    } = read;
+    let base = match cached_root(files.base.path()).await {
+        Ok(base) => base,
+        Err(()) => return error_response(files, StatusCode::NOT_FOUND, head, reply, headers).await,
+    };
+    let candidate = match join_decoded(&base, relative) {
+        Ok(path) => path,
+        Err(status) => return error_response(files, status, head, reply, headers).await,
+    };
+    let is_dir = match existing_dir(&base, &candidate).await {
+        Ok(dir) => dir,
+        Err(status) => return error_response(files, status, head, reply, headers).await,
+    };
+    if is_dir && spec.random_index {
+        return match extra::random_regular(&base, &candidate).await {
+            Ok(path) => file_response(&base, path, head, StatusCode::OK, reply, headers).await,
+            Err(status) => text_response(status),
+        };
+    }
+    match locate(files, &base, relative).await {
+        Ok(file) => {
+            if let Some(response) = media_response(&file, spec, query, head).await {
+                return response;
+            }
+            if spec.image != extra::ImageFilter::Off {
+                return filtered_file(&file, spec, head, max_body).await;
+            }
+            let kind = content_type(&file);
+            if spec.xslt.is_some() && type_matches(kind, &spec.xslt_types) {
+                return transformed_file(&file, spec, xslt, head, max_body).await;
+            }
+            file_response(&base, file, head, StatusCode::OK, reply, headers).await
+        }
+        Err(_) if is_dir && spec.autoindex => {
+            match extra::autoindex(&base, &candidate, uri, spec).await {
+                Ok(page) => page_response(StatusCode::OK, page.content_type, page.body, head),
+                Err(status) => error_response(files, status, head, reply, headers).await,
+            }
+        }
+        Err(status) => error_response(files, status, head, reply, headers).await,
+    }
+}
+
+fn stamp_userid(
+    mut response: Response<RespBody>,
+    spec: &extra::Extra,
+    https: bool,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
+    let cookie = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok());
+    let Some(value) = extra::userid_cookie(&spec.userid, https, cookie) else {
+        return response;
+    };
+    if let Ok(value) = header::HeaderValue::from_str(&value) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+async fn dav_answer(
+    location: &Location,
+    target_uri: &str,
+    ask: &Ask,
+    carried: Option<Request<Incoming>>,
+    max_body: u64,
+    https: bool,
+) -> Response<RespBody> {
+    let path = match opened_path(location, target_uri, &ask.headers) {
+        Ok(path) => path,
+        Err(status) => return text_response(status),
+    };
+    let response = match ask.method.as_str() {
+        "PUT" => dav_put(location, &path, &ask.headers, carried, max_body).await,
+        "DELETE" => dav_delete(location, &path).await,
+        "MKCOL" => dav_mkcol(location, &path, &ask.headers).await,
+        "COPY" => dav_transfer(location, &path, &ask.headers, false).await,
+        "MOVE" => dav_transfer(location, &path, &ask.headers, true).await,
+        "PROPFIND" => dav_propfind(location, &path, &ask.headers).await,
+        _ => method_denied(location.extra.dav),
+    };
+    stamp_userid(response, &location.extra, https, &ask.headers)
+}
+
+fn opened_path(
+    location: &Location,
+    target_uri: &str,
+    headers: &HeaderMap,
+) -> Result<String, StatusCode> {
+    let referer = match headers.get(header::REFERER) {
+        None => None,
+        Some(value) => Some(value.to_str().unwrap_or("")),
+    };
+    if extra::referer_blocked(&location.extra, referer, host_name(headers).as_deref()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(secret) = &location.extra.secure {
+        extra::unlock_uri(target_uri, secret).map_err(|_| StatusCode::FORBIDDEN)
+    } else {
+        Ok(target_uri.to_string())
+    }
+}
+
+fn relative_of(
+    location: &Location,
+    path: &str,
+) -> Result<(std::path::PathBuf, String), StatusCode> {
+    let files = location
+        .files
+        .as_ref()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let relative = mapped_path(&files.base, &location.kind, path)?;
+    Ok((files.base.path().to_path_buf(), relative))
+}
+
+fn one_text<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
+fn put_length(headers: &HeaderMap, max_body: u64) -> Result<u64, StatusCode> {
+    match content_length(headers) {
+        Ok(Some(len)) if len <= max_body => Ok(len),
+        Ok(_) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(()) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn dav_put(
+    location: &Location,
+    path: &str,
+    headers: &HeaderMap,
+    carried: Option<Request<Incoming>>,
+    max_body: u64,
+) -> Response<RespBody> {
+    let len = match put_length(headers, max_body) {
+        Ok(len) => len,
+        Err(status) => return text_response(status),
+    };
+    if len > 0 && carried.is_none() {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let (root, relative) = match relative_of(location, path) {
+        Ok(pair) => pair,
+        Err(status) => return text_response(status),
+    };
+    let put = match extra::begin_put(&root, &relative, location.extra.create_parents).await {
+        Ok(put) => put,
+        Err(status) => return text_response(status),
+    };
+    if len > 0 {
+        let Some(request) = carried else {
+            drop(put);
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+        };
+        if let Err(status) = write_put(&put, request.into_body(), len).await {
+            drop(put);
+            return text_response(status);
+        }
+    }
+    match put.commit().await {
+        Ok(fresh) => empty_status(if fresh {
+            StatusCode::CREATED
+        } else {
+            StatusCode::NO_CONTENT
+        }),
+        Err(status) => text_response(status),
+    }
+}
+
+async fn write_put(put: &extra::PendingPut, body: Incoming, len: u64) -> Result<(), StatusCode> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(put.temp_path())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    write_exact(&mut file, body, len).await?;
+    file.sync_all()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn write_exact(
+    file: &mut tokio::fs::File,
+    mut body: Incoming,
+    len: u64,
+) -> Result<(), StatusCode> {
+    let mut left = len;
+    while left > 0 {
+        let Some(next) = body.frame().await else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        let frame = next.map_err(|_| StatusCode::BAD_REQUEST)?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let room = usize::try_from(left).unwrap_or(data.len());
+        let n = data.len().min(room);
+        file.write_all(&data[..n])
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        left -= u64::try_from(n).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(())
+}
+
+async fn dav_delete(location: &Location, path: &str) -> Response<RespBody> {
+    let (root, relative) = match relative_of(location, path) {
+        Ok(pair) => pair,
+        Err(status) => return text_response(status),
+    };
+    match extra::delete_jailed(&root, &relative, location.extra.min_delete_depth).await {
+        Ok(()) => empty_status(StatusCode::NO_CONTENT),
+        Err(status) => text_response(status),
+    }
+}
+
+async fn dav_mkcol(location: &Location, path: &str, headers: &HeaderMap) -> Response<RespBody> {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return text_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    match content_length(headers) {
+        Ok(None) | Ok(Some(0)) => {}
+        Ok(Some(_)) => return text_response(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
+    }
+    let (root, relative) = match relative_of(location, path) {
+        Ok(pair) => pair,
+        Err(status) => return text_response(status),
+    };
+    match extra::mkcol_jailed(&root, &relative).await {
+        Ok(()) => empty_status(StatusCode::CREATED),
+        Err(status) => text_response(status),
+    }
+}
+
+async fn dav_transfer(
+    location: &Location,
+    path: &str,
+    headers: &HeaderMap,
+    relocate: bool,
+) -> Response<RespBody> {
+    let dest_raw = match one_text(headers, "destination") {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(()) => return text_response(StatusCode::BAD_REQUEST),
+    };
+    let decoded = match extra::destination_path(dest_raw, host_name(headers).as_deref()) {
+        Ok(path) => path,
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
+    };
+    let Some(files) = &location.files else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let from_rel = match mapped_path(&files.base, &location.kind, path) {
+        Ok(relative) => relative,
+        Err(status) => return text_response(status),
+    };
+    let dest_rel = match mapped_path(&files.base, &location.kind, &decoded) {
+        Ok(relative) => relative,
+        Err(status) => return text_response(status),
+    };
+    let root = files.base.path();
+    let result = if relocate {
+        extra::move_jailed(root, &from_rel, &dest_rel).await
+    } else {
+        extra::copy_jailed(root, &from_rel, &dest_rel).await
+    };
+    match result {
+        Ok(fresh) => empty_status(if fresh {
+            StatusCode::CREATED
+        } else {
+            StatusCode::NO_CONTENT
+        }),
+        Err(status) => text_response(status),
+    }
+}
+
+async fn dav_propfind(location: &Location, path: &str, headers: &HeaderMap) -> Response<RespBody> {
+    let depth_raw = match one_text(headers, "depth") {
+        Ok(value) => value,
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
+    };
+    let Some(depth) = extra::propfind_depth(depth_raw) else {
+        return text_response(StatusCode::FORBIDDEN);
+    };
+    let (root, relative) = match relative_of(location, path) {
+        Ok(pair) => pair,
+        Err(status) => return text_response(status),
+    };
+    match extra::propfind_xml(&root, &relative, depth).await {
+        Ok(body) => page_response(
+            StatusCode::MULTI_STATUS,
+            "application/xml; charset=utf-8",
+            body,
+            false,
+        ),
+        Err(status) => text_response(status),
+    }
+}
+
+async fn media_response(
+    path: &Path,
+    spec: &extra::Extra,
+    query: Option<&str>,
+    head: bool,
+) -> Option<Response<RespBody>> {
+    if !spec.flv && !spec.mp4 {
+        return None;
+    }
+    let start = query.and_then(extra::query_start)?;
+    if spec.flv {
+        return Some(flv_at(path, start, head).await);
+    }
+    Some(mp4_at(path, start, spec.mp4_key_frame, head).await)
+}
+
+async fn flv_at(path: &Path, start: &str, head: bool) -> Response<RespBody> {
+    let Ok(offset) = extra::parse_byte_offset(start) else {
+        return text_response(StatusCode::BAD_REQUEST);
+    };
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if offset > len {
+        return text_response(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+    if let Err(err) = file.seek(std::io::SeekFrom::Start(offset)).await {
+        tracing::error!(%err, "файл не открыт");
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let Some(total) = (len - offset).checked_add(extra::FLV_PREFIX.len() as u64) else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let body = if head {
+        empty_body()
+    } else {
+        let reader = PrefixRead {
+            prefix: extra::FLV_PREFIX,
+            at: 0,
+            inner: file,
+        };
+        StreamBody::new(read_body(reader).map_ok(Frame::data)).boxed()
+    };
+    file_headers(body, StatusCode::OK, "video/x-flv", total, None)
+}
+
+async fn mp4_at(path: &Path, start: &str, key_frame: bool, head: bool) -> Response<RespBody> {
+    if !extra::valid_seconds(start) {
+        return text_response(StatusCode::BAD_REQUEST);
+    }
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let capped = len.min(extra::MP4_SCAN);
+    let Ok(take) = usize::try_from(capped) else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let mut buf = vec![0u8; take];
+    if take > 0 && file.read_exact(&mut buf).await.is_err() {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let offset = match extra::mp4_offset(&buf, len <= extra::MP4_SCAN, start, key_frame) {
+        Ok(offset) => offset,
+        Err(extra::Mp4Fail::Query) => return text_response(StatusCode::BAD_REQUEST),
+        Err(extra::Mp4Fail::Past) => return text_response(StatusCode::RANGE_NOT_SATISFIABLE),
+        Err(extra::Mp4Fail::File) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    drop(buf);
+    if offset > len {
+        return text_response(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+    if let Err(err) = file.seek(std::io::SeekFrom::Start(offset)).await {
+        tracing::error!(%err, "файл не открыт");
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let remain = len - offset;
+    let body = if head {
+        empty_body()
+    } else {
+        StreamBody::new(read_body(file).map_ok(Frame::data)).boxed()
+    };
+    file_headers(body, StatusCode::OK, "video/mp4", remain, None)
+}
+
+struct PrefixRead<R> {
+    prefix: [u8; 13],
+    at: usize,
+    inner: R,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixRead<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.at < this.prefix.len() {
+            let n = (this.prefix.len() - this.at).min(buf.remaining());
+            if n == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&this.prefix[this.at..this.at + n]);
+            this.at += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+fn empty_status(status: StatusCode) -> Response<RespBody> {
+    let mut response = Response::new(empty_body());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        header::HeaderValue::from_static("0"),
+    );
+    response
+}
+
+fn page_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: String,
+    head: bool,
+) -> Response<RespBody> {
+    let bytes = Bytes::from(body);
+    let len = bytes.len();
+    let payload = if head { Bytes::new() } else { bytes };
+    let mut response = Response::new(empty_full(payload));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+async fn locate(files: &Files, base: &Path, request_path: &str) -> Result<PathBuf, StatusCode> {
+    for item in &files.try_files {
+        match item {
+            TryItem::Status(code) => {
+                return Err(StatusCode::from_u16(*code).unwrap_or(StatusCode::NOT_FOUND));
+            }
+            TryItem::Uri => {
+                let candidate = join_decoded(base, request_path)?;
+                if let Some(path) = existing_file(base, &candidate).await? {
+                    return Ok(path);
+                }
+            }
+            TryItem::UriDir => {
+                let candidate = join_decoded(base, request_path)?;
+                if existing_dir(base, &candidate).await? {
+                    for name in &files.index {
+                        let index_path = candidate.join(name);
+                        if let Some(path) = existing_file(base, &index_path).await? {
+                            return Ok(path);
+                        }
+                    }
+                }
+            }
+            TryItem::File(internal) => {
+                let candidate = join_decoded(base, internal)?;
+                if let Some(path) = existing_file(base, &candidate).await? {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+async fn error_response(
+    files: &Files,
+    status: StatusCode,
+    head: bool,
+    reply: &Reply,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
+    if let Some(page) = files.error_page.get(&status.as_u16()) {
+        if let Ok(base) = cached_root(files.base.path()).await {
+            if let Ok(candidate) = join_decoded(&base, page) {
+                if let Ok(Some(path)) = existing_file(&base, &candidate).await {
+                    return file_response(&base, path, head, status, reply, headers).await;
+                }
+            }
+        }
+    }
+    text_response(status)
+}
+
+async fn filtered_file(
+    path: &Path,
+    spec: &extra::Extra,
+    head: bool,
+    max_body: u64,
+) -> Response<RespBody> {
+    let bytes = match read_capped(path, max_body).await {
+        Ok(bytes) => bytes,
+        Err(status) => return text_response(status),
+    };
+    let mode = spec.image;
+    let quality = spec.jpeg_quality;
+    let outcome = tokio::task::spawn_blocking(move || extra::filter_image(&bytes, mode, quality)).await;
+    match outcome {
+        Ok(Ok(extra::ImageOut::Empty)) => empty_status(StatusCode::NO_CONTENT),
+        Ok(Ok(extra::ImageOut::Bytes { content_type, body })) => {
+            bytes_response(StatusCode::OK, content_type, body, head)
+        }
+        Ok(Err(_)) => text_response(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn transformed_file(
+    path: &Path,
+    spec: &extra::Extra,
+    params: &[(String, String)],
+    head: bool,
+    max_body: u64,
+) -> Response<RespBody> {
+    let Some(sheet_path) = spec.xslt.clone() else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let doc = match read_capped(path, max_body).await {
+        Ok(bytes) => bytes,
+        Err(status) => return text_response(status),
+    };
+    let sheet = match read_capped(&sheet_path, STYLESHEET_CAP).await {
+        Ok(bytes) => bytes,
+        Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let Ok(doc) = String::from_utf8(doc) else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let Ok(sheet) = String::from_utf8(sheet) else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let dir = sheet_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let params = params.to_vec();
+    let outcome = tokio::task::spawn_blocking(move || {
+        extra::transform_xml(&dir, &sheet, &doc, &params)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(out)) => bytes_response(
+            StatusCode::OK,
+            &out.content_type,
+            out.body.into_bytes(),
+            head,
+        ),
+        Ok(Err(_)) | Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn type_matches(header_value: &str, types: &[String]) -> bool {
+    let base = header_value.split(';').next().unwrap_or("").trim();
+    types.iter().any(|item| item.eq_ignore_ascii_case(base))
+}
+
+const STYLESHEET_CAP: u64 = 1024 * 1024;
+
+async fn read_capped(path: &Path, max_body: u64) -> Result<Vec<u8>, StatusCode> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if len > max_body {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = match file.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) => {
+                tracing::error!(%err, "файл не открыт");
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        if buf.len() as u64 + read as u64 > max_body {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    Ok(buf)
+}
+
+fn bytes_response(
+    status: StatusCode,
+    content_type: &str,
+    body: Vec<u8>,
+    head: bool,
+) -> Response<RespBody> {
+    let len = body.len();
+    let payload = if head {
+        Bytes::new()
+    } else {
+        Bytes::from(body)
+    };
+    let mut response = Response::new(empty_full(payload));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+async fn file_response(
+    base: &Path,
+    path: PathBuf,
+    head: bool,
+    status: StatusCode,
+    reply: &Reply,
+    request_headers: &HeaderMap,
+) -> Response<RespBody> {
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let range_text = request_headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    if range_text.is_none() {
+        if let Some(response) = static_gzip(base, &path, head, status, reply, request_headers).await
+        {
+            return response;
+        }
+    }
+    match reply::classify_range(range_text, len, reply.max_ranges) {
+        Ranges::Unsatisfiable { len } => unsatisfiable(len),
+        Ranges::One { start, end } => ranged_file(file, &path, head, start, end, len).await,
+        Ranges::Absent | Ranges::Ignore => stream_file(file, &path, head, status, len).await,
+    }
+}
+
+async fn static_gzip(
+    base: &Path,
+    path: &Path,
+    head: bool,
+    status: StatusCode,
+    reply: &Reply,
+    request_headers: &HeaderMap,
+) -> Option<Response<RespBody>> {
+    let serve = match reply.gzip_static {
+        GzipStatic::Off => return None,
+        GzipStatic::On => reply::accepts_gzip(request_headers),
+        GzipStatic::Always => true,
+    };
+    if !serve {
+        return None;
+    }
+    let mut gz_name = path.as_os_str().to_os_string();
+    gz_name.push(".gz");
+    let gz_path = PathBuf::from(gz_name);
+    let real = existing_file(base, &gz_path).await.ok().flatten()?;
+    let file = tokio::fs::File::open(&real).await.ok()?;
+    let len = file.metadata().await.ok()?.len();
+    let mut response = stream_file(file, path, head, status, len).await;
+    response.headers_mut().insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static("gzip"),
+    );
+    if reply.gzip.vary {
+        reply::add_vary(response.headers_mut());
+    }
+    Some(response)
+}
+
+async fn stream_file(
+    file: tokio::fs::File,
+    path: &Path,
+    head: bool,
+    status: StatusCode,
+    len: u64,
+) -> Response<RespBody> {
+    let content_type = content_type(path);
+    let body = match ready_body(file, len, head).await {
+        Ok(body) => body,
+        Err(()) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    file_headers(body, status, content_type, len, None)
+}
+
+async fn ready_body(mut file: tokio::fs::File, len: u64, head: bool) -> Result<RespBody, ()> {
+    if head || len == 0 {
+        return Ok(empty_body());
+    }
+    if len > SMALL_FILE {
+        return Ok(StreamBody::new(read_body(file).map_ok(Frame::data)).boxed());
+    }
+    let size = usize::try_from(len).map_err(|_| ())?;
+    let mut buf = vec![0u8; size];
+    file.read_exact(&mut buf).await.map_err(|_| ())?;
+    Ok(empty_full(Bytes::from(buf)))
+}
+
+async fn cached_root(path: &Path) -> Result<PathBuf, ()> {
+    {
+        let guard = ROOTS.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(found) = guard.get(path) {
+            return Ok(found.clone());
+        }
+    }
+    let real = tokio::fs::canonicalize(path).await.map_err(|_| ())?;
+    let mut guard = ROOTS.lock().unwrap_or_else(|err| err.into_inner());
+    Ok(guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| real.clone())
+        .clone())
+}
+
+async fn ranged_file(
+    mut file: tokio::fs::File,
+    path: &Path,
+    head: bool,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> Response<RespBody> {
+    let count = end - start + 1;
+    if let Err(err) = file.seek(std::io::SeekFrom::Start(start)).await {
+        tracing::error!(%err, "файл не открыт");
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let content_type = content_type(path);
+    let body = if head {
+        empty_body()
+    } else if count <= SMALL_FILE {
+        match ready_body(file, count, false).await {
+            Ok(body) => body,
+            Err(()) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    } else {
+        let limited = file.take(count);
+        StreamBody::new(read_body(limited).map_ok(Frame::data)).boxed()
+    };
+    let content_range = format!("bytes {start}-{end}/{total}");
+    file_headers(
+        body,
+        StatusCode::PARTIAL_CONTENT,
+        content_type,
+        count,
+        Some(content_range),
+    )
+}
+
+fn file_headers(
+    body: RespBody,
+    status: StatusCode,
+    content_type: &'static str,
+    len: u64,
+    content_range: Option<String>,
+) -> Response<RespBody> {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    if let Some(value) = content_range {
+        if let Ok(value) = header::HeaderValue::from_str(&value) {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+    }
+    response
+}
+
+fn unsatisfiable(len: u64) -> Response<RespBody> {
+    let mut response = text_response(StatusCode::RANGE_NOT_SATISFIABLE);
+    if let Ok(value) = header::HeaderValue::from_str(&format!("bytes */{len}")) {
+        response.headers_mut().insert(header::CONTENT_RANGE, value);
+    }
+    response
+}
+
+pub(crate) fn text_response(status: StatusCode) -> Response<RespBody> {
+    let msg = match status.as_u16() {
+        400 => "неверный запрос\n",
+        401 => "нужна авторизация\n",
+        403 => "запрещено\n",
+        404 => "не найдено\n",
+        405 => "метод не поддерживается\n",
+        409 => "конфликт\n",
+        413 => "тело больше лимита\n",
+        415 => "тип не поддерживается\n",
+        416 => "диапазон вне файла\n",
+        500 => "ошибка сервера\n",
+        502 => "ошибка шлюза\n",
+        503 => "сервис недоступен\n",
+        504 => "таймаут шлюза\n",
+        _ => "ошибка\n",
+    };
+    let bytes = Bytes::from(msg);
+    let len = bytes.len();
+    let mut response = Response::new(empty_full(bytes));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+/// Поток готового файла: читает крупными порциями, а отдаёт куски не больше
+/// `chunk` байт. `Bytes::split_to` делит буфер без копирования данных.
+struct FileChunks<R> {
+    reader: ReaderStream<R>,
+    pending: Bytes,
+    chunk: usize,
+}
+
+impl<R: AsyncRead + Unpin> FileChunks<R> {
+    fn new(reader: R, read_size: usize, chunk: usize) -> Self {
+        Self {
+            reader: ReaderStream::with_capacity(reader, read_size),
+            pending: Bytes::new(),
+            chunk,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> Stream for FileChunks<R> {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if !this.pending.is_empty() {
+                let n = this.chunk.min(this.pending.len());
+                return Poll::Ready(Some(Ok(this.pending.split_to(n))));
+            }
+            match Pin::new(&mut this.reader).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err))),
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    this.pending = bytes;
+                }
+            }
+        }
+    }
+}
+
+/// Потоковое чтение уже готового файла. В HTTP/2 файл читается порциями
+/// `max(STREAM_FILE_CHUNK, http2_chunk_size)`, а тело нарезается на куски по
+/// `http2_chunk_size` из H2_CHUNK без копирования. HTTP/1.1 (plain и TLS) и
+/// HTTP/3 читают и отдают порциями STREAM_FILE_CHUNK.
+fn read_body<R: AsyncRead + Unpin>(reader: R) -> FileChunks<R> {
+    match H2_CHUNK.try_with(|chunk| *chunk) {
+        Ok(chunk) if chunk > 0 => FileChunks::new(reader, chunk.max(STREAM_FILE_CHUNK), chunk),
+        _ => FileChunks::new(reader, STREAM_FILE_CHUNK, STREAM_FILE_CHUNK),
+    }
+}
+
+fn empty_body() -> RespBody {
+    empty_full(Bytes::new())
+}
+
+fn empty_full(bytes: Bytes) -> RespBody {
+    Full::new(bytes).map_err(|err| match err {}).boxed()
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("xml" | "xsl") => "text/xml",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn join_decoded(base: &Path, decoded: &str) -> Result<PathBuf, StatusCode> {
+    if decoded.as_bytes().contains(&0) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut out = base.to_path_buf();
+    for comp in decoded.split(['/', '\\']) {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." || comp.contains([':', '\0']) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        out.push(comp);
+    }
+    Ok(out)
+}
+
+fn percent_decode(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = hex(bytes[index + 1])?;
+            let lo = hex(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex(byte: u8) -> Result<u8, ()> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(()),
+    }
+}
+
+async fn existing_file(base: &Path, candidate: &Path) -> Result<Option<PathBuf>, StatusCode> {
+    match resolve_under(base, candidate).await? {
+        Some((path, kind)) if kind.is_file() => Ok(Some(path)),
+        _ => Ok(None),
+    }
+}
+
+async fn existing_dir(base: &Path, candidate: &Path) -> Result<bool, StatusCode> {
+    match resolve_under(base, candidate).await? {
+        Some((_, kind)) if kind.is_dir() => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+async fn resolve_under(
+    base: &Path,
+    candidate: &Path,
+) -> Result<Option<(PathBuf, std::fs::FileType)>, StatusCode> {
+    if !candidate.starts_with(base) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let relative = candidate
+        .strip_prefix(base)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut current = base.to_path_buf();
+    let mut kind = None;
+    for comp in relative.components() {
+        match comp {
+            std::path::Component::Normal(part) => current.push(part),
+            std::path::Component::CurDir => continue,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+        match tokio::fs::symlink_metadata(&current).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let real = match tokio::fs::canonicalize(&current).await {
+                    Ok(real) => real,
+                    Err(_) => return Ok(None),
+                };
+                if !real.starts_with(base) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let meta = match tokio::fs::symlink_metadata(&real).await {
+                    Ok(meta) => meta,
+                    Err(_) => return Ok(None),
+                };
+                current = real;
+                kind = Some(meta.file_type());
+            }
+            Ok(meta) => kind = Some(meta.file_type()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(None),
+        }
+    }
+    if let Some(kind) = kind {
+        return Ok(Some((current, kind)));
+    }
+    match tokio::fs::symlink_metadata(&current).await {
+        Ok(meta) => Ok(Some((current, meta.file_type()))),
+        Err(_) => Ok(None),
+    }
+}
+
+struct LimitedIo<S> {
+    inner: S,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    header_limit: usize,
+    headers_seen: usize,
+    headers_done: bool,
+    tail: [u8; 3],
+    tail_len: usize,
+    read_sleep: Option<Pin<Box<Sleep>>>,
+    write_sleep: Option<Pin<Box<Sleep>>>,
+    pace: Arc<Pace>,
+    seen_epoch: u64,
+    idle_phase: bool,
+    scan_headers: bool,
+}
+
+impl<S> LimitedIo<S> {
+    fn new(
+        inner: S,
+        read_timeout: Duration,
+        write_timeout: Duration,
+        header_limit: usize,
+        pace: Arc<Pace>,
+        scan_headers: bool,
+    ) -> Self {
+        Self {
+            inner,
+            read_timeout,
+            write_timeout,
+            header_limit,
+            headers_seen: 0,
+            headers_done: false,
+            tail: [0; 3],
+            tail_len: 0,
+            read_sleep: None,
+            write_sleep: None,
+            pace,
+            seen_epoch: 0,
+            idle_phase: false,
+            scan_headers,
+        }
+    }
+
+    fn sync_epoch(&mut self) {
+        let epoch = self.pace.epoch.load(Ordering::Relaxed);
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.headers_done = false;
+            self.headers_seen = 0;
+            self.tail_len = 0;
+            self.read_sleep = None;
+            self.idle_phase = true;
+        }
+    }
+
+    fn arm_read(&mut self) {
+        if self.read_sleep.is_none() {
+            let pause = if self.idle_phase {
+                let ms = self.pace.idle_ms.load(Ordering::Relaxed);
+                Duration::from_millis(ms.max(1))
+            } else {
+                self.read_timeout
+            };
+            self.read_sleep = Some(Box::pin(sleep(pause)));
+        }
+    }
+
+    fn arm_write(&mut self) {
+        if self.write_sleep.is_none() {
+            self.write_sleep = Some(Box::pin(sleep(self.write_timeout)));
+        }
+    }
+
+    fn observe_headers(&mut self, new_bytes: &[u8]) -> bool {
+        let mut window = Vec::with_capacity(self.tail_len + new_bytes.len());
+        window.extend_from_slice(&self.tail[..self.tail_len]);
+        window.extend_from_slice(new_bytes);
+        if let Some(at) = window.windows(4).position(|part| part == b"\r\n\r\n") {
+            let new_header = (at + 4).saturating_sub(self.tail_len);
+            self.headers_seen += new_header;
+            self.headers_done = true;
+            self.tail_len = 0;
+        } else {
+            self.headers_seen += new_bytes.len();
+            let keep = window.len().min(3);
+            self.tail[..keep].copy_from_slice(&window[window.len() - keep..]);
+            self.tail_len = keep;
+        }
+        self.headers_seen > self.header_limit
+    }
+}
+
+impl<S> AsyncRead for LimitedIo<S>
+where
+    S: AsyncRead + Unpin,
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.sync_epoch();
+        this.arm_read();
+        if let Some(sleep) = this.read_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут чтения")));
+            }
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => {
+                this.read_sleep = None;
+                Poll::Ready(Err(err))
+            }
+            Poll::Ready(Ok(())) => {
+                this.read_sleep = None;
+                if this.idle_phase && buf.filled().len() > before {
+                    this.idle_phase = false;
+                }
+                if this.scan_headers && !this.headers_done {
+                    let new_bytes = buf.filled()[before..].to_vec();
+                    if this.observe_headers(&new_bytes) {
+                        buf.set_filled(before);
+                        return Poll::Ready(Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "заголовок больше лимита",
+                        )));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl<S> AsyncWrite for LimitedIo<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.arm_write();
+        if let Some(sleep) = this.write_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+            }
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) if n > 0 => {
+                this.write_sleep = None;
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.arm_write();
+        if let Some(sleep) = this.write_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+            }
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                this.write_sleep = None;
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.arm_write();
+        if let Some(sleep) = this.write_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+            }
+        }
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => {
+                this.write_sleep = None;
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn read_response<R>(socket: &mut R) -> io::Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if raw.len() > 1024 * 1024 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "заголовок ответа"));
+        }
+        let n = socket.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "обрыв"));
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|part| part == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = &raw[..header_end];
+    let mut body = raw[header_end + 4..].to_vec();
+    let header_bytes = raw[..header_end + 4].to_vec();
+    if let Some(len) = header_content_length(head) {
+        while body.len() < len {
+            let n = socket.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(len);
+        let mut out = header_bytes;
+        out.extend(body);
+        return Ok(out);
+    }
+    if header_is_chunked(head) {
+        let decoded = read_chunks(socket, &mut body, &mut tmp).await?;
+        let mut out = header_bytes;
+        out.extend(decoded);
+        return Ok(out);
+    }
+    loop {
+        match socket.read(&mut tmp).await {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&tmp[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                break
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let mut out = header_bytes;
+    out.extend(body);
+    Ok(out)
+}
+
+#[cfg(test)]
+fn header_content_length(head: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(head);
+    for line in text.split("\r\n") {
+        let Some(rest) = line
+            .strip_prefix("Content-Length:")
+            .or_else(|| line.strip_prefix("content-length:"))
+        else {
+            continue;
+        };
+        return rest.trim().parse().ok();
+    }
+    None
+}
+
+#[cfg(test)]
+fn header_is_chunked(head: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(head);
+    text.split("\r\n").any(|line| {
+        let Some(rest) = line
+            .strip_prefix("Transfer-Encoding:")
+            .or_else(|| line.strip_prefix("transfer-encoding:"))
+        else {
+            return false;
+        };
+        rest.split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+    })
+}
+
+#[cfg(test)]
+async fn read_chunks<R>(socket: &mut R, rest: &mut Vec<u8>, tmp: &mut [u8]) -> io::Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut decoded = Vec::new();
+    loop {
+        let line_end = loop {
+            if let Some(pos) = rest.windows(2).position(|part| part == b"\r\n") {
+                break pos;
+            }
+            let n = socket.read(tmp).await?;
+            if n == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "обрыв"));
+            }
+            rest.extend_from_slice(&tmp[..n]);
+        };
+        let line = std::str::from_utf8(&rest[..line_end]).unwrap_or("");
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "chunk"))?;
+        rest.drain(..line_end + 2);
+        if size == 0 {
+            break;
+        }
+        while rest.len() < size + 2 {
+            let n = socket.read(tmp).await?;
+            if n == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "обрыв"));
+            }
+            rest.extend_from_slice(&tmp[..n]);
+        }
+        decoded.extend_from_slice(&rest[..size]);
+        rest.drain(..size + 2);
+    }
+    Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn join_request(base: &Path, raw: &str) -> Result<PathBuf, StatusCode> {
+        let decoded = percent_decode(raw).map_err(|_| StatusCode::BAD_REQUEST)?;
+        join_decoded(base, &decoded)
+    }
+
+    fn marker(kind: LocationKind, name: &str) -> Location {
+        Location {
+            kind,
+            files: Some(Files {
+                base: FileBase::Root(PathBuf::from(name)),
+                index: vec!["index.html".to_string()],
+                try_files: vec![TryItem::Uri, TryItem::UriDir, TryItem::Status(404)],
+                error_page: std::collections::BTreeMap::new(),
+            }),
+            proxy: None,
+            grpc: None,
+            app: None,
+            reply: Reply::default(),
+            access: crate::access::Access::default(),
+            script: Vec::new(),
+            rewrite_log: false,
+            extra: extra::Extra::default(),
+        }
+    }
+
+    fn chosen<'a>(locations: &'a [Location], path: &str) -> &'a str {
+        let location = select_location(locations, path).unwrap();
+        location
+            .files
+            .as_ref()
+            .unwrap()
+            .base
+            .path()
+            .to_str()
+            .unwrap()
+    }
+
+    #[test]
+    fn dotdot_and_percent_dotdot_stay_out() {
+        let base = Path::new("jail");
+        for path in [
+            "/../secret.txt",
+            "/%2e%2e/secret.txt",
+            "/%2E%2E/secret.txt",
+            "/%2e%2e%5Csecret.txt",
+            "/foo/%2e%2e/secret.txt",
+        ] {
+            assert!(
+                matches!(join_request(base, path), Err(StatusCode::BAD_REQUEST)),
+                "{path}"
+            );
+        }
+        let inside = join_request(base, "/hello.txt").unwrap();
+        assert!(inside.ends_with("hello.txt"));
+        assert!(!inside.ends_with("secret.txt"));
+    }
+
+    #[tokio::test]
+    async fn disable_nagle_sets_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = tokio::spawn(async move {
+            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            disable_nagle(&socket);
+            assert!(socket.nodelay().unwrap());
+        });
+        let _accepted = listener.accept().await.unwrap();
+        connect.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_and_large_files_return_every_byte() {
+        use http_body_util::BodyExt;
+        let dir = tempfile::tempdir().unwrap();
+        let small_path = dir.path().join("small.txt");
+        let large_path = dir.path().join("large.bin");
+        std::fs::write(&small_path, b"abc").unwrap();
+        let mut big = vec![0u8; 70 * 1024];
+        big[0] = b'A';
+        big[70 * 1024 - 1] = b'Z';
+        std::fs::write(&large_path, &big).unwrap();
+        let base = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let reply = Reply::default();
+        let headers = HeaderMap::new();
+        let small = file_response(&base, small_path, false, StatusCode::OK, &reply, &headers).await;
+        let large = file_response(&base, large_path, false, StatusCode::OK, &reply, &headers).await;
+        let small_body = small.into_body().collect().await.unwrap().to_bytes();
+        let large_body = large.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(small_body.as_ref(), b"abc");
+        assert_eq!(large_body.len(), 70 * 1024);
+        assert_eq!(large_body[0], b'A');
+        assert_eq!(large_body[large_body.len() - 1], b'Z');
+    }
+
+    #[tokio::test]
+    async fn symlink_outside_root_is_rejected_and_inside_is_served() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"SECRET").unwrap();
+        std::fs::write(root.path().join("inside.txt"), b"INSIDE").unwrap();
+        let leak = root.path().join("leak.txt");
+        let alias = root.path().join("alias.txt");
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&secret, &leak).is_ok()
+                    && std::os::unix::fs::symlink(root.path().join("inside.txt"), &alias).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&secret, &leak).is_ok()
+                    && std::os::windows::fs::symlink_file(root.path().join("inside.txt"), &alias)
+                        .is_ok()
+            }
+        };
+        if !linked {
+            return;
+        }
+        let base = tokio::fs::canonicalize(root.path()).await.unwrap();
+        let outside_hit = existing_file(&base, &base.join("leak.txt")).await;
+        assert!(matches!(outside_hit, Err(StatusCode::BAD_REQUEST)));
+        let inside = existing_file(&base, &base.join("alias.txt")).await.unwrap();
+        let inside = inside.expect("файл внутри корня");
+        let bytes = tokio::fs::read(&inside).await.unwrap();
+        assert_eq!(bytes, b"INSIDE");
+    }
+
+    #[test]
+    fn nul_and_broken_percent_are_rejected() {
+        assert!(matches!(
+            join_request(Path::new("jail"), "/%00"),
+            Err(StatusCode::BAD_REQUEST)
+        ));
+        assert!(matches!(
+            join_request(Path::new("jail"), "/%2"),
+            Err(StatusCode::BAD_REQUEST)
+        ));
+        assert!(matches!(
+            join_request(Path::new("jail"), "/%zz"),
+            Err(StatusCode::BAD_REQUEST)
+        ));
+    }
+
+    #[test]
+    fn most_specific_location_wins() {
+        let locations = vec![
+            marker(
+                LocationKind::Prefix {
+                    path: "/".to_string(),
+                    skip_regex: false,
+                },
+                "root",
+            ),
+            marker(
+                LocationKind::Prefix {
+                    path: "/assets".to_string(),
+                    skip_regex: false,
+                },
+                "assets",
+            ),
+            marker(LocationKind::Exact("/exact.txt".to_string()), "exact"),
+            marker(
+                LocationKind::Prefix {
+                    path: "/safe".to_string(),
+                    skip_regex: true,
+                },
+                "safe",
+            ),
+            marker(
+                LocationKind::Regex {
+                    ignore_case: false,
+                    compiled: regex::Regex::new(r"\.txt$").unwrap(),
+                },
+                "regex",
+            ),
+        ];
+        assert_eq!(chosen(&locations, "/"), "root");
+        assert_eq!(chosen(&locations, "/assets/page.html"), "assets");
+        assert_eq!(chosen(&locations, "/assets-evil"), "root");
+        assert_eq!(chosen(&locations, "/note.txt"), "regex");
+        assert_eq!(chosen(&locations, "/exact.txt"), "exact");
+        assert_eq!(chosen(&locations, "/safe/a.txt"), "safe");
+    }
+
+    #[test]
+    fn unknown_host_uses_default_server() {
+        let sites = vec![
+            Site {
+                names: vec!["app.test".to_string()],
+                default: false,
+                redirect: None,
+                reply: Reply::default(),
+                access: crate::access::Access::default(),
+                script: Vec::new(),
+                rewrite_log: false,
+                locations: vec![marker(
+                    LocationKind::Prefix {
+                        path: "/".to_string(),
+                        skip_regex: false,
+                    },
+                    "app",
+                )],
+            },
+            Site {
+                names: vec!["default.test".to_string()],
+                default: true,
+                redirect: None,
+                reply: Reply::default(),
+                access: crate::access::Access::default(),
+                script: Vec::new(),
+                rewrite_log: false,
+                locations: vec![marker(
+                    LocationKind::Prefix {
+                        path: "/".to_string(),
+                        skip_regex: false,
+                    },
+                    "default",
+                )],
+            },
+        ];
+        let app = select_site(&sites, Some("app.test")).unwrap();
+        assert_eq!(
+            app.locations[0]
+                .files
+                .as_ref()
+                .unwrap()
+                .base
+                .path()
+                .to_str()
+                .unwrap(),
+            "app"
+        );
+        let fallback = select_site(&sites, Some("other.test")).unwrap();
+        assert_eq!(
+            fallback.locations[0]
+                .files
+                .as_ref()
+                .unwrap()
+                .base
+                .path()
+                .to_str()
+                .unwrap(),
+            "default"
+        );
+        let missing = select_site(&sites, None).unwrap();
+        assert!(missing.default);
+    }
+
+    // --- access-лог после фактической передачи тела (O1) ---
+
+    use std::collections::{BTreeMap, VecDeque};
+
+    /// Потокобезопасный приёмник событий выбранного target для одного потока теста.
+    #[derive(Clone)]
+    struct AccessCapture {
+        target: &'static str,
+        events: Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    impl Default for AccessCapture {
+        fn default() -> Self {
+            Self {
+                target: "access",
+                events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl AccessCapture {
+        fn for_target(target: &'static str) -> Self {
+            Self {
+                target,
+                ..Self::default()
+            }
+        }
+
+        fn events(&self) -> Vec<BTreeMap<String, String>> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn one(&self) -> BTreeMap<String, String> {
+            let events = self.events();
+            assert_eq!(events.len(), 1, "ожидалось одно событие: {events:?}");
+            events.into_iter().next().unwrap()
+        }
+    }
+
+    struct CapturedFields(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for CapturedFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl tracing::Subscriber for AccessCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != self.target {
+                return;
+            }
+            let mut fields = CapturedFields(BTreeMap::new());
+            event.record(&mut fields);
+            self.events.lock().unwrap().push(fields.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestFrame {
+        Data(&'static [u8]),
+        Trailers,
+        Error,
+        Pending,
+    }
+
+    struct TestBody {
+        frames: VecDeque<TestFrame>,
+    }
+
+    impl TestBody {
+        fn new(frames: impl IntoIterator<Item = TestFrame>) -> Self {
+            Self {
+                frames: frames.into_iter().collect(),
+            }
+        }
+    }
+
+    impl Body for TestBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+            match self.frames.pop_front() {
+                Some(TestFrame::Data(bytes)) => {
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(bytes)))))
+                }
+                Some(TestFrame::Trailers) => {
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert(
+                        header::HeaderName::from_static("x-test-trailer"),
+                        header::HeaderValue::from_static("1"),
+                    );
+                    Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+                }
+                Some(TestFrame::Error) => Poll::Ready(Some(Err(io::Error::other("тестовое тело")))),
+                Some(TestFrame::Pending) => Poll::Pending,
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    fn test_access_fields(method: Method, status: StatusCode) -> AccessFields {
+        AccessFields {
+            request_id: 7,
+            peer: "127.0.0.1:8080".parse().unwrap(),
+            method,
+            path: AccessPath::Owned("/stream".to_string()),
+            status: status.as_u16(),
+            started: Instant::now(),
+            span: None,
+        }
+    }
+
+    fn test_access_response(
+        status: StatusCode,
+        method: Method,
+        body: RespBody,
+    ) -> (Response<RespBody>, AccessFields) {
+        (
+            Response::builder().status(status).body(body).unwrap(),
+            test_access_fields(method, status),
+        )
+    }
+
+    fn poll_test_body(
+        response: &mut Response<RespBody>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        Pin::new(response.body_mut()).poll_frame(&mut cx)
+    }
+
+    fn next_frame(response: &mut Response<RespBody>) -> Option<Result<Frame<Bytes>, io::Error>> {
+        match poll_test_body(response) {
+            Poll::Ready(item) => item,
+            Poll::Pending => panic!("тело неожиданно вернуло Pending"),
+        }
+    }
+
+    fn full_resp(bytes: &'static [u8]) -> RespBody {
+        Full::new(Bytes::from_static(bytes))
+            .map_err(|err: std::convert::Infallible| match err {})
+            .boxed()
+    }
+
+    fn field<'a>(event: &'a BTreeMap<String, String>, name: &str) -> &'a str {
+        event
+            .get(name)
+            .unwrap_or_else(|| panic!("нет поля {name}: {event:?}"))
+    }
+
+    #[test]
+    fn access_stats_counts_only_data_frames() {
+        let mut stats = AccessStats::default();
+        stats.add_frame(&Frame::data(Bytes::from_static(b"abc")));
+        let mut trailers = HeaderMap::new();
+        trailers.insert(
+            header::HeaderName::from_static("x-test-trailer"),
+            header::HeaderValue::from_static("1"),
+        );
+        stats.add_frame(&Frame::trailers(trailers));
+        stats.add_frame(&Frame::data(Bytes::new()));
+        stats.add_frame(&Frame::data(Bytes::from_static(b"defg")));
+        assert_eq!(stats.bytes_sent, 7);
+        assert!(stats.finish(AccessOutcome::Complete));
+        assert!(!stats.finish(AccessOutcome::Aborted));
+        assert!(!stats.finish(AccessOutcome::Error));
+        assert_eq!(stats.outcome, Some(AccessOutcome::Complete));
+    }
+
+    #[test]
+    fn access_path_collapses_acme_token() {
+        let path = AccessPath::new("/.well-known/acme-challenge/secret-token".to_string());
+        assert_eq!(path.as_str(), "/.well-known/acme-challenge/");
+        let path = AccessPath::new("/stream".to_string());
+        assert_eq!(path.as_str(), "/stream");
+    }
+
+    #[test]
+    fn access_log_hides_acme_token() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let fields = AccessFields {
+            path: AccessPath::new("/.well-known/acme-challenge/secret-token".to_string()),
+            ..test_access_fields(Method::GET, StatusCode::OK)
+        };
+        drop(access_logged(Response::new(empty_body()), fields));
+        let event = capture.one();
+        assert_eq!(field(&event, "path"), "/.well-known/acme-challenge/");
+        assert!(!format!("{event:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn access_body_logs_sum_of_data_frames_once_at_end() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody = TestBody::new([
+            TestFrame::Data(b"ab"),
+            TestFrame::Data(b""),
+            TestFrame::Data(b"cde"),
+        ])
+        .boxed();
+        let (response, fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        let mut response = access_logged(response, fields);
+
+        assert!(capture.events().is_empty());
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"ab"));
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert!(frame.into_data().unwrap().is_empty());
+        assert!(capture.events().is_empty());
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"cde"));
+        assert!(capture.events().is_empty());
+        assert!(next_frame(&mut response).is_none());
+
+        let event = capture.one();
+        assert_eq!(field(&event, "message"), "доступ");
+        assert_eq!(field(&event, "bytes_sent"), "5");
+        assert_eq!(field(&event, "outcome"), "complete");
+        assert_eq!(field(&event, "request_id"), "7");
+        assert_eq!(field(&event, "method"), "GET");
+        assert_eq!(field(&event, "path"), "/stream");
+        assert_eq!(field(&event, "status"), "200");
+        assert_eq!(field(&event, "peer"), "127.0.0.1:8080");
+        assert!(field(&event, "duration_ms").parse::<u64>().is_ok());
+        assert!(!event.contains_key("phase"));
+        assert!(!event.contains_key("bytes"));
+
+        drop(response);
+        assert_eq!(capture.events().len(), 1);
+    }
+
+    #[test]
+    fn access_body_trailers_complete_without_adding_bytes() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody = TestBody::new([
+            TestFrame::Data(b"abc"),
+            TestFrame::Trailers,
+            TestFrame::Data(b"zzz"),
+        ])
+        .boxed();
+        let (response, fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        let mut response = access_logged(response, fields);
+
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        assert!(capture.events().is_empty());
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert!(frame.trailers_ref().is_some());
+        // trailers завершают поток; даже если тело опросить дальше, событие одно.
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"zzz"));
+        assert!(next_frame(&mut response).is_none());
+
+        let event = capture.one();
+        assert_eq!(field(&event, "bytes_sent"), "3");
+        assert_eq!(field(&event, "outcome"), "complete");
+        drop(response);
+        assert_eq!(capture.events().len(), 1);
+    }
+
+    #[test]
+    fn access_body_error_logs_partial_bytes_once() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody = TestBody::new([
+            TestFrame::Data(b"abc"),
+            TestFrame::Error,
+            TestFrame::Data(b"ignored"),
+        ])
+        .boxed();
+        let (response, fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        let mut response = access_logged(response, fields);
+
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        assert!(capture.events().is_empty());
+        let error = next_frame(&mut response).unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+
+        let event = capture.one();
+        assert_eq!(field(&event, "bytes_sent"), "3");
+        assert_eq!(field(&event, "outcome"), "error");
+        drop(response);
+        assert_eq!(capture.events().len(), 1);
+    }
+
+    #[test]
+    fn access_body_drop_logs_aborted_with_partial_bytes() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody = TestBody::new([TestFrame::Data(b"abcd"), TestFrame::Pending]).boxed();
+        let (response, fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        let mut response = access_logged(response, fields);
+
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abcd"));
+        assert!(matches!(poll_test_body(&mut response), Poll::Pending));
+        assert!(capture.events().is_empty());
+        drop(response);
+
+        let event = capture.one();
+        assert_eq!(field(&event, "bytes_sent"), "4");
+        assert_eq!(field(&event, "outcome"), "aborted");
+    }
+
+    #[test]
+    fn access_body_full_body_completes_when_hyper_stops_after_last_frame() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (response, fields) =
+            test_access_response(StatusCode::OK, Method::GET, full_resp(b"abc"));
+        let mut response = access_logged(response, fields);
+
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        // hyper h1 после последнего data-кадра спрашивает is_end_stream() и
+        // выбрасывает тело, не вызывая poll_frame() до Ready(None).
+        let event = capture.one();
+        assert_eq!(field(&event, "bytes_sent"), "3");
+        assert_eq!(field(&event, "outcome"), "complete");
+        drop(response);
+        assert_eq!(capture.events().len(), 1);
+    }
+
+    #[test]
+    fn access_body_empty_body_dropped_without_poll_is_complete() {
+        let cases = [
+            (Method::HEAD, StatusCode::OK, full_resp(b"abc"), Some("3")),
+            (Method::GET, StatusCode::NO_CONTENT, empty_body(), None),
+            (Method::GET, StatusCode::NOT_MODIFIED, empty_body(), None),
+            (Method::GET, StatusCode::OK, empty_body(), None),
+            (
+                Method::GET,
+                StatusCode::OK,
+                TestBody::new([TestFrame::Pending]).boxed(),
+                Some("0"),
+            ),
+        ];
+        for (method, status, body, length) in cases {
+            let capture = AccessCapture::default();
+            let guard = tracing::subscriber::set_default(capture.clone());
+            let mut response = Response::builder().status(status).body(body).unwrap();
+            if let Some(length) = length {
+                response.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    header::HeaderValue::from_static(length),
+                );
+            }
+            let fields = test_access_fields(method, status);
+            let response = access_logged(response, fields);
+            drop(response);
+            drop(guard);
+            let event = capture.one();
+            assert_eq!(field(&event, "outcome"), "complete", "{status}");
+            assert_eq!(field(&event, "bytes_sent"), "0", "{status}");
+        }
+    }
+
+    /// Настоящий hyper h1: один запрос по TCP, возвращает сырой ответ и события
+    /// access-лога, снятые с потока теста (без глобального subscriber).
+    async fn http1_access_exchange(
+        request: &'static [u8],
+        response: Response<RespBody>,
+        fields: AccessFields,
+    ) -> (String, Vec<BTreeMap<String, String>>) {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let response = access_logged(response, fields);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let pending = std::sync::Mutex::new(Some(response));
+            let service = service_fn(move |_request: Request<Incoming>| {
+                let response = pending.lock().unwrap().take().expect("один запрос");
+                async move { Ok::<_, std::convert::Infallible>(response) }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        server.await.unwrap();
+        (
+            String::from_utf8_lossy(&received).into_owned(),
+            capture.events(),
+        )
+    }
+
+    #[tokio::test]
+    async fn access_log_fires_after_http1_body_frames() {
+        let body: RespBody =
+            TestBody::new([TestFrame::Data(b"hello "), TestFrame::Data(b"world")]).boxed();
+        let response = Response::builder()
+            .header(header::CONNECTION, "close")
+            .body(body)
+            .unwrap();
+        let (received, events) = http1_access_exchange(
+            b"GET /stream HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            response,
+            test_access_fields(Method::GET, StatusCode::OK),
+        )
+        .await;
+        // Без Content-Length h1 кодирует тело chunked: куски не склеены в сыром ответе.
+        assert!(received.contains("hello") && received.contains("world"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(field(event, "bytes_sent"), "11");
+        assert_eq!(field(event, "outcome"), "complete");
+        assert_eq!(field(event, "path"), "/stream");
+    }
+
+    #[tokio::test]
+    async fn access_log_content_length_is_complete_without_final_poll() {
+        let body: RespBody =
+            TestBody::new([TestFrame::Data(b"hello "), TestFrame::Data(b"world")]).boxed();
+        let response = Response::builder()
+            .header(header::CONTENT_LENGTH, "11")
+            .header(header::CONNECTION, "close")
+            .body(body)
+            .unwrap();
+        let (received, events) = http1_access_exchange(
+            b"GET /stream HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            response,
+            test_access_fields(Method::GET, StatusCode::OK),
+        )
+        .await;
+        // h1 останавливается по Content-Length и выбрасывает тело, не опрашивая его
+        // до Ready(None): исход всё равно complete, а байты — фактические 11.
+        assert!(received.contains("hello world"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(field(event, "bytes_sent"), "11");
+        assert_eq!(field(event, "outcome"), "complete");
+    }
+
+    #[tokio::test]
+    async fn access_log_head_without_body_is_complete() {
+        let response = Response::builder()
+            .header(header::CONTENT_LENGTH, "3")
+            .header(header::CONNECTION, "close")
+            .body(full_resp(b"abc"))
+            .unwrap();
+        let (received, events) = http1_access_exchange(
+            b"HEAD /stream HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            response,
+            test_access_fields(Method::HEAD, StatusCode::OK),
+        )
+        .await;
+        assert!(received.starts_with("HTTP/1.1 200"));
+        assert!(!received.contains("abc"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(field(event, "bytes_sent"), "0");
+        assert_eq!(field(event, "outcome"), "complete");
+        assert_eq!(field(event, "method"), "HEAD");
+    }
+
+    // --- потоковая отдача длинных файлов (O6) ---
+
+    /// Детерминированный двоичный паттерн: границы буфера не совпадают с
+    /// повторяющимся содержимым, а исходник не раздувается большими массивами.
+    fn stream_pattern(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_u32;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn content_length(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    fn split_http1_response(received: &[u8]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let end = received
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("заголовки ответа");
+        let head = std::str::from_utf8(&received[..end]).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("строка статуса");
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            let (name, value) = line.split_once(':').expect("заголовок");
+            headers.append(
+                header::HeaderName::from_bytes(name.trim().as_bytes()).unwrap(),
+                header::HeaderValue::from_str(value.trim()).unwrap(),
+            );
+        }
+        (
+            StatusCode::from_u16(status).unwrap(),
+            headers,
+            received[end + 4..].to_vec(),
+        )
+    }
+
+    /// Настоящий HTTP/1.1 через TCP: `file_response` формирует ответ, hyper
+    /// пишет его в сокет, клиент разбирает заголовки и тело.
+    async fn http1_file_exchange(
+        base: &Path,
+        path: &Path,
+        method: Method,
+        extra_headers: &[(&str, &str)],
+        reply: Reply,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = base.to_path_buf();
+        let path = path.to_path_buf();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let pending = std::sync::Mutex::new(Some((base, path, reply)));
+            let service = service_fn(move |request: Request<Incoming>| {
+                let (base, path, reply) = pending.lock().unwrap().take().expect("один запрос");
+                let head = request.method() == Method::HEAD;
+                async move {
+                    let response =
+                        file_response(&base, path, head, StatusCode::OK, &reply, request.headers())
+                            .await;
+                    Ok::<_, std::convert::Infallible>(response)
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut request = format!("{method} /file HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
+        for (name, value) in extra_headers {
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        server.await.unwrap();
+        split_http1_response(&received)
+    }
+
+    async fn collect_data_frames(mut body: RespBody) -> Vec<Bytes> {
+        use http_body_util::BodyExt;
+
+        let mut frames = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                frames.push(data);
+            }
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn http1_streamed_file_sizes_preserve_bytes_and_content_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let sizes = [
+            0usize,
+            1,
+            SMALL_FILE as usize,
+            SMALL_FILE as usize + 1,
+            2 * 1024 * 1024 + 17,
+        ];
+        for (index, len) in sizes.into_iter().enumerate() {
+            let payload = stream_pattern(len);
+            let path = base.join(format!("file-{index}.bin"));
+            std::fs::write(&path, &payload).unwrap();
+            let (status, headers, body) =
+                http1_file_exchange(&base, &path, Method::GET, &[], Reply::default()).await;
+            let expected_len = len.to_string();
+            assert_eq!(status, StatusCode::OK, "размер {len}");
+            assert_eq!(
+                content_length(&headers),
+                Some(expected_len.as_str()),
+                "размер {len}"
+            );
+            assert!(
+                headers.get(header::TRANSFER_ENCODING).is_none(),
+                "размер {len}"
+            );
+            assert_eq!(body.as_slice(), payload.as_slice(), "размер {len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_file_uses_64k_frames_and_keeps_h2_chunk_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let len = STREAM_FILE_CHUNK * 3 + 5;
+        let payload = stream_pattern(len);
+        let path = base.join("stream.bin");
+        std::fs::write(&path, &payload).unwrap();
+        let reply = Reply::default();
+        let headers = HeaderMap::new();
+
+        let response =
+            file_response(&base, path.clone(), false, StatusCode::OK, &reply, &headers).await;
+        let frames = collect_data_frames(response.into_body()).await;
+        assert!(frames.iter().all(|frame| frame.len() <= STREAM_FILE_CHUNK));
+        assert_eq!(
+            frames.iter().map(Bytes::len).max(),
+            Some(STREAM_FILE_CHUNK),
+            "HTTP/1.1 должен читать порциями STREAM_FILE_CHUNK"
+        );
+        assert_eq!(frames.iter().map(Bytes::len).sum::<usize>(), len);
+
+        let h2_chunk = 8 * 1024;
+        let response = H2_CHUNK
+            .scope(h2_chunk, async {
+                file_response(&base, path.clone(), false, StatusCode::OK, &reply, &headers).await
+            })
+            .await;
+        let frames = collect_data_frames(response.into_body()).await;
+        assert!(frames.iter().all(|frame| frame.len() <= h2_chunk));
+        assert_eq!(
+            frames.iter().map(Bytes::len).max(),
+            Some(h2_chunk),
+            "HTTP/2 должен сохранять http2_chunk_size"
+        );
+        assert_eq!(frames.iter().map(Bytes::len).sum::<usize>(), len);
+    }
+
+    #[tokio::test]
+    async fn h2_reads_files_in_64k_blocks_and_keeps_data_frame_chunk_size() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReadStats {
+            calls: AtomicUsize,
+            max_request: AtomicUsize,
+        }
+
+        struct StatsReader {
+            data: Bytes,
+            at: usize,
+            stats: Arc<ReadStats>,
+        }
+
+        impl AsyncRead for StatsReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.stats.calls.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .max_request
+                    .fetch_max(buf.remaining(), Ordering::Relaxed);
+                let this = self.get_mut();
+                let take = this.data.len().saturating_sub(this.at).min(buf.remaining());
+                buf.put_slice(&this.data[this.at..this.at + take]);
+                this.at += take;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let len = STREAM_FILE_CHUNK * 3 + 5;
+        let payload = stream_pattern(len);
+        let stats = Arc::new(ReadStats {
+            calls: AtomicUsize::new(0),
+            max_request: AtomicUsize::new(0),
+        });
+        let h2_chunk = 8 * 1024;
+        let reader = StatsReader {
+            data: Bytes::from(payload.clone()),
+            at: 0,
+            stats: Arc::clone(&stats),
+        };
+        let frames = H2_CHUNK
+            .scope(h2_chunk, async {
+                let body = StreamBody::new(read_body(reader).map_ok(Frame::data)).boxed();
+                collect_data_frames(body).await
+            })
+            .await;
+        assert_eq!(
+            stats.calls.load(Ordering::Relaxed),
+            len.div_ceil(STREAM_FILE_CHUNK) + 1,
+            "файл должен читаться блоками по 64 КиБ (плюс чтение в EOF)"
+        );
+        assert_eq!(
+            stats.max_request.load(Ordering::Relaxed),
+            STREAM_FILE_CHUNK,
+            "буфер чтения должен быть не меньше 64 КиБ"
+        );
+        assert!(frames.iter().all(|frame| frame.len() <= h2_chunk));
+        assert_eq!(frames.iter().map(Bytes::len).max(), Some(h2_chunk));
+        let joined: Vec<u8> = frames
+            .iter()
+            .flat_map(|frame| frame.iter().copied())
+            .collect();
+        assert_eq!(joined, payload);
+
+        let big_chunk = 128 * 1024;
+        let stats = Arc::new(ReadStats {
+            calls: AtomicUsize::new(0),
+            max_request: AtomicUsize::new(0),
+        });
+        let reader = StatsReader {
+            data: Bytes::from(payload.clone()),
+            at: 0,
+            stats: Arc::clone(&stats),
+        };
+        let frames = H2_CHUNK
+            .scope(big_chunk, async {
+                let body = StreamBody::new(read_body(reader).map_ok(Frame::data)).boxed();
+                collect_data_frames(body).await
+            })
+            .await;
+        assert_eq!(
+            stats.calls.load(Ordering::Relaxed),
+            len.div_ceil(big_chunk) + 1
+        );
+        assert_eq!(stats.max_request.load(Ordering::Relaxed), big_chunk);
+        assert!(frames.iter().all(|frame| frame.len() <= big_chunk));
+        assert_eq!(frames.iter().map(Bytes::len).max(), Some(big_chunk));
+        assert_eq!(frames.iter().map(Bytes::len).sum::<usize>(), len);
+    }
+
+    #[tokio::test]
+    async fn http1_head_ranges_and_static_gzip_are_preserved() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let len = 2 * 1024 * 1024 + 17;
+        let payload = stream_pattern(len);
+        let path = base.join("asset.bin");
+        std::fs::write(&path, &payload).unwrap();
+
+        let (status, headers, body) =
+            http1_file_exchange(&base, &path, Method::HEAD, &[], Reply::default()).await;
+        let expected_len = len.to_string();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_length(&headers), Some(expected_len.as_str()));
+        assert!(body.is_empty(), "HEAD не должен присылать тело");
+
+        let ranges = [
+            (1_000usize, 1_000 + SMALL_FILE as usize - 1),
+            (5_000usize, 5_000 + SMALL_FILE as usize),
+        ];
+        for (start, end) in ranges {
+            let range = format!("bytes={start}-{end}");
+            let (status, headers, body) = http1_file_exchange(
+                &base,
+                &path,
+                Method::GET,
+                &[("Range", range.as_str())],
+                Reply::default(),
+            )
+            .await;
+            let count = end - start + 1;
+            let expected_count = count.to_string();
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(
+                content_length(&headers),
+                Some(expected_count.as_str()),
+                "{range}"
+            );
+            let expected_range = format!("bytes {start}-{end}/{len}");
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(expected_range.as_str()),
+                "{range}"
+            );
+            assert_eq!(body.as_slice(), &payload[start..=end], "{range}");
+        }
+
+        let plain = stream_pattern(256 * 1024 + 3);
+        let plain_path = base.join("bundle.txt");
+        std::fs::write(&plain_path, &plain).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&plain).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(
+            gz.len() as u64 > SMALL_FILE,
+            "gzip-файл должен идти потоковым путём"
+        );
+        std::fs::write(base.join("bundle.txt.gz"), &gz).unwrap();
+        let reply = Reply {
+            gzip_static: GzipStatic::On,
+            ..Reply::default()
+        };
+        let (status, headers, body) = http1_file_exchange(
+            &base,
+            &plain_path,
+            Method::GET,
+            &[("Accept-Encoding", "gzip")],
+            reply,
+        )
+        .await;
+        let expected_gz = gz.len().to_string();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(content_length(&headers), Some(expected_gz.as_str()));
+        assert_eq!(body, gz);
+        let mut decoder = flate2::read::GzDecoder::new(body.as_slice());
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, plain);
+    }
+
+    // --- H3-путь и отложенный OTel-спан ---
+
+    #[tokio::test]
+    async fn h3_body_frame_loop_counts_data_and_completes_only_after_finish() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody = TestBody::new([
+            TestFrame::Data(b"hello "),
+            TestFrame::Trailers,
+            TestFrame::Data(b"world"),
+        ])
+        .boxed();
+        let (response, fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        let mut response = access_body(response, fields, AccessMode::H3);
+
+        // Как write_h3: BodyExt::frame() -> poll_frame, не-data кадры пропускаются,
+        // цикл идёт до EOF.
+        let mut sent = Vec::new();
+        while let Some(next) = response.body_mut().frame().await {
+            let frame = next.expect("тело без ошибок");
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            sent.push(data);
+        }
+        assert_eq!(
+            sent,
+            vec![Bytes::from_static(b"hello "), Bytes::from_static(b"world")]
+        );
+        assert!(
+            capture.events().is_empty(),
+            "H3 complete пишется только после finish()"
+        );
+        response.body_mut().finish(AccessOutcome::Complete);
+        let event = capture.one();
+        assert_eq!(field(&event, "bytes_sent"), "11");
+        assert_eq!(field(&event, "outcome"), "complete");
+        assert_eq!(field(&event, "path"), "/stream");
+        drop(response);
+        assert_eq!(capture.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn h3_body_error_logs_error_once_with_partial_bytes() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody = TestBody::new([
+            TestFrame::Data(b"abc"),
+            TestFrame::Error,
+            TestFrame::Data(b"ignored"),
+        ])
+        .boxed();
+        let (response, fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        let mut response = access_body(response, fields, AccessMode::H3);
+
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        assert!(capture.events().is_empty());
+        let error = response.body_mut().frame().await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        let event = capture.one();
+        assert_eq!(field(&event, "bytes_sent"), "3");
+        assert_eq!(field(&event, "outcome"), "error");
+        drop(response);
+        assert_eq!(capture.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn h3_drop_before_finish_is_aborted_even_after_last_full_body_frame() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (response, fields) =
+            test_access_response(StatusCode::OK, Method::GET, full_resp(b"abc"));
+        let mut response = access_body(response, fields, AccessMode::H3);
+
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        assert!(
+            capture.events().is_empty(),
+            "H3 не должен считать is_end_stream/size_hint завершением до FIN"
+        );
+        // send_data/finish упали или задачу отменили: Drop без finish() => aborted.
+        drop(response);
+        let event = capture.one();
+        assert_eq!(field(&event, "bytes_sent"), "3");
+        assert_eq!(field(&event, "outcome"), "aborted");
+    }
+
+    #[tokio::test]
+    async fn h3_empty_bodies_and_head_complete_after_finish() {
+        let cases = [
+            (Method::HEAD, StatusCode::OK, empty_body(), Some("3")),
+            (Method::GET, StatusCode::NO_CONTENT, empty_body(), None),
+            (Method::GET, StatusCode::NOT_MODIFIED, empty_body(), None),
+            (Method::GET, StatusCode::OK, empty_body(), None),
+        ];
+        for (method, status, body, length) in cases {
+            let capture = AccessCapture::default();
+            let guard = tracing::subscriber::set_default(capture.clone());
+            let mut response = Response::builder().status(status).body(body).unwrap();
+            if let Some(length) = length {
+                response.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    header::HeaderValue::from_static(length),
+                );
+            }
+            let fields = test_access_fields(method, status);
+            let mut response = access_body(response, fields, AccessMode::H3);
+            assert!(response.body_mut().frame().await.is_none(), "{status}");
+            assert!(
+                capture.events().is_empty(),
+                "H3 пишет complete только после finish(): {status}"
+            );
+            response.body_mut().finish(AccessOutcome::Complete);
+            drop(guard);
+            let event = capture.one();
+            assert_eq!(field(&event, "outcome"), "complete", "{status}");
+            assert_eq!(field(&event, "bytes_sent"), "0", "{status}");
+        }
+    }
+
+    fn test_span_note() -> extra::SpanNote {
+        extra::SpanNote {
+            service: "nginr".to_string(),
+            name: "GET /stream".to_string(),
+            method: "GET".to_string(),
+            path: "/stream".to_string(),
+            status: 200,
+            duration_ms: 0,
+            attributes: vec![("test.attr".to_string(), "v".to_string())],
+            resource: Vec::new(),
+            endpoint: None,
+        }
+    }
+
+    #[test]
+    fn note_span_is_absent_when_trace_is_off_and_owned_note_when_on() {
+        let mut sites = vec![Site {
+            names: vec!["app.test".to_string()],
+            default: true,
+            redirect: None,
+            reply: Reply::default(),
+            access: crate::access::Access::default(),
+            script: Vec::new(),
+            rewrite_log: false,
+            locations: vec![marker(
+                LocationKind::Prefix {
+                    path: "/".to_string(),
+                    skip_regex: false,
+                },
+                "root",
+            )],
+        }];
+        let http_vars = HttpVars::default();
+        let headers = HeaderMap::new();
+        let method = Method::GET;
+        let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let note = |sites: &[Site]| {
+            note_span(Noted {
+                sites,
+                http_vars: &http_vars,
+                headers: &headers,
+                peer,
+                https: false,
+                method: &method,
+                path: "/stream",
+                status: 200,
+            })
+        };
+        assert!(
+            note(&sites).is_none(),
+            "trace.on=false не должен хранить SpanNote"
+        );
+
+        sites[0].locations[0].extra.trace.on = true;
+        let span = note(&sites).expect("trace.on=true должен подготовить owned SpanNote");
+        assert_eq!(span.service, http_vars.otel.service);
+        assert_eq!(span.name, "GET /stream");
+        assert_eq!(span.method, "GET");
+        assert_eq!(span.path, "/stream");
+        assert_eq!(span.status, 200);
+        assert_eq!(span.duration_ms, 0);
+        assert!(span.endpoint.is_none());
+    }
+
+    #[test]
+    fn access_body_defers_otel_span_until_finish_with_body_duration() {
+        let capture = AccessCapture::for_target("otel");
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody =
+            TestBody::new([TestFrame::Data(b"abc"), TestFrame::Data(b"de")]).boxed();
+        let (response, mut fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        fields.span = Some(test_span_note());
+        let mut response = access_logged(response, fields);
+
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        assert!(
+            capture.events().is_empty(),
+            "span не отправляется до конца тела"
+        );
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"de"));
+        assert!(capture.events().is_empty());
+        assert!(next_frame(&mut response).is_none());
+
+        let event = capture.one();
+        assert_eq!(field(&event, "message"), "span");
+        assert_eq!(field(&event, "name"), "GET /stream");
+        assert_eq!(field(&event, "method"), "GET");
+        assert_eq!(field(&event, "path"), "/stream");
+        assert_eq!(field(&event, "status"), "200");
+        assert!(field(&event, "duration_ms").parse::<u64>().is_ok());
+        drop(response);
+        assert_eq!(capture.events().len(), 1);
+    }
+
+    #[test]
+    fn access_body_emits_otel_span_on_aborted_drop() {
+        let capture = AccessCapture::for_target("otel");
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let body: RespBody = TestBody::new([TestFrame::Data(b"xy"), TestFrame::Pending]).boxed();
+        let (response, mut fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        fields.span = Some(test_span_note());
+        let mut response = access_logged(response, fields);
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"xy"));
+        assert!(capture.events().is_empty());
+        drop(response);
+
+        let event = capture.one();
+        assert_eq!(field(&event, "message"), "span");
+        assert_eq!(field(&event, "status"), "200");
+        assert!(field(&event, "duration_ms").parse::<u64>().is_ok());
+    }
+}

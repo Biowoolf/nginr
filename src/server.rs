@@ -1,0 +1,2779 @@
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use futures_util::future::FutureExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Config, Http2, Http3, Site, TlsSetup};
+use crate::extra;
+use crate::http;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("не удалось слушать {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+    #[error("приём соединения: {source}")]
+    Accept { source: std::io::Error },
+    #[error("не удалось слушать unix:{path}: {source}")]
+    Unix {
+        path: String,
+        source: std::io::Error,
+    },
+}
+
+struct Door {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    tls: Option<TlsSetup>,
+    sites: Vec<Site>,
+    http2: Http2,
+    quic: Option<QuicDoor>,
+    alt_svc: Option<hyper::header::HeaderValue>,
+}
+
+struct QuicDoor {
+    endpoint: quinn::Endpoint,
+    handshake_timeout: Duration,
+}
+
+pub struct Server {
+    doors: Vec<Door>,
+    streams: Vec<crate::stream::Bound>,
+    mails: Vec<crate::mail::Bound>,
+    config: Config,
+    live: Arc<extra::Live>,
+}
+
+impl Server {
+    pub async fn bind(config: Config) -> Result<Self, ServeError> {
+        let mut doors = Vec::new();
+        if config.serve_http {
+            doors.push(
+                bind_door(
+                    config.listen,
+                    config.tls.clone(),
+                    config.sites.clone(),
+                    config.http2.clone(),
+                    config.http3.clone(),
+                )
+                .await?,
+            );
+            for extra in &config.others {
+                doors.push(
+                    bind_door(
+                        extra.listen,
+                        extra.tls.clone(),
+                        extra.sites.clone(),
+                        extra.http2.clone(),
+                        extra.http3.clone(),
+                    )
+                    .await?,
+                );
+            }
+        }
+        let streams =
+            crate::stream::bind_doors(&config.stream)
+                .await
+                .map_err(|fail| match fail {
+                    crate::stream::BindFail::Inet { addr, source } => {
+                        ServeError::Bind { addr, source }
+                    }
+                    crate::stream::BindFail::Unix { path, source } => {
+                        ServeError::Unix { path, source }
+                    }
+                })?;
+        let mails = crate::mail::bind_doors(&config.mail)
+            .await
+            .map_err(|fail| match fail {
+                crate::mail::BindFail::Inet { addr, source } => ServeError::Bind { addr, source },
+            })?;
+        if doors.is_empty() && streams.is_empty() && mails.is_empty() {
+            return Err(ServeError::Bind {
+                addr: config.listen,
+                source: std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "нет listen"),
+            });
+        }
+        Ok(Self {
+            doors,
+            streams,
+            mails,
+            config,
+            live: extra::Live::new(),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        if let Some(door) = self.doors.first() {
+            return door.local_addr;
+        }
+        if let Some(addr) = self.streams.iter().find_map(|door| door.inet_addr()) {
+            return addr;
+        }
+        self.mails
+            .iter()
+            .find_map(|door| door.inet_addr())
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        if !self.doors.is_empty() {
+            return self.doors.iter().map(|door| door.local_addr).collect();
+        }
+        let streams: Vec<SocketAddr> = self
+            .streams
+            .iter()
+            .filter_map(|door| door.inet_addr())
+            .collect();
+        if !streams.is_empty() {
+            return streams;
+        }
+        self.mails
+            .iter()
+            .filter_map(|door| door.inet_addr())
+            .collect()
+    }
+
+    pub fn active(&self) -> usize {
+        self.live.active.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn share_active(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.live.active)
+    }
+
+    pub async fn serve(&self, shutdown: CancellationToken) -> Result<(), ServeError> {
+        let slots = Arc::new(Semaphore::new(self.config.max_connections as usize));
+        let mut tasks = JoinSet::new();
+        match crate::metrics::interval_from_env() {
+            Ok(Some(interval)) => {
+                tracing::info!(
+                    target: "metrics",
+                    interval_ms = interval.as_millis() as u64,
+                    "периодические метрики включены"
+                );
+                let live = Arc::clone(&self.live);
+                let config = self.config.clone();
+                let stop = shutdown.clone();
+                tasks.spawn(async move {
+                    crate::metrics::run_periodic(interval, live, config, stop).await;
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(
+                    target: "metrics",
+                    "{err}; периодические метрики отключены"
+                );
+            }
+        }
+        for job in &self.config.acme {
+            let job = job.clone();
+            let board = self.config.challenges.clone();
+            let stop = shutdown.clone();
+            tasks.spawn(async move {
+                crate::acme::maintain(job, board, stop).await;
+            });
+        }
+        for door in &self.streams {
+            let Some(socket) = door.udp() else {
+                continue;
+            };
+            let meta = door.meta();
+            let slots_udp = Arc::clone(&slots);
+            let stop = shutdown.clone();
+            let active = Arc::clone(&self.live.active);
+            tasks.spawn(async move {
+                crate::stream::run_udp(socket, meta, slots_udp, stop, active).await;
+            });
+        }
+        let stream_conn = self.streams.iter().any(|door| door.is_conn());
+        let mail_conn = !self.mails.is_empty();
+        if self.doors.is_empty() && !stream_conn && !mail_conn {
+            shutdown.cancelled().await;
+            close_quic(&self.doors);
+        } else {
+            loop {
+                let permit = tokio::select! {
+                    () = shutdown.cancelled() => {
+                        close_quic(&self.doors);
+                        break;
+                    },
+                    result = slots.clone().acquire_owned() => match result {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                };
+                let listeners: Vec<&TcpListener> =
+                    self.doors.iter().map(|door| &door.listener).collect();
+                let quic_doors: Vec<(usize, &quinn::Endpoint, Duration)> = self
+                    .doors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, door)| {
+                        door.quic
+                            .as_ref()
+                            .map(|quic| (index, &quic.endpoint, quic.handshake_timeout))
+                    })
+                    .collect();
+                let accepted = tokio::select! {
+                    () = shutdown.cancelled() => {
+                        close_quic(&self.doors);
+                        break;
+                    },
+                    result = accept_any(&listeners), if !listeners.is_empty() => Accepted::Tcp(result),
+                    result = accept_quic(&quic_doors), if !quic_doors.is_empty() => {
+                        Accepted::Quic(Box::new(result))
+                    },
+                    result = crate::stream::accept_conn(&self.streams), if stream_conn => {
+                        Accepted::Stream(result)
+                    },
+                    result = crate::mail::accept_conn(&self.mails), if mail_conn => {
+                        Accepted::Mail(result)
+                    },
+                };
+                match accepted {
+                    Accepted::Tcp(Ok((index, socket, peer))) => {
+                        tracing::debug!(%peer, "соединение");
+                        let config = self.config.clone();
+                        let sites = self.doors[index].sites.clone();
+                        let tls = self.doors[index].tls.clone();
+                        let http2 = self.doors[index].http2.clone();
+                        let alt_svc = self.doors[index].alt_svc.clone();
+                        self.live.accepted();
+                        let live = Arc::clone(&self.live);
+                        let active = Arc::clone(&self.live.active);
+                        let child_stop = shutdown.clone();
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            let _guard = ActiveGuard::enter(&active);
+                            drive(
+                                socket,
+                                peer,
+                                TcpServe {
+                                    config,
+                                    sites,
+                                    tls,
+                                    http2,
+                                    alt_svc,
+                                },
+                                child_stop,
+                                live,
+                            )
+                            .await;
+                        });
+                    }
+                    Accepted::Tcp(Err(source))
+                        if source.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
+                    Accepted::Tcp(Err(source)) => return Err(ServeError::Accept { source }),
+                    Accepted::Quic(result) => match *result {
+                        Ok((index, incoming, handshake_timeout)) => {
+                            let peer = incoming.remote_address();
+                            tracing::debug!(%peer, "quic");
+                            let config = self.config.clone();
+                            let sites = self.doors[index].sites.clone();
+                            self.live.accepted();
+                            let live = Arc::clone(&self.live);
+                            let active = Arc::clone(&self.live.active);
+                            let child_stop = shutdown.clone();
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                let _guard = ActiveGuard::enter(&active);
+                                drive_quic(
+                                    incoming,
+                                    handshake_timeout,
+                                    peer,
+                                    config,
+                                    sites,
+                                    child_stop,
+                                    live,
+                                )
+                                .await;
+                            });
+                        }
+                        Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(source) => return Err(ServeError::Accept { source }),
+                    },
+                    Accepted::Stream(Ok(incoming)) => {
+                        self.live.accepted();
+                        let active = Arc::clone(&self.live.active);
+                        let child_stop = shutdown.clone();
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            crate::stream::drive(incoming, child_stop, active).await;
+                        });
+                    }
+                    Accepted::Stream(Err(source))
+                        if source.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
+                    Accepted::Stream(Err(source)) => return Err(ServeError::Accept { source }),
+                    Accepted::Mail(Ok(incoming)) => {
+                        self.live.accepted();
+                        let active = Arc::clone(&self.live.active);
+                        let child_stop = shutdown.clone();
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            crate::mail::drive(incoming, child_stop, active).await;
+                        });
+                    }
+                    Accepted::Mail(Err(source))
+                        if source.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
+                    Accepted::Mail(Err(source)) => return Err(ServeError::Accept { source }),
+                }
+            }
+        }
+
+        let deadline = Instant::now() + self.config.shutdown_timeout;
+        loop {
+            if tasks.is_empty() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tasks.abort_all();
+                break;
+            }
+            let _ = timeout(left, tasks.join_next()).await;
+        }
+        tracing::info!("остановлен");
+        Ok(())
+    }
+}
+
+struct TcpServe {
+    config: Config,
+    sites: Vec<Site>,
+    tls: Option<TlsSetup>,
+    http2: Http2,
+    alt_svc: Option<hyper::header::HeaderValue>,
+}
+
+async fn drive(
+    socket: TcpStream,
+    peer: SocketAddr,
+    job: TcpServe,
+    shutdown: CancellationToken,
+    live: Arc<extra::Live>,
+) {
+    let TcpServe {
+        config,
+        sites,
+        tls,
+        http2,
+        alt_svc,
+    } = job;
+    http::disable_nagle(&socket);
+    if let Some(setup) = tls {
+        let acceptor = tokio_rustls::TlsAcceptor::from(setup.config);
+        match timeout(config.read_timeout, acceptor.accept(socket)).await {
+            Ok(Ok(stream)) => {
+                let chosen = stream
+                    .get_ref()
+                    .1
+                    .alpn_protocol()
+                    .map(|proto| proto.to_vec());
+                match chosen.as_deref() {
+                    Some(b"h2") if http2.on => {
+                        http::serve_h2(
+                            stream,
+                            peer,
+                            &config,
+                            &sites,
+                            shutdown,
+                            http::Transport {
+                                https: true,
+                                alt_svc: alt_svc.clone(),
+                                live: Arc::clone(&live),
+                            },
+                            &http2,
+                        )
+                        .await;
+                    }
+                    Some(b"http/1.1") => {
+                        http::serve_connection(
+                            stream,
+                            peer,
+                            &config,
+                            &sites,
+                            shutdown,
+                            http::Transport {
+                                https: true,
+                                alt_svc: alt_svc.clone(),
+                                live: Arc::clone(&live),
+                            },
+                        )
+                        .await;
+                    }
+                    None if !http2.on => {
+                        http::serve_connection(
+                            stream,
+                            peer,
+                            &config,
+                            &sites,
+                            shutdown,
+                            http::Transport {
+                                https: true,
+                                alt_svc,
+                                live: Arc::clone(&live),
+                            },
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(%peer, %err, "tls");
+            }
+            Err(_) => {
+                tracing::debug!(%peer, "tls таймаут");
+            }
+        }
+        return;
+    }
+    if http2.on {
+        match classify(socket, http2.recv_timeout).await {
+            Ok(Opened::H2(io)) => {
+                http::serve_h2(
+                    io,
+                    peer,
+                    &config,
+                    &sites,
+                    shutdown,
+                    http::Transport {
+                        https: false,
+                        alt_svc: alt_svc.clone(),
+                        live: Arc::clone(&live),
+                    },
+                    &http2,
+                )
+                .await;
+            }
+            Ok(Opened::H1(io)) => {
+                http::serve_connection(
+                    io,
+                    peer,
+                    &config,
+                    &sites,
+                    shutdown,
+                    http::Transport {
+                        https: false,
+                        alt_svc,
+                        live: Arc::clone(&live),
+                    },
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::debug!(%peer, %err, "http2");
+            }
+        }
+        return;
+    }
+    http::serve_connection(
+        socket,
+        peer,
+        &config,
+        &sites,
+        shutdown,
+        http::Transport {
+            https: false,
+            alt_svc,
+            live,
+        },
+    )
+    .await;
+}
+
+async fn drive_quic(
+    incoming: quinn::Incoming,
+    handshake_timeout: Duration,
+    peer: SocketAddr,
+    config: Config,
+    sites: Vec<Site>,
+    shutdown: CancellationToken,
+    live: Arc<extra::Live>,
+) {
+    let connecting = match incoming.accept() {
+        Ok(connecting) => connecting,
+        Err(err) => {
+            tracing::debug!(%peer, ?err, "quic");
+            return;
+        }
+    };
+    let connection = match timeout(handshake_timeout, connecting).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(err)) => {
+            tracing::debug!(%peer, ?err, "quic");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(%peer, "quic таймаут");
+            return;
+        }
+    };
+    http::serve_h3(connection, peer, &config, &sites, shutdown, live).await;
+}
+
+enum Accepted {
+    Tcp(Result<(usize, TcpStream, SocketAddr), std::io::Error>),
+    Quic(Box<Result<(usize, quinn::Incoming, Duration), std::io::Error>>),
+    Stream(std::io::Result<crate::stream::Incoming>),
+    Mail(std::io::Result<crate::mail::Incoming>),
+}
+
+fn close_quic(doors: &[Door]) {
+    for door in doors {
+        if let Some(quic) = &door.quic {
+            quic.endpoint.close(quinn::VarInt::from_u32(0), b"");
+        }
+    }
+}
+
+const H3_UNI_STREAMS: u32 = 8;
+
+async fn quic_endpoint(
+    local_addr: SocketAddr,
+    tls: &TlsSetup,
+    http3: &Http3,
+) -> Result<quinn::Endpoint, ServeError> {
+    let rustls_config = crate::tls::quic_rustls(tls).map_err(|message| ServeError::Bind {
+        addr: local_addr,
+        source: io::Error::new(ErrorKind::InvalidInput, message),
+    })?;
+    let crypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(rustls_config).map_err(|_| {
+            ServeError::Bind {
+                addr: local_addr,
+                source: io::Error::new(ErrorKind::InvalidInput, "HTTP/3 требует TLSv1.3"),
+            }
+        })?;
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let idle =
+        quinn::IdleTimeout::try_from(http3.handshake_timeout).map_err(|_| ServeError::Bind {
+            addr: local_addr,
+            source: io::Error::new(ErrorKind::InvalidInput, "quic_handshake_timeout"),
+        })?;
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(http3.max_concurrent_streams))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(H3_UNI_STREAMS))
+        .max_idle_timeout(Some(idle));
+    server.transport = Arc::new(transport);
+    let udp = UdpSocket::bind(local_addr)
+        .await
+        .map_err(|source| ServeError::Bind {
+            addr: local_addr,
+            source,
+        })?;
+    let socket = udp.into_std().map_err(|source| ServeError::Bind {
+        addr: local_addr,
+        source,
+    })?;
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|source| ServeError::Bind {
+        addr: local_addr,
+        source,
+    })
+}
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+enum Opened {
+    H2(Prefixed<TcpStream>),
+    H1(TcpStream),
+}
+
+async fn classify(mut socket: TcpStream, wait: Duration) -> io::Result<Opened> {
+    let preface = timeout(wait, preface_arrived(&socket))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "таймаут чтения"))??;
+    if preface {
+        let mut exact = [0u8; 24];
+        timeout(wait, socket.read_exact(&mut exact))
+            .await
+            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "таймаут чтения"))??;
+        Ok(Opened::H2(Prefixed {
+            prefix: exact.to_vec(),
+            pos: 0,
+            inner: socket,
+        }))
+    } else {
+        Ok(Opened::H1(socket))
+    }
+}
+
+async fn preface_arrived(socket: &TcpStream) -> io::Result<bool> {
+    let mut buf = [0u8; 24];
+    loop {
+        socket.readable().await?;
+        match socket.peek(&mut buf).await {
+            Ok(0) => return Ok(false),
+            Ok(n) if n >= H2_PREFACE.len() => return Ok(&buf[..H2_PREFACE.len()] == H2_PREFACE),
+            Ok(n) if !H2_PREFACE.starts_with(&buf[..n]) => return Ok(false),
+            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+struct Prefixed<IO> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: IO,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for Prefixed<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let rest = &this.prefix[this.pos..];
+            let n = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..n]);
+            this.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for Prefixed<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+async fn bind_door(
+    addr: SocketAddr,
+    tls: Option<TlsSetup>,
+    sites: Vec<Site>,
+    http2: Http2,
+    http3: Http3,
+) -> Result<Door, ServeError> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|source| ServeError::Bind { addr, source })?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|source| ServeError::Bind { addr, source })?;
+    tracing::info!(%local_addr, "слушаю");
+    let (quic, alt_svc) = if http3.on {
+        let tls = tls.clone().ok_or_else(|| ServeError::Bind {
+            addr: local_addr,
+            source: io::Error::new(ErrorKind::InvalidInput, "quic без сертификата"),
+        })?;
+        let endpoint = quic_endpoint(local_addr, &tls, &http3).await?;
+        let alt = hyper::header::HeaderValue::from_str(&format!("h3=\":{}\"", local_addr.port()))
+            .map_err(|_| ServeError::Bind {
+            addr: local_addr,
+            source: io::Error::new(ErrorKind::InvalidInput, "alt-svc"),
+        })?;
+        (
+            Some(QuicDoor {
+                endpoint,
+                handshake_timeout: http3.handshake_timeout,
+            }),
+            Some(alt),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(Door {
+        listener,
+        local_addr,
+        tls,
+        sites,
+        http2,
+        quic,
+        alt_svc,
+    })
+}
+
+async fn accept_quic(
+    ends: &[(usize, &quinn::Endpoint, Duration)],
+) -> Result<(usize, quinn::Incoming, Duration), std::io::Error> {
+    let mut waits = Vec::with_capacity(ends.len());
+    for (index, endpoint, handshake_timeout) in ends {
+        let index = *index;
+        let handshake_timeout = *handshake_timeout;
+        waits.push(
+            async move {
+                let incoming = endpoint.accept().await;
+                (index, incoming, handshake_timeout)
+            }
+            .boxed(),
+        );
+    }
+    let ((index, incoming, handshake_timeout), _, _) =
+        futures_util::future::select_all(waits).await;
+    let incoming = incoming
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "quic закрыт"))?;
+    Ok((index, incoming, handshake_timeout))
+}
+
+async fn accept_any(
+    listeners: &[&TcpListener],
+) -> Result<(usize, TcpStream, SocketAddr), std::io::Error> {
+    let mut waits = Vec::with_capacity(listeners.len());
+    for (index, listener) in listeners.iter().enumerate() {
+        waits.push(
+            async move {
+                let result = listener.accept().await;
+                (index, result)
+            }
+            .boxed(),
+        );
+    }
+    let ((index, result), _, _) = futures_util::future::select_all(waits).await;
+    let (socket, peer) = result?;
+    Ok((index, socket, peer))
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn enter(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(active))
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use crate::config::{FileBase, Files, Location, LocationKind, Reply, Site, TryItem};
+
+    fn config(max_connections: u32, read_timeout: Duration, shutdown_timeout: Duration) -> Config {
+        Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            max_connections,
+            max_header_bytes: 8192,
+            max_body_bytes: 1024,
+            read_timeout,
+            write_timeout: Duration::from_secs(60),
+            shutdown_timeout,
+            sites: Vec::new(),
+            tls: None,
+            others: Vec::new(),
+            challenges: crate::acme::ChallengeBoard::new(),
+            acme: Vec::new(),
+            zones: Arc::new(crate::access::Zones::default()),
+            http_vars: Arc::new(crate::vars::HttpVars::default()),
+            http2: crate::config::Http2::default(),
+            http3: crate::config::Http3::default(),
+            serve_http: true,
+            stream: crate::stream::Runtime::default(),
+            mail: crate::mail::Runtime::default(),
+        }
+    }
+
+    async fn wait_until(mut pred: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !pred() {
+            if start.elapsed() > Duration::from_secs(2) {
+                panic!("условие не наступило");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_connection_closes_on_read_timeout() {
+        let server = Server::bind(config(4, Duration::from_secs(1), Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let serve_shutdown = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(serve_shutdown).await.unwrap() });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let started = Instant::now();
+        let mut buf = [0u8; 1];
+        let read = client.read(&mut buf).await;
+        let elapsed = started.elapsed();
+        match read {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("ожидалось закрытие, получено {other:?}"),
+        }
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_open_connection_within_timeout() {
+        let server = Server::bind(config(4, Duration::from_secs(60), Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let serve_shutdown = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(serve_shutdown).await.unwrap() });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        shutdown.cancel();
+        let mut buf = [0u8; 1];
+        let _ = client.read(&mut buf).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn does_not_accept_past_connection_cap() {
+        let server = Arc::new(
+            Server::bind(config(1, Duration::from_secs(60), Duration::from_secs(2)))
+                .await
+                .unwrap(),
+        );
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let running = Arc::clone(&server);
+        let serve_shutdown = shutdown.clone();
+        let serve = tokio::spawn(async move { running.serve(serve_shutdown).await.unwrap() });
+
+        let first = TcpStream::connect(addr).await.unwrap();
+        wait_until(|| server.active() == 1).await;
+        let _second = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(server.active(), 1);
+
+        drop(first);
+        wait_until(|| server.active() == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.active(), 1);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    fn files_at(path: &std::path::Path, alias: bool) -> Files {
+        Files {
+            base: if alias {
+                FileBase::Alias(path.to_path_buf())
+            } else {
+                FileBase::Root(path.to_path_buf())
+            },
+            index: vec!["index.html".to_string()],
+            try_files: vec![TryItem::Uri, TryItem::UriDir, TryItem::Status(404)],
+            error_page: BTreeMap::from([(404, "/404.html".to_string())]),
+        }
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        jail: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let jail = root.path().join("jail");
+            std::fs::create_dir_all(&jail).unwrap();
+            std::fs::write(jail.join("index.html"), "INSIDE").unwrap();
+            std::fs::write(jail.join("hello.txt"), "FILE").unwrap();
+            std::fs::write(jail.join("404.html"), "ERRPAGE").unwrap();
+            std::fs::write(root.path().join("secret.txt"), "SECRET").unwrap();
+            Self { _root: root, jail }
+        }
+    }
+
+    async fn exchange(addr: std::net::SocketAddr, request: &[u8]) -> String {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let read = timeout(
+            Duration::from_secs(2),
+            crate::http::read_response(&mut client),
+        )
+        .await;
+        match read {
+            Ok(Ok(buf)) => String::from_utf8_lossy(&buf).into_owned(),
+            Ok(Err(_)) => String::new(),
+            Err(_) => panic!("ответ не пришёл"),
+        }
+    }
+
+    async fn with_files<F>(alias: bool, body_limit: u64, header_limit: u64, test: F)
+    where
+        F: AsyncFnOnce(std::net::SocketAddr),
+    {
+        let site = Fixture::new();
+        let mut cfg = config(4, Duration::from_secs(2), Duration::from_secs(2));
+        cfg.max_body_bytes = body_limit;
+        cfg.max_header_bytes = header_limit;
+        cfg.sites = vec![Site {
+            names: Vec::new(),
+            default: true,
+            redirect: None,
+            reply: Reply::default(),
+            locations: vec![Location {
+                kind: LocationKind::Prefix {
+                    path: "/".to_string(),
+                    skip_regex: false,
+                },
+                files: Some(files_at(&site.jail, alias)),
+                proxy: None,
+                grpc: None,
+                app: None,
+                reply: Reply::default(),
+                access: crate::access::Access::default(),
+                script: Vec::new(),
+                rewrite_log: false,
+                extra: crate::extra::Extra::default(),
+            }],
+            access: crate::access::Access::default(),
+            script: Vec::new(),
+            rewrite_log: false,
+        }];
+        let server = Server::bind(cfg).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let serve_shutdown = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(serve_shutdown).await.unwrap() });
+        test(addr).await;
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn serves_file_and_configured_missing_page() {
+        with_files(false, 1024, 8192, async |addr| {
+            let index = exchange(addr, b"GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+            assert!(index.contains("200"), "{index}");
+            assert!(index.contains("INSIDE"), "{index}");
+            let file = exchange(addr, b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").await;
+            assert!(file.contains("200"), "{file}");
+            assert!(file.contains("FILE"), "{file}");
+            let missing = exchange(addr, b"GET /nope HTTP/1.1\r\nHost: t\r\n\r\n").await;
+            assert!(missing.contains("404"), "{missing}");
+            assert!(missing.contains("ERRPAGE"), "{missing}");
+            assert!(!missing.contains("SECRET"), "{missing}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn traversal_does_not_leave_root_or_alias() {
+        for alias in [false, true] {
+            with_files(alias, 1024, 8192, async |addr| {
+                for path in [
+                    "/../secret.txt",
+                    "/%2e%2e/secret.txt",
+                    "/%2E%2E/secret.txt",
+                    "/%2e%2e%5Csecret.txt",
+                ] {
+                    let request = format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n");
+                    let response = exchange(addr, request.as_bytes()).await;
+                    assert!(!response.contains("SECRET"), "{path} -> {response}");
+                    assert!(!response.contains(" 200 "), "{path} -> {response}");
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_header_is_cut_before_the_body() {
+        with_files(false, 1024, 1024, async |addr| {
+            let mut request = b"GET / HTTP/1.1\r\nHost: t\r\nX-Pad: ".to_vec();
+            request.extend(std::iter::repeat_n(b'a', 1200));
+            request.extend(b"\r\n\r\nSECRET-BODY");
+            let response = exchange(addr, &request).await;
+            assert!(!response.contains("INSIDE"), "{response}");
+            assert!(!response.contains("SECRET"), "{response}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn oversized_content_length_is_rejected_without_the_body() {
+        with_files(false, 1, 8192, async |addr| {
+            let response = exchange(
+                addr,
+                b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\n",
+            )
+            .await;
+            assert!(response.contains("413"), "{response}");
+            assert!(!response.contains("INSIDE"), "{response}");
+        })
+        .await;
+    }
+
+    fn plain_files(path: &std::path::Path) -> Files {
+        Files {
+            base: FileBase::Alias(path.to_path_buf()),
+            index: vec!["index.html".to_string()],
+            try_files: vec![TryItem::Uri, TryItem::UriDir, TryItem::Status(404)],
+            error_page: BTreeMap::new(),
+        }
+    }
+
+    fn prefix_location(path: &str, dir: &std::path::Path, skip_regex: bool) -> Location {
+        Location {
+            kind: LocationKind::Prefix {
+                path: path.to_string(),
+                skip_regex,
+            },
+            files: Some(plain_files(dir)),
+            proxy: None,
+            grpc: None,
+            app: None,
+            reply: Reply::default(),
+            access: crate::access::Access::default(),
+            script: Vec::new(),
+            rewrite_log: false,
+            extra: crate::extra::Extra::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn request_hits_specific_location_and_default_server() {
+        let root = tempfile::tempdir().unwrap();
+        let def = root.path().join("def");
+        let app = root.path().join("app");
+        let assets = root.path().join("assets");
+        let safe = root.path().join("safe");
+        let exact = root.path().join("exact");
+        let regex_dir = root.path().join("regex");
+        for dir in [&def, &app, &assets, &safe, &exact, &regex_dir] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(def.join("index.html"), "DEFAULT").unwrap();
+        std::fs::write(app.join("index.html"), "APP").unwrap();
+        std::fs::write(assets.join("page.html"), "ASSET").unwrap();
+        std::fs::write(safe.join("a.txt"), "SAFE").unwrap();
+        std::fs::write(exact.join("index.html"), "EXACT").unwrap();
+        std::fs::write(regex_dir.join("note.txt"), "REGEX").unwrap();
+        std::fs::write(root.path().join("secret.txt"), "SECRET").unwrap();
+
+        let mut cfg = config(4, Duration::from_secs(2), Duration::from_secs(2));
+        cfg.sites = vec![
+            Site {
+                names: vec!["default.test".to_string()],
+                default: true,
+                redirect: None,
+                reply: Reply::default(),
+                access: crate::access::Access::default(),
+                script: Vec::new(),
+                rewrite_log: false,
+                locations: vec![
+                    prefix_location("/", &def, false),
+                    prefix_location("/assets", &assets, false),
+                    prefix_location("/safe", &safe, true),
+                    Location {
+                        kind: LocationKind::Exact("/exact.txt".to_string()),
+                        files: Some(plain_files(&exact)),
+                        proxy: None,
+                        grpc: None,
+                        app: None,
+                        reply: Reply::default(),
+                        access: crate::access::Access::default(),
+                        script: Vec::new(),
+                        rewrite_log: false,
+                        extra: crate::extra::Extra::default(),
+                    },
+                    Location {
+                        kind: LocationKind::Regex {
+                            ignore_case: false,
+                            compiled: regex::Regex::new(r"\.txt$").unwrap(),
+                        },
+                        files: Some(Files {
+                            base: FileBase::Root(regex_dir),
+                            index: vec!["index.html".to_string()],
+                            try_files: vec![TryItem::Uri, TryItem::UriDir, TryItem::Status(404)],
+                            error_page: BTreeMap::new(),
+                        }),
+                        proxy: None,
+                        grpc: None,
+                        app: None,
+                        reply: Reply::default(),
+                        access: crate::access::Access::default(),
+                        script: Vec::new(),
+                        rewrite_log: false,
+                        extra: crate::extra::Extra::default(),
+                    },
+                ],
+            },
+            Site {
+                names: vec!["app.test".to_string()],
+                default: false,
+                redirect: None,
+                reply: Reply::default(),
+                access: crate::access::Access::default(),
+                script: Vec::new(),
+                rewrite_log: false,
+                locations: vec![prefix_location("/", &app, false)],
+            },
+        ];
+        let server = Server::bind(cfg).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let serve_shutdown = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(serve_shutdown).await.unwrap() });
+
+        let cases = [
+            ("Host: other.test\r\n", "GET / HTTP/1.1\r\n", "DEFAULT"),
+            ("Host: App.Test\r\n", "GET / HTTP/1.1\r\n", "APP"),
+            (
+                "Host: default.test\r\n",
+                "GET /assets/page.html HTTP/1.1\r\n",
+                "ASSET",
+            ),
+            (
+                "Host: default.test\r\n",
+                "GET /note.txt HTTP/1.1\r\n",
+                "REGEX",
+            ),
+            (
+                "Host: default.test\r\n",
+                "GET /exact.txt HTTP/1.1\r\n",
+                "EXACT",
+            ),
+            (
+                "Host: default.test\r\n",
+                "GET /safe/a.txt HTTP/1.1\r\n",
+                "SAFE",
+            ),
+        ];
+        for (host, request, body) in cases {
+            let bytes = format!("{request}{host}\r\n");
+            let response = exchange(addr, bytes.as_bytes()).await;
+            assert!(response.contains(body), "{request} {host} -> {response}");
+        }
+        let escaped = exchange(
+            addr,
+            b"GET /assets/%2e%2e/secret.txt HTTP/1.1\r\nHost: default.test\r\n\r\n",
+        )
+        .await;
+        assert!(!escaped.contains("SECRET"), "{escaped}");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    struct Live {
+        _dir: tempfile::TempDir,
+        addr: SocketAddr,
+        shutdown: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Live {
+        async fn boot(text: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nginx.conf");
+            std::fs::write(&path, text).unwrap();
+            let config = crate::config::load(&path).unwrap();
+            let server = Server::bind(config).await.unwrap();
+            let addr = server.local_addr();
+            let shutdown = CancellationToken::new();
+            let token = shutdown.clone();
+            let task = tokio::spawn(async move {
+                server.serve(token).await.unwrap();
+            });
+            Self {
+                _dir: dir,
+                addr,
+                shutdown,
+                task,
+            }
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            self.task.await.unwrap();
+        }
+    }
+
+    fn slash(path: &std::path::Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
+    async fn raw(addr: SocketAddr, request: &[u8]) -> Vec<u8> {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.set_nodelay(true).unwrap();
+        client.write_all(request).await.unwrap();
+        timeout(
+            Duration::from_secs(8),
+            crate::http::read_response(&mut client),
+        )
+        .await
+        .expect("таймаут")
+        .unwrap_or_default()
+    }
+
+    fn split_message(message: &[u8]) -> (String, Vec<u8>) {
+        let pos = message
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap();
+        let head = String::from_utf8_lossy(&message[..pos]).to_ascii_lowercase();
+        (head, message[pos + 4..].to_vec())
+    }
+
+    fn inflate_gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn gzip_skips_short_body_and_compresses_long_one() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("small.txt"), "short").unwrap();
+        let big = "a".repeat(400);
+        std::fs::write(root.path().join("big.txt"), &big).unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ gzip on; gzip_min_length 100; gzip_types text/plain; gzip_vary on; gzip_disable Bad; server {{ listen 127.0.0.1:0; root {}; location / {{}} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let small = raw(
+            live.addr,
+            b"GET /small.txt HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n",
+        )
+        .await;
+        let (small_head, small_body) = split_message(&small);
+        assert!(small_head.contains("200"), "{small_head}");
+        assert!(!small_head.contains("content-encoding"), "{small_head}");
+        assert_eq!(small_body, b"short");
+
+        let plain = raw(live.addr, b"GET /big.txt HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let (plain_head, plain_body) = split_message(&plain);
+        assert!(!plain_head.contains("content-encoding"), "{plain_head}");
+        assert!(plain_head.contains("vary:"), "{plain_head}");
+        assert_eq!(plain_body, big.as_bytes());
+
+        let started = Instant::now();
+        let zipped = raw(
+            live.addr,
+            b"GET /big.txt HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n",
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (zip_head, zip_body) = split_message(&zipped);
+        assert!(zip_head.contains("content-encoding: gzip"), "{zip_head}");
+        assert!(zip_head.contains("vary:"), "{zip_head}");
+        assert_eq!(inflate_gzip(&zip_body), big.as_bytes());
+
+        let old = raw(
+            live.addr,
+            b"GET /big.txt HTTP/1.0\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (old_head, old_body) = split_message(&old);
+        assert!(!old_head.contains("content-encoding"), "{old_head}");
+        assert_eq!(old_body, big.as_bytes());
+
+        let blocked = raw(
+            live.addr,
+            b"GET /big.txt HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nUser-Agent: BadBot\r\n\r\n",
+        )
+        .await;
+        let (blocked_head, blocked_body) = split_message(&blocked);
+        assert!(!blocked_head.contains("content-encoding"), "{blocked_head}");
+        assert_eq!(blocked_body, big.as_bytes());
+
+        let mut client = TcpStream::connect(live.addr).await.unwrap();
+        client
+            .write_all(b"HEAD /big.txt HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let end = loop {
+            let n = timeout(Duration::from_secs(2), client.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|part| part == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        let extra = timeout(Duration::from_millis(200), client.read(&mut tmp)).await;
+        let more = match extra {
+            Ok(Ok(n)) => n,
+            _ => 0,
+        };
+        assert_eq!(buf.len() - end + more, 0, "{head}");
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn gzip_static_serves_sibling_and_keeps_dotdot_out() {
+        let root = tempfile::tempdir().unwrap();
+        let jail = root.path().join("jail");
+        let always = root.path().join("always");
+        std::fs::create_dir(&jail).unwrap();
+        std::fs::create_dir(&always).unwrap();
+        std::fs::write(jail.join("page.html"), b"PLAIN").unwrap();
+        std::fs::write(always.join("page.html"), b"PLAIN").unwrap();
+        let gz = {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(1));
+            encoder.write_all(b"PLAIN").unwrap();
+            encoder.finish().unwrap()
+        };
+        std::fs::write(jail.join("page.html.gz"), &gz).unwrap();
+        std::fs::write(always.join("page.html.gz"), &gz).unwrap();
+        std::fs::write(root.path().join("secret.txt"), b"SECRET").unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; location /static/ {{ alias {}; gzip_static on; }} location /always/ {{ alias {}; gzip_static always; }} }} }}",
+            slash(&jail),
+            slash(&always)
+        ))
+        .await;
+        let encoded = raw(
+            live.addr,
+            b"GET /static/page.html HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n",
+        )
+        .await;
+        let (head, body) = split_message(&encoded);
+        assert!(head.contains("200"), "{head}");
+        assert!(head.contains("content-encoding: gzip"), "{head}");
+        assert!(head.contains("text/html"), "{head}");
+        assert_eq!(body, gz);
+        let plain = raw(
+            live.addr,
+            b"GET /static/page.html HTTP/1.1\r\nHost: t\r\n\r\n",
+        )
+        .await;
+        let (plain_head, plain_body) = split_message(&plain);
+        assert!(!plain_head.contains("content-encoding"), "{plain_head}");
+        assert_eq!(plain_body, b"PLAIN");
+        let forced = raw(
+            live.addr,
+            b"GET /always/page.html HTTP/1.1\r\nHost: t\r\n\r\n",
+        )
+        .await;
+        let (forced_head, forced_body) = split_message(&forced);
+        assert!(
+            forced_head.contains("content-encoding: gzip"),
+            "{forced_head}"
+        );
+        assert_eq!(forced_body, gz);
+        for path in ["/static/../secret.txt", "/static/%2e%2e/secret.txt"] {
+            let response = raw(
+                live.addr,
+                format!("GET {path} HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await;
+            let text = String::from_utf8_lossy(&response);
+            assert!(!text.contains("SECRET"), "{path} -> {text}");
+            assert!(!text.contains(" 200 "), "{path} -> {text}");
+        }
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn range_outside_file_is_416_and_one_range_is_206() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("off")).unwrap();
+        std::fs::write(root.path().join("data.txt"), b"0123456789").unwrap();
+        std::fs::write(root.path().join("off").join("data.txt"), b"0123456789").unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; max_ranges 1; location / {{}} location /off {{ max_ranges 0; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let missing = raw(
+            live.addr,
+            b"GET /data.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=10-20\r\n\r\n",
+        )
+        .await;
+        let (head, _) = split_message(&missing);
+        assert!(head.contains("416"), "{head}");
+        assert!(head.contains("content-range: bytes */10"), "{head}");
+        let slice = raw(
+            live.addr,
+            b"GET /data.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=2-5\r\n\r\n",
+        )
+        .await;
+        let (slice_head, slice_body) = split_message(&slice);
+        assert!(slice_head.contains("206"), "{slice_head}");
+        assert_eq!(slice_body, b"2345");
+        let tail = raw(
+            live.addr,
+            b"GET /data.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=8-\r\n\r\n",
+        )
+        .await;
+        assert_eq!(split_message(&tail).1, b"89");
+        let suffix = raw(
+            live.addr,
+            b"GET /data.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=-3\r\n\r\n",
+        )
+        .await;
+        assert_eq!(split_message(&suffix).1, b"789");
+        let many = raw(
+            live.addr,
+            b"GET /data.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=0-1,2-3\r\n\r\n",
+        )
+        .await;
+        let (many_head, many_body) = split_message(&many);
+        assert!(many_head.contains("200"), "{many_head}");
+        assert_eq!(many_body, b"0123456789");
+        let off = raw(
+            live.addr,
+            b"GET /off/data.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=0-1\r\n\r\n",
+        )
+        .await;
+        let (off_head, off_body) = split_message(&off);
+        assert!(off_head.contains("200"), "{off_head}");
+        assert_eq!(off_body, b"0123456789");
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn send_timeout_cuts_a_slow_client() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("blob.bin");
+        let size = 8 * 1024 * 1024;
+        std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ send_timeout 1s; server {{ listen 127.0.0.1:0; root {}; location / {{}} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let mut client = TcpStream::connect(live.addr).await.unwrap();
+        client.set_nodelay(true).unwrap();
+        let started = Instant::now();
+        client
+            .write_all(b"GET /blob.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut tmp = [0u8; 1024];
+        let mut got = 0usize;
+        loop {
+            let n = timeout(Duration::from_secs(2), client.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            got += n;
+            if tmp[..n].windows(4).any(|part| part == b"\r\n\r\n") || got > 2048 {
+                break;
+            }
+        }
+        assert!(got > 0, "ответ не начался");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut ended = false;
+        loop {
+            match timeout(Duration::from_millis(400), client.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    ended = true;
+                    break;
+                }
+                Ok(Ok(n)) => got += n,
+                Err(_) => break,
+            }
+            if got >= size as usize {
+                break;
+            }
+        }
+        assert!(ended, "соединение не оборвалось, получено {got}");
+        assert!(got < size as usize, "файл ушёл целиком, получено {got}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn limit_rate_delays_a_few_kilobytes() {
+        let root = tempfile::tempdir().unwrap();
+        let payload = vec![b'x'; 4096];
+        std::fs::write(root.path().join("slow.bin"), &payload).unwrap();
+        std::fs::write(root.path().join("fast.bin"), &payload).unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; location /slow.bin {{ limit_rate 2k; }} location /fast.bin {{ limit_rate 2k; limit_rate_after 4k; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let started = Instant::now();
+        let slow = raw(live.addr, b"GET /slow.bin HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let slow_elapsed = started.elapsed();
+        let (slow_head, slow_body) = split_message(&slow);
+        assert!(slow_head.contains("200"), "{slow_head}");
+        assert_eq!(slow_body, payload);
+        assert!(
+            slow_elapsed >= Duration::from_millis(1700),
+            "{slow_elapsed:?}"
+        );
+        assert!(slow_elapsed < Duration::from_secs(6), "{slow_elapsed:?}");
+        let started = Instant::now();
+        let fast = raw(live.addr, b"GET /fast.bin HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let fast_elapsed = started.elapsed();
+        assert_eq!(split_message(&fast).1, payload);
+        assert!(
+            fast_elapsed < Duration::from_millis(800),
+            "{fast_elapsed:?}"
+        );
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn keepalive_serves_two_requests_and_honors_close() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "HOME").unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ keepalive_requests 2; keepalive_timeout 2s; server {{ listen 127.0.0.1:0; root {}; location / {{}} location /bye {{ keepalive_timeout 0; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let mut socket = TcpStream::connect(live.addr).await.unwrap();
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let first = timeout(
+            Duration::from_secs(2),
+            crate::http::read_response(&mut socket),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let first_text = String::from_utf8_lossy(&first).to_ascii_lowercase();
+        assert!(first_text.contains("200"), "{first_text}");
+        assert!(first_text.contains("home"), "{first_text}");
+        assert!(!first_text.contains("connection: close"), "{first_text}");
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let second = timeout(
+            Duration::from_secs(2),
+            crate::http::read_response(&mut socket),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let second_text = String::from_utf8_lossy(&second).to_ascii_lowercase();
+        assert!(second_text.contains("200"), "{second_text}");
+        assert!(second_text.contains("home"), "{second_text}");
+        assert!(second_text.contains("connection: close"), "{second_text}");
+
+        let mut closing = TcpStream::connect(live.addr).await.unwrap();
+        closing
+            .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let closed = timeout(
+            Duration::from_secs(2),
+            crate::http::read_response(&mut closing),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let closed_text = String::from_utf8_lossy(&closed).to_ascii_lowercase();
+        assert!(closed_text.contains("connection: close"), "{closed_text}");
+        let mut tmp = [0u8; 8];
+        let again = timeout(Duration::from_secs(1), closing.read(&mut tmp)).await;
+        assert!(
+            matches!(again, Ok(Ok(0)) | Ok(Err(_)) | Err(_)),
+            "{again:?}"
+        );
+
+        let bye = raw(live.addr, b"GET /bye/ HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let bye_text = String::from_utf8_lossy(&bye).to_ascii_lowercase();
+        assert!(bye_text.contains("connection: close"), "{bye_text}");
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn add_header_replaces_inherits_and_respects_always() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("keep")).unwrap();
+        std::fs::write(root.path().join("index.html"), "HOME").unwrap();
+        std::fs::write(root.path().join("keep").join("a.txt"), "K").unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ add_header X-Http from-http; server {{ listen 127.0.0.1:0; root {}; add_header X-Srv from-srv; location / {{ add_header X-Loc from-loc; }} location /keep/ {{ add_header_inherit merge; add_header X-Loc from-loc; }} location /err/ {{ add_header X-Err from-err always; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let ok = raw(live.addr, b"GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let ok_text = String::from_utf8_lossy(&ok).to_ascii_lowercase();
+        assert!(ok_text.contains("200"), "{ok_text}");
+        assert!(ok_text.contains("x-loc: from-loc"), "{ok_text}");
+        assert!(!ok_text.contains("x-srv:"), "{ok_text}");
+        assert!(!ok_text.contains("from-http"), "{ok_text}");
+        let missing = raw(live.addr, b"GET /missing HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let missing_text = String::from_utf8_lossy(&missing).to_ascii_lowercase();
+        assert!(missing_text.contains("404"), "{missing_text}");
+        assert!(!missing_text.contains("x-loc:"), "{missing_text}");
+        let merged = raw(live.addr, b"GET /keep/a.txt HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let merged_text = String::from_utf8_lossy(&merged).to_ascii_lowercase();
+        assert!(merged_text.contains("x-loc: from-loc"), "{merged_text}");
+        assert!(merged_text.contains("x-srv: from-srv"), "{merged_text}");
+        assert!(!merged_text.contains("from-http"), "{merged_text}");
+        let err = raw(live.addr, b"GET /err/nope HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        let err_text = String::from_utf8_lossy(&err).to_ascii_lowercase();
+        assert!(err_text.contains("404"), "{err_text}");
+        assert!(err_text.contains("x-err: from-err"), "{err_text}");
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn gzip_proxied_any_compresses_and_off_does_not() {
+        let body = "p".repeat(80);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let payload = body.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(payload.as_bytes()).await;
+            }
+        });
+        let off = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ gzip on; gzip_min_length 20; gzip_proxied off; proxy_connect_timeout 2s; proxy_read_timeout 2s; proxy_send_timeout 2s; server {{ listen 127.0.0.1:0; location / {{ proxy_pass http://{upstream}; }} }} }}"
+        ))
+        .await;
+        let plain = raw(
+            off.addr,
+            b"GET / HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n",
+        )
+        .await;
+        let (plain_head, plain_body) = split_message(&plain);
+        assert!(plain_head.contains("200"), "{plain_head}");
+        assert!(!plain_head.contains("content-encoding"), "{plain_head}");
+        assert_eq!(plain_body, body.as_bytes());
+        off.stop().await;
+        let on = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ gzip on; gzip_min_length 20; gzip_proxied any; proxy_connect_timeout 2s; proxy_read_timeout 2s; proxy_send_timeout 2s; server {{ listen 127.0.0.1:0; location / {{ proxy_pass http://{upstream}; }} }} }}"
+        ))
+        .await;
+        let zipped = raw(
+            on.addr,
+            b"GET / HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\n\r\n",
+        )
+        .await;
+        let (zip_head, zip_body) = split_message(&zipped);
+        assert!(zip_head.contains("content-encoding: gzip"), "{zip_head}");
+        assert_eq!(inflate_gzip(&zip_body), body.as_bytes());
+        on.stop().await;
+    }
+
+    fn ask(path: &str, extra: &str) -> Vec<u8> {
+        format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n{extra}\r\n").into_bytes()
+    }
+
+    fn rooted(root: &std::path::Path, inside: &str) -> String {
+        let root = slash(root);
+        format!(
+            "events {{ worker_connections 32; }} http {{ server {{ listen 127.0.0.1:0; root {root}; {inside} }} }}"
+        )
+    }
+
+    #[tokio::test]
+    async fn untrusted_peer_cannot_spoof_and_trusted_peer_can() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "OK").unwrap();
+        let blocked = Live::boot(&rooted(
+            root.path(),
+            "set_real_ip_from 10.0.0.0/8; real_ip_header X-Forwarded-For; allow 1.2.3.4; deny all; location / {}",
+        ))
+        .await;
+        let spoof = raw(blocked.addr, &ask("/", "X-Forwarded-For: 1.2.3.4\r\n")).await;
+        let (head, _) = split_message(&spoof);
+        assert!(head.contains("403"), "{head}");
+        blocked.stop().await;
+
+        let trusted = Live::boot(&rooted(
+            root.path(),
+            "set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For; allow 1.2.3.4; deny all; location / {}",
+        ))
+        .await;
+        let ok = raw(trusted.addr, &ask("/", "X-Forwarded-For: 1.2.3.4\r\n")).await;
+        let (head, body) = split_message(&ok);
+        assert!(head.contains("200"), "{head}");
+        assert_eq!(body, b"OK");
+        let ignored = raw(trusted.addr, &ask("/", "X-Forwarded-For: 9.9.9.9\r\n")).await;
+        let (head, _) = split_message(&ignored);
+        assert!(head.contains("403"), "{head}");
+        let bad = raw(trusted.addr, &ask("/", "X-Forwarded-For: 1.2.3.4/32\r\n")).await;
+        assert!(
+            split_message(&bad).0.contains("403"),
+            "битый заголовок не подменяет адрес"
+        );
+        trusted.stop().await;
+
+        let recursive = Live::boot(&rooted(
+            root.path(),
+            "set_real_ip_from 127.0.0.1; set_real_ip_from 10.0.0.0/8; real_ip_header X-Forwarded-For; real_ip_recursive on; allow 1.2.3.4; deny all; location / {}",
+        ))
+        .await;
+        let walked = raw(
+            recursive.addr,
+            &ask("/", "X-Forwarded-For: 1.2.3.4, 10.1.1.1\r\n"),
+        )
+        .await;
+        assert!(
+            split_message(&walked).0.contains("200"),
+            "{}",
+            split_message(&walked).0
+        );
+        recursive.stop().await;
+        let rightmost = Live::boot(&rooted(
+            root.path(),
+            "set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For; allow 10.1.1.1; deny all; location / {}",
+        ))
+        .await;
+        let edge = raw(
+            rightmost.addr,
+            &ask("/", "X-Forwarded-For: 1.2.3.4, 10.1.1.1\r\n"),
+        )
+        .await;
+        assert!(split_message(&edge).0.contains("200"), "правый адрес");
+        rightmost.stop().await;
+    }
+
+    #[tokio::test]
+    async fn limit_req_keys_follow_trusted_forwarded_addresses() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "OK").unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 32; }} http {{ limit_req_zone $binary_remote_addr zone=one:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For; location / {{ limit_req zone=one burst=0 nodelay; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let first = raw(live.addr, &ask("/", "X-Forwarded-For: 1.2.3.4\r\n")).await;
+        let (head, _) = split_message(&first);
+        assert!(head.contains("200"), "{head}");
+        let again = raw(live.addr, &ask("/", "X-Forwarded-For: 1.2.3.4\r\n")).await;
+        let (head, _) = split_message(&again);
+        assert!(head.contains("503"), "{head}");
+        let other = raw(live.addr, &ask("/", "X-Forwarded-For: 5.6.7.8\r\n")).await;
+        let (head, _) = split_message(&other);
+        assert!(head.contains("200"), "{head}");
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn allow_deny_matches_first_rule_and_does_not_read_the_body() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "OK").unwrap();
+        let live = Live::boot(&rooted(
+            root.path(),
+            "set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; location / { deny 2001:db8::2; allow 2001:db8::/32; allow 10.1.2.4; deny 10.1.2.3; allow 10.0.0.0/8; }",
+        ))
+        .await;
+        let v6 = raw(live.addr, &ask("/", "X-Real-IP: 2001:db8::1\r\n")).await;
+        assert!(
+            split_message(&v6).0.contains("200"),
+            "{}",
+            split_message(&v6).0
+        );
+        let denied_v6 = raw(live.addr, &ask("/", "X-Real-IP: 2001:db8::2\r\n")).await;
+        assert!(split_message(&denied_v6).0.contains("403"));
+        let cidr = raw(live.addr, &ask("/", "X-Real-IP: 10.2.0.1\r\n")).await;
+        assert!(split_message(&cidr).0.contains("200"));
+        let first = raw(live.addr, &ask("/", "X-Real-IP: 10.1.2.3\r\n")).await;
+        assert!(split_message(&first).0.contains("403"));
+        let peer = raw(live.addr, &ask("/", "")).await;
+        assert!(
+            split_message(&peer).0.contains("200"),
+            "нет совпадения — пускаем"
+        );
+        live.stop().await;
+
+        let closed = Live::boot(&rooted(root.path(), "location / { deny all; }")).await;
+        let mut client = TcpStream::connect(closed.addr).await.unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let response = timeout(
+            Duration::from_secs(2),
+            crate::http::read_response(&mut client),
+        )
+        .await
+        .expect("403 без чтения тела")
+        .unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("запрещено"), "{text}");
+        closed.stop().await;
+    }
+
+    #[tokio::test]
+    async fn basic_and_satisfy_and_auth_request() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "OK").unwrap();
+        std::fs::create_dir(root.path().join("any")).unwrap();
+        std::fs::write(root.path().join("any").join("index.html"), "ANY").unwrap();
+        std::fs::create_dir(root.path().join("all")).unwrap();
+        std::fs::write(root.path().join("all").join("index.html"), "ALL").unwrap();
+        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b"password");
+        let file = root.path().join("users");
+        std::fs::write(
+            &file,
+            format!(
+                "alice:{{SHA}}{}\n",
+                crate::access::base64_encode(digest.as_ref())
+            ),
+        )
+        .unwrap();
+        let users = slash(&file);
+        let token = crate::access::base64_encode(b"alice:password");
+        let bad = crate::access::base64_encode(b"alice:nope");
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; auth_basic \"site\"; auth_basic_user_file \"{users}\"; location / {{}} location /any {{ satisfy any; deny all; }} location /all {{ satisfy all; deny all; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let missing = raw(live.addr, &ask("/", "")).await;
+        let (head, _) = split_message(&missing);
+        assert!(head.contains("401"), "{head}");
+        assert!(
+            head.contains("www-authenticate: basic realm=\"site\""),
+            "{head}"
+        );
+        let wrong = raw(
+            live.addr,
+            &ask("/", &format!("Authorization: Basic {bad}\r\n")),
+        )
+        .await;
+        assert!(split_message(&wrong).0.contains("401"));
+        let right = raw(
+            live.addr,
+            &ask("/", &format!("Authorization: Basic {token}\r\n")),
+        )
+        .await;
+        assert!(
+            split_message(&right).0.contains("200"),
+            "{}",
+            split_message(&right).0
+        );
+        let any = raw(
+            live.addr,
+            &ask("/any", &format!("Authorization: Basic {token}\r\n")),
+        )
+        .await;
+        assert!(split_message(&any).0.contains("200"), "satisfy any");
+        let all = raw(
+            live.addr,
+            &ask("/all", &format!("Authorization: Basic {token}\r\n")),
+        )
+        .await;
+        assert!(split_message(&all).0.contains("403"), "satisfy all");
+        let huge = format!(
+            "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Basic {}\r\n\r\n",
+            "A".repeat(3000)
+        );
+        let huge = raw(live.addr, huge.as_bytes()).await;
+        assert!(split_message(&huge).0.contains("401"));
+        live.stop().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let end = loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|part| part == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    record
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(head.clone());
+                    let status = if head.to_ascii_lowercase().contains("x-want: 403") {
+                        403
+                    } else if head.to_ascii_lowercase().contains("x-want: 404") {
+                        404
+                    } else {
+                        200
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let authed = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ proxy_connect_timeout 2s; proxy_read_timeout 2s; proxy_send_timeout 2s; server {{ listen 127.0.0.1:0; root {}; location / {{ auth_request /auth; }} location /auth {{ proxy_pass http://{upstream}; }} location = /check {{ alias {}; auth_request /nope; }} location /once {{ auth_request /check; }} location /nope {{ deny all; }} }} }}",
+            slash(root.path()),
+            slash(root.path())
+        ))
+        .await;
+        let allowed = raw(authed.addr, &ask("/", "")).await;
+        assert!(
+            split_message(&allowed).0.contains("200"),
+            "{}",
+            split_message(&allowed).0
+        );
+        assert_eq!(split_message(&allowed).1, b"OK");
+        let forbidden = raw(authed.addr, &ask("/", "X-Want: 403\r\n")).await;
+        assert!(split_message(&forbidden).0.contains("403"));
+        let other = raw(authed.addr, &ask("/", "X-Want: 404\r\n")).await;
+        assert!(
+            split_message(&other).0.contains("500"),
+            "{}",
+            split_message(&other).0
+        );
+        let nested = raw(authed.addr, &ask("/check", "")).await;
+        assert!(split_message(&nested).0.contains("403"), "прямой подзапрос");
+        let once = raw(authed.addr, &ask("/once", "")).await;
+        let once_head = split_message(&once).0;
+        assert!(
+            !once_head.contains("403"),
+            "один прыжок, не рекурсия: {once_head}"
+        );
+        assert!(once_head.contains("404"), "{once_head}");
+        let posted =
+            "POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 11\r\n\r\nSECRET-BODY"
+                .to_string();
+        let posted = raw(authed.addr, posted.as_bytes()).await;
+        assert!(
+            split_message(&posted).0.contains("405"),
+            "{}",
+            split_message(&posted).0
+        );
+        let hits = seen.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        assert!(hits.iter().any(|hit| hit.starts_with("GET ")), "{hits:?}");
+        assert!(
+            hits.iter().all(|hit| !hit.contains("SECRET-BODY")),
+            "{hits:?}"
+        );
+        authed.stop().await;
+    }
+
+    #[tokio::test]
+    async fn limit_conn_releases_after_the_response_and_dry_run_allows() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let got = Arc::clone(&arrived);
+        let go = Arc::clone(&release);
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+            got.notify_one();
+            go.notified().await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ limit_conn_zone $binary_remote_addr zone=c:1m; proxy_connect_timeout 2s; proxy_read_timeout 3s; proxy_send_timeout 2s; server {{ listen 127.0.0.1:0; location / {{ limit_conn c 1; limit_conn_status 429; proxy_pass http://{upstream}; }} }} }}"
+        ))
+        .await;
+        let addr = live.addr;
+        let first = tokio::spawn(async move { raw(addr, &ask("/", "")).await });
+        timeout(Duration::from_secs(2), arrived.notified())
+            .await
+            .expect("первый запрос не дошёл");
+        let second = raw(live.addr, &ask("/", "")).await;
+        assert!(
+            split_message(&second).0.contains("429"),
+            "{}",
+            split_message(&second).0
+        );
+        release.notify_one();
+        let first = timeout(Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            split_message(&first).0.contains("200"),
+            "{}",
+            split_message(&first).0
+        );
+        let third = raw(live.addr, &ask("/", "")).await;
+        assert!(
+            !split_message(&third).0.contains("429"),
+            "слот освободился: {}",
+            split_message(&third).0
+        );
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn limit_req_delays_up_to_a_second_then_rejects() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "OK").unwrap();
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ limit_req_zone $remote_addr zone=slow:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; location / {{ limit_req zone=slow burst=1; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let first = raw(live.addr, &ask("/", "")).await;
+        assert!(split_message(&first).0.contains("200"));
+        let started = Instant::now();
+        let second = raw(live.addr, &ask("/", "")).await;
+        let waited = started.elapsed();
+        assert!(
+            split_message(&second).0.contains("200"),
+            "{}",
+            split_message(&second).0
+        );
+        assert!(waited >= Duration::from_millis(700), "{waited:?}");
+        assert!(waited < Duration::from_secs(3), "{waited:?}");
+        live.stop().await;
+
+        let fast = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ limit_req_zone $remote_addr zone=minute:1m rate=1r/m; server {{ listen 127.0.0.1:0; root {}; location / {{ limit_req zone=minute burst=5; }} }} }}",
+            slash(root.path())
+        ))
+        .await;
+        let _ = raw(fast.addr, &ask("/", "")).await;
+        let started = Instant::now();
+        let rejected = raw(fast.addr, &ask("/", "")).await;
+        assert!(
+            split_message(&rejected).0.contains("503"),
+            "{}",
+            split_message(&rejected).0
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "не спим минуту"
+        );
+        fast.stop().await;
+    }
+
+    #[tokio::test]
+    async fn limit_conn_dry_run_lets_both_requests_through() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let go = Arc::clone(&release);
+        let count = Arc::clone(&arrived);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let go = Arc::clone(&go);
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+                    count.fetch_add(1, Ordering::SeqCst);
+                    go.notified().await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ limit_conn_zone $binary_remote_addr zone=c:1m; proxy_connect_timeout 2s; proxy_read_timeout 3s; proxy_send_timeout 2s; server {{ listen 127.0.0.1:0; limit_conn_dry_run on; location / {{ limit_conn c 1; proxy_pass http://{upstream}; }} }} }}"
+        ))
+        .await;
+        let addr = live.addr;
+        let first = tokio::spawn(async move { raw(addr, &ask("/", "")).await });
+        let addr = live.addr;
+        let second = tokio::spawn(async move { raw(addr, &ask("/", "")).await });
+        let started = Instant::now();
+        while arrived.load(Ordering::SeqCst) < 2 {
+            if started.elapsed() > Duration::from_secs(2) {
+                panic!("второй запрос не прошёл при dry_run");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_waiters();
+        let first = timeout(Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = timeout(Duration::from_secs(3), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            split_message(&first).0.contains("200"),
+            "{}",
+            split_message(&first).0
+        );
+        assert!(
+            split_message(&second).0.contains("200"),
+            "{}",
+            split_message(&second).0
+        );
+        live.stop().await;
+    }
+
+    async fn h2_body(addr: SocketAddr, path: &str) -> Result<Vec<u8>, String> {
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|err| err.to_string())?;
+        let (mut client, conn) = h2::client::handshake(tcp)
+            .await
+            .map_err(|err| err.to_string())?;
+        tokio::spawn(conn);
+        let request = hyper::Request::builder()
+            .uri(path)
+            .body(())
+            .map_err(|err| err.to_string())?;
+        let (response, _send) = client
+            .send_request(request, true)
+            .map_err(|err| err.to_string())?;
+        let response = timeout(Duration::from_secs(3), response)
+            .await
+            .map_err(|_| "таймаут".to_string())?
+            .map_err(|err| err.to_string())?;
+        if response.status() != hyper::StatusCode::OK {
+            return Err(format!("статус {}", response.status()));
+        }
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.map_err(|err| err.to_string())?;
+            let len = chunk.len();
+            data.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(len);
+        }
+        Ok(data)
+    }
+
+    #[tokio::test]
+    async fn http2_limits_streams_rejects_large_headers_and_rapid_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("index.html"), "H2FILE").unwrap();
+        std::fs::write(public.join("slow.bin"), vec![b'x'; 64]).unwrap();
+        let root = slash(&public);
+        let streams = Live::boot(&format!(
+            "http {{ http2_max_concurrent_streams 2; server {{ listen 127.0.0.1:0 http2; root \"{root}\"; limit_rate 1; }} }}"
+        ))
+        .await;
+        let tcp = TcpStream::connect(streams.addr).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(conn);
+        let mut waiting = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let request = hyper::Request::builder().uri("/slow.bin").body(()).unwrap();
+            match client.send_request(request, true) {
+                Ok((response, send)) => {
+                    waiting.push(response);
+                    held.push(send);
+                }
+                Err(_) => break,
+            }
+        }
+        let mut ready = 0u32;
+        let mut bodies = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for response in waiting {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Ok(Ok(response)) = timeout(left, response).await {
+                if response.status() == hyper::StatusCode::OK {
+                    ready += 1;
+                    bodies.push(response.into_body());
+                }
+            }
+        }
+        assert!((1..=2).contains(&ready), "одновременно ответов {ready}");
+        drop(bodies);
+        drop(held);
+        drop(client);
+        streams.stop().await;
+
+        let headers = Live::boot(&format!(
+            "http {{ http2_max_header_size 1k; server {{ listen 127.0.0.1:0 http2; root \"{root}\"; }} }}"
+        ))
+        .await;
+        let plain = exchange(
+            headers.addr,
+            b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(plain.contains("H2FILE"), "{plain}");
+        let tcp = TcpStream::connect(headers.addr).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("x-pad", "a".repeat(2000))
+            .body(())
+            .unwrap();
+        if let Ok((response, send)) = client.send_request(request, false) {
+            let outcome = timeout(Duration::from_secs(2), response).await;
+            match outcome {
+                Ok(Ok(response)) => {
+                    assert_ne!(response.status(), hyper::StatusCode::OK);
+                }
+                Ok(Err(_)) => {}
+                Err(_) => panic!("большой заголовок не отвергнут"),
+            }
+            drop(send);
+        }
+        let _ = timeout(Duration::from_secs(2), driver).await;
+        let again = h2_body(headers.addr, "/").await.unwrap();
+        assert_eq!(again, b"H2FILE");
+        headers.stop().await;
+
+        let reset = Live::boot(&format!(
+            "http {{ server {{ listen 127.0.0.1:0 http2; root \"{root}\"; }} }}"
+        ))
+        .await;
+        let tcp = TcpStream::connect(reset.addr).await.unwrap();
+        let (client, conn) = h2::client::handshake(tcp).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let mut client = Some(client);
+        let mut sent = 0u32;
+        while sent < 200 {
+            let Some(current) = client.take() else {
+                break;
+            };
+            let mut ready = match timeout(Duration::from_millis(200), current.ready()).await {
+                Ok(Ok(ready)) => ready,
+                _ => break,
+            };
+            let request = hyper::Request::builder().uri("/").body(()).unwrap();
+            let Ok((_response, mut send)) = ready.send_request(request, false) else {
+                break;
+            };
+            send.send_reset(h2::Reason::CANCEL);
+            sent += 1;
+            client = Some(ready);
+        }
+        drop(client);
+        assert!(sent > 15, "ушло только {sent}");
+        let ended = timeout(Duration::from_secs(3), driver).await;
+        assert!(ended.is_ok(), "нет GOAWAY, отправлено {sent}");
+        let after = h2_body(reset.addr, "/").await.unwrap();
+        assert_eq!(after, b"H2FILE");
+        reset.stop().await;
+    }
+
+    struct Issued {
+        cert_pem: String,
+        key_pem: String,
+        der: rustls::pki_types::CertificateDer<'static>,
+    }
+
+    fn issue() -> Issued {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        Issued {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            der: rustls::pki_types::CertificateDer::from(cert.der().to_vec()),
+        }
+    }
+
+    fn write_pair(dir: &std::path::Path, issued: &Issued) -> (String, String) {
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, &issued.cert_pem).unwrap();
+        std::fs::write(&key, &issued.key_pem).unwrap();
+        (slash(&cert), slash(&key))
+    }
+
+    fn h3_client(der: rustls::pki_types::CertificateDer<'static>) -> quinn::ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        quinn::ClientConfig::new(Arc::new(crypto))
+    }
+
+    async fn h3_get(
+        addr: SocketAddr,
+        der: rustls::pki_types::CertificateDer<'static>,
+        path: &str,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+            .map_err(|err| err.to_string())?;
+        endpoint.set_default_client_config(h3_client(der));
+        let connecting = endpoint
+            .connect(addr, "localhost")
+            .map_err(|err| err.to_string())?;
+        let connection = timeout(Duration::from_secs(3), connecting)
+            .await
+            .map_err(|_| "таймаут quic".to_string())?
+            .map_err(|err| err.to_string())?;
+        let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(connection))
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        tokio::spawn(async move {
+            let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let request = hyper::Request::get(format!("https://localhost{path}"))
+            .body(())
+            .map_err(|err| err.to_string())?;
+        let mut stream = timeout(Duration::from_secs(3), send.send_request(request))
+            .await
+            .map_err(|_| "таймаут запроса".to_string())?
+            .map_err(|err| format!("{err:?}"))?;
+        stream.finish().await.map_err(|err| format!("{err:?}"))?;
+        let response = timeout(Duration::from_secs(3), stream.recv_response())
+            .await
+            .map_err(|_| "таймаут ответа".to_string())?
+            .map_err(|err| format!("{err:?}"))?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        loop {
+            let next = timeout(Duration::from_secs(3), stream.recv_data())
+                .await
+                .map_err(|_| "таймаут тела".to_string())?
+                .map_err(|err| format!("{err:?}"))?;
+            let Some(mut chunk) = next else {
+                break;
+            };
+            use bytes::Buf;
+            while chunk.has_remaining() {
+                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                body.extend_from_slice(&bytes);
+            }
+        }
+        Ok((status, body))
+    }
+
+    async fn tls_text(
+        addr: SocketAddr,
+        der: rustls::pki_types::CertificateDer<'static>,
+        alpn: &[u8],
+        request: &[u8],
+    ) -> String {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut stream = connector.connect(name, tcp).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        let buf = timeout(
+            Duration::from_secs(3),
+            crate::http::read_response(&mut stream),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http3_serves_file_and_tcp_keeps_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = issue();
+        let (cert, key) = write_pair(dir.path(), &issued);
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("hello.txt"), "H3FILE").unwrap();
+        let root = slash(&public);
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+        ))
+        .await;
+        let (status, body) = h3_get(live.addr, issued.der.clone(), "/hello.txt")
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"H3FILE");
+        let tcp = tls_text(
+            live.addr,
+            issued.der.clone(),
+            b"http/1.1",
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(tcp.contains("H3FILE"), "{tcp}");
+        assert_eq!(
+            tcp.to_ascii_lowercase().matches("alt-svc:").count(),
+            1,
+            "{tcp}"
+        );
+        assert!(
+            tcp.contains(&format!("h3=\":{}\"", live.addr.port())),
+            "{tcp}"
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(issued.der).unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+        let tcp = TcpStream::connect(live.addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let stream = connector.connect(name, tcp).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(stream).await.unwrap();
+        tokio::spawn(conn);
+        let request = hyper::Request::builder()
+            .uri("/hello.txt")
+            .body(())
+            .unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let response = timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("alt-svc")
+                .map(|value| value.as_bytes()),
+            Some(format!("h3=\":{}\"", live.addr.port()).as_bytes())
+        );
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http3_off_does_not_bind_udp() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = issue();
+        let (cert, key) = write_pair(dir.path(), &issued);
+        let root = slash(dir.path());
+        for http3 in ["", "http3 off;"] {
+            let live = Live::boot(&format!(
+                "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0 quic ssl; {http3} ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+            ))
+            .await;
+            let udp = std::net::UdpSocket::bind(live.addr);
+            assert!(udp.is_ok(), "UDP открыт без http3 on: {http3}");
+            live.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn http3_streams_above_cap_are_not_all_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = issue();
+        let (cert, key) = write_pair(dir.path(), &issued);
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("slow.bin"), vec![b'x'; 64]).unwrap();
+        let root = slash(&public);
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 8; }} http {{ http3_max_concurrent_streams 1; server {{ listen 127.0.0.1:0 quic ssl; http3 on; limit_rate 1; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+        ))
+        .await;
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(h3_client(issued.der));
+        let connection = endpoint
+            .connect(live.addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(connection))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let request = hyper::Request::get("https://localhost/slow.bin")
+                .body(())
+                .unwrap();
+            match timeout(Duration::from_millis(300), send.send_request(request)).await {
+                Ok(Ok(stream)) => held.push(stream),
+                _ => break,
+            }
+        }
+        assert_eq!(held.len(), 1, "одновременно открыто {}", held.len());
+        drop(held);
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn quic_handshake_stall_closes_and_process_stays_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = issue();
+        let (cert, key) = write_pair(dir.path(), &issued);
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("hello.txt"), "H3FILE").unwrap();
+        let root = slash(&public);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0 quic ssl; http3 on; quic_handshake_timeout 1s; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let active = server.share_active();
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move { server.serve(token).await.unwrap() });
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let stall = Arc::new(Stall {
+            udp,
+            sent: Arc::new(AtomicBool::new(false)),
+            waker: Mutex::new(None),
+        });
+        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::clone(&stall) as Arc<dyn quinn::AsyncUdpSocket>,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        endpoint.set_default_client_config(h3_client(issued.der.clone()));
+        let connecting = endpoint.connect(addr, "localhost").unwrap();
+        let stalled = tokio::spawn(async move {
+            let _endpoint = endpoint;
+            let _ = connecting.await;
+        });
+        let waiting = Instant::now();
+        while active.load(Ordering::SeqCst) == 0 {
+            if waiting.elapsed() > Duration::from_secs(2) {
+                panic!("рукопожатие не принято");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let held = Instant::now();
+        while active.load(Ordering::SeqCst) != 0 {
+            if held.elapsed() > Duration::from_secs(4) {
+                panic!("сессия не закрыта");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            held.elapsed() >= Duration::from_millis(800),
+            "закрылось раньше таймаута: {:?}",
+            held.elapsed()
+        );
+        assert!(!task.is_finished(), "процесс завершился");
+        let (status, body) = h3_get(addr, issued.der, "/hello.txt").await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"H3FILE");
+        stalled.abort();
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn http3_hq_rejected_and_stream_buffer_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let hq = dir.path().join("hq.conf");
+        std::fs::write(
+            &hq,
+            "events { worker_connections 8; } http { server { listen 127.0.0.1:9; root t; http3_hq on; } }",
+        )
+        .unwrap();
+        let err = crate::config::load(&hq).unwrap_err().to_string();
+        assert!(err.contains("http3_hq"), "{err}");
+        assert!(err.contains("ещё не принимается"), "{err}");
+
+        let unknown = dir.path().join("buf.conf");
+        std::fs::write(
+            &unknown,
+            "events { worker_connections 8; } http { server { listen 127.0.0.1:9; root t; http3_stream_buffer_size 64k; } }",
+        )
+        .unwrap();
+        let err = crate::config::load(&unknown).unwrap_err().to_string();
+        assert!(err.contains("неизвестная директива"), "{err}");
+        assert!(err.contains("http3_stream_buffer_size"), "{err}");
+
+        let protocols = dir.path().join("tls.conf");
+        std::fs::write(
+            &protocols,
+            "events { worker_connections 8; } http { server { listen 127.0.0.1:9 quic ssl; ssl_protocols TLSv1.2; ssl_certificate c.pem; ssl_certificate_key k.pem; root t; } }",
+        )
+        .unwrap();
+        let err = crate::config::load(&protocols).unwrap_err().to_string();
+        assert!(err.contains("HTTP/3 требует TLSv1.3"), "{err}");
+    }
+
+    struct Stall {
+        udp: std::net::UdpSocket,
+        sent: Arc<AtomicBool>,
+        waker: Mutex<Option<std::task::Waker>>,
+    }
+
+    impl std::fmt::Debug for Stall {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("stall")
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for Stall {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+            Box::pin(StallPoll {
+                sent: Arc::clone(&self.sent),
+            })
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+            if self.sent.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "stall"));
+            }
+            self.udp.send_to(transmit.contents, transmit.destination)?;
+            self.sent.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut std::task::Context<'_>,
+            _bufs: &mut [std::io::IoSliceMut<'_>],
+            _meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<std::io::Result<usize>> {
+            *self.waker.lock().unwrap_or_else(|err| err.into_inner()) = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            self.udp.local_addr()
+        }
+    }
+
+    struct StallPoll {
+        sent: Arc<AtomicBool>,
+    }
+
+    impl std::fmt::Debug for StallPoll {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("stall-poll")
+        }
+    }
+
+    impl quinn::UdpPoller for StallPoll {
+        fn poll_writable(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.sent.load(Ordering::SeqCst) {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}

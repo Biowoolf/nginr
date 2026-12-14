@@ -1,0 +1,8321 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::{
+    build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
+    AddHeader, BodyEdit, BodyJail, Config, ConfigError, Files, GzipStatic, Location, LocationKind,
+    Reply, Site, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
+    MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
+};
+use crate::access::{
+    self, Access, BasicAuth, ConnLimit, KeyKind, RealHeader, RealIp, ReqLimit, Rule, Satisfy,
+    Target as AccessTarget, Zones,
+};
+use crate::extra::{
+    DavMethods, Extra, ImageFilter, IndexFormat, Referers, Trace, Userid, UseridExpiry, UseridMode,
+    XsltParam,
+};
+use crate::mail::{
+    Door as MailDoor, Protocol as MailProtocol, Runtime as MailRuntime, Session, StartTls,
+};
+use crate::proxy::{
+    Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, MirrorTo, Peer, Proxy, RandomTwo,
+    SetHeader, Sticky, Target,
+};
+use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, Virt};
+use crate::vars::{
+    self, Cond, Geo, HeaderAdd, HttpVars, Map, MapRegex, Op, OtelAttr, OtelExport, OtelUrl,
+    RewriteFlag, Split, SplitArm,
+};
+
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_INCLUDE_DEPTH: usize = 16;
+
+pub(super) fn load(path: &Path) -> Result<Config, ConfigError> {
+    let mut stack = HashSet::new();
+    let stmts = read_file(path, &mut stack, 0)?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    build(stmts, base)
+}
+
+fn read_file(
+    path: &Path,
+    stack: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Result<Vec<Stmt>, ConfigError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(ConfigError::Invalid(format!(
+            "include глубже {MAX_INCLUDE_DEPTH}: {}",
+            path.display()
+        )));
+    }
+    let meta = std::fs::metadata(path).map_err(|source| ConfigError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(ConfigError::Invalid(format!(
+            "файл конфига больше {MAX_FILE_BYTES} байт: {}",
+            path.display()
+        )));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|source| ConfigError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !stack.insert(canon.clone()) {
+        return Err(ConfigError::Invalid(format!(
+            "include зациклен ({})",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let stmts = parse_source(path, &text, stack, depth)?;
+    stack.remove(&canon);
+    Ok(stmts)
+}
+
+fn parse_source(
+    file: &Path,
+    text: &str,
+    stack: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Result<Vec<Stmt>, ConfigError> {
+    let mut parser = Parser {
+        file,
+        text,
+        index: 0,
+        line: 1,
+        stack,
+        depth,
+        hold_include: false,
+    };
+    if text.starts_with('\u{feff}') {
+        parser.index = '\u{feff}'.len_utf8();
+    }
+    let mut stmts = Vec::new();
+    loop {
+        parser.skip()?;
+        if parser.eof() {
+            break;
+        }
+        stmts.extend(parser.statement()?);
+    }
+    Ok(stmts)
+}
+
+struct Parser<'a> {
+    file: &'a Path,
+    text: &'a str,
+    index: usize,
+    line: usize,
+    stack: &'a mut HashSet<PathBuf>,
+    depth: usize,
+    hold_include: bool,
+}
+
+enum Stmt {
+    Dir {
+        name: String,
+        args: Vec<String>,
+        file: String,
+        line: usize,
+    },
+    Block {
+        name: String,
+        args: Vec<String>,
+        body: Vec<Stmt>,
+        file: String,
+        line: usize,
+    },
+}
+
+impl Parser<'_> {
+    fn eof(&self) -> bool {
+        self.index >= self.text.len()
+    }
+
+    fn rest(&self) -> &str {
+        &self.text[self.index..]
+    }
+
+    fn skip(&mut self) -> Result<(), ConfigError> {
+        loop {
+            let rest = self.rest();
+            if rest.is_empty() {
+                return Ok(());
+            }
+            let ch = rest.chars().next().unwrap();
+            if ch == '\n' {
+                self.line += 1;
+                self.index += ch.len_utf8();
+                continue;
+            }
+            if ch.is_whitespace() {
+                self.index += ch.len_utf8();
+                continue;
+            }
+            if ch == '#' {
+                if let Some(end) = rest.find('\n') {
+                    self.index += end;
+                } else {
+                    self.index = self.text.len();
+                }
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    fn eat(&mut self, expected: char) -> bool {
+        let rest = self.rest();
+        if rest.starts_with(expected) {
+            self.index += expected.len_utf8();
+            if expected == '\n' {
+                self.line += 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn statement(&mut self) -> Result<Vec<Stmt>, ConfigError> {
+        let line = self.line;
+        let file = self.file.display().to_string();
+        let name = self.word()?;
+        let mut args = Vec::new();
+        loop {
+            self.skip()?;
+            if self.eof() {
+                return Err(self.syntax(line, "ожидался ';'"));
+            }
+            if self.eat(';') {
+                if name == "include" && !self.hold_include {
+                    return self.include(&args, line);
+                }
+                return Ok(vec![Stmt::Dir {
+                    name,
+                    args,
+                    file,
+                    line,
+                }]);
+            }
+            if self.eat('{') {
+                let hold = matches!(name.as_str(), "map" | "geo" | "split_clients");
+                let previous = self.hold_include;
+                if hold {
+                    self.hold_include = true;
+                }
+                let body = self.block(line)?;
+                self.hold_include = previous;
+                return Ok(vec![Stmt::Block {
+                    name,
+                    args,
+                    body,
+                    file,
+                    line,
+                }]);
+            }
+            args.push(self.word()?);
+        }
+    }
+
+    fn block(&mut self, open_line: usize) -> Result<Vec<Stmt>, ConfigError> {
+        let mut body = Vec::new();
+        loop {
+            self.skip()?;
+            if self.eof() {
+                return Err(self.syntax(open_line, "блок не закрыт"));
+            }
+            if self.eat('}') {
+                return Ok(body);
+            }
+            body.extend(self.statement()?);
+        }
+    }
+
+    fn include(&mut self, args: &[String], line: usize) -> Result<Vec<Stmt>, ConfigError> {
+        let [spec] = args else {
+            return Err(self.fail(line, "include: нужен один путь"));
+        };
+        let mut out = Vec::new();
+        for path in expand_include(self.file, spec).map_err(|err| self.reline(line, err))? {
+            out.extend(read_file(&path, self.stack, self.depth + 1)?);
+        }
+        Ok(out)
+    }
+
+    fn word(&mut self) -> Result<String, ConfigError> {
+        self.skip()?;
+        let line = self.line;
+        let rest = self.rest();
+        if rest.is_empty() {
+            return Err(self.syntax(line, "ожидалось слово"));
+        }
+        let ch = rest.chars().next().unwrap();
+        if ch == '"' {
+            self.index += 1;
+            return self.quoted(line, true);
+        }
+        if ch == '\'' {
+            self.index += 1;
+            return self.quoted(line, false);
+        }
+        let mut end = 0;
+        let mut cursor = 0;
+        while cursor < rest.len() {
+            let ch = rest[cursor..].chars().next().unwrap();
+            if ch == '$' && rest[cursor + 1..].starts_with('{') {
+                let Some(close) = rest[cursor + 2..].find('}') else {
+                    return Err(self.syntax(line, "ожидалась '}'"));
+                };
+                cursor += 2 + close + 1;
+                end = cursor;
+                continue;
+            }
+            if ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | '#' | '"' | '\'') {
+                break;
+            }
+            cursor += ch.len_utf8();
+            end = cursor;
+        }
+        if end == 0 {
+            return Err(self.syntax(line, "ожидалось слово"));
+        }
+        let word = rest[..end].to_string();
+        self.index += end;
+        Ok(word)
+    }
+
+    fn quoted(&mut self, line: usize, double: bool) -> Result<String, ConfigError> {
+        let quote = if double { '"' } else { '\'' };
+        let mut out = String::new();
+        while !self.eof() {
+            let ch = self.rest().chars().next().unwrap();
+            self.index += ch.len_utf8();
+            if ch == '\n' {
+                self.line += 1;
+            }
+            if ch == quote {
+                return Ok(out);
+            }
+            if double && ch == '\\' {
+                let Some(esc) = self.rest().chars().next() else {
+                    return Err(self.syntax(line, "оборванное экранирование"));
+                };
+                self.index += esc.len_utf8();
+                if esc == '\n' {
+                    self.line += 1;
+                }
+                let decoded = match esc {
+                    '\\' => '\\',
+                    '"' => '"',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '$' => '$',
+                    '\'' => '\'',
+                    _ => return Err(self.syntax(line, "неизвестное экранирование")),
+                };
+                out.push(decoded);
+                continue;
+            }
+            out.push(ch);
+        }
+        Err(self.syntax(line, "строка не закрыта"))
+    }
+
+    fn syntax(&self, line: usize, message: &str) -> ConfigError {
+        ConfigError::Parse(format!("{}:{line}: {message}", self.file.display()))
+    }
+
+    fn fail(&self, line: usize, message: &str) -> ConfigError {
+        ConfigError::Invalid(format!("{}:{line}: {message}", self.file.display()))
+    }
+
+    fn reline(&self, line: usize, err: ConfigError) -> ConfigError {
+        match err {
+            ConfigError::Invalid(message) | ConfigError::Parse(message) => {
+                ConfigError::Invalid(format!("{}:{line}: {message}", self.file.display()))
+            }
+            other => other,
+        }
+    }
+}
+
+fn expand_include(current: &Path, spec: &str) -> Result<Vec<PathBuf>, ConfigError> {
+    let base = current.parent().unwrap_or_else(|| Path::new("."));
+    let raw = Path::new(spec);
+    let path = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ConfigError::Invalid(format!("include: путь {spec}")))?;
+    if !name.contains('*') && !name.contains('?') {
+        return Ok(vec![path]);
+    }
+    if spec.matches(['*', '?']).count() != name.matches(['*', '?']).count() {
+        return Err(ConfigError::Invalid(format!(
+            "include: маска только в имени файла ({spec})"
+        )));
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut matched = Vec::new();
+    let entries = std::fs::read_dir(dir).map_err(|source| ConfigError::Read {
+        path: dir.display().to_string(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| ConfigError::Read {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        let entry_name = entry.file_name();
+        let Some(entry_name) = entry_name.to_str() else {
+            continue;
+        };
+        if glob_match(name, entry_name) && entry.path().is_file() {
+            matched.push(entry.path());
+        }
+    }
+    matched.sort();
+    if matched.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "include ничего не нашёл ({spec})"
+        )));
+    }
+    Ok(matched)
+}
+
+fn glob_match(pattern: &str, name: &str) -> bool {
+    fn rec(pattern: &[u8], name: &[u8]) -> bool {
+        let mut p = 0;
+        let mut n = 0;
+        while p < pattern.len() {
+            match pattern[p] {
+                b'?' => {
+                    if n >= name.len() {
+                        return false;
+                    }
+                    p += 1;
+                    n += 1;
+                }
+                b'*' => {
+                    if rec(&pattern[p + 1..], &name[n..]) {
+                        return true;
+                    }
+                    if n >= name.len() {
+                        return false;
+                    }
+                    n += 1;
+                }
+                other => {
+                    if name.get(n) != Some(&other) {
+                        return false;
+                    }
+                    p += 1;
+                    n += 1;
+                }
+            }
+        }
+        n == name.len()
+    }
+    rec(pattern.as_bytes(), name.as_bytes())
+}
+
+struct Limits {
+    connections: Option<u32>,
+    header_small: Option<u64>,
+    header_large: Option<u64>,
+    body: Option<u64>,
+    header_timeout: Option<Duration>,
+    body_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    shutdown_timeout: Option<Duration>,
+}
+
+impl Limits {
+    fn set<T: PartialEq>(
+        slot: &mut Option<T>,
+        value: T,
+        placed: &Placed,
+        what: &str,
+    ) -> Result<(), ConfigError> {
+        if let Some(existing) = slot {
+            if existing != &value {
+                return Err(placed.invalid(format!("{what} задан по-разному")));
+            }
+        } else {
+            *slot = Some(value);
+        }
+        Ok(())
+    }
+}
+
+struct Inherit {
+    root: Option<String>,
+    index: Option<Vec<String>>,
+    error_page: Option<BTreeMap<String, String>>,
+    proxy: ProxyDraft,
+    grpc: GrpcDraft,
+    apps: AppsDraft,
+    reply: ReplyDraft,
+    body: BodyDraft,
+    access: AccessDraft,
+    http2: Http2Draft,
+    http3: Http3Draft,
+    extra: ExtraDraft,
+}
+
+struct Placed {
+    file: String,
+    line: usize,
+}
+
+impl Placed {
+    fn invalid(&self, message: impl AsRef<str>) -> ConfigError {
+        ConfigError::Invalid(format!("{}:{}: {}", self.file, self.line, message.as_ref()))
+    }
+}
+
+fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
+    let mut limits = Limits {
+        connections: None,
+        header_small: None,
+        header_large: None,
+        body: None,
+        header_timeout: None,
+        body_timeout: None,
+        write_timeout: None,
+        shutdown_timeout: None,
+    };
+    let mut http = None;
+    let mut stream_body = None;
+    let mut mail_body = None;
+    for stmt in stmts {
+        let placed = place_of(&stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "worker_shutdown_timeout" => {
+                let value = one_time(&args, &placed)?;
+                Limits::set(&mut limits.shutdown_timeout, value, &placed, &name)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "events" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у events нет аргументов"));
+                }
+                parse_events(&body, &mut limits)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "http" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у http нет аргументов"));
+                }
+                if http.is_some() {
+                    return Err(placed.invalid("блок http повторяется"));
+                }
+                http = Some(body);
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "stream" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у stream нет аргументов"));
+                }
+                if stream_body.is_some() {
+                    return Err(placed.invalid("блок stream повторяется"));
+                }
+                stream_body = Some(body);
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "mail" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у mail нет аргументов"));
+                }
+                if mail_body.is_some() {
+                    return Err(placed.invalid("блок mail повторяется"));
+                }
+                mail_body = Some(body);
+            }
+            other => return Err(reject(&other)),
+        }
+    }
+    if http.is_none() && stream_body.is_none() && mail_body.is_none() {
+        return Err(ConfigError::Invalid("нет блока http".into()));
+    }
+    let stream = if let Some(body) = &stream_body {
+        parse_stream(body, base)?
+    } else {
+        Runtime::default()
+    };
+    let mail = if let Some(body) = &mail_body {
+        parse_mail(body, base)?
+    } else {
+        MailRuntime::default()
+    };
+    let serve_http = http.is_some();
+    let (listen, sites, tls, http2, http3, others, jobs, zones, http_vars) =
+        if let Some(body) = http {
+            let (endpoints, jobs, zones, http_vars) = parse_http(&body, &mut limits, base)?;
+            let mut endpoints = endpoints.into_iter();
+            let first = endpoints
+                .next()
+                .ok_or_else(|| ConfigError::Invalid("нет listen".into()))?;
+            (
+                first.listen,
+                first.sites,
+                first.tls,
+                first.http2,
+                first.http3,
+                endpoints.collect::<Vec<_>>(),
+                jobs,
+                zones,
+                http_vars,
+            )
+        } else {
+            (
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                Vec::new(),
+                None,
+                super::Http2::default(),
+                super::Http3::default(),
+                Vec::new(),
+                Vec::new(),
+                Arc::new(Zones::default()),
+                Arc::new(crate::vars::HttpVars::default()),
+            )
+        };
+    let header = match (limits.header_small, limits.header_large) {
+        (Some(small), Some(large)) if large < small => {
+            return Err(ConfigError::Invalid(
+                "large_client_header_buffers меньше client_header_buffer_size".into(),
+            ));
+        }
+        (_, Some(large)) => large,
+        (Some(small), None) => small,
+        (None, None) => 8 * 1024,
+    };
+    let read_timeout = match (limits.header_timeout, limits.body_timeout) {
+        (Some(header), Some(body)) => header.min(body),
+        (Some(value), None) | (None, Some(value)) => value,
+        (None, None) => Duration::from_secs(60),
+    };
+    Ok(Config {
+        listen,
+        max_connections: in_range(
+            "worker_connections",
+            limits.connections.unwrap_or(512),
+            1,
+            MAX_CONNECTIONS,
+        )?,
+        max_header_bytes: in_range("заголовок", header, MIN_HEADER_BYTES, MAX_HEADER_BYTES)?,
+        max_body_bytes: in_range(
+            "client_max_body_size",
+            limits.body.unwrap_or(1024 * 1024),
+            1,
+            MAX_BODY_BYTES,
+        )?,
+        read_timeout: check_duration("таймаут чтения", read_timeout)?,
+        write_timeout: check_duration(
+            "send_timeout",
+            limits
+                .write_timeout
+                .unwrap_or_else(|| Duration::from_secs(60)),
+        )?,
+        shutdown_timeout: check_duration(
+            "worker_shutdown_timeout",
+            limits
+                .shutdown_timeout
+                .unwrap_or_else(|| Duration::from_secs(60)),
+        )?,
+        sites,
+        tls,
+        others,
+        challenges: crate::acme::ChallengeBoard::new(),
+        acme: jobs,
+        zones,
+        http_vars,
+        http2,
+        http3,
+        serve_http,
+        stream,
+        mail,
+    })
+}
+
+fn parse_events(body: &[Stmt], limits: &mut Limits) -> Result<(), ConfigError> {
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "worker_connections" => {
+                let value = one_u32(args, &placed)?;
+                Limits::set(&mut limits.connections, value, &placed, name)?;
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    Ok(())
+}
+
+type HttpBuilt = (
+    Vec<super::Endpoint>,
+    Vec<crate::acme::Job>,
+    Arc<Zones>,
+    Arc<HttpVars>,
+);
+
+fn parse_http(body: &[Stmt], limits: &mut Limits, base: &Path) -> Result<HttpBuilt, ConfigError> {
+    let mut inherit = Inherit {
+        root: None,
+        index: None,
+        error_page: None,
+        proxy: fresh_draft(),
+        grpc: fresh_grpc(),
+        apps: fresh_apps(),
+        reply: fresh_reply(),
+        body: fresh_body(),
+        access: fresh_access(),
+        http2: fresh_http2(),
+        http3: fresh_http3(),
+        extra: fresh_extra(),
+    };
+    let mut zones = Zones::default();
+    let mut servers = Vec::new();
+    let mut upstreams = BTreeMap::new();
+    let mut issuers = BTreeMap::new();
+    let mut known = HashSet::new();
+    collect_var_names(body, &mut known);
+    let mut owners: HashMap<String, &'static str> = HashMap::new();
+    let mut http_vars = HttpVars::default();
+    let mut rewrite_log = false;
+    let mut caches = BTreeMap::new();
+    for stmt in body {
+        if let Stmt::Block { name, .. } = stmt {
+            if name == "server" || name == "upstream" || name == "acme_issuer" {
+                continue;
+            }
+        }
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
+                let value = one_size(args, &placed)?;
+                Limits::set(&mut limits.body, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "large_client_header_buffers" => {
+                if args.len() != 2 {
+                    return Err(placed.invalid("large_client_header_buffers: число и размер"));
+                }
+                let _count = parse_u32(&args[0])
+                    .map_err(|_| placed.invalid("large_client_header_buffers: число буферов"))?;
+                if _count == 0 {
+                    return Err(placed.invalid("large_client_header_buffers: число буферов 0"));
+                }
+                let size = parse_size(&args[1])
+                    .map_err(|_| placed.invalid("large_client_header_buffers: размер"))?;
+                Limits::set(&mut limits.header_large, size, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_header_buffer_size" => {
+                let value = one_size(args, &placed)?;
+                Limits::set(&mut limits.header_small, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_header_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.header_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_body_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.body_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "send_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.write_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "root" => {
+                let value = one_string(args, &placed)?;
+                reject_var_path(&value, &placed, name)?;
+                Limits::set(&mut inherit.root, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "index" => {
+                let value = index_args(args, &placed)?;
+                Limits::set(&mut inherit.index, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "error_page" => {
+                merge_error_page(&mut inherit.error_page, args, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "proxy_cache_path" => {
+                let zone = parse_cache_path(args, &placed, base)?;
+                if caches.contains_key(zone.name()) {
+                    return Err(placed.invalid(format!("zone {} повторяется", zone.name())));
+                }
+                caches.insert(zone.name().to_string(), zone);
+            }
+            Stmt::Dir { name, args, .. } if is_proxy_directive(name) => {
+                apply_proxy(name, args, &placed, &mut inherit.proxy, &known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
+                apply_grpc(name, args, &placed, &mut inherit.grpc, base)?;
+            }
+            Stmt::Dir { name, args, .. } if is_app_directive(name) => {
+                apply_app(name, args, &placed, &mut inherit.apps, &known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
+                apply_reply(name, args, &placed, &mut inherit.reply, &known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_body_directive(name) => {
+                apply_body(name, args, &placed, &mut inherit.body, &known)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "rewrite_log" => {
+                rewrite_log = on_off(args, &placed, name)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "map" => {
+                let map = parse_map(args, body, &placed, &known)?;
+                claim_var(&mut owners, &map.dest, "map", &placed)?;
+                http_vars.maps.push(map);
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "geo" => {
+                let geo = parse_geo(args, body, &placed, &known)?;
+                claim_var(&mut owners, &geo.dest, "geo", &placed)?;
+                http_vars.geos.push(geo);
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "split_clients" => {
+                let split = parse_split(args, body, &placed, &known)?;
+                claim_var(&mut owners, &split.dest, "split", &placed)?;
+                http_vars.splits.push(split);
+            }
+            Stmt::Dir { name, args, .. } if name == "limit_conn_zone" => {
+                let (kind, zone, size) = conn_zone(args, &placed)?;
+                if zones.conn(&zone).is_some() {
+                    return Err(placed.invalid(format!("zone {zone} повторяется")));
+                }
+                zones.insert_conn(zone, kind, size);
+            }
+            Stmt::Dir { name, args, .. } if name == "limit_req_zone" => {
+                let (kind, zone, size, rate) = req_zone(args, &placed)?;
+                if zones.req(&zone).is_some() {
+                    return Err(placed.invalid(format!("zone {zone} повторяется")));
+                }
+                zones.insert_req(zone, kind, size, rate);
+            }
+            Stmt::Dir { name, args, .. } if is_access_directive(name) => {
+                apply_access(name, args, &placed, base, &mut inherit.access)?;
+            }
+            Stmt::Dir { name, args, .. } if is_http2_directive(name) => {
+                apply_http2(name, args, &placed, &mut inherit.http2)?;
+            }
+            Stmt::Dir { name, args, .. } if is_http3_directive(name) => {
+                apply_http3(name, args, &placed, &mut inherit.http3)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "otel_exporter" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у otel_exporter нет аргументов"));
+                }
+                if inherit.extra.otel_endpoint.is_some() {
+                    return Err(placed.invalid("otel_exporter повторяется"));
+                }
+                inherit.extra.otel_endpoint = parse_otel_exporter(body)?;
+            }
+            Stmt::Dir { name, args, .. } if is_extra_directive(name) => {
+                apply_extra(
+                    name,
+                    args,
+                    &placed,
+                    ExtraAt::Http,
+                    base,
+                    &known,
+                    &mut inherit.extra,
+                )?;
+            }
+            Stmt::Dir { name, args, .. } if name == "acme_shared_zone" => {
+                if args.len() > 1 || args.first().is_some_and(|arg| !arg.starts_with("zone=")) {
+                    return Err(placed.invalid("acme_shared_zone"));
+                }
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    for stmt in body {
+        let placed = place_of(stmt);
+        if let Stmt::Block {
+            name, args, body, ..
+        } = stmt
+        {
+            if name == "acme_issuer" {
+                let (issuer_name, issuer) = parse_issuer(args, body, base, &placed)?;
+                if issuers.insert(issuer_name.clone(), issuer).is_some() {
+                    return Err(placed.invalid(format!("acme_issuer {issuer_name} повторяется")));
+                }
+            }
+        }
+    }
+    for stmt in body {
+        let placed = place_of(stmt);
+        if let Stmt::Block {
+            name, args, body, ..
+        } = stmt
+        {
+            if name == "upstream" {
+                let (group_name, group) = parse_upstream(args, body, &placed)?;
+                if upstreams.insert(group_name.clone(), group).is_some() {
+                    return Err(placed.invalid(format!("upstream {group_name} повторяется")));
+                }
+            }
+        }
+    }
+    for stmt in body {
+        let placed = place_of(stmt);
+        if let Stmt::Block {
+            name, args, body, ..
+        } = stmt
+        {
+            if name == "server" {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у server нет аргументов"));
+                }
+                servers.push(parse_server(
+                    body,
+                    &inherit,
+                    limits,
+                    base,
+                    &known,
+                    &mut owners,
+                    rewrite_log,
+                )?);
+            }
+        }
+    }
+    if servers.is_empty() {
+        return Err(ConfigError::Invalid("нет блока server".into()));
+    }
+    if let Some(src) = &inherit.extra.geo_country {
+        http_vars.geoip.install_country(&src.path).map_err(|_| {
+            ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
+        })?;
+    }
+    if let Some(src) = &inherit.extra.geo_city {
+        http_vars.geoip.install_city(&src.path).map_err(|_| {
+            ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
+        })?;
+    }
+    http_vars.otel = OtelExport {
+        service: inherit
+            .extra
+            .otel_service
+            .clone()
+            .unwrap_or_else(|| "nginr".to_string()),
+        resource: inherit.extra.otel_resource.clone(),
+        endpoint: inherit.extra.otel_endpoint.clone(),
+    };
+    let zones = Arc::new(zones);
+    let (endpoints, jobs) = assemble(servers, &upstreams, &issuers, &zones, &caches)?;
+    Ok((endpoints, jobs, zones, Arc::new(http_vars)))
+}
+
+struct IssuerDraft {
+    directory: String,
+    state: PathBuf,
+    contact: Option<String>,
+    account_key: Option<PathBuf>,
+}
+
+fn parse_issuer(
+    args: &[String],
+    body: &[Stmt],
+    base: &Path,
+    placed: &Placed,
+) -> Result<(String, IssuerDraft), ConfigError> {
+    let name = one_string(args, placed)?;
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(placed.invalid("имя acme_issuer"));
+    }
+    let mut directory = None;
+    let mut state = None;
+    let mut contact = None;
+    let mut account_key = None;
+    let mut terms = false;
+    let mut challenge_set = false;
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "uri" => {
+                if directory.is_some() {
+                    return Err(placed.invalid("uri повторяется"));
+                }
+                let value = one_string(args, &placed)?;
+                if !(value.starts_with("https://") || crate::acme::loopback_directory(&value)) {
+                    return Err(placed.invalid("uri acme должен быть https"));
+                }
+                directory = Some(value);
+            }
+            Stmt::Dir { name, args, .. } if name == "state_path" => {
+                if state.is_some() {
+                    return Err(placed.invalid("state_path повторяется"));
+                }
+                let value = one_string(args, &placed)?;
+                if value == "off" {
+                    return Err(placed.invalid("state_path off ещё не принимается"));
+                }
+                state = Some(config_file(base, &value, &placed, name)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "accept_terms_of_service" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("accept_terms_of_service"));
+                }
+                terms = true;
+            }
+            Stmt::Dir { name, args, .. } if name == "challenge" => {
+                if challenge_set {
+                    return Err(placed.invalid("challenge повторяется"));
+                }
+                challenge_set = true;
+                let value = one_string(args, &placed)?;
+                if value != "http-01" && value != "http" {
+                    return Err(placed.invalid("challenge: эта проверка ещё не принимается"));
+                }
+            }
+            Stmt::Dir { name, args, .. } if name == "contact" => {
+                if contact.is_some() {
+                    return Err(placed.invalid("contact повторяется"));
+                }
+                let value = one_string(args, &placed)?;
+                if !value.starts_with("mailto:") || value.contains(['\r', '\n', ' ']) {
+                    return Err(placed.invalid("contact"));
+                }
+                contact = Some(value);
+            }
+            Stmt::Dir { name, args, .. } if name == "account_key" => {
+                if account_key.is_some() {
+                    return Err(placed.invalid("account_key повторяется"));
+                }
+                let value = one_string(args, &placed)?;
+                if value == "ecdsa:256" {
+                    account_key = Some(None);
+                } else if value.starts_with("ecdsa:") || value.starts_with("rsa:") {
+                    return Err(placed.invalid("account_key: этот ключ ещё не принимается"));
+                } else {
+                    account_key = Some(Some(config_file(base, &value, &placed, name)?));
+                }
+            }
+            Stmt::Dir { name, args, .. } if name == "ssl_verify" => {
+                let value = one_string(args, &placed)?;
+                if value != "on" {
+                    return Err(placed.invalid("ssl_verify off не принимается"));
+                }
+            }
+            Stmt::Dir { name, args, .. } if name == "common_name_in_csr" => {
+                let value = one_string(args, &placed)?;
+                if value != "off" {
+                    return Err(placed.invalid("common_name_in_csr ещё не принимается"));
+                }
+            }
+            Stmt::Dir { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "external_account_key"
+                        | "profile"
+                        | "preferred_chain"
+                        | "ssl_trusted_certificate"
+                ) =>
+            {
+                return Err(placed.invalid(format!("{name} ещё не принимается")));
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    if !terms {
+        return Err(placed.invalid("нет accept_terms_of_service"));
+    }
+    let directory = directory.ok_or_else(|| placed.invalid("нет uri"))?;
+    let state = state.unwrap_or_else(|| base.join(format!("acme_{name}")));
+    let account_key = account_key.flatten();
+    Ok((
+        name,
+        IssuerDraft {
+            directory,
+            state,
+            contact,
+            account_key,
+        },
+    ))
+}
+
+fn parse_acme_certificate(
+    args: &[String],
+    placed: &Placed,
+) -> Result<(String, Option<Vec<String>>), ConfigError> {
+    let Some(issuer) = args.first() else {
+        return Err(placed.invalid("acme_certificate"));
+    };
+    if issuer.is_empty() {
+        return Err(placed.invalid("acme_certificate"));
+    }
+    let mut names = Vec::new();
+    for arg in &args[1..] {
+        if let Some(alg) = arg.strip_prefix("key=") {
+            if alg != "ecdsa:256" {
+                return Err(placed.invalid("acme_certificate: этот ключ ещё не принимается"));
+            }
+            continue;
+        }
+        if !dns_name(arg) {
+            return Err(placed.invalid("acme_certificate: имя"));
+        }
+        names.push(arg.to_ascii_lowercase());
+    }
+    let names = if names.is_empty() { None } else { Some(names) };
+    Ok((issuer.clone(), names))
+}
+
+fn dns_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.contains('*')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn assemble(
+    servers: Vec<BuiltServer>,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+    issuers: &BTreeMap<String, IssuerDraft>,
+    zones: &Zones,
+    caches: &BTreeMap<String, Arc<CacheZone>>,
+) -> Result<(Vec<super::Endpoint>, Vec<crate::acme::Job>), ConfigError> {
+    let mut order = Vec::new();
+    let mut groups: BTreeMap<SocketAddr, Vec<BuiltServer>> = BTreeMap::new();
+    for server in servers {
+        let addr = server
+            .listen
+            .ok_or_else(|| ConfigError::Invalid("нет listen".into()))?;
+        if !order.contains(&addr) {
+            order.push(addr);
+        }
+        groups.entry(addr).or_default().push(server);
+    }
+    let mut endpoints = Vec::new();
+    let mut jobs = Vec::new();
+    for addr in order {
+        let group = groups.remove(&addr).unwrap_or_default();
+        let (endpoint, more) = finish_group(addr, group, upstreams, issuers, zones, caches)?;
+        endpoints.push(endpoint);
+        jobs.extend(more);
+    }
+    if !jobs.is_empty() {
+        let plain: Vec<u16> = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.tls.is_none())
+            .map(|endpoint| endpoint.listen.port())
+            .collect();
+        if plain.is_empty() {
+            return Err(ConfigError::Invalid("для acme нужен listen без ssl".into()));
+        }
+        let public_ca = jobs
+            .iter()
+            .any(|job| !crate::acme::loopback_directory(&job.directory));
+        if public_ca && !plain.contains(&80) {
+            return Err(ConfigError::Invalid("для acme нужен listen 80".into()));
+        }
+    }
+    Ok((endpoints, jobs))
+}
+
+fn finish_group(
+    addr: SocketAddr,
+    mut servers: Vec<BuiltServer>,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+    issuers: &BTreeMap<String, IssuerDraft>,
+    zones: &Zones,
+    caches: &BTreeMap<String, Arc<CacheZone>>,
+) -> Result<(super::Endpoint, Vec<crate::acme::Job>), ConfigError> {
+    if servers.is_empty() {
+        return Err(ConfigError::Invalid("нет listen".into()));
+    }
+    let ssl = servers[0].ssl;
+    if servers.iter().any(|server| server.ssl != ssl) {
+        return Err(ConfigError::Invalid(
+            "listen ssl различается на одном адресе".into(),
+        ));
+    }
+    let mut names_seen = BTreeSet::new();
+    let mut defaults = 0u32;
+    for server in &servers {
+        if server.default {
+            defaults += 1;
+        }
+        for name in &server.names {
+            if !names_seen.insert(name.clone()) {
+                return Err(ConfigError::Invalid(format!(
+                    "имя сервера повторяется ({name})"
+                )));
+            }
+        }
+    }
+    if defaults > 1 {
+        return Err(ConfigError::Invalid(
+            "серверов по умолчанию больше одного".into(),
+        ));
+    }
+    if defaults == 0 {
+        servers[0].default = true;
+    }
+    let protocols = same_value(
+        servers.iter().map(|server| server.protocols),
+        "ssl_protocols различается на одном адресе",
+    )?;
+    let client_ca = same_value(
+        servers.iter().map(|server| server.client_ca.clone()),
+        "ssl_client_certificate различается на одном адресе",
+    )?;
+    let http2 = same_value(
+        servers
+            .iter()
+            .map(|server| finish_http2(&server.http2, server.listen_http2))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter(),
+        "http2 различается на одном адресе",
+    )?;
+    let quic = same_value(
+        servers.iter().map(|server| server.listen_quic),
+        "quic различается на одном адресе",
+    )?;
+    let http3 = same_value(
+        servers
+            .iter()
+            .map(|server| finish_http3(&server.http3, server.listen_quic)),
+        "http3 различается на одном адресе",
+    )?;
+    let mut sites = Vec::with_capacity(servers.len());
+    let mut identities = Vec::new();
+    let mut pending = Vec::new();
+    for server in servers {
+        if let Some(issuer_name) = &server.acme_issuer {
+            if !ssl {
+                return Err(ConfigError::Invalid(
+                    "acme_certificate без listen ssl".into(),
+                ));
+            }
+            let issuer = issuers
+                .get(issuer_name)
+                .ok_or_else(|| ConfigError::Invalid(format!("нет acme_issuer {issuer_name}")))?;
+            let names = server
+                .acme_names
+                .clone()
+                .unwrap_or_else(|| server.names.clone());
+            if names.is_empty() {
+                return Err(ConfigError::Invalid("acme_certificate без имени".into()));
+            }
+            pending.push((issuer, names, server.default));
+        } else if ssl {
+            let cert = server
+                .certificate
+                .clone()
+                .ok_or_else(|| ConfigError::Invalid("ssl без сертификата или ключа".into()))?;
+            let key = server
+                .key
+                .clone()
+                .ok_or_else(|| ConfigError::Invalid("ssl без сертификата или ключа".into()))?;
+            identities.push(crate::tls::Identity {
+                names: server.names.clone(),
+                default: server.default,
+                cert,
+                key,
+            });
+        }
+        sites.push(finish_server(server, upstreams, zones, caches)?);
+    }
+    if quic {
+        if !ssl || identities.is_empty() {
+            return Err(ConfigError::Invalid("quic без сертификата".into()));
+        }
+        let (_, tls13) = protocols.unwrap_or((true, true));
+        if !tls13 {
+            return Err(ConfigError::Invalid("HTTP/3 требует TLSv1.3".into()));
+        }
+    }
+    let tls = if ssl {
+        let (tls12, tls13) = protocols.unwrap_or((true, true));
+        let setup = if identities.is_empty() {
+            crate::tls::build_waiting(tls12, tls13, client_ca.as_deref(), http2.on)
+                .map_err(ConfigError::Invalid)?
+        } else {
+            crate::tls::build(crate::tls::TlsRequest {
+                identities,
+                tls12,
+                tls13,
+                client_ca,
+                http2: http2.on,
+            })
+            .map_err(ConfigError::Invalid)?
+        };
+        let mut jobs = Vec::new();
+        for (issuer, names, default) in pending {
+            jobs.push(crate::acme::Job {
+                directory: issuer.directory.clone(),
+                state: issuer.state.clone(),
+                contact: issuer.contact.clone(),
+                account_key: issuer.account_key.clone(),
+                names,
+                slots: std::sync::Arc::clone(&setup.slots),
+                default_server: default,
+            });
+        }
+        Some((setup, jobs))
+    } else {
+        None
+    };
+    let (tls, jobs) = match tls {
+        Some((setup, jobs)) => (Some(setup), jobs),
+        None => (None, Vec::new()),
+    };
+    Ok((
+        super::Endpoint {
+            listen: addr,
+            sites,
+            tls,
+            http2,
+            http3,
+        },
+        jobs,
+    ))
+}
+
+fn same_value<T: PartialEq>(
+    values: impl Iterator<Item = T>,
+    message: &str,
+) -> Result<T, ConfigError> {
+    let mut values = values;
+    let Some(first) = values.next() else {
+        return Err(ConfigError::Invalid("нет listen".into()));
+    };
+    for value in values {
+        if value != first {
+            return Err(ConfigError::Invalid(message.into()));
+        }
+    }
+    Ok(first)
+}
+
+struct BuiltServer {
+    names: Vec<String>,
+    default: bool,
+    listen: Option<SocketAddr>,
+    ssl: bool,
+    listen_http2: bool,
+    listen_quic: bool,
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
+    protocols: Option<(bool, bool)>,
+    verify_client: Option<bool>,
+    client_ca: Option<PathBuf>,
+    acme_issuer: Option<String>,
+    acme_names: Option<Vec<String>>,
+    redirect: Option<super::ReturnTo>,
+    script: Vec<Op>,
+    rewrite_log: bool,
+    root: Option<String>,
+    alias: Option<String>,
+    index: Option<Vec<String>>,
+    try_files: Option<Vec<String>>,
+    error_page: Option<BTreeMap<String, String>>,
+    locations: Vec<BuiltLocation>,
+    reply: ReplyDraft,
+    body: BodyDraft,
+    access: AccessDraft,
+    http2: Http2Draft,
+    http3: Http3Draft,
+    extra: ExtraDraft,
+}
+
+struct BuiltLocation {
+    kind: LocationKind,
+    root: Option<String>,
+    alias: Option<String>,
+    index: Option<Vec<String>>,
+    try_files: Option<Vec<String>>,
+    error_page: Option<BTreeMap<String, String>>,
+    pass: Option<ParsedPass>,
+    grpc: Option<ParsedGrpc>,
+    app: Option<ParsedApp>,
+    draft: ProxyDraft,
+    grpc_draft: GrpcDraft,
+    app_draft: AppsDraft,
+    reply: ReplyDraft,
+    body: BodyDraft,
+    access: AccessDraft,
+    script: Vec<Op>,
+    rewrite_log: bool,
+    extra: ExtraDraft,
+}
+
+fn parse_server(
+    body: &[Stmt],
+    inherit: &Inherit,
+    limits: &mut Limits,
+    base: &Path,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
+    rewrite_log: bool,
+) -> Result<BuiltServer, ConfigError> {
+    let mut server = BuiltServer {
+        names: Vec::new(),
+        default: false,
+        listen: None,
+        ssl: false,
+        listen_http2: false,
+        listen_quic: false,
+        certificate: None,
+        key: None,
+        protocols: None,
+        verify_client: None,
+        client_ca: None,
+        acme_issuer: None,
+        acme_names: None,
+        redirect: None,
+        script: Vec::new(),
+        rewrite_log,
+        root: inherit.root.clone(),
+        alias: None,
+        index: inherit.index.clone(),
+        try_files: None,
+        error_page: inherit.error_page.clone(),
+        locations: Vec::new(),
+        reply: child_reply(&inherit.reply),
+        body: child_body(&inherit.body),
+        access: child_access(&inherit.access),
+        http2: inherit.http2.clone(),
+        http3: child_http3(&inherit.http3),
+        extra: child_extra(&inherit.extra),
+    };
+    let mut draft = child_draft(&inherit.proxy);
+    let mut grpc_draft = child_grpc(&inherit.grpc);
+    let mut apps_draft = child_apps(&inherit.apps);
+    for stmt in body {
+        if let Stmt::Block { name, .. } = stmt {
+            if name == "location" {
+                continue;
+            }
+        }
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "listen" => {
+                let (addr, default_server, ssl, http2, quic) = parse_listen(args, &placed)?;
+                if let Some(existing) = server.listen {
+                    if existing != addr
+                        || server.ssl != ssl
+                        || server.listen_http2 != http2
+                        || server.listen_quic != quic
+                    {
+                        return Err(placed.invalid("listen задан по-разному"));
+                    }
+                } else {
+                    server.listen = Some(addr);
+                    server.ssl = ssl;
+                    server.listen_http2 = http2;
+                    server.listen_quic = quic;
+                }
+                if default_server {
+                    server.default = true;
+                }
+            }
+            Stmt::Dir { name, args, .. } if name == "ssl_certificate" => {
+                if server.certificate.is_some() {
+                    return Err(placed.invalid("ssl_certificate повторяется"));
+                }
+                let text = one_string(args, &placed)?;
+                reject_var_path(&text, &placed, name)?;
+                server.certificate = Some(config_file(base, &text, &placed, name)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "ssl_certificate_key" => {
+                if server.key.is_some() {
+                    return Err(placed.invalid("ssl_certificate_key повторяется"));
+                }
+                let text = one_string(args, &placed)?;
+                reject_var_path(&text, &placed, name)?;
+                server.key = Some(config_file(base, &text, &placed, name)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "ssl_protocols" => {
+                if server.protocols.is_some() {
+                    return Err(placed.invalid("ssl_protocols повторяется"));
+                }
+                server.protocols = Some(parse_protocols(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "ssl_client_certificate" => {
+                if server.client_ca.is_some() {
+                    return Err(placed.invalid("ssl_client_certificate повторяется"));
+                }
+                server.client_ca = Some(config_file(
+                    base,
+                    &one_string(args, &placed)?,
+                    &placed,
+                    name,
+                )?);
+            }
+            Stmt::Dir { name, args, .. } if name == "ssl_verify_client" => {
+                let value = one_string(args, &placed)?;
+                let enabled = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    "optional" | "optional_no_ca" => {
+                        return Err(placed.invalid("ssl_verify_client optional ещё не принимается"));
+                    }
+                    _ => return Err(placed.invalid("ssl_verify_client")),
+                };
+                if server.verify_client.is_some() {
+                    return Err(placed.invalid("ssl_verify_client повторяется"));
+                }
+                server.verify_client = Some(enabled);
+            }
+            Stmt::Dir { name, args, .. } if name == "acme_certificate" => {
+                let (issuer, names) = parse_acme_certificate(args, &placed)?;
+                if server.acme_issuer.is_some() {
+                    return Err(placed.invalid("acme_certificate повторяется"));
+                }
+                server.acme_issuer = Some(issuer);
+                server.acme_names = names;
+            }
+            Stmt::Dir { name, args, .. } if name == "return" => {
+                if server.redirect.is_some() {
+                    return Err(placed.invalid("return повторяется"));
+                }
+                server.redirect = Some(parse_return(args, &placed, known)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "server_name" => {
+                let names = server_names(args, &placed)?;
+                server.names.extend(names);
+            }
+            Stmt::Dir { name, args, .. } if name == "root" => {
+                let value = one_string(args, &placed)?;
+                reject_var_path(&value, &placed, name)?;
+                server.root = Some(value);
+                server.alias = None;
+            }
+            Stmt::Dir { name, args, .. } if is_script_directive(name) => {
+                server
+                    .script
+                    .push(parse_script_dir(name, args, &placed, known, owners)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "rewrite_log" => {
+                server.rewrite_log = on_off(args, &placed, name)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "if" => {
+                server
+                    .script
+                    .push(parse_if(args, body, &placed, known, owners)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "index" => {
+                server.index = Some(index_args(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "try_files" => {
+                server.try_files = Some(args.clone());
+            }
+            Stmt::Dir { name, args, .. } if name == "error_page" => {
+                merge_error_page(&mut server.error_page, args, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
+                let value = one_size(args, &placed)?;
+                Limits::set(&mut limits.body, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_header_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.header_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_body_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.body_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "send_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.write_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "large_client_header_buffers" => {
+                return Err(placed.invalid("директива large_client_header_buffers не в этом блоке"));
+            }
+            Stmt::Dir { name, args, .. } if is_proxy_directive(name) => {
+                apply_proxy(name, args, &placed, &mut draft, known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
+                apply_grpc(name, args, &placed, &mut grpc_draft, base)?;
+            }
+            Stmt::Dir { name, args, .. } if is_app_directive(name) => {
+                apply_app(name, args, &placed, &mut apps_draft, known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
+                apply_reply(name, args, &placed, &mut server.reply, known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_body_directive(name) => {
+                apply_body(name, args, &placed, &mut server.body, known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_access_directive(name) => {
+                apply_access(name, args, &placed, base, &mut server.access)?;
+            }
+            Stmt::Dir { name, args, .. } if is_http2_directive(name) => {
+                apply_http2(name, args, &placed, &mut server.http2)?;
+            }
+            Stmt::Dir { name, args, .. } if is_http3_directive(name) => {
+                apply_http3(name, args, &placed, &mut server.http3)?;
+            }
+            Stmt::Dir { name, args, .. } if is_extra_directive(name) => {
+                apply_extra(
+                    name,
+                    args,
+                    &placed,
+                    ExtraAt::Server,
+                    base,
+                    known,
+                    &mut server.extra,
+                )?;
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    let reply_parent = server.reply.clone();
+    let body_parent = server.body.clone();
+    let access_parent = server.access.clone();
+    for stmt in body {
+        let placed = place_of(stmt);
+        if let Stmt::Block {
+            name, args, body, ..
+        } = stmt
+        {
+            if name == "location" {
+                server.locations.push(parse_location_block(
+                    args,
+                    body,
+                    limits,
+                    &placed,
+                    Inherited {
+                        proxy: &draft,
+                        grpc: &grpc_draft,
+                        apps: &apps_draft,
+                        reply: &reply_parent,
+                        body: &body_parent,
+                        access: &access_parent,
+                        extra: &server.extra,
+                    },
+                    base,
+                    &mut ScriptCtx {
+                        known,
+                        owners,
+                        rewrite_log: server.rewrite_log,
+                    },
+                )?);
+            }
+        }
+    }
+    check_ssl(&server)?;
+    Ok(server)
+}
+
+fn check_ssl(server: &BuiltServer) -> Result<(), ConfigError> {
+    let has_files = server.certificate.is_some() || server.key.is_some();
+    let has_material = has_files
+        || server.protocols.is_some()
+        || server.verify_client.is_some()
+        || server.client_ca.is_some();
+    if !server.ssl {
+        if server.acme_issuer.is_some() {
+            return Err(ConfigError::Invalid(
+                "acme_certificate без listen ssl".into(),
+            ));
+        }
+        if has_material {
+            return Err(ConfigError::Invalid("ssl-директива без listen ssl".into()));
+        }
+        return Ok(());
+    }
+    if has_files && server.acme_issuer.is_some() {
+        return Err(ConfigError::Invalid(
+            "ssl_certificate вместе с acme_certificate".into(),
+        ));
+    }
+    if !has_files && server.acme_issuer.is_none() {
+        return Err(ConfigError::Invalid("ssl без сертификата или ключа".into()));
+    }
+    if has_files && (server.certificate.is_none() || server.key.is_none()) {
+        return Err(ConfigError::Invalid("ssl без сертификата или ключа".into()));
+    }
+    match (server.verify_client, server.client_ca.is_some()) {
+        (Some(true), false) => {
+            return Err(ConfigError::Invalid(
+                "ssl_verify_client без ssl_client_certificate".into(),
+            ));
+        }
+        (Some(false) | None, true) => {
+            return Err(ConfigError::Invalid(
+                "ssl_client_certificate без ssl_verify_client on".into(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct Inherited<'a> {
+    proxy: &'a ProxyDraft,
+    grpc: &'a GrpcDraft,
+    apps: &'a AppsDraft,
+    reply: &'a ReplyDraft,
+    body: &'a BodyDraft,
+    access: &'a AccessDraft,
+    extra: &'a ExtraDraft,
+}
+
+struct ScriptCtx<'a> {
+    known: &'a HashSet<String>,
+    owners: &'a mut HashMap<String, &'static str>,
+    rewrite_log: bool,
+}
+
+fn parse_location_block(
+    args: &[String],
+    body: &[Stmt],
+    limits: &mut Limits,
+    placed: &Placed,
+    inherited: Inherited<'_>,
+    base: &Path,
+    script: &mut ScriptCtx<'_>,
+) -> Result<BuiltLocation, ConfigError> {
+    let kind = location_from_args(args, placed)?;
+    let mut draft = child_draft(inherited.proxy);
+    let mut grpc_draft = child_grpc(inherited.grpc);
+    let mut apps_draft = child_apps(inherited.apps);
+    let mut location = BuiltLocation {
+        kind,
+        root: None,
+        alias: None,
+        index: None,
+        try_files: None,
+        error_page: None,
+        pass: None,
+        grpc: None,
+        app: None,
+        draft: fresh_draft(),
+        grpc_draft: fresh_grpc(),
+        app_draft: fresh_apps(),
+        reply: child_reply(inherited.reply),
+        body: child_body(inherited.body),
+        access: child_access(inherited.access),
+        script: Vec::new(),
+        rewrite_log: script.rewrite_log,
+        extra: child_extra(inherited.extra),
+    };
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "root" => {
+                let value = one_string(args, &placed)?;
+                reject_var_path(&value, &placed, name)?;
+                location.root = Some(value);
+                location.alias = None;
+            }
+            Stmt::Dir { name, args, .. } if name == "alias" => {
+                let value = one_string(args, &placed)?;
+                reject_var_path(&value, &placed, name)?;
+                location.alias = Some(value);
+                location.root = None;
+            }
+            Stmt::Dir { name, args, .. } if is_script_directive(name) => {
+                location.script.push(parse_script_dir(
+                    name,
+                    args,
+                    &placed,
+                    script.known,
+                    script.owners,
+                )?);
+            }
+            Stmt::Dir { name, args, .. } if name == "rewrite_log" => {
+                location.rewrite_log = on_off(args, &placed, name)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "if" => {
+                location
+                    .script
+                    .push(parse_if(args, body, &placed, script.known, script.owners)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "index" => {
+                location.index = Some(index_args(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "try_files" => {
+                location.try_files = Some(args.clone());
+            }
+            Stmt::Dir { name, args, .. } if name == "error_page" => {
+                merge_error_page(&mut location.error_page, args, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
+                let value = one_size(args, &placed)?;
+                Limits::set(&mut limits.body, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "client_body_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.body_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "send_timeout" => {
+                let value = one_time(args, &placed)?;
+                Limits::set(&mut limits.write_timeout, value, &placed, name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "proxy_pass" => {
+                if location.pass.is_some() {
+                    return Err(placed.invalid("proxy_pass повторяется"));
+                }
+                if let Some(app) = &location.app {
+                    return Err(placed.invalid(format!("proxy_pass вместе с {}", app.directive)));
+                }
+                location.pass = Some(parse_proxy_pass(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "grpc_pass" => {
+                if location.grpc.is_some() {
+                    return Err(placed.invalid("grpc_pass повторяется"));
+                }
+                if let Some(app) = &location.app {
+                    return Err(placed.invalid(format!("grpc_pass вместе с {}", app.directive)));
+                }
+                location.grpc = Some(parse_grpc_pass(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if is_app_pass(name) => {
+                parse_app_pass_into(name, args, &placed, &mut location)?;
+            }
+            Stmt::Dir { name, args, .. } if is_proxy_directive(name) => {
+                apply_proxy(name, args, &placed, &mut draft, script.known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
+                apply_grpc(name, args, &placed, &mut grpc_draft, base)?;
+            }
+            Stmt::Dir { name, args, .. } if is_app_directive(name) => {
+                apply_app(name, args, &placed, &mut apps_draft, script.known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
+                apply_reply(name, args, &placed, &mut location.reply, script.known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_body_directive(name) => {
+                apply_body(name, args, &placed, &mut location.body, script.known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_access_directive(name) => {
+                apply_access(name, args, &placed, base, &mut location.access)?;
+            }
+            Stmt::Dir { name, args, .. } if is_extra_directive(name) => {
+                apply_extra(
+                    name,
+                    args,
+                    &placed,
+                    ExtraAt::Location,
+                    base,
+                    script.known,
+                    &mut location.extra,
+                )?;
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    if matches!(location.kind, LocationKind::Regex { .. }) && location.alias.is_some() {
+        return Err(placed.invalid("alias у регулярного location не задаётся"));
+    }
+    location.draft = draft;
+    location.grpc_draft = grpc_draft;
+    location.app_draft = apps_draft;
+    Ok(location)
+}
+
+fn location_from_args(args: &[String], placed: &Placed) -> Result<LocationKind, ConfigError> {
+    match args {
+        [path] => Ok(LocationKind::Prefix {
+            path: check_location_path(path).map_err(|err| placed.wrap(err))?,
+            skip_regex: false,
+        }),
+        [modifier, path] if modifier == "=" => Ok(LocationKind::Exact(
+            check_location_path(path).map_err(|err| placed.wrap(err))?,
+        )),
+        [modifier, path] if modifier == "^~" => Ok(LocationKind::Prefix {
+            path: check_location_path(path).map_err(|err| placed.wrap(err))?,
+            skip_regex: true,
+        }),
+        [modifier, pattern] if modifier == "~" => Ok(LocationKind::Regex {
+            ignore_case: false,
+            compiled: compile_regex(pattern, false).map_err(|err| placed.wrap(err))?,
+        }),
+        [modifier, pattern] if modifier == "~*" => Ok(LocationKind::Regex {
+            ignore_case: true,
+            compiled: compile_regex(pattern, true).map_err(|err| placed.wrap(err))?,
+        }),
+        _ => Err(placed.invalid("location: модификатор и путь")),
+    }
+}
+
+fn finish_server(
+    server: BuiltServer,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+    zones: &Zones,
+    caches: &BTreeMap<String, Arc<CacheZone>>,
+) -> Result<Site, ConfigError> {
+    if server.redirect.is_some() {
+        if !server.script.is_empty() {
+            return Err(ConfigError::Invalid("return вместе с rewrite".into()));
+        }
+        if !server.locations.is_empty()
+            || server.root.is_some()
+            || server.alias.is_some()
+            || server.try_files.is_some()
+            || server.index.is_some()
+            || server.error_page.is_some()
+        {
+            return Err(ConfigError::Invalid("return вместе с файлами".into()));
+        }
+        return Ok(Site {
+            names: server.names,
+            default: server.default,
+            locations: Vec::new(),
+            redirect: server.redirect,
+            reply: finish_reply(&server.reply, &server.body),
+            access: finish_access(&server.access, zones)?,
+            script: Vec::new(),
+            rewrite_log: server.rewrite_log,
+        });
+    }
+    let server_files = files_of(
+        &server.root,
+        &server.alias,
+        &server.index,
+        &server.try_files,
+        &server.error_page,
+        None,
+    )?;
+    let root_kind = LocationKind::Prefix {
+        path: "/".to_string(),
+        skip_regex: false,
+    };
+    let server_reply = seal_reply(
+        finish_reply(&server.reply, &server.body),
+        server_files.as_ref(),
+        &root_kind,
+    );
+    let server_access = finish_access(&server.access, zones)?;
+    let locations = if server.locations.is_empty() {
+        let files = server_files
+            .clone()
+            .ok_or_else(|| ConfigError::Invalid("server без каталога и без location".into()))?;
+        vec![Location {
+            kind: LocationKind::Prefix {
+                path: "/".to_string(),
+                skip_regex: false,
+            },
+            files: Some(files),
+            proxy: None,
+            grpc: None,
+            app: None,
+            reply: server_reply.clone(),
+            access: server_access.clone(),
+            script: Vec::new(),
+            rewrite_log: server.rewrite_log,
+            extra: finish_extra(&server.extra),
+        }]
+    } else {
+        let mut locations = Vec::new();
+        for location in server.locations {
+            let has_files = location.root.is_some()
+                || location.alias.is_some()
+                || location.index.is_some()
+                || location.try_files.is_some()
+                || location.error_page.is_some();
+            if location.pass.is_some() && location.grpc.is_some() {
+                return Err(ConfigError::Invalid("grpc_pass вместе с proxy_pass".into()));
+            }
+            if location.extra.stub_status {
+                if location.pass.is_some() {
+                    return Err(ConfigError::Invalid(
+                        "stub_status вместе с proxy_pass".into(),
+                    ));
+                }
+                if location.grpc.is_some() {
+                    return Err(ConfigError::Invalid(
+                        "stub_status вместе с grpc_pass".into(),
+                    ));
+                }
+                if location.app.is_some() {
+                    return Err(ConfigError::Invalid(
+                        "stub_status вместе с приложением".into(),
+                    ));
+                }
+                locations.push(Location {
+                    kind: location.kind,
+                    files: None,
+                    proxy: None,
+                    grpc: None,
+                    app: None,
+                    reply: finish_reply(&location.reply, &location.body),
+                    access: finish_access(&location.access, zones)?,
+                    script: location.script,
+                    rewrite_log: location.rewrite_log,
+                    extra: finish_extra(&location.extra),
+                });
+                continue;
+            }
+            if let Some(pass) = location.pass {
+                if has_files {
+                    return Err(ConfigError::Invalid("proxy_pass вместе с файлами".into()));
+                }
+                let proxy = build_proxy(&location.kind, pass, &location.draft, upstreams, caches)?;
+                locations.push(Location {
+                    kind: location.kind,
+                    files: None,
+                    proxy: Some(proxy),
+                    grpc: None,
+                    app: None,
+                    reply: finish_reply(&location.reply, &location.body),
+                    access: finish_access(&location.access, zones)?,
+                    script: location.script,
+                    rewrite_log: location.rewrite_log,
+                    extra: finish_extra(&location.extra),
+                });
+                continue;
+            }
+            if let Some(parsed) = location.grpc {
+                if has_files {
+                    return Err(ConfigError::Invalid("grpc_pass вместе с файлами".into()));
+                }
+                let grpc = build_grpc(parsed, &location.grpc_draft, upstreams)?;
+                locations.push(Location {
+                    kind: location.kind,
+                    files: None,
+                    proxy: None,
+                    grpc: Some(grpc),
+                    app: None,
+                    reply: finish_reply(&location.reply, &location.body),
+                    access: finish_access(&location.access, zones)?,
+                    script: location.script,
+                    rewrite_log: location.rewrite_log,
+                    extra: finish_extra(&location.extra),
+                });
+                continue;
+            }
+            if let Some(parsed) = location.app {
+                if has_files {
+                    return Err(ConfigError::Invalid(format!(
+                        "{} вместе с файлами",
+                        parsed.directive
+                    )));
+                }
+                let app = build_app(parsed, &location.app_draft, upstreams)?;
+                locations.push(Location {
+                    kind: location.kind,
+                    files: None,
+                    proxy: None,
+                    grpc: None,
+                    app: Some(app),
+                    reply: finish_reply(&location.reply, &location.body),
+                    access: finish_access(&location.access, zones)?,
+                    script: location.script,
+                    rewrite_log: location.rewrite_log,
+                    extra: finish_extra(&location.extra),
+                });
+                continue;
+            }
+            let (root, alias) = if location.alias.is_some() {
+                (None, location.alias.clone())
+            } else {
+                (location.root.clone().or_else(|| server.root.clone()), None)
+            };
+            let files = files_of(
+                &root,
+                &alias,
+                &location.index.clone().or_else(|| server.index.clone()),
+                &location
+                    .try_files
+                    .clone()
+                    .or_else(|| server.try_files.clone()),
+                &location
+                    .error_page
+                    .clone()
+                    .or_else(|| server.error_page.clone()),
+                server_files.as_ref(),
+            )?;
+            let files =
+                files.ok_or_else(|| ConfigError::Invalid("location без каталога".into()))?;
+            let reply = seal_reply(
+                finish_reply(&location.reply, &location.body),
+                Some(&files),
+                &location.kind,
+            );
+            locations.push(Location {
+                kind: location.kind,
+                files: Some(files),
+                proxy: None,
+                grpc: None,
+                app: None,
+                reply,
+                access: finish_access(&location.access, zones)?,
+                script: location.script,
+                rewrite_log: location.rewrite_log,
+                extra: finish_extra(&location.extra),
+            });
+        }
+        locations
+    };
+    Ok(Site {
+        names: server.names,
+        default: server.default,
+        locations,
+        redirect: None,
+        reply: server_reply,
+        access: server_access,
+        script: server.script,
+        rewrite_log: server.rewrite_log,
+    })
+}
+
+fn files_of(
+    root: &Option<String>,
+    alias: &Option<String>,
+    index: &Option<Vec<String>>,
+    try_files: &Option<Vec<String>>,
+    error_page: &Option<BTreeMap<String, String>>,
+    inherited: Option<&Files>,
+) -> Result<Option<Files>, ConfigError> {
+    let own = file_args(root, alias, index, try_files, error_page);
+    if !own.any() {
+        return Ok(inherited.cloned());
+    }
+    if root.is_none() && alias.is_none() {
+        if let Some(parent) = inherited {
+            return Ok(Some(build_files(&own, Some(parent))?));
+        }
+    }
+    Ok(Some(build_files(&own, inherited)?))
+}
+
+fn parse_listen(
+    args: &[String],
+    placed: &Placed,
+) -> Result<(SocketAddr, bool, bool, bool, bool), ConfigError> {
+    let Some(spec) = args.first() else {
+        return Err(placed.invalid("listen без адреса"));
+    };
+    let mut default_server = false;
+    let mut ssl = false;
+    let mut http2 = false;
+    let mut quic = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "default_server" => default_server = true,
+            "ssl" => ssl = true,
+            "http2" => http2 = true,
+            "quic" => quic = true,
+            "proxy_protocol" => {
+                return Err(placed.invalid("proxy_protocol: ещё не принимается"));
+            }
+            other => return Err(placed.invalid(format!("listen: параметр {other} не принимается"))),
+        }
+    }
+    Ok((
+        parse_socket(spec).map_err(|err| placed.wrap(err))?,
+        default_server,
+        ssl,
+        http2,
+        quic,
+    ))
+}
+
+fn config_file(
+    base: &Path,
+    text: &str,
+    placed: &Placed,
+    name: &str,
+) -> Result<PathBuf, ConfigError> {
+    if text.is_empty() || text.bytes().any(|byte| byte == 0) {
+        return Err(placed.invalid(format!("{name}: путь")));
+    }
+    let path = Path::new(text);
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(base.join(path))
+    }
+}
+
+fn parse_protocols(args: &[String], placed: &Placed) -> Result<(bool, bool), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("ssl_protocols пуст"));
+    }
+    let mut tls12 = false;
+    let mut tls13 = false;
+    for arg in args {
+        match arg.as_str() {
+            "TLSv1.2" => tls12 = true,
+            "TLSv1.3" => tls13 = true,
+            "TLSv1" | "TLSv1.1" | "SSLv2" | "SSLv3" => {
+                return Err(placed.invalid("TLS ниже 1.2 не принимается"));
+            }
+            _ => return Err(placed.invalid(format!("ssl_protocols: {arg}"))),
+        }
+    }
+    if !tls12 && !tls13 {
+        return Err(placed.invalid("ssl_protocols пуст"));
+    }
+    Ok((tls12, tls13))
+}
+
+fn parse_return(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<super::ReturnTo, ConfigError> {
+    let (status, text, redirect) = match args {
+        [code] => {
+            let status = return_status(code, placed)?;
+            if redirect_status(status) {
+                return Err(placed.invalid("return: код и адрес"));
+            }
+            (status, String::new(), false)
+        }
+        [code, text] => {
+            let status = return_status(code, placed)?;
+            (status, text.clone(), redirect_status(status))
+        }
+        _ => return Err(placed.invalid("return: код и адрес")),
+    };
+    if !(200..600).contains(&status) {
+        return Err(placed.invalid("return: код"));
+    }
+    if text
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return Err(placed.invalid("return: перевод строки"));
+    }
+    let template = vars::parse_template(&text, false, known)
+        .map_err(|err| placed.invalid(format!("return: {err}")))?;
+    if redirect && !template.redirect_shape_ok() {
+        return Err(placed.invalid("return: адрес"));
+    }
+    Ok(super::ReturnTo {
+        status,
+        text: template,
+        body: !redirect,
+    })
+}
+
+fn return_status(text: &str, placed: &Placed) -> Result<u16, ConfigError> {
+    text.parse().map_err(|_| placed.invalid("return: код"))
+}
+
+fn redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 307 | 308)
+}
+
+fn parse_socket(text: &str) -> Result<SocketAddr, ConfigError> {
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(port) = text.parse::<u16>() {
+        return Ok(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
+    }
+    if let Some(port) = text
+        .strip_prefix("*:")
+        .or_else(|| text.strip_prefix("localhost:"))
+    {
+        let port: u16 = port
+            .parse()
+            .map_err(|_| ConfigError::Invalid(format!("listen: не адрес сокета ({text})")))?;
+        let ip = if text.starts_with("localhost:") {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        return Ok(SocketAddr::from((ip, port)));
+    }
+    Err(ConfigError::Invalid(format!(
+        "listen: не адрес сокета ({text})"
+    )))
+}
+
+fn server_names(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
+    let concrete: Vec<String> = args
+        .iter()
+        .filter(|name| name.as_str() != "_")
+        .cloned()
+        .collect();
+    normalize_names(&concrete).map_err(|err| placed.wrap(err))
+}
+
+fn index_args(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("index пуст"));
+    }
+    Ok(args.to_vec())
+}
+
+fn merge_error_page(
+    slot: &mut Option<BTreeMap<String, String>>,
+    args: &[String],
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if args.len() < 2 || args.iter().any(|arg| arg.starts_with('=')) {
+        return Err(placed.invalid("error_page: коды и путь"));
+    }
+    let (uri, codes) = args.split_last().unwrap();
+    let map = slot.get_or_insert_with(BTreeMap::new);
+    for code in codes {
+        if map.insert(code.clone(), uri.clone()).is_some() {
+            return Err(placed.invalid(format!("error_page: код {code} повторяется")));
+        }
+    }
+    Ok(())
+}
+
+fn one_string(args: &[String], placed: &Placed) -> Result<String, ConfigError> {
+    match args {
+        [value] => Ok(value.clone()),
+        _ => Err(placed.invalid("нужен один аргумент")),
+    }
+}
+
+fn one_u32(args: &[String], placed: &Placed) -> Result<u32, ConfigError> {
+    let text = one_string(args, placed)?;
+    parse_u32(&text).map_err(|_| placed.invalid(format!("не число ({text})")))
+}
+
+fn one_size(args: &[String], placed: &Placed) -> Result<u64, ConfigError> {
+    let text = one_string(args, placed)?;
+    if text == "off" {
+        return Err(placed.invalid("размер без лимита не принимается"));
+    }
+    parse_size(&text).map_err(|_| placed.invalid(format!("не размер ({text})")))
+}
+
+fn one_time(args: &[String], placed: &Placed) -> Result<Duration, ConfigError> {
+    let text = one_string(args, placed)?;
+    parse_time(&text).map_err(|_| placed.invalid(format!("не время ({text})")))
+}
+
+fn parse_u32(text: &str) -> Result<u32, ()> {
+    text.parse().map_err(|_| ())
+}
+
+fn parse_size(text: &str) -> Result<u64, ()> {
+    let (number, factor) = if let Some(number) = text.strip_suffix(['k', 'K']) {
+        (number, 1024u64)
+    } else if let Some(number) = text.strip_suffix(['m', 'M']) {
+        (number, 1024 * 1024)
+    } else if let Some(number) = text.strip_suffix(['g', 'G']) {
+        (number, 1024 * 1024 * 1024)
+    } else {
+        (text, 1)
+    };
+    let number: u64 = number.parse().map_err(|_| ())?;
+    number.checked_mul(factor).ok_or(())
+}
+
+fn parse_time(text: &str) -> Result<Duration, ()> {
+    let (number, unit) = if let Some(number) = text.strip_suffix("ms") {
+        (number, "ms")
+    } else if let Some(number) = text.strip_suffix(['s', 'm', 'h', 'd', 'w', 'M', 'y']) {
+        (number, &text[number.len()..])
+    } else {
+        (text, "")
+    };
+    let number: u64 = number.parse().map_err(|_| ())?;
+    let seconds = match unit {
+        "" | "s" => number,
+        "ms" => return Ok(Duration::from_millis(number)),
+        "m" => number.checked_mul(60).ok_or(())?,
+        "h" => number.checked_mul(3600).ok_or(())?,
+        "d" => number.checked_mul(86_400).ok_or(())?,
+        "w" => number.checked_mul(86_400 * 7).ok_or(())?,
+        "M" => number.checked_mul(86_400 * 30).ok_or(())?,
+        "y" => number.checked_mul(86_400 * 365).ok_or(())?,
+        _ => return Err(()),
+    };
+    Ok(Duration::from_secs(seconds))
+}
+
+fn place_of(stmt: &Stmt) -> Placed {
+    match stmt {
+        Stmt::Dir { file, line, .. } | Stmt::Block { file, line, .. } => Placed {
+            file: file.clone(),
+            line: *line,
+        },
+    }
+}
+
+fn reject(stmt: &Stmt) -> ConfigError {
+    let (name, file, line) = match stmt {
+        Stmt::Dir {
+            name, file, line, ..
+        }
+        | Stmt::Block {
+            name, file, line, ..
+        } => (name.as_str(), file.as_str(), *line),
+    };
+    let message = if name == "if" {
+        "if не принимается".to_string()
+    } else if known_directive(name) {
+        format!("директива {name} не в этом блоке")
+    } else {
+        format!("неизвестная директива {name}")
+    };
+    ConfigError::Invalid(format!("{file}:{line}: {message}"))
+}
+
+#[derive(Clone)]
+struct ProxyDraft {
+    headers: Vec<SetHeader>,
+    headers_local: bool,
+    hide: Vec<String>,
+    connect: Option<Duration>,
+    read: Option<Duration>,
+    send: Option<Duration>,
+    http_11: Option<bool>,
+    next_error: bool,
+    next_timeout: bool,
+    next_non_idempotent: bool,
+    next_status: Vec<u16>,
+    cache_zone: Option<String>,
+    cache_off: bool,
+    cache_key: Option<vars::Template>,
+    cache_valid: Vec<CacheTime>,
+    cache_valid_set: bool,
+    valid_here: bool,
+    cache_methods: Option<Vec<String>>,
+    methods_here: bool,
+    stale_error: bool,
+    stale_timeout: bool,
+    stale_here: bool,
+    mirror: Option<String>,
+    mirror_body: Option<bool>,
+}
+
+struct ParsedPass {
+    target: PassTarget,
+    uri: Option<String>,
+}
+
+enum PassTarget {
+    Addr(SocketAddr),
+    Name(String),
+}
+
+fn fresh_draft() -> ProxyDraft {
+    ProxyDraft {
+        headers: Vec::new(),
+        headers_local: false,
+        hide: Vec::new(),
+        connect: None,
+        read: None,
+        send: None,
+        http_11: None,
+        next_error: true,
+        next_timeout: true,
+        next_non_idempotent: false,
+        next_status: Vec::new(),
+        cache_zone: None,
+        cache_off: false,
+        cache_key: None,
+        cache_valid: Vec::new(),
+        cache_valid_set: false,
+        valid_here: false,
+        cache_methods: None,
+        methods_here: false,
+        stale_error: false,
+        stale_timeout: false,
+        stale_here: false,
+        mirror: None,
+        mirror_body: None,
+    }
+}
+
+fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
+    let mut draft = parent.clone();
+    draft.headers_local = false;
+    draft.valid_here = false;
+    draft.methods_here = false;
+    draft.stale_here = false;
+    draft
+}
+
+fn is_proxy_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "proxy_set_header"
+            | "proxy_hide_header"
+            | "proxy_connect_timeout"
+            | "proxy_read_timeout"
+            | "proxy_send_timeout"
+            | "proxy_http_version"
+            | "proxy_next_upstream"
+            | "proxy_cache"
+            | "proxy_cache_valid"
+            | "proxy_cache_key"
+            | "proxy_cache_methods"
+            | "proxy_cache_use_stale"
+            | "proxy_cache_lock"
+            | "proxy_cache_background_update"
+            | "proxy_cache_revalidate"
+            | "proxy_cache_bypass"
+            | "proxy_cache_min_uses"
+            | "proxy_cache_purge"
+            | "proxy_cache_convert_head"
+            | "proxy_cache_max_range_offset"
+            | "proxy_store"
+            | "proxy_store_access"
+            | "mirror"
+            | "mirror_request_body"
+    )
+}
+
+fn apply_proxy(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProxyDraft,
+    known: &HashSet<String>,
+) -> Result<(), ConfigError> {
+    match name {
+        "proxy_set_header" => {
+            if args.len() != 2 {
+                return Err(placed.invalid("proxy_set_header: имя и значение"));
+            }
+            if !header_token(&args[0]) {
+                return Err(placed.invalid("proxy_set_header: имя"));
+            }
+            let value = header_val(name, &args[1], placed)?;
+            if !draft.headers_local {
+                draft.headers.clear();
+                draft.headers_local = true;
+            }
+            draft.headers.push(SetHeader {
+                name: args[0].clone(),
+                value,
+            });
+        }
+        "proxy_hide_header" => {
+            let name = one_string(args, placed)?;
+            if !header_token(&name) {
+                return Err(placed.invalid("proxy_hide_header: имя"));
+            }
+            draft.hide.push(name.to_ascii_lowercase());
+        }
+        "proxy_connect_timeout" => {
+            draft.connect = Some(proxy_time("proxy_connect_timeout", args, placed)?);
+        }
+        "proxy_read_timeout" => {
+            draft.read = Some(proxy_time("proxy_read_timeout", args, placed)?);
+        }
+        "proxy_send_timeout" => {
+            draft.send = Some(proxy_time("proxy_send_timeout", args, placed)?);
+        }
+        "proxy_http_version" => {
+            let value = one_string(args, placed)?;
+            draft.http_11 = Some(match value.as_str() {
+                "1.1" => true,
+                "1.0" => false,
+                _ => return Err(placed.invalid("proxy_http_version: 1.0 или 1.1")),
+            });
+        }
+        "proxy_next_upstream" => {
+            if args.is_empty() {
+                return Err(placed.invalid("proxy_next_upstream без аргументов"));
+            }
+            if args.iter().any(|arg| arg == "off") {
+                if args.len() != 1 {
+                    return Err(placed.invalid("proxy_next_upstream: off отдельно"));
+                }
+                draft.next_error = false;
+                draft.next_timeout = false;
+                draft.next_non_idempotent = false;
+                draft.next_status.clear();
+                return Ok(());
+            }
+            draft.next_error = false;
+            draft.next_timeout = false;
+            draft.next_non_idempotent = false;
+            draft.next_status.clear();
+            for arg in args {
+                match arg.as_str() {
+                    "error" | "invalid_header" => draft.next_error = true,
+                    "timeout" => draft.next_timeout = true,
+                    "non_idempotent" => draft.next_non_idempotent = true,
+                    other if other.starts_with("http_") => {
+                        let code: u16 = other[5..]
+                            .parse()
+                            .map_err(|_| placed.invalid(format!("proxy_next_upstream: {other}")))?;
+                        if !(100..600).contains(&code) {
+                            return Err(placed.invalid(format!("proxy_next_upstream: {other}")));
+                        }
+                        draft.next_status.push(code);
+                    }
+                    _ => return Err(placed.invalid(format!("proxy_next_upstream: {arg}"))),
+                }
+            }
+        }
+        "proxy_cache" => {
+            let value = one_string(args, placed)?;
+            if value == "off" {
+                draft.cache_off = true;
+                draft.cache_zone = None;
+            } else if zone_name(&value) {
+                draft.cache_off = false;
+                draft.cache_zone = Some(value);
+            } else {
+                return Err(placed.invalid("proxy_cache: зона или off"));
+            }
+        }
+        "proxy_cache_valid" => parse_cache_valid(args, placed, draft)?,
+        "proxy_cache_key" => {
+            let text = one_string(args, placed)?;
+            draft.cache_key = Some(parse_cache_key(&text, known, placed)?);
+        }
+        "proxy_cache_methods" => parse_cache_methods(args, placed, draft)?,
+        "proxy_cache_use_stale" => parse_cache_stale(args, placed, draft)?,
+        "mirror" => parse_mirror(args, placed, draft)?,
+        "mirror_request_body" => {
+            draft.mirror_body = Some(on_off(args, placed, name)?);
+        }
+        "proxy_cache_lock"
+        | "proxy_cache_background_update"
+        | "proxy_cache_revalidate"
+        | "proxy_cache_bypass"
+        | "proxy_cache_min_uses"
+        | "proxy_cache_purge"
+        | "proxy_cache_convert_head"
+        | "proxy_cache_max_range_offset"
+        | "proxy_store"
+        | "proxy_store_access" => {
+            return Err(placed.invalid(format!("{name} ещё не принимается")));
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+fn parse_cache_valid(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProxyDraft,
+) -> Result<(), ConfigError> {
+    if args.len() < 2 {
+        return Err(placed.invalid("proxy_cache_valid: код и время"));
+    }
+    let time =
+        parse_time(args.last().unwrap()).map_err(|_| placed.invalid("proxy_cache_valid: время"))?;
+    let time = check_duration("proxy_cache_valid", time).map_err(|err| placed.wrap(err))?;
+    let mut codes = Vec::new();
+    let mut any = false;
+    for arg in &args[..args.len() - 1] {
+        if arg == "any" {
+            any = true;
+            continue;
+        }
+        let code: u16 = arg
+            .parse()
+            .map_err(|_| placed.invalid("proxy_cache_valid: код"))?;
+        if !(100..600).contains(&code) {
+            return Err(placed.invalid("proxy_cache_valid: код"));
+        }
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    if codes.is_empty() && !any {
+        return Err(placed.invalid("proxy_cache_valid: код"));
+    }
+    if !draft.valid_here {
+        draft.cache_valid.clear();
+        draft.valid_here = true;
+        draft.cache_valid_set = true;
+    }
+    draft.cache_valid.push(CacheTime { codes, any, time });
+    Ok(())
+}
+
+fn parse_cache_key(
+    text: &str,
+    known: &HashSet<String>,
+    placed: &Placed,
+) -> Result<vars::Template, ConfigError> {
+    let mut known = known.clone();
+    known.insert("proxy_host".to_string());
+    vars::parse_template(text, false, &known).map_err(|err| placed.invalid(err))
+}
+
+fn parse_cache_methods(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProxyDraft,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("proxy_cache_methods без аргументов"));
+    }
+    if !draft.methods_here {
+        draft.cache_methods = Some(Vec::new());
+        draft.methods_here = true;
+    }
+    let list = draft.cache_methods.get_or_insert_with(Vec::new);
+    for arg in args {
+        match arg.as_str() {
+            "GET" | "HEAD" | "POST" => {
+                if !list.iter().any(|item| item == arg) {
+                    list.push(arg.clone());
+                }
+            }
+            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+        }
+    }
+    Ok(())
+}
+
+fn parse_cache_stale(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProxyDraft,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("proxy_cache_use_stale без аргументов"));
+    }
+    if !draft.stale_here {
+        draft.stale_error = false;
+        draft.stale_timeout = false;
+        draft.stale_here = true;
+    }
+    if args.iter().any(|arg| arg == "off") {
+        if args.len() != 1 {
+            return Err(placed.invalid("proxy_cache_use_stale: off отдельно"));
+        }
+        draft.stale_error = false;
+        draft.stale_timeout = false;
+        return Ok(());
+    }
+    for arg in args {
+        match arg.as_str() {
+            "error" => draft.stale_error = true,
+            "timeout" => draft.stale_timeout = true,
+            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+        }
+    }
+    Ok(())
+}
+
+fn parse_mirror(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProxyDraft,
+) -> Result<(), ConfigError> {
+    let value = one_string(args, placed)?;
+    if value == "off" {
+        draft.mirror = None;
+        return Ok(());
+    }
+    if value.contains('$') {
+        return Err(placed.invalid("mirror ещё не принимается"));
+    }
+    let path = value.split('?').next().unwrap_or("");
+    if !path.starts_with('/')
+        || path.contains('\\')
+        || path.bytes().any(|byte| byte == 0)
+        || path.split('/').any(|part| part == "..")
+    {
+        return Err(placed.invalid("mirror: URI или off"));
+    }
+    draft.mirror = Some(value);
+    Ok(())
+}
+
+fn parse_cache_path(
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+) -> Result<Arc<CacheZone>, ConfigError> {
+    let Some(path_text) = args.first() else {
+        return Err(placed.invalid("proxy_cache_path: путь"));
+    };
+    if path_text.contains('=') {
+        return Err(placed.invalid("proxy_cache_path: путь"));
+    }
+    reject_var_path(path_text, placed, "proxy_cache_path")?;
+    let path = config_file(base, path_text, placed, "proxy_cache_path")?;
+    if path
+        .components()
+        .any(|item| matches!(item, Component::ParentDir))
+    {
+        return Err(placed.invalid("proxy_cache_path: путь"));
+    }
+    let mut zone_name_text = None;
+    let mut declared = None;
+    let mut max_size = None;
+    let mut inactive = None;
+    let mut levels = Vec::new();
+    let mut temp_seen = false;
+    for arg in &args[1..] {
+        if let Some(rest) = arg.strip_prefix("keys_zone=") {
+            if zone_name_text.is_some() {
+                return Err(placed.invalid("keys_zone повторяется"));
+            }
+            let Some((name, size)) = rest.split_once(':') else {
+                return Err(placed.invalid("keys_zone=имя:размер"));
+            };
+            if !zone_name(name) {
+                return Err(placed.invalid("имя zone"));
+            }
+            let size = parse_size(size).map_err(|_| placed.invalid("размер zone"))?;
+            if size == 0 {
+                return Err(placed.invalid("размер zone 0"));
+            }
+            zone_name_text = Some(name.to_string());
+            declared = Some(size);
+        } else if let Some(rest) = arg.strip_prefix("max_size=") {
+            if max_size.is_some() {
+                return Err(placed.invalid("max_size повторяется"));
+            }
+            let size = parse_size(rest).map_err(|_| placed.invalid("max_size"))?;
+            if size == 0 {
+                return Err(placed.invalid("max_size 0"));
+            }
+            max_size = Some(size);
+        } else if let Some(rest) = arg.strip_prefix("inactive=") {
+            if inactive.is_some() {
+                return Err(placed.invalid("inactive повторяется"));
+            }
+            let time = parse_time(rest).map_err(|_| placed.invalid("inactive"))?;
+            if time.is_zero() {
+                return Err(placed.invalid("inactive 0"));
+            }
+            inactive = Some(time);
+        } else if let Some(rest) = arg.strip_prefix("levels=") {
+            if !levels.is_empty() {
+                return Err(placed.invalid("levels повторяется"));
+            }
+            levels = parse_levels(rest)
+                .map_err(|_| placed.invalid(format!("{arg} ещё не принимается")))?;
+        } else if let Some(rest) = arg.strip_prefix("use_temp_path=") {
+            if temp_seen {
+                return Err(placed.invalid("use_temp_path повторяется"));
+            }
+            temp_seen = true;
+            if rest != "on" && rest != "off" {
+                return Err(placed.invalid(format!("{arg} ещё не принимается")));
+            }
+        } else {
+            return Err(placed.invalid(format!("{arg} ещё не принимается")));
+        }
+    }
+    let name = zone_name_text.ok_or_else(|| placed.invalid("proxy_cache_path: keys_zone"))?;
+    let declared = declared.unwrap_or(0);
+    Ok(CacheZone::open(
+        name, declared, path, max_size, inactive, levels,
+    ))
+}
+
+fn parse_levels(text: &str) -> Result<Vec<u8>, ()> {
+    if text.is_empty() {
+        return Err(());
+    }
+    let mut out = Vec::new();
+    for part in text.split(':') {
+        let level = match part {
+            "1" => 1,
+            "2" => 2,
+            _ => return Err(()),
+        };
+        out.push(level);
+    }
+    let width: usize = out.iter().map(|level| usize::from(*level)).sum();
+    if out.is_empty() || out.len() > 3 || width > 32 {
+        return Err(());
+    }
+    Ok(out)
+}
+
+fn proxy_time(name: &str, args: &[String], placed: &Placed) -> Result<Duration, ConfigError> {
+    let value = one_time(args, placed)?;
+    check_duration(name, value).map_err(|err| placed.wrap(err))
+}
+
+fn header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn header_val(directive: &str, text: &str, placed: &Placed) -> Result<HeaderVal, ConfigError> {
+    if text
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return Err(placed.invalid(format!("{directive}: перевод строки в значении")));
+    }
+    match text {
+        "$proxy_host" => Ok(HeaderVal::ProxyHost),
+        "$host" => Ok(HeaderVal::Host),
+        "$remote_addr" => Ok(HeaderVal::RemoteAddr),
+        "$proxy_add_x_forwarded_for" => Ok(HeaderVal::ForwardedFor),
+        other => {
+            if let Some(rest) = other.strip_prefix("$http_") {
+                if rest.is_empty()
+                    || !rest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return Err(placed.invalid(format!("{directive}: $http_")));
+                }
+                return Ok(HeaderVal::Http(rest.replace('_', "-")));
+            }
+            if other.contains('$') {
+                return Err(
+                    placed.invalid(format!("{directive}: эта переменная ещё не принимается"))
+                );
+            }
+            Ok(HeaderVal::Literal(other.to_string()))
+        }
+    }
+}
+
+fn parse_upstream(
+    args: &[String],
+    body: &[Stmt],
+    placed: &Placed,
+) -> Result<(String, Arc<Group>), ConfigError> {
+    let name = one_string(args, placed)?;
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.')
+        || name.contains('$')
+    {
+        return Err(placed.invalid("имя upstream"));
+    }
+    let mut peers = Vec::new();
+    let mut keepalive = 0u32;
+    let mut keepalive_set = false;
+    let mut balance = None;
+    let mut sticky = None;
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "server" => {
+                peers.push(parse_peer(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "keepalive" => {
+                if keepalive_set {
+                    return Err(placed.invalid("keepalive повторяется"));
+                }
+                keepalive_set = true;
+                keepalive = one_u32(args, &placed)?;
+                if keepalive == 0 || keepalive > MAX_CONNECTIONS {
+                    return Err(placed.invalid("keepalive вне диапазона"));
+                }
+            }
+            Stmt::Dir { name, args, .. } if name == "hash" => {
+                set_balance(&mut balance, parse_hash(args, &placed)?, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "ip_hash" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("ip_hash без аргументов"));
+                }
+                set_balance(&mut balance, Balance::IpHash, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "least_conn" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("least_conn без аргументов"));
+                }
+                set_balance(&mut balance, Balance::LeastConn, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "random" => {
+                set_balance(&mut balance, parse_random(args, &placed)?, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "least_time" => {
+                set_balance(&mut balance, parse_least_time(args, &placed)?, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "sticky" => {
+                if sticky.is_some() {
+                    return Err(placed.invalid("sticky повторяется"));
+                }
+                sticky = Some(parse_sticky(args, &placed)?);
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    if peers.is_empty() {
+        return Err(placed.invalid("upstream без серверов"));
+    }
+    Ok((
+        name,
+        Group::new(
+            peers,
+            keepalive,
+            balance.unwrap_or(Balance::RoundRobin),
+            sticky,
+        ),
+    ))
+}
+
+fn set_balance(
+    slot: &mut Option<Balance>,
+    next: Balance,
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if slot.is_some() {
+        return Err(placed.invalid("в upstream один способ выбора"));
+    }
+    *slot = Some(next);
+    Ok(())
+}
+
+fn parse_hash(args: &[String], placed: &Placed) -> Result<Balance, ConfigError> {
+    let key = match args.first().map(String::as_str) {
+        Some("$request_uri") => HashKey::RequestUri,
+        Some("$uri") => HashKey::Uri,
+        Some("$remote_addr") => HashKey::RemoteAddr,
+        Some(other) if other.starts_with("$arg_") => {
+            let name = &other[5..];
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(placed.invalid("hash: аргумент"));
+            }
+            HashKey::Arg(name.to_string())
+        }
+        Some(_) => return Err(placed.invalid("hash: эта переменная ещё не принимается")),
+        None => return Err(placed.invalid("hash: ключ")),
+    };
+    let consistent = match args.get(1).map(String::as_str) {
+        None => false,
+        Some("consistent") if args.len() == 2 => true,
+        _ => return Err(placed.invalid("hash: consistent")),
+    };
+    Ok(Balance::Hash { key, consistent })
+}
+
+fn parse_random(args: &[String], placed: &Placed) -> Result<Balance, ConfigError> {
+    let two = match args {
+        [] => RandomTwo::No,
+        [word] if word == "two" => RandomTwo::Conn,
+        [word, second] if word == "two" && second == "least_conn" => RandomTwo::Conn,
+        [word, second] if word == "two" && second == "least_time=header" => RandomTwo::Header,
+        [word, second] if word == "two" && second == "least_time=last_byte" => RandomTwo::LastByte,
+        _ => return Err(placed.invalid("random")),
+    };
+    Ok(Balance::Random { two })
+}
+
+fn parse_least_time(args: &[String], placed: &Placed) -> Result<Balance, ConfigError> {
+    let (mode, rest) = match args {
+        [mode] => (mode.as_str(), None),
+        [mode, inflight] if inflight == "inflight" => (mode.as_str(), Some(())),
+        _ => return Err(placed.invalid("least_time")),
+    };
+    let last_byte = match mode {
+        "header" => false,
+        "last_byte" => true,
+        _ => return Err(placed.invalid("least_time")),
+    };
+    Ok(Balance::LeastTime {
+        last_byte,
+        inflight: rest.is_some(),
+    })
+}
+
+fn parse_sticky(args: &[String], placed: &Placed) -> Result<Sticky, ConfigError> {
+    let Some(kind) = args.first() else {
+        return Err(placed.invalid("sticky"));
+    };
+    if kind == "route" || kind == "learn" {
+        return Err(placed.invalid("sticky route и learn ещё не принимаются"));
+    }
+    if kind != "cookie" {
+        return Err(placed.invalid("sticky"));
+    }
+    let Some(name) = args.get(1) else {
+        return Err(placed.invalid("sticky cookie: имя"));
+    };
+    if !cookie_token(name) {
+        return Err(placed.invalid("sticky cookie: имя"));
+    }
+    let mut sticky = Sticky {
+        name: name.clone(),
+        max_age: None,
+        domain: None,
+        path: None,
+        httponly: false,
+        secure: false,
+        samesite: None,
+    };
+    for arg in &args[2..] {
+        if arg == "httponly" {
+            sticky.httponly = true;
+            continue;
+        }
+        if arg == "secure" {
+            sticky.secure = true;
+            continue;
+        }
+        let Some((key, value)) = arg.split_once('=') else {
+            return Err(placed.invalid(format!("sticky: {arg}")));
+        };
+        if value.is_empty() || value.bytes().any(bad_cookie_byte) {
+            return Err(placed.invalid(format!("sticky: {key}")));
+        }
+        match key {
+            "expires" => {
+                let parsed = parse_time(value).map_err(|_| placed.invalid("sticky: expires"))?;
+                let secs = parsed.as_secs();
+                if secs == 0 || secs > 366 * 24 * 60 * 60 {
+                    return Err(placed.invalid("sticky: expires"));
+                }
+                sticky.max_age = Some(secs);
+            }
+            "domain" => sticky.domain = Some(value.to_string()),
+            "path" => sticky.path = Some(value.to_string()),
+            "samesite" => {
+                sticky.samesite = Some(match value {
+                    "strict" => "Strict".to_string(),
+                    "lax" => "Lax".to_string(),
+                    "none" => "None".to_string(),
+                    _ => return Err(placed.invalid("sticky: samesite")),
+                });
+            }
+            _ => return Err(placed.invalid(format!("sticky: {key}"))),
+        }
+    }
+    Ok(sticky)
+}
+
+fn cookie_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.'
+        })
+}
+
+fn bad_cookie_byte(byte: u8) -> bool {
+    byte == b'\r' || byte == b'\n' || byte == b';' || byte == b' ' || byte == 0
+}
+
+fn parse_peer(args: &[String], placed: &Placed) -> Result<Peer, ConfigError> {
+    let Some(address) = args.first() else {
+        return Err(placed.invalid("server без адреса"));
+    };
+    let addr = socket_from_host(address).map_err(|_| placed.invalid("адрес сервера"))?;
+    let mut weight = 1u32;
+    let mut max_fails = 1u32;
+    let mut fail_timeout = Duration::from_secs(10);
+    let mut backup = false;
+    let mut down = false;
+    let mut route = None;
+    for arg in &args[1..] {
+        if arg == "backup" {
+            backup = true;
+            continue;
+        }
+        if arg == "down" {
+            down = true;
+            continue;
+        }
+        let Some((key, value)) = arg.split_once('=') else {
+            return Err(placed.invalid(format!("server: {arg}")));
+        };
+        match key {
+            "weight" => {
+                weight = value
+                    .parse()
+                    .map_err(|_| placed.invalid("server: weight"))?;
+                if weight == 0 || weight > 10_000 {
+                    return Err(placed.invalid("server: weight"));
+                }
+            }
+            "max_fails" => {
+                max_fails = value
+                    .parse()
+                    .map_err(|_| placed.invalid("server: max_fails"))?;
+            }
+            "fail_timeout" => {
+                let parsed =
+                    parse_time(value).map_err(|_| placed.invalid("server: fail_timeout"))?;
+                fail_timeout =
+                    check_duration("fail_timeout", parsed).map_err(|err| placed.wrap(err))?;
+            }
+            "route" => {
+                if !cookie_token(value) {
+                    return Err(placed.invalid("server: route"));
+                }
+                route = Some(value.to_string());
+            }
+            _ => return Err(placed.invalid(format!("server: {key}"))),
+        }
+    }
+    Ok(Peer {
+        addr,
+        weight,
+        max_fails,
+        fail_timeout,
+        backup,
+        down,
+        route,
+    })
+}
+
+fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, ConfigError> {
+    let raw = one_string(args, placed)?;
+    if raw.contains('$') {
+        return Err(placed.invalid("переменные в proxy_pass ещё не принимаются"));
+    }
+    if raw.starts_with("https://") {
+        return Err(placed.invalid("https в proxy_pass ещё не принимается"));
+    }
+    let Some(rest) = raw.strip_prefix("http://") else {
+        return Err(placed.invalid("proxy_pass: http://адрес"));
+    };
+    if rest.is_empty() || rest.contains('@') {
+        return Err(placed.invalid("proxy_pass: адрес"));
+    }
+    let (authority, uri) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(format!("/{path}"))),
+        None => (rest, None),
+    };
+    if let Some(uri) = &uri {
+        if uri.contains('?') || uri.contains('\\') || uri.bytes().any(|byte| byte == 0) {
+            return Err(placed.invalid("proxy_pass: путь"));
+        }
+        if uri.split('/').any(|part| part == "..") {
+            return Err(placed.invalid("proxy_pass: путь"));
+        }
+    }
+    let target = if let Ok(addr) = socket_from_host(authority) {
+        PassTarget::Addr(addr)
+    } else if upstream_name(authority) {
+        PassTarget::Name(authority.to_string())
+    } else {
+        return Err(placed.invalid("proxy_pass: адрес или upstream"));
+    };
+    Ok(ParsedPass { target, uri })
+}
+
+fn upstream_name(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains(':')
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.'
+        })
+}
+
+fn socket_from_host(text: &str) -> Result<SocketAddr, ()> {
+    socket_with_port(text, 80)
+}
+
+fn socket_with_port(text: &str, default_port: u16) -> Result<SocketAddr, ()> {
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Some(host) = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let ip: IpAddr = host.parse().map_err(|_| ())?;
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    let (host, port) = if let Some((host, port)) = text.rsplit_once(':') {
+        (host, port.parse::<u16>().map_err(|_| ())?)
+    } else {
+        (text, default_port)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    Err(())
+}
+
+fn build_proxy(
+    kind: &LocationKind,
+    pass: ParsedPass,
+    draft: &ProxyDraft,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+    caches: &BTreeMap<String, Arc<CacheZone>>,
+) -> Result<Proxy, ConfigError> {
+    if matches!(kind, LocationKind::Regex { .. }) && pass.uri.is_some() {
+        return Err(ConfigError::Invalid(
+            "proxy_pass с путём в регулярном location не задаётся".into(),
+        ));
+    }
+    let target = match pass.target {
+        PassTarget::Addr(addr) => Target::Addr(addr),
+        PassTarget::Name(ref name) => {
+            let group = upstreams
+                .get(name.as_str())
+                .cloned()
+                .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
+            Target::Group(group)
+        }
+    };
+    let seconds = Duration::from_secs(60);
+    let cache = if draft.cache_off {
+        None
+    } else if let Some(name) = &draft.cache_zone {
+        Some(
+            caches
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ConfigError::Invalid(format!("нет zone {name}")))?,
+        )
+    } else {
+        None
+    };
+    let host_label = match &pass.target {
+        PassTarget::Addr(addr) => crate::proxy::label_of(*addr),
+        PassTarget::Name(name) => name.clone(),
+    };
+    let mirror = draft.mirror.clone().map(|uri| MirrorTo {
+        uri,
+        pass_body: draft.mirror_body.unwrap_or(true),
+    });
+    Ok(Proxy {
+        target,
+        uri: pass.uri,
+        headers: draft.headers.clone(),
+        headers_custom: !draft.headers.is_empty(),
+        hide: draft.hide.clone(),
+        connect_timeout: draft.connect.unwrap_or(seconds),
+        read_timeout: draft.read.unwrap_or(seconds),
+        send_timeout: draft.send.unwrap_or(seconds),
+        http_11: draft.http_11.unwrap_or(false),
+        next_error: draft.next_error,
+        next_timeout: draft.next_timeout,
+        next_non_idempotent: draft.next_non_idempotent,
+        next_status: draft.next_status.clone(),
+        host_label,
+        cache,
+        cache_key: draft
+            .cache_key
+            .clone()
+            .unwrap_or_else(crate::proxy::default_cache_key),
+        cache_valid: draft.cache_valid.clone(),
+        cache_valid_explicit: draft.cache_valid_set,
+        cache_methods: crate::proxy::cache_methods(&draft.cache_methods),
+        stale_error: draft.stale_error,
+        stale_timeout: draft.stale_timeout,
+        mirror,
+        stats: Arc::new(crate::proxy::ProxyStats::default()),
+    })
+}
+
+#[derive(Clone)]
+struct GrpcDraft {
+    headers: Vec<SetHeader>,
+    headers_local: bool,
+    hide: Vec<String>,
+    connect: Option<Duration>,
+    read: Option<Duration>,
+    send: Option<Duration>,
+    next_error: bool,
+    next_timeout: bool,
+    next_non_idempotent: bool,
+    server_name: Option<bool>,
+    ssl_name: Option<String>,
+    protocols: Option<(bool, bool)>,
+    trusted: Option<PathBuf>,
+}
+
+struct ParsedGrpc {
+    target: PassTarget,
+    tls: bool,
+}
+
+fn fresh_grpc() -> GrpcDraft {
+    GrpcDraft {
+        headers: Vec::new(),
+        headers_local: false,
+        hide: Vec::new(),
+        connect: None,
+        read: None,
+        send: None,
+        next_error: true,
+        next_timeout: true,
+        next_non_idempotent: false,
+        server_name: None,
+        ssl_name: None,
+        protocols: None,
+        trusted: None,
+    }
+}
+
+fn child_grpc(parent: &GrpcDraft) -> GrpcDraft {
+    let mut draft = parent.clone();
+    draft.headers_local = false;
+    draft
+}
+
+fn is_grpc_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "grpc_set_header"
+            | "grpc_hide_header"
+            | "grpc_connect_timeout"
+            | "grpc_read_timeout"
+            | "grpc_send_timeout"
+            | "grpc_next_upstream"
+            | "grpc_ssl_server_name"
+            | "grpc_ssl_name"
+            | "grpc_ssl_protocols"
+            | "grpc_ssl_trusted_certificate"
+            | "grpc_ssl_verify"
+            | "grpc_bind"
+            | "grpc_intercept_errors"
+            | "grpc_ignore_headers"
+            | "grpc_pass_header"
+            | "grpc_ssl_certificate"
+            | "grpc_ssl_certificate_key"
+            | "grpc_ssl_ciphers"
+            | "grpc_ssl_crl"
+            | "grpc_ssl_password_file"
+            | "grpc_ssl_session_reuse"
+            | "grpc_ssl_verify_depth"
+            | "grpc_socket_keepalive"
+            | "grpc_allow_upstream"
+            | "grpc_bind_dynamic"
+            | "grpc_request_dynamic"
+            | "grpc_ssl_key_log"
+    )
+}
+
+fn apply_grpc(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut GrpcDraft,
+    base: &Path,
+) -> Result<(), ConfigError> {
+    match name {
+        "grpc_set_header" => {
+            if args.len() != 2 {
+                return Err(placed.invalid("grpc_set_header: имя и значение"));
+            }
+            if !header_token(&args[0]) {
+                return Err(placed.invalid("grpc_set_header: имя"));
+            }
+            let value = header_val(name, &args[1], placed)?;
+            if !draft.headers_local {
+                draft.headers.clear();
+                draft.headers_local = true;
+            }
+            draft.headers.push(SetHeader {
+                name: args[0].clone(),
+                value,
+            });
+        }
+        "grpc_hide_header" => {
+            let field = one_string(args, placed)?;
+            if !header_token(&field) {
+                return Err(placed.invalid("grpc_hide_header: имя"));
+            }
+            draft.hide.push(field.to_ascii_lowercase());
+        }
+        "grpc_connect_timeout" => {
+            draft.connect = Some(proxy_time(name, args, placed)?);
+        }
+        "grpc_read_timeout" => {
+            draft.read = Some(proxy_time(name, args, placed)?);
+        }
+        "grpc_send_timeout" => {
+            draft.send = Some(proxy_time(name, args, placed)?);
+        }
+        "grpc_next_upstream" => parse_grpc_next(args, placed, draft)?,
+        "grpc_ssl_server_name" => {
+            draft.server_name = Some(on_off(args, placed, name)?);
+        }
+        "grpc_ssl_name" => {
+            let value = one_string(args, placed)?;
+            if value.contains('$') {
+                return Err(placed.invalid("grpc_ssl_name: ещё не принимается"));
+            }
+            if value.is_empty() || value.contains(['/', '\\', ' ', '\r', '\n']) {
+                return Err(placed.invalid("grpc_ssl_name"));
+            }
+            draft.ssl_name = Some(value);
+        }
+        "grpc_ssl_protocols" => {
+            draft.protocols = Some(parse_protocols(args, placed)?);
+        }
+        "grpc_ssl_trusted_certificate" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            draft.trusted = Some(config_file(base, &text, placed, name)?);
+        }
+        "grpc_ssl_verify" => {
+            if !on_off(args, placed, name)? {
+                return Err(placed.invalid("grpc_ssl_verify off не принимается"));
+            }
+        }
+        "grpc_bind"
+        | "grpc_intercept_errors"
+        | "grpc_ignore_headers"
+        | "grpc_pass_header"
+        | "grpc_ssl_certificate"
+        | "grpc_ssl_certificate_key"
+        | "grpc_ssl_ciphers"
+        | "grpc_ssl_crl"
+        | "grpc_ssl_password_file"
+        | "grpc_ssl_session_reuse"
+        | "grpc_ssl_verify_depth"
+        | "grpc_socket_keepalive"
+        | "grpc_allow_upstream"
+        | "grpc_bind_dynamic"
+        | "grpc_request_dynamic"
+        | "grpc_ssl_key_log" => {
+            return Err(placed.invalid(format!("{name} ещё не принимается")));
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+fn parse_grpc_next(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut GrpcDraft,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("grpc_next_upstream без аргументов"));
+    }
+    if args.iter().any(|arg| arg == "off") {
+        if args.len() != 1 {
+            return Err(placed.invalid("grpc_next_upstream: off отдельно"));
+        }
+        draft.next_error = false;
+        draft.next_timeout = false;
+        draft.next_non_idempotent = false;
+        return Ok(());
+    }
+    draft.next_error = false;
+    draft.next_timeout = false;
+    draft.next_non_idempotent = false;
+    for arg in args {
+        match arg.as_str() {
+            "error" => draft.next_error = true,
+            "timeout" => draft.next_timeout = true,
+            "non_idempotent" => draft.next_non_idempotent = true,
+            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+        }
+    }
+    Ok(())
+}
+
+fn parse_grpc_pass(args: &[String], placed: &Placed) -> Result<ParsedGrpc, ConfigError> {
+    let raw = one_string(args, placed)?;
+    if raw.contains('$') {
+        return Err(placed.invalid("переменные в grpc_pass ещё не принимается"));
+    }
+    let (tls, rest) = if let Some(rest) = raw.strip_prefix("grpcs://") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("grpc://") {
+        (false, rest)
+    } else {
+        return Err(placed.invalid("grpc_pass: grpc://адрес"));
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '@', ' ', '\\']) {
+        return Err(placed.invalid("grpc_pass: адрес"));
+    }
+    let default_port = if tls { 443 } else { 80 };
+    let target = if let Ok(addr) = socket_with_port(rest, default_port) {
+        PassTarget::Addr(addr)
+    } else if upstream_name(rest) {
+        PassTarget::Name(rest.to_string())
+    } else {
+        return Err(placed.invalid("grpc_pass: адрес или upstream"));
+    };
+    Ok(ParsedGrpc { target, tls })
+}
+
+fn build_grpc(
+    parsed: ParsedGrpc,
+    draft: &GrpcDraft,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+) -> Result<crate::grpc::Grpc, ConfigError> {
+    let addrs = match parsed.target {
+        PassTarget::Addr(addr) => vec![addr],
+        PassTarget::Name(name) => {
+            let group = upstreams
+                .get(name.as_str())
+                .cloned()
+                .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
+            group.live_addrs()
+        }
+    };
+    let (tls12, tls13) = draft.protocols.unwrap_or((true, true));
+    let seconds = Duration::from_secs(60);
+    crate::grpc::open(crate::grpc::Spec {
+        addrs,
+        tls: parsed.tls,
+        trusted: draft.trusted.clone(),
+        tls12,
+        tls13,
+        server_name: draft.server_name.unwrap_or(false),
+        name: draft.ssl_name.clone(),
+        headers: draft.headers.clone(),
+        hide: draft.hide.clone(),
+        connect_timeout: draft.connect.unwrap_or(seconds),
+        read_timeout: draft.read.unwrap_or(seconds),
+        send_timeout: draft.send.unwrap_or(seconds),
+        next_error: draft.next_error,
+        next_timeout: draft.next_timeout,
+        next_non_idempotent: draft.next_non_idempotent,
+    })
+    .map_err(ConfigError::Invalid)
+}
+
+#[derive(Clone)]
+struct ProtoDraft {
+    params: Vec<(String, vars::Template)>,
+    hide: Vec<String>,
+    connect: Option<Duration>,
+    read: Option<Duration>,
+    send: Option<Duration>,
+    next_error: bool,
+    next_timeout: bool,
+    next_non_idempotent: bool,
+    key: Option<vars::Template>,
+}
+
+#[derive(Clone)]
+struct AppsDraft {
+    fastcgi: ProtoDraft,
+    scgi: ProtoDraft,
+    uwsgi: ProtoDraft,
+    memcached: ProtoDraft,
+}
+
+struct ParsedApp {
+    directive: &'static str,
+    kind: crate::apps::Kind,
+    target: PassTarget,
+}
+
+fn fresh_proto() -> ProtoDraft {
+    ProtoDraft {
+        params: Vec::new(),
+        hide: Vec::new(),
+        connect: None,
+        read: None,
+        send: None,
+        next_error: true,
+        next_timeout: true,
+        next_non_idempotent: false,
+        key: None,
+    }
+}
+
+fn fresh_apps() -> AppsDraft {
+    AppsDraft {
+        fastcgi: fresh_proto(),
+        scgi: fresh_proto(),
+        uwsgi: fresh_proto(),
+        memcached: fresh_proto(),
+    }
+}
+
+fn child_apps(parent: &AppsDraft) -> AppsDraft {
+    parent.clone()
+}
+
+fn is_app_pass(name: &str) -> bool {
+    matches!(
+        name,
+        "fastcgi_pass" | "scgi_pass" | "uwsgi_pass" | "memcached_pass"
+    )
+}
+
+fn is_unknown_buffer(name: &str) -> bool {
+    let Some((family, tail)) = name.split_once('_') else {
+        return false;
+    };
+    if !matches!(family, "fastcgi" | "scgi" | "uwsgi") {
+        return false;
+    }
+    matches!(
+        tail,
+        "buffer_size"
+            | "buffers"
+            | "busy_buffers_size"
+            | "send_lowat"
+            | "temp_file_write_size"
+            | "socket_rcvbuf"
+            | "socket_sndbuf"
+    )
+}
+
+fn is_app_directive(name: &str) -> bool {
+    let Some((family, _)) = name.split_once('_') else {
+        return false;
+    };
+    matches!(family, "fastcgi" | "scgi" | "uwsgi" | "memcached") && !is_unknown_buffer(name)
+}
+
+fn proto_mut<'a>(draft: &'a mut AppsDraft, family: &str) -> Option<&'a mut ProtoDraft> {
+    match family {
+        "fastcgi" => Some(&mut draft.fastcgi),
+        "scgi" => Some(&mut draft.scgi),
+        "uwsgi" => Some(&mut draft.uwsgi),
+        "memcached" => Some(&mut draft.memcached),
+        _ => None,
+    }
+}
+
+fn apply_app(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    apps: &mut AppsDraft,
+    known: &HashSet<String>,
+) -> Result<(), ConfigError> {
+    let Some((family, tail)) = name.split_once('_') else {
+        return Err(placed.invalid(format!("директива {name} не в этом блоке")));
+    };
+    let Some(draft) = proto_mut(apps, family) else {
+        return Err(placed.invalid(format!("директива {name} не в этом блоке")));
+    };
+    match tail {
+        "pass" => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+        "connect_timeout" => {
+            draft.connect = Some(proxy_time(name, args, placed)?);
+            Ok(())
+        }
+        "read_timeout" => {
+            draft.read = Some(proxy_time(name, args, placed)?);
+            Ok(())
+        }
+        "send_timeout" => {
+            draft.send = Some(proxy_time(name, args, placed)?);
+            Ok(())
+        }
+        "next_upstream" => parse_app_next(name, args, placed, draft),
+        "param" if family != "memcached" => {
+            let (param, value) = parse_app_param(name, args, placed, known)?;
+            draft.params.push((param, value));
+            Ok(())
+        }
+        "hide_header" if family != "memcached" => {
+            let field = one_string(args, placed)?;
+            if !header_token(&field) {
+                return Err(placed.invalid(format!("{name}: имя")));
+            }
+            draft.hide.push(field.to_ascii_lowercase());
+            Ok(())
+        }
+        "key" if family == "memcached" => {
+            let text = one_string(args, placed)?;
+            let template = vars::parse_template(&text, false, known)
+                .map_err(|err| placed.invalid(format!("{name}: {err}")))?;
+            draft.key = Some(template);
+            Ok(())
+        }
+        _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
+    }
+}
+
+fn parse_app_next(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProtoDraft,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name} без аргументов")));
+    }
+    if args.iter().any(|arg| arg == "off") {
+        if args.len() != 1 {
+            return Err(placed.invalid(format!("{name}: off отдельно")));
+        }
+        draft.next_error = false;
+        draft.next_timeout = false;
+        draft.next_non_idempotent = false;
+        return Ok(());
+    }
+    draft.next_error = false;
+    draft.next_timeout = false;
+    draft.next_non_idempotent = false;
+    for arg in args {
+        match arg.as_str() {
+            "error" => draft.next_error = true,
+            "timeout" => draft.next_timeout = true,
+            "non_idempotent" => draft.next_non_idempotent = true,
+            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+        }
+    }
+    Ok(())
+}
+
+fn parse_app_param(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<(String, vars::Template), ConfigError> {
+    let [param, value] = args else {
+        return Err(placed.invalid(format!("{name}: имя и значение")));
+    };
+    if param.is_empty()
+        || !param
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(placed.invalid(format!("{name}: имя")));
+    }
+    if value
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return Err(placed.invalid(format!("{name}: перевод строки в значении")));
+    }
+    let template = vars::parse_template(value, false, known)
+        .map_err(|err| placed.invalid(format!("{name}: {err}")))?;
+    Ok((param.clone(), template))
+}
+
+fn parse_app_pass_into(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    location: &mut BuiltLocation,
+) -> Result<(), ConfigError> {
+    if let Some(existing) = &location.app {
+        if existing.directive == name {
+            return Err(placed.invalid(format!("{name} повторяется")));
+        }
+        return Err(placed.invalid(format!("{name} вместе с {}", existing.directive)));
+    }
+    if location.pass.is_some() {
+        return Err(placed.invalid(format!("{name} вместе с proxy_pass")));
+    }
+    if location.grpc.is_some() {
+        return Err(placed.invalid(format!("{name} вместе с grpc_pass")));
+    }
+    location.app = Some(parse_app_pass(name, args, placed)?);
+    Ok(())
+}
+
+fn parse_app_pass(name: &str, args: &[String], placed: &Placed) -> Result<ParsedApp, ConfigError> {
+    let raw = one_string(args, placed)?;
+    if raw.contains('$') {
+        return Err(placed.invalid(format!("переменные в {name} ещё не принимается")));
+    }
+    if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("unix:") {
+        return Err(placed.invalid(format!("{name}: unix ещё не принимается")));
+    }
+    let (directive, kind) = match name {
+        "fastcgi_pass" => ("fastcgi_pass", crate::apps::Kind::Fastcgi),
+        "scgi_pass" => ("scgi_pass", crate::apps::Kind::Scgi),
+        "uwsgi_pass" => ("uwsgi_pass", crate::apps::Kind::Uwsgi),
+        "memcached_pass" => ("memcached_pass", crate::apps::Kind::Memcached),
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    };
+    let target = if let Ok(addr) = app_socket(&raw) {
+        PassTarget::Addr(addr)
+    } else if raw.parse::<IpAddr>().is_ok() {
+        return Err(placed.invalid(format!("{name}: адрес или upstream")));
+    } else if upstream_name(&raw) {
+        PassTarget::Name(raw)
+    } else {
+        return Err(placed.invalid(format!("{name}: адрес или upstream")));
+    };
+    Ok(ParsedApp {
+        directive,
+        kind,
+        target,
+    })
+}
+
+fn app_socket(text: &str) -> Result<SocketAddr, ()> {
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return Err(());
+    };
+    if !host.eq_ignore_ascii_case("localhost") {
+        return Err(());
+    }
+    let port: u16 = port.parse().map_err(|_| ())?;
+    Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
+fn build_app(
+    parsed: ParsedApp,
+    draft: &AppsDraft,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+) -> Result<crate::apps::App, ConfigError> {
+    let proto = match parsed.kind {
+        crate::apps::Kind::Fastcgi => &draft.fastcgi,
+        crate::apps::Kind::Scgi => &draft.scgi,
+        crate::apps::Kind::Uwsgi => &draft.uwsgi,
+        crate::apps::Kind::Memcached => &draft.memcached,
+    };
+    let addrs = match parsed.target {
+        PassTarget::Addr(addr) => vec![addr],
+        PassTarget::Name(name) => {
+            let group = upstreams
+                .get(name.as_str())
+                .cloned()
+                .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
+            group.live_addrs()
+        }
+    };
+    let seconds = Duration::from_secs(60);
+    let params = proto
+        .params
+        .iter()
+        .map(|(name, value)| crate::apps::Param {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    Ok(crate::apps::open(crate::apps::Spec {
+        kind: parsed.kind,
+        addrs,
+        params,
+        hide: proto.hide.clone(),
+        key: proto.key.clone(),
+        connect_timeout: proto.connect.unwrap_or(seconds),
+        read_timeout: proto.read.unwrap_or(seconds),
+        send_timeout: proto.send.unwrap_or(seconds),
+        next_error: proto.next_error,
+        next_timeout: proto.next_timeout,
+        next_non_idempotent: proto.next_non_idempotent,
+    }))
+}
+
+#[derive(Clone)]
+struct BodyDraft {
+    search: Option<String>,
+    replacement: vars::Template,
+    search_local: bool,
+    once: Option<bool>,
+    types: Option<Vec<String>>,
+    before: Option<String>,
+    before_local: bool,
+    after: Option<String>,
+    after_local: bool,
+    charset_utf8: Option<bool>,
+    ssi: Option<bool>,
+}
+
+fn fresh_body() -> BodyDraft {
+    BodyDraft {
+        search: None,
+        replacement: vars::Template::literal(""),
+        search_local: false,
+        once: None,
+        types: None,
+        before: None,
+        before_local: false,
+        after: None,
+        after_local: false,
+        charset_utf8: None,
+        ssi: None,
+    }
+}
+
+fn child_body(parent: &BodyDraft) -> BodyDraft {
+    let mut child = parent.clone();
+    child.search_local = false;
+    child.before_local = false;
+    child.after_local = false;
+    child
+}
+
+fn finish_body(draft: &BodyDraft) -> BodyEdit {
+    let mut types = draft
+        .types
+        .clone()
+        .unwrap_or_else(|| vec!["text/html".to_string()]);
+    if !types
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case("text/html"))
+    {
+        types.push("text/html".to_string());
+    }
+    BodyEdit {
+        sub_search: draft.search.clone(),
+        sub_replacement: draft.replacement.clone(),
+        sub_once: draft.once.unwrap_or(true),
+        sub_types: types,
+        before: draft.before.clone(),
+        after: draft.after.clone(),
+        charset_utf8: draft.charset_utf8.unwrap_or(false),
+        ssi: draft.ssi.unwrap_or(false),
+        jail: None,
+        doc_uri: String::new(),
+    }
+}
+
+fn is_body_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "sub_filter"
+            | "sub_filter_once"
+            | "sub_filter_types"
+            | "sub_filter_last_modified"
+            | "add_before_body"
+            | "add_after_body"
+            | "charset"
+            | "source_charset"
+            | "charset_map"
+            | "ssi"
+    ) || name.starts_with("ssi_")
+}
+
+fn apply_body(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut BodyDraft,
+    known: &HashSet<String>,
+) -> Result<(), ConfigError> {
+    match name {
+        "sub_filter" => {
+            if draft.search_local && draft.search.is_some() {
+                return Err(placed.invalid("sub_filter повторяется"));
+            }
+            if args.len() != 2 {
+                return Err(placed.invalid("sub_filter: строка и замена"));
+            }
+            if args[0].is_empty() {
+                return Err(placed.invalid("sub_filter: пустая строка"));
+            }
+            let replacement =
+                vars::parse_template(&args[1], false, known).map_err(|err| placed.invalid(err))?;
+            draft.search = Some(args[0].clone());
+            draft.replacement = replacement;
+            draft.search_local = true;
+        }
+        "sub_filter_once" => draft.once = Some(on_off(args, placed, name)?),
+        "sub_filter_types" => draft.types = Some(body_types(args, placed)?),
+        "sub_filter_last_modified" => {
+            if one_string(args, placed)? != "off" {
+                return Err(placed.invalid(format!("{name} ещё не принимается")));
+            }
+        }
+        "add_before_body" => {
+            set_body_uri(
+                &mut draft.before,
+                &mut draft.before_local,
+                name,
+                args,
+                placed,
+            )?;
+        }
+        "add_after_body" => {
+            set_body_uri(&mut draft.after, &mut draft.after_local, name, args, placed)?;
+        }
+        "charset" => {
+            let value = one_string(args, placed)?;
+            draft.charset_utf8 = Some(match value.to_ascii_lowercase().as_str() {
+                "off" => false,
+                "utf-8" => true,
+                _ => return Err(placed.invalid("charset ещё не принимается")),
+            });
+        }
+        "source_charset" | "charset_map" => {
+            return Err(placed.invalid(format!("{name} ещё не принимается")));
+        }
+        "ssi" => draft.ssi = Some(on_off(args, placed, name)?),
+        name if name.starts_with("ssi_") => {
+            return Err(placed.invalid(format!("{name} ещё не принимается")));
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+fn set_body_uri(
+    slot: &mut Option<String>,
+    local: &mut bool,
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if *local && slot.is_some() {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    let raw = one_string(args, placed)?;
+    local_body_uri(name, &raw, placed)?;
+    *slot = Some(raw);
+    *local = true;
+    Ok(())
+}
+
+fn local_body_uri(name: &str, raw: &str, placed: &Placed) -> Result<(), ConfigError> {
+    if raw.contains('$') {
+        return Err(placed.invalid(format!("{name}: ещё не принимается")));
+    }
+    if !raw.starts_with('/') || raw.contains("://") {
+        return Err(placed.invalid(format!("{name}: локальный URI")));
+    }
+    let decoded = decode_pct(raw).map_err(|_| placed.invalid(format!("{name}: путь")))?;
+    if path_leaves_root(&decoded) {
+        return Err(placed.invalid(format!("{name}: путь вне каталога")));
+    }
+    Ok(())
+}
+
+fn path_leaves_root(path: &str) -> bool {
+    path.as_bytes().contains(&0)
+        || path
+            .split(['/', '\\'])
+            .any(|comp| comp == ".." || comp.contains([':', '\0']))
+}
+
+fn decode_pct(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = hex_digit(bytes[index + 1])?;
+            let lo = hex_digit(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_digit(byte: u8) -> Result<u8, ()> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(()),
+    }
+}
+
+fn body_types(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("sub_filter_types пуст"));
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        let base = arg
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if base.is_empty()
+            || !base.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+')
+            })
+        {
+            return Err(placed.invalid("sub_filter_types"));
+        }
+        if !out.iter().any(|item| item == &base) {
+            out.push(base);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct ReplyDraft {
+    gzip_on: Option<bool>,
+    gzip_level: Option<u32>,
+    gzip_min: Option<u64>,
+    gzip_types: Option<Vec<String>>,
+    gzip_vary: Option<bool>,
+    gzip_http: Option<u8>,
+    gzip_proxied: Option<bool>,
+    gzip_disable: Vec<regex::Regex>,
+    gzip_static: Option<GzipStatic>,
+    max_ranges: Option<u32>,
+    limit_rate: Option<u64>,
+    limit_rate_after: Option<u64>,
+    headers: Vec<AddHeader>,
+    own_headers: Vec<AddHeader>,
+    inherit_merge: Option<bool>,
+    keepalive_timeout: Option<Duration>,
+    keepalive_requests: Option<u32>,
+    slice: Option<u64>,
+}
+
+fn fresh_reply() -> ReplyDraft {
+    ReplyDraft {
+        gzip_on: None,
+        gzip_level: None,
+        gzip_min: None,
+        gzip_types: None,
+        gzip_vary: None,
+        gzip_http: None,
+        gzip_proxied: None,
+        gzip_disable: Vec::new(),
+        gzip_static: None,
+        max_ranges: None,
+        limit_rate: None,
+        limit_rate_after: None,
+        headers: Vec::new(),
+        own_headers: Vec::new(),
+        inherit_merge: None,
+        keepalive_timeout: None,
+        keepalive_requests: None,
+        slice: None,
+    }
+}
+
+fn effective_headers(draft: &ReplyDraft) -> Vec<AddHeader> {
+    if draft.own_headers.is_empty() {
+        return draft.headers.clone();
+    }
+    if draft.inherit_merge == Some(true) {
+        let mut all = draft.headers.clone();
+        all.extend(draft.own_headers.iter().cloned());
+        return all;
+    }
+    draft.own_headers.clone()
+}
+
+fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
+    let mut child = parent.clone();
+    child.headers = effective_headers(parent);
+    child.own_headers.clear();
+    child
+}
+
+fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
+    let mut types = draft
+        .gzip_types
+        .clone()
+        .unwrap_or_else(|| vec!["text/html".to_string()]);
+    if !types.iter().any(|item| item == "text/html") {
+        types.push("text/html".to_string());
+    }
+    Reply {
+        gzip: super::Gzip {
+            on: draft.gzip_on.unwrap_or(false),
+            level: draft.gzip_level.unwrap_or(1),
+            min_length: draft.gzip_min.unwrap_or(20),
+            types,
+            vary: draft.gzip_vary.unwrap_or(false),
+            http_version: draft.gzip_http.unwrap_or(11),
+            proxied_any: draft.gzip_proxied.unwrap_or(false),
+            disable: draft.gzip_disable.clone(),
+        },
+        gzip_static: draft.gzip_static.unwrap_or(GzipStatic::Off),
+        max_ranges: draft.max_ranges.unwrap_or(u32::MAX),
+        limit_rate: draft.limit_rate.unwrap_or(0),
+        limit_rate_after: draft.limit_rate_after.unwrap_or(0),
+        headers: effective_headers(draft),
+        keepalive_timeout: draft
+            .keepalive_timeout
+            .unwrap_or_else(|| Duration::from_secs(75)),
+        keepalive_requests: draft.keepalive_requests.unwrap_or(1000),
+        slice: draft.slice.unwrap_or(0),
+        body: finish_body(body),
+    }
+}
+
+fn seal_reply(mut reply: Reply, files: Option<&Files>, kind: &LocationKind) -> Reply {
+    if let Some(files) = files {
+        reply.body.jail = Some(BodyJail {
+            base: files.base.clone(),
+            kind: kind.clone(),
+        });
+    }
+    reply
+}
+
+fn is_reply_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "gzip"
+            | "gzip_comp_level"
+            | "gzip_min_length"
+            | "gzip_types"
+            | "gzip_vary"
+            | "gzip_http_version"
+            | "gzip_proxied"
+            | "gzip_disable"
+            | "gzip_static"
+            | "max_ranges"
+            | "limit_rate"
+            | "limit_rate_after"
+            | "add_header"
+            | "add_header_inherit"
+            | "keepalive_timeout"
+            | "keepalive_requests"
+            | "slice"
+    )
+}
+
+fn apply_reply(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ReplyDraft,
+    known: &HashSet<String>,
+) -> Result<(), ConfigError> {
+    match name {
+        "gzip" => draft.gzip_on = Some(on_off(args, placed, name)?),
+        "gzip_comp_level" => {
+            let level = one_u32(args, placed)?;
+            if !(1..=9).contains(&level) {
+                return Err(placed.invalid("gzip_comp_level вне диапазона"));
+            }
+            draft.gzip_level = Some(level);
+        }
+        "gzip_min_length" => draft.gzip_min = Some(one_size(args, placed)?),
+        "gzip_types" => draft.gzip_types = Some(mime_list(args, placed)?),
+        "gzip_vary" => draft.gzip_vary = Some(on_off(args, placed, name)?),
+        "gzip_http_version" => {
+            let value = one_string(args, placed)?;
+            draft.gzip_http = Some(match value.as_str() {
+                "1.0" => 10,
+                "1.1" => 11,
+                _ => return Err(placed.invalid("gzip_http_version: 1.0 или 1.1")),
+            });
+        }
+        "gzip_proxied" => {
+            let value = one_string(args, placed)?;
+            draft.gzip_proxied = Some(match value.as_str() {
+                "off" => false,
+                "any" => true,
+                _ => return Err(placed.invalid("gzip_proxied: ещё не принимается")),
+            });
+        }
+        "gzip_disable" => {
+            if args.is_empty() {
+                return Err(placed.invalid("gzip_disable пуст"));
+            }
+            for arg in args {
+                draft
+                    .gzip_disable
+                    .push(compile_regex(arg, false).map_err(|err| placed.wrap(err))?);
+            }
+        }
+        "gzip_static" => {
+            let value = one_string(args, placed)?;
+            draft.gzip_static = Some(match value.as_str() {
+                "off" => GzipStatic::Off,
+                "on" => GzipStatic::On,
+                "always" => GzipStatic::Always,
+                _ => return Err(placed.invalid("gzip_static: on, off или always")),
+            });
+        }
+        "max_ranges" => draft.max_ranges = Some(one_u32(args, placed)?),
+        "limit_rate" => draft.limit_rate = Some(one_size(args, placed)?),
+        "limit_rate_after" => draft.limit_rate_after = Some(one_size(args, placed)?),
+        "add_header" => draft
+            .own_headers
+            .push(parse_add_header(args, placed, known)?),
+        "add_header_inherit" => {
+            let value = one_string(args, placed)?;
+            draft.inherit_merge = Some(match value.as_str() {
+                "merge" => true,
+                "replace" => false,
+                _ => return Err(placed.invalid("add_header_inherit: ещё не принимается")),
+            });
+        }
+        "keepalive_timeout" => {
+            if args.len() != 1 {
+                return Err(placed.invalid("keepalive_timeout: одно значение"));
+            }
+            let value = one_time(args, placed)?;
+            draft.keepalive_timeout = Some(if value.is_zero() {
+                value
+            } else {
+                check_duration("keepalive_timeout", value).map_err(|err| placed.wrap(err))?
+            });
+        }
+        "keepalive_requests" => {
+            let value = one_u32(args, placed)?;
+            if value == 0 {
+                return Err(placed.invalid("keepalive_requests вне диапазона"));
+            }
+            draft.keepalive_requests = Some(value);
+        }
+        "slice" => {
+            draft.slice = Some(one_size(args, placed)?);
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+fn on_off(args: &[String], placed: &Placed, name: &str) -> Result<bool, ConfigError> {
+    match one_string(args, placed)?.as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(placed.invalid(format!("{name}: on или off"))),
+    }
+}
+
+fn mime_list(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("gzip_types пуст"));
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        let base = arg
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if base.is_empty()
+            || !base.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+')
+            })
+        {
+            return Err(placed.invalid("gzip_types"));
+        }
+        if !out.iter().any(|item| item == &base) {
+            out.push(base);
+        }
+    }
+    if !out.iter().any(|item| item == "text/html") {
+        out.push("text/html".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_add_header(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<AddHeader, ConfigError> {
+    let always = match args {
+        [_, _] => false,
+        [_, _, flag] if flag == "always" => true,
+        _ => return Err(placed.invalid("add_header: имя и значение")),
+    };
+    let name = &args[0];
+    let value = &args[1];
+    if name.contains('$') {
+        return Err(placed.invalid("add_header: ещё не принимается"));
+    }
+    if name.bytes().any(bad_header_byte) || value.bytes().any(bad_header_byte) {
+        return Err(placed.invalid("add_header: перевод строки"));
+    }
+    if !header_token(name) {
+        return Err(placed.invalid("add_header: имя"));
+    }
+    let value = vars::parse_template(value, false, known)
+        .map_err(|err| placed.invalid(format!("add_header: {err}")))?;
+    Ok(AddHeader {
+        name: name.clone(),
+        value,
+        always,
+    })
+}
+
+fn bad_header_byte(byte: u8) -> bool {
+    matches!(byte, b'\r' | b'\n' | 0)
+}
+
+#[derive(Clone)]
+struct AccessDraft {
+    rules: Vec<Rule>,
+    rules_here: bool,
+    satisfy: Option<Satisfy>,
+    realm: Option<BasicChoice>,
+    user_file: Option<PathBuf>,
+    auth_request: Option<AuthChoice>,
+    trusted: Vec<crate::access::Net>,
+    trusted_here: bool,
+    real_header: Option<RealHeader>,
+    real_recursive: Option<bool>,
+    conn: Vec<DraftConn>,
+    conn_here: bool,
+    req: Vec<DraftReq>,
+    req_here: bool,
+    conn_status: Option<u16>,
+    conn_dry: Option<bool>,
+    req_status: Option<u16>,
+}
+
+#[derive(Clone)]
+enum BasicChoice {
+    Off,
+    Realm(String),
+}
+
+#[derive(Clone)]
+enum AuthChoice {
+    Off,
+    Uri(String),
+}
+
+#[derive(Clone)]
+struct DraftConn {
+    name: String,
+    limit: u64,
+}
+
+#[derive(Clone)]
+struct DraftReq {
+    name: String,
+    burst: u32,
+    nodelay: bool,
+}
+
+fn fresh_access() -> AccessDraft {
+    AccessDraft {
+        rules: Vec::new(),
+        rules_here: false,
+        satisfy: None,
+        realm: None,
+        user_file: None,
+        auth_request: None,
+        trusted: Vec::new(),
+        trusted_here: false,
+        real_header: None,
+        real_recursive: None,
+        conn: Vec::new(),
+        conn_here: false,
+        req: Vec::new(),
+        req_here: false,
+        conn_status: None,
+        conn_dry: None,
+        req_status: None,
+    }
+}
+
+fn child_access(parent: &AccessDraft) -> AccessDraft {
+    let mut child = parent.clone();
+    child.rules_here = false;
+    child.trusted_here = false;
+    child.conn_here = false;
+    child.req_here = false;
+    child
+}
+
+fn finish_access(draft: &AccessDraft, zones: &Zones) -> Result<Access, ConfigError> {
+    let users = if let Some(path) = &draft.user_file {
+        Some(Arc::new(
+            access::load_users(path).map_err(ConfigError::Invalid)?,
+        ))
+    } else {
+        None
+    };
+    let basic = match &draft.realm {
+        Some(BasicChoice::Realm(realm)) => {
+            let users = users.ok_or_else(|| {
+                ConfigError::Invalid("auth_basic без auth_basic_user_file".into())
+            })?;
+            Some(BasicAuth {
+                realm: realm.clone(),
+                users,
+            })
+        }
+        Some(BasicChoice::Off) | None => None,
+    };
+    let auth_request = match &draft.auth_request {
+        Some(AuthChoice::Uri(uri)) => Some(uri.clone()),
+        Some(AuthChoice::Off) | None => None,
+    };
+    let mut conn = Vec::new();
+    for item in &draft.conn {
+        let zone = zones
+            .conn(&item.name)
+            .ok_or_else(|| ConfigError::Invalid(format!("нет zone {}", item.name)))?;
+        conn.push(ConnLimit {
+            zone,
+            limit: item.limit,
+        });
+    }
+    let mut req = Vec::new();
+    for item in &draft.req {
+        let zone = zones
+            .req(&item.name)
+            .ok_or_else(|| ConfigError::Invalid(format!("нет zone {}", item.name)))?;
+        req.push(ReqLimit {
+            zone,
+            burst: item.burst,
+            nodelay: item.nodelay,
+        });
+    }
+    Ok(Access {
+        rules: draft.rules.clone(),
+        satisfy: draft.satisfy.unwrap_or(Satisfy::All),
+        basic,
+        auth_request,
+        real_ip: RealIp {
+            from: draft.trusted.clone(),
+            header: draft.real_header.unwrap_or(RealHeader::XRealIp),
+            recursive: draft.real_recursive.unwrap_or(false),
+        },
+        conn,
+        req,
+        conn_status: draft.conn_status.unwrap_or(503),
+        conn_dry_run: draft.conn_dry.unwrap_or(false),
+        req_status: draft.req_status.unwrap_or(503),
+    })
+}
+
+fn is_access_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "allow"
+            | "deny"
+            | "satisfy"
+            | "auth_basic"
+            | "auth_basic_user_file"
+            | "auth_request"
+            | "auth_request_set"
+            | "real_ip_header"
+            | "real_ip_recursive"
+            | "set_real_ip_from"
+            | "limit_conn"
+            | "limit_conn_status"
+            | "limit_conn_dry_run"
+            | "limit_req"
+            | "limit_req_status"
+            | "proxy_protocol"
+    )
+}
+
+fn apply_access(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+    draft: &mut AccessDraft,
+) -> Result<(), ConfigError> {
+    match name {
+        "allow" | "deny" => push_rule(name == "allow", args, placed, draft)?,
+        "satisfy" => {
+            let value = one_string(args, placed)?;
+            draft.satisfy = Some(match value.as_str() {
+                "all" => Satisfy::All,
+                "any" => Satisfy::Any,
+                _ => return Err(placed.invalid("satisfy: all или any")),
+            });
+        }
+        "auth_basic" => {
+            let value = one_string(args, placed)?;
+            draft.realm = Some(if value == "off" {
+                BasicChoice::Off
+            } else if access::realm_ok(&value) {
+                BasicChoice::Realm(value)
+            } else {
+                return Err(placed.invalid("auth_basic: перевод строки"));
+            });
+        }
+        "auth_basic_user_file" => {
+            let path = config_file(base, &one_string(args, placed)?, placed, name)?;
+            draft.user_file = Some(path);
+        }
+        "auth_request" => {
+            let value = one_string(args, placed)?;
+            draft.auth_request = Some(if value == "off" {
+                AuthChoice::Off
+            } else if value.contains('$') {
+                return Err(placed.invalid("auth_request: ещё не принимается"));
+            } else if !value.starts_with('/')
+                || value
+                    .bytes()
+                    .any(|byte| matches!(byte, b'\r' | b'\n' | 0 | b' '))
+            {
+                return Err(placed.invalid("auth_request: uri"));
+            } else {
+                AuthChoice::Uri(value)
+            });
+        }
+        "auth_request_set" | "proxy_protocol" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        "real_ip_header" => {
+            let value = one_string(args, placed)?;
+            draft.real_header = Some(match value.as_str() {
+                "X-Real-IP" => RealHeader::XRealIp,
+                "X-Forwarded-For" => RealHeader::XForwardedFor,
+                "proxy_protocol" => {
+                    return Err(placed.invalid("proxy_protocol: ещё не принимается"));
+                }
+                _ => return Err(placed.invalid("real_ip_header: X-Real-IP или X-Forwarded-For")),
+            });
+        }
+        "real_ip_recursive" => draft.real_recursive = Some(on_off(args, placed, name)?),
+        "set_real_ip_from" => push_trusted(args, placed, draft)?,
+        "limit_conn" => push_conn(args, placed, draft)?,
+        "limit_conn_status" => draft.conn_status = Some(limit_status(args, placed, name)?),
+        "limit_conn_dry_run" => draft.conn_dry = Some(on_off(args, placed, name)?),
+        "limit_req" => push_req(args, placed, draft)?,
+        "limit_req_status" => draft.req_status = Some(limit_status(args, placed, name)?),
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+fn push_rule(
+    allow: bool,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut AccessDraft,
+) -> Result<(), ConfigError> {
+    let text = one_string(args, placed)?;
+    if text.starts_with("unix:") {
+        return Err(placed.invalid("unix: ещё не принимается"));
+    }
+    let target = if text == "all" {
+        AccessTarget::All
+    } else {
+        AccessTarget::Net(
+            access::parse_net(&text).map_err(|_| placed.invalid(format!("{text}: адрес")))?,
+        )
+    };
+    if !draft.rules_here {
+        draft.rules.clear();
+        draft.rules_here = true;
+    }
+    draft.rules.push(Rule { allow, target });
+    Ok(())
+}
+
+fn push_trusted(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut AccessDraft,
+) -> Result<(), ConfigError> {
+    let text = one_string(args, placed)?;
+    if text.starts_with("unix:") {
+        return Err(placed.invalid("unix: ещё не принимается"));
+    }
+    let net = access::parse_net(&text).map_err(|_| placed.invalid("set_real_ip_from: адрес"))?;
+    if !draft.trusted_here {
+        draft.trusted.clear();
+        draft.trusted_here = true;
+    }
+    draft.trusted.push(net);
+    Ok(())
+}
+
+fn push_conn(args: &[String], placed: &Placed, draft: &mut AccessDraft) -> Result<(), ConfigError> {
+    if args.len() != 2 || !zone_name(&args[0]) {
+        return Err(placed.invalid("limit_conn: зона и число"));
+    }
+    let limit = parse_u32(&args[1]).map_err(|_| placed.invalid("limit_conn: число"))?;
+    if limit == 0 {
+        return Err(placed.invalid("limit_conn вне диапазона"));
+    }
+    if !draft.conn_here {
+        draft.conn.clear();
+        draft.conn_here = true;
+    }
+    draft.conn.push(DraftConn {
+        name: args[0].clone(),
+        limit: u64::from(limit),
+    });
+    Ok(())
+}
+
+fn push_req(args: &[String], placed: &Placed, draft: &mut AccessDraft) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("limit_req: zone"));
+    }
+    let mut name = None;
+    let mut burst = 0u32;
+    let mut nodelay = false;
+    for arg in args {
+        if arg.starts_with("delay=") {
+            return Err(placed.invalid("delay=: ещё не принимается"));
+        }
+        if let Some(zone) = arg.strip_prefix("zone=") {
+            if name.is_some() || !zone_name(zone) {
+                return Err(placed.invalid("limit_req: zone"));
+            }
+            name = Some(zone.to_string());
+        } else if let Some(number) = arg.strip_prefix("burst=") {
+            let value = parse_u32(number).map_err(|_| placed.invalid("limit_req: burst"))?;
+            burst = value;
+        } else if arg == "nodelay" {
+            nodelay = true;
+        } else {
+            return Err(placed.invalid("limit_req: ещё не принимается"));
+        }
+    }
+    let Some(name) = name else {
+        return Err(placed.invalid("limit_req: zone"));
+    };
+    if !draft.req_here {
+        draft.req.clear();
+        draft.req_here = true;
+    }
+    draft.req.push(DraftReq {
+        name,
+        burst,
+        nodelay,
+    });
+    Ok(())
+}
+
+fn limit_status(args: &[String], placed: &Placed, name: &str) -> Result<u16, ConfigError> {
+    let value = one_u32(args, placed)?;
+    if !(400..600).contains(&value) {
+        return Err(placed.invalid(format!("{name}: код")));
+    }
+    Ok(value as u16)
+}
+
+fn zone_name(text: &str) -> bool {
+    let mut chars = text.bytes();
+    match chars.next() {
+        Some(b'A'..=b'Z' | b'a'..=b'z' | b'_') => {}
+        _ => return false,
+    }
+    chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn zone_key(text: &str, placed: &Placed) -> Result<KeyKind, ConfigError> {
+    match text {
+        "$binary_remote_addr" => Ok(KeyKind::Binary),
+        "$remote_addr" => Ok(KeyKind::Text),
+        other if other.contains('$') => Err(placed.invalid(format!("{other}: ещё не принимается"))),
+        _ => Err(placed.invalid("ключ: ещё не принимается")),
+    }
+}
+
+fn zone_spec(text: &str, placed: &Placed) -> Result<(String, u64), ConfigError> {
+    let Some(rest) = text.strip_prefix("zone=") else {
+        return Err(placed.invalid("zone=имя:размер"));
+    };
+    let Some((name, size)) = rest.split_once(':') else {
+        return Err(placed.invalid("zone=имя:размер"));
+    };
+    if !zone_name(name) {
+        return Err(placed.invalid("имя zone"));
+    }
+    let size = parse_size(size).map_err(|_| placed.invalid("размер zone"))?;
+    if size == 0 {
+        return Err(placed.invalid("размер zone 0"));
+    }
+    Ok((name.to_string(), size))
+}
+
+fn conn_zone(args: &[String], placed: &Placed) -> Result<(KeyKind, String, u64), ConfigError> {
+    if args.len() != 2 {
+        return Err(placed.invalid("limit_conn_zone: ещё не принимается"));
+    }
+    let kind = zone_key(&args[0], placed)?;
+    let (name, size) = zone_spec(&args[1], placed)?;
+    Ok((kind, name, size))
+}
+
+fn req_zone(args: &[String], placed: &Placed) -> Result<(KeyKind, String, u64, i64), ConfigError> {
+    if args.len() != 3 {
+        return Err(placed.invalid("limit_req_zone: ещё не принимается"));
+    }
+    let kind = zone_key(&args[0], placed)?;
+    let (name, size) = zone_spec(&args[1], placed)?;
+    let Some(rate) = args[2].strip_prefix("rate=") else {
+        return Err(placed.invalid("limit_req_zone: rate"));
+    };
+    let rate = access::parse_rate(rate).map_err(|_| placed.invalid("limit_req_zone: rate"))?;
+    Ok((kind, name, size, rate))
+}
+
+#[derive(Clone)]
+struct Http2Draft {
+    on: Option<bool>,
+    max_concurrent_streams: Option<u32>,
+    max_header_size: Option<u32>,
+    max_field_size: Option<usize>,
+    max_requests: Option<u32>,
+    chunk_size: Option<usize>,
+    idle_timeout: Option<Duration>,
+    recv_timeout: Option<Duration>,
+}
+
+fn fresh_http2() -> Http2Draft {
+    Http2Draft {
+        on: None,
+        max_concurrent_streams: None,
+        max_header_size: None,
+        max_field_size: None,
+        max_requests: None,
+        chunk_size: None,
+        idle_timeout: None,
+        recv_timeout: None,
+    }
+}
+
+fn finish_http2(draft: &Http2Draft, listen_http2: bool) -> Result<super::Http2, ConfigError> {
+    let on = match (listen_http2, draft.on) {
+        (true, Some(false)) => {
+            return Err(ConfigError::Invalid("http2 задан по-разному".into()));
+        }
+        (true, _) => true,
+        (false, Some(value)) => value,
+        (false, None) => false,
+    };
+    Ok(super::Http2 {
+        on,
+        max_concurrent_streams: draft.max_concurrent_streams.unwrap_or(128),
+        max_header_size: draft.max_header_size.unwrap_or(16 * 1024),
+        max_field_size: draft.max_field_size.unwrap_or(4 * 1024),
+        max_requests: draft.max_requests.unwrap_or(1000),
+        chunk_size: draft.chunk_size.unwrap_or(8 * 1024),
+        idle_timeout: draft
+            .idle_timeout
+            .unwrap_or_else(|| Duration::from_secs(180)),
+        recv_timeout: draft
+            .recv_timeout
+            .unwrap_or_else(|| Duration::from_secs(30)),
+    })
+}
+
+fn is_http2_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "http2"
+            | "http2_max_concurrent_streams"
+            | "http2_max_header_size"
+            | "http2_max_field_size"
+            | "http2_max_requests"
+            | "http2_chunk_size"
+            | "http2_idle_timeout"
+            | "http2_recv_timeout"
+            | "http2_push"
+            | "http2_push_preload"
+            | "http2_max_concurrent_pushes"
+    )
+}
+
+fn apply_http2(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut Http2Draft,
+) -> Result<(), ConfigError> {
+    match name {
+        "http2" => draft.on = Some(on_off(args, placed, name)?),
+        "http2_max_concurrent_streams" => {
+            let value = one_u32(args, placed)?;
+            draft.max_concurrent_streams =
+                Some(in_range(name, value, 1, 65_535).map_err(|err| placed.wrap(err))?);
+        }
+        "http2_max_header_size" => {
+            let value = one_size(args, placed)?;
+            let value = in_range(name, value, 1024, 1024 * 1024).map_err(|err| placed.wrap(err))?;
+            draft.max_header_size = Some(
+                u32::try_from(value)
+                    .map_err(|_| placed.invalid("http2_max_header_size вне диапазона"))?,
+            );
+        }
+        "http2_max_field_size" => {
+            let value = one_size(args, placed)?;
+            let value = in_range(name, value, 1, 1024 * 1024).map_err(|err| placed.wrap(err))?;
+            draft.max_field_size = Some(
+                usize::try_from(value)
+                    .map_err(|_| placed.invalid("http2_max_field_size вне диапазона"))?,
+            );
+        }
+        "http2_max_requests" => {
+            let value = one_u32(args, placed)?;
+            if value == 0 {
+                return Err(placed.invalid("http2_max_requests вне диапазона"));
+            }
+            draft.max_requests = Some(value);
+        }
+        "http2_chunk_size" => {
+            let value = one_size(args, placed)?;
+            let value = in_range(name, value, 1, 1024 * 1024).map_err(|err| placed.wrap(err))?;
+            draft.chunk_size = Some(
+                usize::try_from(value)
+                    .map_err(|_| placed.invalid("http2_chunk_size вне диапазона"))?,
+            );
+        }
+        "http2_idle_timeout" => {
+            let value = one_time(args, placed)?;
+            draft.idle_timeout = Some(check_duration(name, value).map_err(|err| placed.wrap(err))?);
+        }
+        "http2_recv_timeout" => {
+            let value = one_time(args, placed)?;
+            draft.recv_timeout = Some(check_duration(name, value).map_err(|err| placed.wrap(err))?);
+        }
+        "http2_push" => {
+            if one_string(args, placed)? != "off" {
+                return Err(placed.invalid("http2_push: ещё не принимается"));
+            }
+        }
+        "http2_push_preload" => {
+            if on_off(args, placed, name)? {
+                return Err(placed.invalid("http2_push_preload: ещё не принимается"));
+            }
+        }
+        "http2_max_concurrent_pushes" => {
+            if one_u32(args, placed)? != 0 {
+                return Err(placed.invalid("http2_max_concurrent_pushes: ещё не принимается"));
+            }
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Http3Draft {
+    on: Option<bool>,
+    max_concurrent_streams: Option<u32>,
+    handshake_timeout: Option<Duration>,
+}
+
+fn fresh_http3() -> Http3Draft {
+    Http3Draft {
+        on: None,
+        max_concurrent_streams: None,
+        handshake_timeout: None,
+    }
+}
+
+fn child_http3(parent: &Http3Draft) -> Http3Draft {
+    parent.clone()
+}
+
+fn finish_http3(draft: &Http3Draft, listen_quic: bool) -> super::Http3 {
+    super::Http3 {
+        on: listen_quic && draft.on.unwrap_or(false),
+        max_concurrent_streams: draft.max_concurrent_streams.unwrap_or(128),
+        handshake_timeout: draft
+            .handshake_timeout
+            .unwrap_or_else(|| Duration::from_secs(10)),
+    }
+}
+
+fn is_http3_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "http3"
+            | "http3_max_concurrent_streams"
+            | "quic_handshake_timeout"
+            | "http3_hq"
+            | "quic_retry"
+            | "quic_host_key"
+            | "quic_active_connection_id_limit"
+    )
+}
+
+fn apply_http3(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut Http3Draft,
+) -> Result<(), ConfigError> {
+    match name {
+        "http3" => draft.on = Some(on_off(args, placed, name)?),
+        "http3_max_concurrent_streams" => {
+            let value = one_u32(args, placed)?;
+            draft.max_concurrent_streams =
+                Some(in_range(name, value, 1, 65_535).map_err(|err| placed.wrap(err))?);
+        }
+        "quic_handshake_timeout" => {
+            let value = one_time(args, placed)?;
+            draft.handshake_timeout =
+                Some(check_duration(name, value).map_err(|err| placed.wrap(err))?);
+        }
+        "http3_hq" | "quic_retry" | "quic_host_key" | "quic_active_connection_id_limit" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct StreamDraft {
+    connect: Option<Duration>,
+    connect_here: bool,
+    session: Option<Duration>,
+    session_here: bool,
+    protocol: Option<Duration>,
+    protocol_here: bool,
+    next: Option<bool>,
+    next_here: bool,
+    preread: Option<bool>,
+    preread_here: bool,
+    access: AccessDraft,
+}
+
+struct StreamListen {
+    bind: BindAddr,
+    proxy_protocol: bool,
+    default_server: bool,
+}
+
+struct StreamBuilt {
+    listens: Vec<StreamListen>,
+    virt: Virt,
+}
+
+fn fresh_stream() -> StreamDraft {
+    StreamDraft {
+        connect: None,
+        connect_here: false,
+        session: None,
+        session_here: false,
+        protocol: None,
+        protocol_here: false,
+        next: None,
+        next_here: false,
+        preread: None,
+        preread_here: false,
+        access: fresh_access(),
+    }
+}
+
+fn child_stream(parent: &StreamDraft) -> StreamDraft {
+    let mut child = parent.clone();
+    child.connect_here = false;
+    child.session_here = false;
+    child.protocol_here = false;
+    child.next_here = false;
+    child.preread_here = false;
+    child.access = child_access(&parent.access);
+    child
+}
+
+fn is_stream_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "stream" | "ssl_preread" | "proxy_timeout" | "proxy_protocol_timeout"
+    ) || stream_unready(name)
+}
+
+fn stream_unready(name: &str) -> bool {
+    name == "ssl"
+        || name == "proxy_ssl"
+        || name.starts_with("proxy_ssl_")
+        || (name.starts_with("ssl_") && name != "ssl_preread" && name != "ssl_conf_command")
+        || matches!(
+            name,
+            "proxy_bind"
+                | "proxy_bind_dynamic"
+                | "proxy_download_rate"
+                | "proxy_upload_rate"
+                | "proxy_half_close"
+                | "proxy_protocol"
+                | "proxy_socket_keepalive"
+                | "proxy_session_drop"
+                | "proxy_responses"
+                | "proxy_requests"
+                |             "resolver"
+                | "resolver_timeout"
+                | "geo"
+                | "map"
+                | "return"
+                | "geoip_country"
+                | "geoip_city"
+                | "geoip_org"
+        )
+}
+
+fn apply_stream(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut StreamDraft,
+) -> Result<(), ConfigError> {
+    if stream_unready(name) {
+        return Err(placed.invalid(format!("{name}: ещё не принимается")));
+    }
+    match name {
+        "ssl_preread" => set_once(
+            &mut draft.preread,
+            &mut draft.preread_here,
+            on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
+        "proxy_connect_timeout" => set_once(
+            &mut draft.connect,
+            &mut draft.connect_here,
+            proxy_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_timeout" => set_once(
+            &mut draft.session,
+            &mut draft.session_here,
+            proxy_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_protocol_timeout" => set_once(
+            &mut draft.protocol,
+            &mut draft.protocol_here,
+            proxy_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_next_upstream" => set_once(
+            &mut draft.next,
+            &mut draft.next_here,
+            on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
+        _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+}
+
+fn set_once<T>(
+    slot: &mut Option<T>,
+    here: &mut bool,
+    value: T,
+    placed: &Placed,
+    name: &str,
+) -> Result<(), ConfigError> {
+    if *here {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    *here = true;
+    *slot = Some(value);
+    Ok(())
+}
+
+fn stream_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "ssl_preread"
+            | "proxy_connect_timeout"
+            | "proxy_timeout"
+            | "proxy_protocol_timeout"
+            | "proxy_next_upstream"
+    )
+}
+
+fn stream_access(name: &str) -> bool {
+    matches!(name, "allow" | "deny" | "limit_conn" | "set_real_ip_from")
+}
+
+fn unready_stmt(stmt: &Stmt) -> Option<ConfigError> {
+    let name = match stmt {
+        Stmt::Dir { name, .. } | Stmt::Block { name, .. } => name.as_str(),
+    };
+    if stream_unready(name) {
+        Some(place_of(stmt).invalid(format!("{name}: ещё не принимается")))
+    } else {
+        None
+    }
+}
+
+fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
+    let mut draft = fresh_stream();
+    let mut zones = Zones::default();
+    let mut upstreams = BTreeMap::new();
+    for stmt in body {
+        let placed = place_of(stmt);
+        if let Some(err) = unready_stmt(stmt) {
+            return Err(err);
+        }
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "limit_conn_zone" => {
+                let (kind, zone, size) = conn_zone(args, &placed)?;
+                if zones.conn(&zone).is_some() {
+                    return Err(placed.invalid(format!("zone {zone} повторяется")));
+                }
+                zones.insert_conn(zone, kind, size);
+            }
+            Stmt::Dir { name, args, .. } if stream_setting(name) => {
+                apply_stream(name, args, &placed, &mut draft)?;
+            }
+            Stmt::Dir { name, args, .. } if stream_access(name) => {
+                apply_access(name, args, &placed, base, &mut draft.access)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "upstream" => {
+                let (group_name, group) = parse_upstream(args, body, &placed)?;
+                if upstreams.insert(group_name.clone(), group).is_some() {
+                    return Err(placed.invalid(format!("upstream {group_name} повторяется")));
+                }
+            }
+            Stmt::Block { name, .. } if name == "server" => {}
+            other => return Err(reject(other)),
+        }
+    }
+    let mut specs = Vec::new();
+    for stmt in body {
+        if let Stmt::Block {
+            name, args, body, ..
+        } = stmt
+        {
+            if name == "server" {
+                let placed = place_of(stmt);
+                if !args.is_empty() {
+                    return Err(placed.invalid("у server нет аргументов"));
+                }
+                let built = parse_stream_server(body, &draft, &zones, &upstreams, base, &placed)?;
+                push_stream_server(&mut specs, built, &placed)?;
+            }
+        }
+    }
+    if specs.is_empty() {
+        return Err(ConfigError::Invalid("нет listen".into()));
+    }
+    finish_stream_specs(&mut specs);
+    Ok(Runtime { specs })
+}
+
+fn parse_stream_server(
+    body: &[Stmt],
+    parent: &StreamDraft,
+    zones: &Zones,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+    base: &Path,
+    server_at: &Placed,
+) -> Result<StreamBuilt, ConfigError> {
+    let mut draft = child_stream(parent);
+    let mut listens = Vec::new();
+    let mut names = Vec::new();
+    let mut pass = None;
+    for stmt in body {
+        let placed = place_of(stmt);
+        if let Some(err) = unready_stmt(stmt) {
+            return Err(err);
+        }
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "listen" => {
+                listens.push(parse_stream_listen(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "server_name" => {
+                names.extend(server_names(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "proxy_pass" => {
+                if pass.is_some() {
+                    return Err(placed.invalid("proxy_pass повторяется"));
+                }
+                pass = Some(parse_stream_pass(args, &placed, upstreams)?);
+            }
+            Stmt::Dir { name, args, .. } if stream_setting(name) || stream_unready(name) => {
+                apply_stream(name, args, &placed, &mut draft)?;
+            }
+            Stmt::Dir { name, args, .. } if stream_access(name) => {
+                apply_access(name, args, &placed, base, &mut draft.access)?;
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    if listens.is_empty() {
+        return Err(server_at.invalid("нет listen"));
+    }
+    let Some(pass) = pass else {
+        return Err(server_at.invalid("нет proxy_pass"));
+    };
+    let virt = Virt {
+        names,
+        preread: draft.preread.unwrap_or(false),
+        pass,
+        connect_timeout: draft.connect.unwrap_or_else(|| Duration::from_secs(60)),
+        session_timeout: draft.session.unwrap_or_else(|| Duration::from_secs(600)),
+        protocol_timeout: draft.protocol.unwrap_or_else(|| Duration::from_secs(30)),
+        next_upstream: draft.next.unwrap_or(true),
+        access: stream_gate(&draft.access, zones, server_at)?,
+    };
+    Ok(StreamBuilt { listens, virt })
+}
+
+fn parse_stream_listen(args: &[String], placed: &Placed) -> Result<StreamListen, ConfigError> {
+    let Some(spec) = args.first() else {
+        return Err(placed.invalid("listen без адреса"));
+    };
+    let mut udp = false;
+    let mut proxy_protocol = false;
+    let mut default_server = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "udp" => udp = true,
+            "proxy_protocol" => proxy_protocol = true,
+            "default_server" => default_server = true,
+            "ssl" => return Err(placed.invalid("ssl: ещё не принимается")),
+            other => return Err(placed.invalid(format!("listen: параметр {other} не принимается"))),
+        }
+    }
+    if udp && proxy_protocol {
+        return Err(placed.invalid("proxy_protocol: ещё не принимается"));
+    }
+    let bind = if let Some(path) = spec.strip_prefix("unix:") {
+        if udp {
+            return Err(placed.invalid("listen: параметр udp не принимается"));
+        }
+        BindAddr::Unix(stream_unix_path(path, placed)?)
+    } else {
+        BindAddr::Inet {
+            addr: parse_socket(spec).map_err(|err| placed.wrap(err))?,
+            udp,
+        }
+    };
+    Ok(StreamListen {
+        bind,
+        proxy_protocol,
+        default_server,
+    })
+}
+
+fn parse_stream_pass(
+    args: &[String],
+    placed: &Placed,
+    upstreams: &BTreeMap<String, Arc<Group>>,
+) -> Result<Pass, ConfigError> {
+    let raw = one_string(args, placed)?;
+    if raw.contains('$') {
+        return Err(placed.invalid("переменные в proxy_pass ещё не принимается"));
+    }
+    if let Some(path) = raw.strip_prefix("unix:") {
+        return Ok(Pass::Unix(stream_unix_path(path, placed)?));
+    }
+    if let Some(addr) = stream_socket(&raw) {
+        return Ok(Pass::Direct(addr));
+    }
+    if upstream_name(&raw) {
+        let group = upstreams
+            .get(&raw)
+            .cloned()
+            .ok_or_else(|| placed.invalid(format!("нет upstream {raw}")))?;
+        return Ok(Pass::Group(group));
+    }
+    Err(placed.invalid("proxy_pass: адрес или upstream"))
+}
+
+fn stream_unix_path(path: &str, placed: &Placed) -> Result<PathBuf, ConfigError> {
+    if path.is_empty() || path.bytes().any(|byte| byte == 0) {
+        return Err(placed.invalid("unix: путь"));
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn stream_socket(text: &str) -> Option<SocketAddr> {
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    let (host, port) = text.rsplit_once(':')?;
+    if !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let port = port.parse().ok()?;
+    Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+fn stream_gate(draft: &AccessDraft, zones: &Zones, placed: &Placed) -> Result<Access, ConfigError> {
+    let mut conn = Vec::new();
+    for item in &draft.conn {
+        let zone = zones
+            .conn(&item.name)
+            .ok_or_else(|| placed.invalid(format!("нет zone {}", item.name)))?;
+        conn.push(ConnLimit {
+            zone,
+            limit: item.limit,
+        });
+    }
+    Ok(Access {
+        rules: draft.rules.clone(),
+        real_ip: RealIp {
+            from: draft.trusted.clone(),
+            header: RealHeader::XRealIp,
+            recursive: false,
+        },
+        conn,
+        ..Access::default()
+    })
+}
+
+fn push_stream_server(
+    specs: &mut Vec<Spec>,
+    built: StreamBuilt,
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    let mut seen = Vec::new();
+    for listen in built.listens {
+        if seen.iter().any(|item| item == &listen.bind) {
+            return Err(placed.invalid("listen повторяется"));
+        }
+        seen.push(listen.bind.clone());
+        if let Some(spec) = specs.iter_mut().find(|spec| spec.bind == listen.bind) {
+            if spec.proxy_protocol != listen.proxy_protocol {
+                return Err(placed.invalid("listen proxy_protocol не совпадает"));
+            }
+            if listen.default_server && spec.seats.iter().any(|seat| seat.default) {
+                return Err(placed.invalid("default_server повторяется"));
+            }
+            spec.seats.push(Seat {
+                virt: built.virt.clone(),
+                default: listen.default_server,
+            });
+        } else {
+            specs.push(Spec {
+                bind: listen.bind,
+                proxy_protocol: listen.proxy_protocol,
+                preread: false,
+                seats: vec![Seat {
+                    virt: built.virt.clone(),
+                    default: listen.default_server,
+                }],
+            });
+        }
+    }
+    Ok(())
+}
+
+fn finish_stream_specs(specs: &mut [Spec]) {
+    for spec in specs {
+        if !spec.seats.iter().any(|seat| seat.default) {
+            if let Some(seat) = spec.seats.first_mut() {
+                seat.default = true;
+            }
+        }
+        spec.preread = spec.seats.iter().any(|seat| seat.virt.preread);
+    }
+}
+
+#[derive(Clone)]
+struct MailAuth {
+    addr: SocketAddr,
+    host: String,
+    path: String,
+}
+
+#[derive(Clone)]
+struct MailDraft {
+    auth: Option<MailAuth>,
+    auth_here: bool,
+    auth_timeout: Option<Duration>,
+    auth_timeout_here: bool,
+    command_timeout: Option<Duration>,
+    command_timeout_here: bool,
+    proxy_timeout: Option<Duration>,
+    proxy_timeout_here: bool,
+    max_errors: Option<u32>,
+    max_errors_here: bool,
+    starttls: Option<StartTls>,
+    starttls_here: bool,
+    cert: Option<PathBuf>,
+    cert_here: bool,
+    key: Option<PathBuf>,
+    key_here: bool,
+    tls12: Option<bool>,
+    tls13: Option<bool>,
+    protocols_here: bool,
+    server_name: Option<String>,
+    server_name_here: bool,
+}
+
+struct MailBuilt {
+    listens: Vec<SocketAddr>,
+    session: Arc<Session>,
+}
+
+fn fresh_mail() -> MailDraft {
+    MailDraft {
+        auth: None,
+        auth_here: false,
+        auth_timeout: None,
+        auth_timeout_here: false,
+        command_timeout: None,
+        command_timeout_here: false,
+        proxy_timeout: None,
+        proxy_timeout_here: false,
+        max_errors: None,
+        max_errors_here: false,
+        starttls: None,
+        starttls_here: false,
+        cert: None,
+        cert_here: false,
+        key: None,
+        key_here: false,
+        tls12: None,
+        tls13: None,
+        protocols_here: false,
+        server_name: None,
+        server_name_here: false,
+    }
+}
+
+fn child_mail(parent: &MailDraft) -> MailDraft {
+    let mut child = parent.clone();
+    child.auth_here = false;
+    child.auth_timeout_here = false;
+    child.command_timeout_here = false;
+    child.proxy_timeout_here = false;
+    child.max_errors_here = false;
+    child.starttls_here = false;
+    child.cert_here = false;
+    child.key_here = false;
+    child.protocols_here = false;
+    child.server_name_here = false;
+    child
+}
+
+fn is_mail_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "mail"
+            | "protocol"
+            | "server_name"
+            | "auth_http"
+            | "auth_http_timeout"
+            | "timeout"
+            | "max_errors"
+            | "starttls"
+    ) || mail_unready(name)
+}
+
+fn mail_unready(name: &str) -> bool {
+    matches!(
+        name,
+        "auth_http_header"
+            | "auth_http_pass_client_cert"
+            | "imap_auth"
+            | "imap_capabilities"
+            | "pop3_auth"
+            | "pop3_capabilities"
+            | "smtp_auth"
+            | "smtp_capabilities"
+            | "smtp_greeting_delay"
+            | "proxy_pass_error_message"
+            | "proxy_protocol"
+            | "proxy_smtp_auth"
+            | "xclient"
+            | "resolver"
+            | "resolver_timeout"
+            | "set_real_ip_from"
+    ) || mail_ssl_unready(name)
+}
+
+fn mail_ssl_unready(name: &str) -> bool {
+    name.starts_with("ssl_")
+        && !matches!(
+            name,
+            "ssl_certificate" | "ssl_certificate_key" | "ssl_protocols" | "ssl_conf_command"
+        )
+}
+
+fn mail_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "auth_http"
+            | "auth_http_timeout"
+            | "timeout"
+            | "proxy_timeout"
+            | "max_errors"
+            | "starttls"
+            | "ssl_certificate"
+            | "ssl_certificate_key"
+            | "ssl_protocols"
+    )
+}
+
+fn apply_mail(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+    draft: &mut MailDraft,
+) -> Result<(), ConfigError> {
+    if mail_unready(name) {
+        return Err(placed.invalid(format!("{name}: ещё не принимается")));
+    }
+    match name {
+        "auth_http" => set_once(
+            &mut draft.auth,
+            &mut draft.auth_here,
+            parse_auth_http(args, placed)?,
+            placed,
+            name,
+        ),
+        "auth_http_timeout" => set_once(
+            &mut draft.auth_timeout,
+            &mut draft.auth_timeout_here,
+            proxy_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "timeout" => set_once(
+            &mut draft.command_timeout,
+            &mut draft.command_timeout_here,
+            proxy_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_timeout" => set_once(
+            &mut draft.proxy_timeout,
+            &mut draft.proxy_timeout_here,
+            proxy_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "max_errors" => {
+            let value = one_u32(args, placed)?;
+            if value == 0 {
+                return Err(placed.invalid("max_errors вне диапазона"));
+            }
+            set_once(
+                &mut draft.max_errors,
+                &mut draft.max_errors_here,
+                value,
+                placed,
+                name,
+            )
+        }
+        "starttls" => set_once(
+            &mut draft.starttls,
+            &mut draft.starttls_here,
+            parse_starttls(args, placed)?,
+            placed,
+            name,
+        ),
+        "ssl_certificate" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            set_once(
+                &mut draft.cert,
+                &mut draft.cert_here,
+                config_file(base, &text, placed, name)?,
+                placed,
+                name,
+            )
+        }
+        "ssl_certificate_key" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            set_once(
+                &mut draft.key,
+                &mut draft.key_here,
+                config_file(base, &text, placed, name)?,
+                placed,
+                name,
+            )
+        }
+        "ssl_protocols" => {
+            if draft.protocols_here {
+                return Err(placed.invalid("ssl_protocols повторяется"));
+            }
+            let (tls12, tls13) = parse_protocols(args, placed)?;
+            draft.protocols_here = true;
+            draft.tls12 = Some(tls12);
+            draft.tls13 = Some(tls13);
+            Ok(())
+        }
+        _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+}
+
+fn parse_starttls(args: &[String], placed: &Placed) -> Result<StartTls, ConfigError> {
+    match one_string(args, placed)?.as_str() {
+        "on" => Ok(StartTls::On),
+        "off" => Ok(StartTls::Off),
+        "only" => Ok(StartTls::Only),
+        _ => Err(placed.invalid("starttls: on, off или only")),
+    }
+}
+
+fn parse_auth_http(args: &[String], placed: &Placed) -> Result<MailAuth, ConfigError> {
+    let raw = one_string(args, placed)?;
+    if raw.contains('$') {
+        return Err(placed.invalid("auth_http: ещё не принимается"));
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(placed.invalid("auth_http: http://адрес"));
+    };
+    if scheme.eq_ignore_ascii_case("https") {
+        return Err(placed.invalid("auth_http: ещё не принимается"));
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err(placed.invalid("auth_http: http://адрес"));
+    }
+    let (host_port, path) = rest
+        .split_once('/')
+        .ok_or_else(|| placed.invalid("auth_http: путь"))?;
+    let path = format!("/{path}");
+    if path
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0 || byte == b' ')
+    {
+        return Err(placed.invalid("auth_http: путь"));
+    }
+    let (ip, port, host) = parse_auth_host(host_port, placed)?;
+    Ok(MailAuth {
+        addr: SocketAddr::new(ip, port),
+        host,
+        path,
+    })
+}
+
+fn parse_auth_host(host_port: &str, placed: &Placed) -> Result<(IpAddr, u16, String), ConfigError> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ip_text, after)) = rest.split_once(']') else {
+            return Err(placed.invalid("auth_http: адрес"));
+        };
+        let ip: IpAddr = ip_text
+            .parse()
+            .map_err(|_| placed.invalid("auth_http: адрес"))?;
+        let Some(port_text) = after.strip_prefix(':') else {
+            return Err(placed.invalid("auth_http: порт"));
+        };
+        let port = auth_port(port_text, placed)?;
+        return Ok((ip, port, format!("[{ip}]:{port}")));
+    }
+    if host_port.matches(':').count() != 1 {
+        return Err(placed.invalid("auth_http: адрес"));
+    }
+    let Some((ip_text, port_text)) = host_port.rsplit_once(':') else {
+        return Err(placed.invalid("auth_http: порт"));
+    };
+    let ip: IpAddr = ip_text
+        .parse()
+        .map_err(|_| placed.invalid("auth_http: адрес"))?;
+    let port = auth_port(port_text, placed)?;
+    Ok((ip, port, format!("{ip}:{port}")))
+}
+
+fn auth_port(text: &str, placed: &Placed) -> Result<u16, ConfigError> {
+    let port: u16 = text
+        .parse()
+        .map_err(|_| placed.invalid("auth_http: порт"))?;
+    if port == 0 {
+        return Err(placed.invalid("auth_http: порт"));
+    }
+    Ok(port)
+}
+
+fn parse_mail(body: &[Stmt], base: &Path) -> Result<MailRuntime, ConfigError> {
+    let mut draft = fresh_mail();
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, .. } if mail_unready(name) => {
+                return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            }
+            Stmt::Dir { name, args, .. } if name == "server_name" => {
+                let value = parse_mail_server_name(args, &placed)?;
+                set_once(
+                    &mut draft.server_name,
+                    &mut draft.server_name_here,
+                    value,
+                    &placed,
+                    name,
+                )?;
+            }
+            Stmt::Dir { name, args, .. } if mail_setting(name) => {
+                apply_mail(name, args, &placed, base, &mut draft)?;
+            }
+            Stmt::Block { name, .. } if name == "server" => {}
+            other => return Err(reject(other)),
+        }
+    }
+    let mut doors = Vec::new();
+    for stmt in body {
+        if let Stmt::Block {
+            name, args, body, ..
+        } = stmt
+        {
+            if name == "server" {
+                let placed = place_of(stmt);
+                if !args.is_empty() {
+                    return Err(placed.invalid("у server нет аргументов"));
+                }
+                let built = parse_mail_server(body, &draft, base, &placed)?;
+                for listen in built.listens {
+                    if doors.iter().any(|door: &MailDoor| door.listen == listen) {
+                        return Err(placed.invalid("listen повторяется"));
+                    }
+                    doors.push(MailDoor {
+                        listen,
+                        session: Arc::clone(&built.session),
+                    });
+                }
+            }
+        }
+    }
+    if doors.is_empty() {
+        return Err(ConfigError::Invalid("нет listen".into()));
+    }
+    Ok(MailRuntime { doors })
+}
+
+fn parse_mail_server(
+    body: &[Stmt],
+    parent: &MailDraft,
+    base: &Path,
+    server_at: &Placed,
+) -> Result<MailBuilt, ConfigError> {
+    let mut draft = child_mail(parent);
+    let mut listens = Vec::new();
+    let mut protocol = None;
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, .. } if mail_unready(name) => {
+                return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            }
+            Stmt::Dir { name, args, .. } if name == "listen" => {
+                let addr = parse_mail_listen(args, &placed)?;
+                if listens.contains(&addr) {
+                    return Err(placed.invalid("listen повторяется"));
+                }
+                listens.push(addr);
+            }
+            Stmt::Dir { name, args, .. } if name == "protocol" => {
+                if protocol.is_some() {
+                    return Err(placed.invalid("protocol повторяется"));
+                }
+                protocol = Some(parse_mail_protocol(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "server_name" => {
+                let value = parse_mail_server_name(args, &placed)?;
+                set_once(
+                    &mut draft.server_name,
+                    &mut draft.server_name_here,
+                    value,
+                    &placed,
+                    name,
+                )?;
+            }
+            Stmt::Dir { name, args, .. } if mail_setting(name) => {
+                apply_mail(name, args, &placed, base, &mut draft)?;
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    if listens.is_empty() {
+        return Err(server_at.invalid("нет listen"));
+    }
+    let Some(protocol) = protocol else {
+        return Err(server_at.invalid("нет protocol"));
+    };
+    let session = finish_mail_session(&draft, protocol, server_at)?;
+    Ok(MailBuilt {
+        listens,
+        session: Arc::new(session),
+    })
+}
+
+fn parse_mail_protocol(args: &[String], placed: &Placed) -> Result<MailProtocol, ConfigError> {
+    match one_string(args, placed)?.as_str() {
+        "imap" => Ok(MailProtocol::Imap),
+        "pop3" => Ok(MailProtocol::Pop3),
+        "smtp" => Ok(MailProtocol::Smtp),
+        other => Err(placed.invalid(format!("protocol: {other}"))),
+    }
+}
+
+fn parse_mail_listen(args: &[String], placed: &Placed) -> Result<SocketAddr, ConfigError> {
+    let Some(spec) = args.first() else {
+        return Err(placed.invalid("listen без адреса"));
+    };
+    if spec.starts_with("unix:") {
+        return Err(placed.invalid("unix: ещё не принимается"));
+    }
+    if let Some(flag) = args.get(1) {
+        if flag == "ssl" {
+            return Err(placed.invalid("ssl: ещё не принимается"));
+        }
+        return Err(placed.invalid(format!("listen: параметр {flag} не принимается")));
+    }
+    parse_socket(spec).map_err(|err| placed.wrap(err))
+}
+
+fn finish_mail_session(
+    draft: &MailDraft,
+    protocol: MailProtocol,
+    placed: &Placed,
+) -> Result<Session, ConfigError> {
+    let Some(auth) = &draft.auth else {
+        return Err(placed.invalid("нет auth_http"));
+    };
+    let starttls = draft.starttls.unwrap_or(StartTls::Off);
+    let tls = match starttls {
+        StartTls::Off => None,
+        StartTls::On | StartTls::Only => {
+            let cert = draft
+                .cert
+                .as_ref()
+                .ok_or_else(|| placed.invalid("нет ssl_certificate"))?;
+            let key = draft
+                .key
+                .as_ref()
+                .ok_or_else(|| placed.invalid("нет ssl_certificate_key"))?;
+            let tls12 = draft.tls12.unwrap_or(true);
+            let tls13 = draft.tls13.unwrap_or(true);
+            Some(
+                crate::mail::server_tls(cert, key, tls12, tls13)
+                    .map_err(|message| placed.invalid(message))?,
+            )
+        }
+    };
+    Ok(Session {
+        protocol,
+        auth_addr: auth.addr,
+        auth_host: auth.host.clone(),
+        auth_path: auth.path.clone(),
+        auth_timeout: draft
+            .auth_timeout
+            .unwrap_or_else(|| Duration::from_secs(60)),
+        command_timeout: draft
+            .command_timeout
+            .unwrap_or_else(|| Duration::from_secs(60)),
+        proxy_timeout: draft
+            .proxy_timeout
+            .unwrap_or_else(|| Duration::from_secs(600)),
+        max_errors: draft.max_errors.unwrap_or(5),
+        starttls,
+        tls,
+        server_name: draft.server_name.clone(),
+    })
+}
+
+fn parse_mail_server_name(args: &[String], placed: &Placed) -> Result<String, ConfigError> {
+    let name = one_string(args, placed)?;
+    let ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    if !ok {
+        return Err(placed.invalid("server_name"));
+    }
+    Ok(name)
+}
+
+fn known_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "worker_shutdown_timeout"
+            | "worker_connections"
+            | "events"
+            | "http"
+            | "server"
+            | "location"
+            | "upstream"
+            | "keepalive"
+            | "client_max_body_size"
+            | "large_client_header_buffers"
+            | "client_header_buffer_size"
+            | "client_header_timeout"
+            | "client_body_timeout"
+            | "send_timeout"
+            | "root"
+            | "alias"
+            | "index"
+            | "try_files"
+            | "error_page"
+            | "listen"
+            | "server_name"
+            | "include"
+            | "proxy_pass"
+            | "grpc_pass"
+            | "proxy_set_header"
+            | "proxy_hide_header"
+            | "proxy_connect_timeout"
+            | "proxy_read_timeout"
+            | "proxy_send_timeout"
+            | "proxy_http_version"
+            | "proxy_next_upstream"
+            | "proxy_cache_path"
+            | "hash"
+            | "ip_hash"
+            | "least_conn"
+            | "least_time"
+            | "random"
+            | "sticky"
+            | "ssl_certificate"
+            | "ssl_certificate_key"
+            | "ssl_protocols"
+            | "ssl_client_certificate"
+            | "ssl_verify_client"
+            | "return"
+            | "set"
+            | "rewrite"
+            | "break"
+            | "rewrite_log"
+            | "map"
+            | "geo"
+            | "split_clients"
+            | "if"
+            | "acme_issuer"
+            | "acme_certificate"
+            | "acme_shared_zone"
+            | "accept_terms_of_service"
+            | "account_key"
+            | "challenge"
+            | "contact"
+            | "state_path"
+            | "uri"
+            | "ssl_verify"
+            | "external_account_key"
+            | "profile"
+            | "preferred_chain"
+            | "common_name_in_csr"
+            | "ssl_trusted_certificate"
+    ) || is_proxy_directive(name)
+        || is_grpc_directive(name)
+        || is_app_directive(name)
+        || is_reply_directive(name)
+        || is_body_directive(name)
+        || is_access_directive(name)
+        || is_http2_directive(name)
+        || is_http3_directive(name)
+        || is_stream_directive(name)
+        || is_mail_directive(name)
+        || is_extra_directive(name)
+        || matches!(name, "limit_conn_zone" | "limit_req_zone")
+}
+
+#[derive(Clone)]
+struct ExtraDraft {
+    autoindex: Option<bool>,
+    exact_size: Option<bool>,
+    localtime: Option<bool>,
+    format: Option<IndexFormat>,
+    random_index: Option<bool>,
+    stub_status: bool,
+    referers: Option<Referers>,
+    secure: Option<String>,
+    userid_mode: Option<UseridMode>,
+    userid_name: Option<String>,
+    userid_path: Option<String>,
+    userid_domain: Option<Option<String>>,
+    userid_expires: Option<UseridExpiry>,
+    userid_service: Option<u64>,
+    dav: Option<DavMethods>,
+    create_parents: Option<bool>,
+    min_delete_depth: Option<u32>,
+    flv: bool,
+    mp4: bool,
+    mp4_key_frame: Option<bool>,
+    image: Option<ImageFilter>,
+    jpeg_quality: Option<u8>,
+    xslt: Option<PathBuf>,
+    xslt_params: Vec<XsltParam>,
+    xslt_types: Option<Vec<String>>,
+    geo_country: Option<MarkedPath>,
+    geo_city: Option<MarkedPath>,
+    otel_trace: Option<bool>,
+    otel_name: Option<crate::vars::Template>,
+    otel_attrs: Vec<OtelAttr>,
+    otel_service: Option<String>,
+    otel_resource: Vec<OtelAttr>,
+    otel_endpoint: Option<OtelUrl>,
+}
+
+#[derive(Clone)]
+struct MarkedPath {
+    path: PathBuf,
+    file: String,
+    line: usize,
+}
+
+fn fresh_extra() -> ExtraDraft {
+    ExtraDraft {
+        autoindex: None,
+        exact_size: None,
+        localtime: None,
+        format: None,
+        random_index: None,
+        stub_status: false,
+        referers: None,
+        secure: None,
+        userid_mode: None,
+        userid_name: None,
+        userid_path: None,
+        userid_domain: None,
+        userid_expires: None,
+        userid_service: None,
+        dav: None,
+        create_parents: None,
+        min_delete_depth: None,
+        flv: false,
+        mp4: false,
+        mp4_key_frame: None,
+        image: None,
+        jpeg_quality: None,
+        xslt: None,
+        xslt_params: Vec::new(),
+        xslt_types: None,
+        geo_country: None,
+        geo_city: None,
+        otel_trace: None,
+        otel_name: None,
+        otel_attrs: Vec::new(),
+        otel_service: None,
+        otel_resource: Vec::new(),
+        otel_endpoint: None,
+    }
+}
+
+fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
+    parent.clone()
+}
+
+fn finish_extra(draft: &ExtraDraft) -> Extra {
+    Extra {
+        autoindex: draft.autoindex.unwrap_or(false),
+        exact_size: draft.exact_size.unwrap_or(true),
+        localtime: draft.localtime.unwrap_or(false),
+        format: draft.format.unwrap_or(IndexFormat::Html),
+        random_index: draft.random_index.unwrap_or(false),
+        stub_status: draft.stub_status,
+        referers: draft.referers.clone(),
+        secure: draft.secure.clone(),
+        userid: Userid {
+            mode: draft.userid_mode.unwrap_or(UseridMode::Off),
+            name: draft
+                .userid_name
+                .clone()
+                .unwrap_or_else(|| "uid".to_string()),
+            path: draft.userid_path.clone().unwrap_or_else(|| "/".to_string()),
+            domain: draft.userid_domain.clone().unwrap_or(None),
+            expires: draft.userid_expires.unwrap_or(UseridExpiry::Off),
+            service: draft.userid_service,
+        },
+        dav: draft.dav.unwrap_or_default(),
+        create_parents: draft.create_parents.unwrap_or(false),
+        min_delete_depth: draft.min_delete_depth.unwrap_or(0),
+        flv: draft.flv,
+        mp4: draft.mp4,
+        mp4_key_frame: draft.mp4_key_frame.unwrap_or(false),
+        image: draft.image.unwrap_or(ImageFilter::Off),
+        jpeg_quality: draft.jpeg_quality.unwrap_or(75),
+        xslt: draft.xslt.clone(),
+        xslt_params: draft.xslt_params.clone(),
+        xslt_types: draft
+            .xslt_types
+            .clone()
+            .unwrap_or_else(|| vec!["text/xml".to_string()]),
+        trace: Trace {
+            on: draft.otel_trace.unwrap_or(false),
+            name: draft.otel_name.clone(),
+            attrs: draft.otel_attrs.clone(),
+        },
+    }
+}
+
+fn is_extra_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "autoindex"
+            | "autoindex_exact_size"
+            | "autoindex_localtime"
+            | "autoindex_format"
+            | "random_index"
+            | "stub_status"
+            | "valid_referers"
+            | "secure_link_secret"
+            | "secure_link"
+            | "secure_link_md5"
+            | "userid"
+            | "userid_name"
+            | "userid_path"
+            | "userid_domain"
+            | "userid_expires"
+            | "userid_service"
+            | "userid_flags"
+            | "userid_mark"
+            | "userid_p3p"
+            | "dav_methods"
+            | "dav_access"
+            | "create_full_put_path"
+            | "min_delete_depth"
+            | "flv"
+            | "mp4"
+            | "mp4_start_key_frame"
+            | "mp4_limit_rate"
+            | "mp4_limit_rate_after"
+            | "image_filter"
+            | "image_filter_jpeg_quality"
+            | "image_filter_interlace"
+            | "image_filter_sharpen"
+            | "image_filter_transparency"
+            | "image_filter_webp_quality"
+            | "xslt_stylesheet"
+            | "xslt_param"
+            | "xslt_string_param"
+            | "xslt_types"
+            | "xslt_last_modified"
+            | "xml_external_entities"
+            | "xml_entities"
+            | "geoip_country"
+            | "geoip_city"
+            | "geoip_org"
+            | "geoip_proxy"
+            | "geoip_proxy_recursive"
+            | "otel_trace"
+            | "otel_trace_context"
+            | "otel_service_name"
+            | "otel_span_name"
+            | "otel_span_attr"
+            | "otel_resource_attr"
+            | "otel_exporter"
+    )
+}
+
+fn apply_extra(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    at: ExtraAt,
+    base: &Path,
+    known: &HashSet<String>,
+    draft: &mut ExtraDraft,
+) -> Result<(), ConfigError> {
+    let at_http = matches!(at, ExtraAt::Http);
+    let in_location = matches!(at, ExtraAt::Location);
+    if !in_location
+        && matches!(
+            name,
+            "random_index"
+                | "stub_status"
+                | "secure_link_secret"
+                | "secure_link"
+                | "secure_link_md5"
+                | "flv"
+                | "mp4"
+                | "image_filter"
+        )
+    {
+        return Err(placed.invalid(format!("директива {name} не в этом блоке")));
+    }
+    if !at_http && http_only_extra(name) {
+        if extra_unready(name) {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        return Err(placed.invalid(format!("директива {name} не в этом блоке")));
+    }
+    match name {
+        "autoindex" => draft.autoindex = Some(on_off(args, placed, name)?),
+        "autoindex_exact_size" => draft.exact_size = Some(on_off(args, placed, name)?),
+        "autoindex_localtime" => draft.localtime = Some(on_off(args, placed, name)?),
+        "autoindex_format" => draft.format = Some(parse_index_format(args, placed)?),
+        "random_index" => draft.random_index = Some(on_off(args, placed, name)?),
+        "stub_status" => {
+            if !args.is_empty() {
+                return Err(placed.invalid("stub_status"));
+            }
+            draft.stub_status = true;
+        }
+        "valid_referers" => draft.referers = Some(parse_referers(args, placed)?),
+        "secure_link_secret" => {
+            if draft.secure.is_some() {
+                return Err(placed.invalid("secure_link_secret повторяется"));
+            }
+            let secret = one_string(args, placed)?;
+            reject_var_path(&secret, placed, name)?;
+            if secret.is_empty() || secret.bytes().any(|byte| byte.is_ascii_control()) {
+                return Err(placed.invalid("secure_link_secret"));
+            }
+            draft.secure = Some(secret);
+        }
+        "secure_link" | "secure_link_md5" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        "userid" => draft.userid_mode = Some(parse_userid_mode(args, placed)?),
+        "userid_name" => draft.userid_name = Some(userid_name_token(args, placed, name)?),
+        "userid_path" => draft.userid_path = Some(cookie_path(args, placed)?),
+        "userid_domain" => draft.userid_domain = Some(cookie_domain(args, placed)?),
+        "userid_expires" => draft.userid_expires = Some(parse_userid_expires(args, placed)?),
+        "userid_service" => {
+            let text = one_string(args, placed)?;
+            let value: u64 = text
+                .parse()
+                .map_err(|_| placed.invalid(format!("не число ({text})")))?;
+            draft.userid_service = Some(value);
+        }
+        "userid_flags" | "userid_mark" | "userid_p3p" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        "dav_methods" => draft.dav = Some(parse_dav_methods(args, placed)?),
+        "create_full_put_path" => draft.create_parents = Some(on_off(args, placed, name)?),
+        "min_delete_depth" => draft.min_delete_depth = Some(one_u32(args, placed)?),
+        "flv" => {
+            if !args.is_empty() {
+                return Err(placed.invalid("flv"));
+            }
+            draft.flv = true;
+        }
+        "mp4" => {
+            if !args.is_empty() {
+                return Err(placed.invalid("mp4"));
+            }
+            draft.mp4 = true;
+        }
+        "mp4_start_key_frame" => draft.mp4_key_frame = Some(on_off(args, placed, name)?),
+        "dav_access" | "mp4_limit_rate" | "mp4_limit_rate_after" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        "image_filter" => draft.image = Some(parse_image_filter(args, placed)?),
+        "image_filter_jpeg_quality" => {
+            let quality = one_u32(args, placed)?;
+            if !(1..=100).contains(&quality) {
+                return Err(placed.invalid("image_filter_jpeg_quality"));
+            }
+            draft.jpeg_quality = Some(u8::try_from(quality).map_err(|_| placed.invalid(name))?);
+        }
+        "image_filter_interlace"
+        | "image_filter_sharpen"
+        | "image_filter_transparency"
+        | "image_filter_webp_quality" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        "xslt_stylesheet" => {
+            draft.xslt = Some(stylesheet_file(base, &one_string(args, placed)?, placed)?);
+        }
+        "xslt_param" | "xslt_string_param" => {
+            let (param_name, value) = parse_xslt_param(args, placed, known)?;
+            if let Some(slot) = draft
+                .xslt_params
+                .iter_mut()
+                .find(|item| item.name == param_name)
+            {
+                slot.value = value;
+            } else {
+                draft.xslt_params.push(XsltParam {
+                    name: param_name,
+                    value,
+                });
+            }
+        }
+        "xslt_types" => draft.xslt_types = Some(parse_xslt_types(args, placed)?),
+        "xslt_last_modified" => {
+            if one_string(args, placed)? != "off" {
+                return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            }
+        }
+        "xml_external_entities" => {
+            let value = one_string(args, placed)?;
+            if value == "on" {
+                return Err(placed.invalid("xml_external_entities on не принимается"));
+            }
+            if value != "off" {
+                return Err(placed.invalid("xml_external_entities: on или off"));
+            }
+        }
+        "xml_entities" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        "geoip_country" => {
+            draft.geo_country = Some(mmdb_path(base, args, placed, name, draft.geo_country.is_some())?);
+        }
+        "geoip_city" => {
+            draft.geo_city = Some(mmdb_path(base, args, placed, name, draft.geo_city.is_some())?);
+        }
+        "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive" => {
+            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        }
+        "otel_trace" => draft.otel_trace = Some(parse_otel_trace(args, placed)?),
+        "otel_trace_context" => parse_otel_context(args, placed)?,
+        "otel_service_name" => {
+            draft.otel_service = Some(otel_literal(args, placed, name)?);
+        }
+        "otel_span_name" => {
+            let text = one_string(args, placed)?;
+            draft.otel_name = Some(otel_template(&text, placed, known)?);
+        }
+        "otel_span_attr" => push_otel_attr(&mut draft.otel_attrs, args, placed, known)?,
+        "otel_resource_attr" => push_otel_attr(&mut draft.otel_resource, args, placed, known)?,
+        "otel_exporter" => {
+            return Err(placed.invalid("otel_exporter: блок"));
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+enum ExtraAt {
+    Http,
+    Server,
+    Location,
+}
+
+fn http_only_extra(name: &str) -> bool {
+    matches!(
+        name,
+        "geoip_country"
+            | "geoip_city"
+            | "geoip_org"
+            | "geoip_proxy"
+            | "geoip_proxy_recursive"
+            | "otel_service_name"
+            | "otel_resource_attr"
+            | "otel_exporter"
+    )
+}
+
+fn extra_unready(name: &str) -> bool {
+    matches!(
+        name,
+        "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive"
+    )
+}
+
+fn mmdb_path(
+    base: &Path,
+    args: &[String],
+    placed: &Placed,
+    name: &str,
+    already: bool,
+) -> Result<MarkedPath, ConfigError> {
+    if already {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    let text = one_string(args, placed)?;
+    if text.is_empty()
+        || text.contains('$')
+        || text.contains("://")
+        || text.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        return Err(placed.invalid(format!("{name}: путь")));
+    }
+    let raw = Path::new(&text);
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    if !joined.is_file() {
+        return Err(placed.invalid(format!("{name}: нет файла")));
+    }
+    Ok(MarkedPath {
+        path: joined,
+        file: placed.file.clone(),
+        line: placed.line,
+    })
+}
+
+fn parse_otel_trace(args: &[String], placed: &Placed) -> Result<bool, ConfigError> {
+    let text = one_string(args, placed)?;
+    if text.starts_with('$') {
+        return Err(placed.invalid("otel_trace: ещё не принимается"));
+    }
+    match text.as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(placed.invalid("otel_trace: on или off")),
+    }
+}
+
+fn parse_otel_context(args: &[String], placed: &Placed) -> Result<(), ConfigError> {
+    match one_string(args, placed)?.as_str() {
+        "ignore" => Ok(()),
+        "extract" | "inject" | "propagate" => {
+            Err(placed.invalid("otel_trace_context: ещё не принимается"))
+        }
+        _ => Err(placed.invalid("otel_trace_context")),
+    }
+}
+
+fn otel_literal(args: &[String], placed: &Placed, name: &str) -> Result<String, ConfigError> {
+    let text = one_string(args, placed)?;
+    if text.is_empty()
+        || text.contains('$')
+        || text.bytes().any(|byte| byte == 0 || byte.is_ascii_control())
+        || text.len() > 128
+    {
+        return Err(placed.invalid(name));
+    }
+    Ok(text)
+}
+
+fn otel_template(
+    text: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<crate::vars::Template, ConfigError> {
+    if secret_var(text) {
+        return Err(placed.invalid("ещё не принимается"));
+    }
+    vars::parse_template(text, false, known).map_err(|err| placed.invalid(err))
+}
+
+fn secret_var(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let name = if bytes.get(index) == Some(&b'{') {
+            index += 1;
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'}' {
+                index += 1;
+            }
+            let name = &text[start..index];
+            if index < bytes.len() {
+                index += 1;
+            }
+            name
+        } else {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            &text[start..index]
+        };
+        if name == "http_authorization" || name == "http_cookie" {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_otel_attr(
+    slot: &mut Vec<OtelAttr>,
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<(), ConfigError> {
+    let [name, value] = args else {
+        return Err(placed.invalid("otel_span_attr"));
+    };
+    if !otel_attr_name(name) {
+        return Err(placed.invalid("otel_span_attr"));
+    }
+    let template = otel_template(value, placed, known)?;
+    if let Some(existing) = slot.iter_mut().find(|item| item.name == *name) {
+        existing.value = template;
+    } else {
+        slot.push(OtelAttr {
+            name: name.clone(),
+            value: template,
+        });
+    }
+    Ok(())
+}
+
+fn otel_attr_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-')
+                && name.len() <= 64
+        }
+        _ => false,
+    }
+}
+
+fn parse_otel_exporter(body: &[Stmt]) -> Result<Option<OtelUrl>, ConfigError> {
+    let mut endpoint = None;
+    for stmt in body {
+        let at = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "endpoint" => {
+                if endpoint.is_some() {
+                    return Err(at.invalid("endpoint повторяется"));
+                }
+                endpoint = Some(parse_otel_url(&one_string(args, &at)?, &at)?);
+            }
+            Stmt::Dir { name, .. } | Stmt::Block { name, .. } => {
+                return Err(at.invalid(format!("{name}: ещё не принимается")));
+            }
+        }
+    }
+    Ok(endpoint)
+}
+
+fn parse_otel_url(text: &str, placed: &Placed) -> Result<OtelUrl, ConfigError> {
+    let bad = || placed.invalid("otel_exporter: адрес");
+    if text.is_empty() || text.contains('$') || text.contains('@') || text.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(bad());
+    }
+    let (https, rest) = if let Some(rest) = text.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(bad());
+    };
+    if rest.is_empty() {
+        return Err(bad());
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, format!("/{tail}")),
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() {
+        return Err(bad());
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (host, tail) = inner.split_once(']').ok_or_else(bad)?;
+        if host.is_empty() {
+            return Err(bad());
+        }
+        let port = if let Some(raw) = tail.strip_prefix(':') {
+            parse_port(raw).ok_or_else(bad)?
+        } else if tail.is_empty() {
+            if https { 443 } else { 80 }
+        } else {
+            return Err(bad());
+        };
+        (host.to_string(), port)
+    } else if let Some((host, raw)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(bad());
+        }
+        (host.to_string(), parse_port(raw).ok_or_else(bad)?)
+    } else {
+        (authority.to_string(), if https { 443 } else { 80 })
+    };
+    if host.is_empty() || path.contains(' ') {
+        return Err(bad());
+    }
+    Ok(OtelUrl {
+        https,
+        host,
+        port,
+        path,
+    })
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    let port: u16 = text.parse().ok()?;
+    if port == 0 {
+        None
+    } else {
+        Some(port)
+    }
+}
+
+fn parse_image_filter(args: &[String], placed: &Placed) -> Result<ImageFilter, ConfigError> {
+    match args {
+        [mode] if mode == "off" => Ok(ImageFilter::Off),
+        [mode] if mode == "test" => Ok(ImageFilter::Test),
+        [mode] if mode == "size" => Ok(ImageFilter::Size),
+        [mode, degrees] if mode == "rotate" => match degrees.as_str() {
+            "90" => Ok(ImageFilter::Rotate(90)),
+            "180" => Ok(ImageFilter::Rotate(180)),
+            "270" => Ok(ImageFilter::Rotate(270)),
+            _ => Err(placed.invalid("image_filter")),
+        },
+        [mode, width, height] if mode == "resize" || mode == "crop" => {
+            let width = side_px(width, placed)?;
+            let height = side_px(height, placed)?;
+            if mode == "resize" {
+                Ok(ImageFilter::Resize { width, height })
+            } else {
+                Ok(ImageFilter::Crop { width, height })
+            }
+        }
+        _ => Err(placed.invalid("image_filter")),
+    }
+}
+
+fn side_px(text: &str, placed: &Placed) -> Result<u32, ConfigError> {
+    let value = parse_u32(text).map_err(|_| placed.invalid("image_filter"))?;
+    if (1..=4096).contains(&value) {
+        Ok(value)
+    } else {
+        Err(placed.invalid("image_filter"))
+    }
+}
+
+fn stylesheet_file(base: &Path, text: &str, placed: &Placed) -> Result<PathBuf, ConfigError> {
+    let bad = || placed.invalid("xslt_stylesheet: путь");
+    if text.is_empty()
+        || text.bytes().any(|byte| byte == 0)
+        || text.contains('$')
+        || text.contains("://")
+    {
+        return Err(bad());
+    }
+    let raw = Path::new(text);
+    if raw
+        .components()
+        .any(|item| matches!(item, Component::ParentDir))
+    {
+        return Err(bad());
+    }
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    if joined
+        .components()
+        .any(|item| matches!(item, Component::ParentDir))
+    {
+        return Err(bad());
+    }
+    let root = std::fs::canonicalize(base).map_err(|_| bad())?;
+    let canon = std::fs::canonicalize(&joined).map_err(|_| bad())?;
+    if !canon.is_file() || !canon.starts_with(&root) {
+        return Err(bad());
+    }
+    Ok(canon)
+}
+
+fn parse_xslt_param(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<(String, crate::vars::Template), ConfigError> {
+    let [name, value] = args else {
+        return Err(placed.invalid("xslt_param"));
+    };
+    let ok = {
+        let mut chars = name.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_alphabetic() || first == '_' => chars
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
+                && name.len() <= 64,
+            _ => false,
+        }
+    };
+    if !ok {
+        return Err(placed.invalid("xslt_param"));
+    }
+    let value = vars::parse_template(value, false, known).map_err(|err| placed.invalid(err))?;
+    Ok((name.clone(), value))
+}
+
+fn parse_xslt_types(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("xslt_types пуст"));
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        let base = arg.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base.is_empty()
+            || !base.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+')
+            })
+        {
+            return Err(placed.invalid("xslt_types"));
+        }
+        if !out.iter().any(|item| item == &base) {
+            out.push(base);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_index_format(args: &[String], placed: &Placed) -> Result<IndexFormat, ConfigError> {
+    match one_string(args, placed)?.as_str() {
+        "html" => Ok(IndexFormat::Html),
+        "json" => Ok(IndexFormat::Json),
+        "xml" | "jsonp" => Err(placed.invalid("autoindex_format: ещё не принимается")),
+        _ => Err(placed.invalid("autoindex_format: html или json")),
+    }
+}
+
+fn parse_referers(args: &[String], placed: &Placed) -> Result<Referers, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("valid_referers пуст"));
+    }
+    let mut rules = Referers {
+        none: false,
+        blocked: false,
+        server_names: false,
+        exact: Vec::new(),
+        suffix: Vec::new(),
+    };
+    for arg in args {
+        if arg.starts_with('~') || arg.contains('/') {
+            return Err(placed.invalid("valid_referers: ещё не принимается"));
+        }
+        match arg.as_str() {
+            "none" => rules.none = true,
+            "blocked" => rules.blocked = true,
+            "server_names" => rules.server_names = true,
+            _ => {
+                if let Some(suffix) = arg.strip_prefix("*.") {
+                    check_referer_host(suffix, placed)?;
+                    rules.suffix.push(suffix.to_ascii_lowercase());
+                } else if let Some(suffix) = arg.strip_prefix('.') {
+                    check_referer_host(suffix, placed)?;
+                    rules.suffix.push(suffix.to_ascii_lowercase());
+                } else {
+                    check_referer_host(arg, placed)?;
+                    rules.exact.push(arg.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    Ok(rules)
+}
+
+fn check_referer_host(host: &str, placed: &Placed) -> Result<(), ConfigError> {
+    let ok = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err(placed.invalid("valid_referers: хост"))
+    }
+}
+
+fn parse_dav_methods(args: &[String], placed: &Placed) -> Result<DavMethods, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("dav_methods"));
+    }
+    if args.iter().any(|arg| arg == "off") {
+        if args.len() != 1 {
+            return Err(placed.invalid("dav_methods"));
+        }
+        return Ok(DavMethods::default());
+    }
+    let mut methods = DavMethods::default();
+    for arg in args {
+        match arg.as_str() {
+            "PUT" => methods.put = true,
+            "DELETE" => methods.delete = true,
+            "MKCOL" => methods.mkcol = true,
+            "COPY" => methods.copy = true,
+            "MOVE" => methods.relocate = true,
+            "PROPFIND" => methods.propfind = true,
+            _ => return Err(placed.invalid("dav_methods")),
+        }
+    }
+    Ok(methods)
+}
+
+fn parse_userid_mode(args: &[String], placed: &Placed) -> Result<UseridMode, ConfigError> {
+    match one_string(args, placed)?.as_str() {
+        "on" => Ok(UseridMode::On),
+        "off" => Ok(UseridMode::Off),
+        "log" => Ok(UseridMode::Log),
+        "v1" => Err(placed.invalid("userid: ещё не принимается")),
+        _ => Err(placed.invalid("userid: on, off или log")),
+    }
+}
+
+fn userid_name_token(args: &[String], placed: &Placed, name: &str) -> Result<String, ConfigError> {
+    let value = one_string(args, placed)?;
+    let ok = (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if ok {
+        Ok(value)
+    } else {
+        Err(placed.invalid(name))
+    }
+}
+
+fn cookie_path(args: &[String], placed: &Placed) -> Result<String, ConfigError> {
+    let value = one_string(args, placed)?;
+    let ok = value.starts_with('/')
+        && value.len() <= 128
+        && value.is_ascii()
+        && !value
+            .bytes()
+            .any(|byte| matches!(byte, b';' | b' ' | b',' | 0));
+    if ok {
+        Ok(value)
+    } else {
+        Err(placed.invalid("userid_path"))
+    }
+}
+
+fn cookie_domain(args: &[String], placed: &Placed) -> Result<Option<String>, ConfigError> {
+    let value = one_string(args, placed)?;
+    if value == "none" || value == "off" {
+        return Ok(None);
+    }
+    check_referer_host(&value, placed).map_err(|_| placed.invalid("userid_domain"))?;
+    Ok(Some(value))
+}
+
+fn parse_userid_expires(args: &[String], placed: &Placed) -> Result<UseridExpiry, ConfigError> {
+    let text = one_string(args, placed)?;
+    match text.as_str() {
+        "off" => Ok(UseridExpiry::Off),
+        "max" => Ok(UseridExpiry::Max),
+        _ => {
+            let value =
+                parse_time(&text).map_err(|_| placed.invalid(format!("не время ({text})")))?;
+            let value = check_duration("userid_expires", value).map_err(|err| placed.wrap(err))?;
+            Ok(UseridExpiry::Seconds(value.as_secs()))
+        }
+    }
+}
+
+impl Placed {
+    fn wrap(&self, err: ConfigError) -> ConfigError {
+        match err {
+            ConfigError::Invalid(message) => self.invalid(message),
+            other => other,
+        }
+    }
+}
+
+fn collect_var_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "set" => {
+                if let Some(var) = args.first().and_then(|raw| vars::def_name(raw)) {
+                    out.insert(var);
+                }
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "map" || name == "split_clients" => {
+                if let Some(var) = args.get(1).and_then(|raw| vars::def_name(raw)) {
+                    out.insert(var);
+                }
+                collect_var_names(body, out);
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "geo" => {
+                let raw = if args.len() == 1 {
+                    args.first()
+                } else {
+                    args.get(1)
+                };
+                if let Some(var) = raw.and_then(|raw| vars::def_name(raw)) {
+                    out.insert(var);
+                }
+                collect_var_names(body, out);
+            }
+            Stmt::Block { body, .. } => collect_var_names(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn claim_var(
+    owners: &mut HashMap<String, &'static str>,
+    name: &str,
+    kind: &'static str,
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    match owners.get(name).copied() {
+        Some("set") if kind == "set" => Ok(()),
+        Some(_) => Err(placed.invalid(format!("переменная {name} повторяется"))),
+        None => {
+            owners.insert(name.to_string(), kind);
+            Ok(())
+        }
+    }
+}
+
+fn reject_var_path(value: &str, placed: &Placed, name: &str) -> Result<(), ConfigError> {
+    if value.contains('$') {
+        Err(placed.invalid(format!("{name}: ещё не принимается")))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_script_directive(name: &str) -> bool {
+    matches!(name, "set" | "rewrite" | "break" | "return")
+}
+
+fn parse_script_dir(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
+) -> Result<Op, ConfigError> {
+    match name {
+        "set" => parse_set(args, placed, known, owners),
+        "rewrite" => parse_rewrite(args, placed, known),
+        "break" => {
+            if !args.is_empty() {
+                return Err(placed.invalid("break"));
+            }
+            Ok(Op::Break)
+        }
+        "return" => Ok(Op::Return(parse_return(args, placed, known)?)),
+        _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
+    }
+}
+
+fn parse_set(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
+) -> Result<Op, ConfigError> {
+    let [name, value] = args else {
+        return Err(placed.invalid("set: имя и значение"));
+    };
+    let Some(name) = vars::def_name(name) else {
+        return Err(placed.invalid("set: имя"));
+    };
+    claim_var(owners, &name, "set", placed)?;
+    let value = vars::parse_template(value, false, known)
+        .map_err(|err| placed.invalid(format!("set: {err}")))?;
+    Ok(Op::Set { name, value })
+}
+
+fn parse_rewrite(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<Op, ConfigError> {
+    let (pattern, replacement, flag) = match args {
+        [pattern, replacement] => (pattern, replacement, RewriteFlag::Last),
+        [pattern, replacement, flag] => (pattern, replacement, rewrite_flag(flag, placed)?),
+        _ => return Err(placed.invalid("rewrite: выражение, замена и флаг")),
+    };
+    if pattern
+        .bytes()
+        .any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+        || replacement
+            .bytes()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+    {
+        return Err(placed.invalid("rewrite: перевод строки"));
+    }
+    let pattern = vars::compile_pattern(pattern, false)
+        .map_err(|err| placed.invalid(format!("rewrite: {err}")))?;
+    let replacement = vars::parse_template(replacement, true, known)
+        .map_err(|err| placed.invalid(format!("rewrite: {err}")))?;
+    Ok(Op::Rewrite {
+        pattern,
+        replacement,
+        flag,
+    })
+}
+
+fn rewrite_flag(text: &str, placed: &Placed) -> Result<RewriteFlag, ConfigError> {
+    match text {
+        "last" => Ok(RewriteFlag::Last),
+        "break" => Ok(RewriteFlag::Break),
+        "redirect" => Ok(RewriteFlag::Redirect),
+        "permanent" => Ok(RewriteFlag::Permanent),
+        _ => Err(placed.invalid("rewrite: флаг")),
+    }
+}
+
+fn parse_if(
+    args: &[String],
+    body: &[Stmt],
+    placed: &Placed,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
+) -> Result<Op, ConfigError> {
+    let cond = parse_cond(args, placed, known)?;
+    let mut ops = Vec::new();
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. }
+                if matches!(
+                    name.as_str(),
+                    "root"
+                        | "alias"
+                        | "proxy_pass"
+                        | "grpc_pass"
+                        | "fastcgi_pass"
+                        | "scgi_pass"
+                        | "uwsgi_pass"
+                        | "memcached_pass"
+                ) =>
+            {
+                return Err(placed.invalid(format!("{name} ещё не принимается")));
+            }
+            Stmt::Dir { name, args, .. } if is_script_directive(name) => {
+                ops.push(parse_script_dir(name, args, &placed, known, owners)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "add_header" => {
+                let header = parse_add_header(args, &placed, known)?;
+                ops.push(Op::AddHeader(HeaderAdd {
+                    name: header.name,
+                    value: header.value,
+                    always: header.always,
+                }));
+            }
+            _ => return Err(placed.invalid("if ещё не принимается")),
+        }
+    }
+    Ok(Op::If { cond, body: ops })
+}
+
+fn parse_cond(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<Cond, ConfigError> {
+    let mut parts = Vec::new();
+    for arg in args {
+        let mut text = arg.as_str();
+        if text == "(" || text == ")" {
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix('(') {
+            text = rest;
+        }
+        if let Some(rest) = text.strip_suffix(')') {
+            text = rest;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        if matches!(
+            text,
+            "-f" | "-d" | "-e" | "-x" | "!-f" | "!-d" | "!-e" | "!-x"
+        ) {
+            return Err(placed.invalid("if ещё не принимается"));
+        }
+        parts.push(text.to_string());
+    }
+    let [left, op, right] = parts.as_slice() else {
+        return Err(placed.invalid("if ещё не принимается"));
+    };
+    let Some(name) = left.strip_prefix('$') else {
+        return Err(placed.invalid("if ещё не принимается"));
+    };
+    if !vars::var_known(name, known)
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(placed.invalid("if: эта переменная ещё не принимается"));
+    }
+    let name = name.to_string();
+    match op.as_str() {
+        "=" => Ok(Cond::Eq {
+            name,
+            text: right.clone(),
+        }),
+        "!=" => Ok(Cond::Ne {
+            name,
+            text: right.clone(),
+        }),
+        "~" => Ok(Cond::Re {
+            name,
+            pattern: vars::compile_pattern(right, false)
+                .map_err(|err| placed.invalid(format!("if: {err}")))?,
+            negate: false,
+        }),
+        "!~" => Ok(Cond::Re {
+            name,
+            pattern: vars::compile_pattern(right, false)
+                .map_err(|err| placed.invalid(format!("if: {err}")))?,
+            negate: true,
+        }),
+        "~*" => Ok(Cond::Re {
+            name,
+            pattern: vars::compile_pattern(right, true)
+                .map_err(|err| placed.invalid(format!("if: {err}")))?,
+            negate: false,
+        }),
+        _ => Err(placed.invalid("if ещё не принимается")),
+    }
+}
+
+fn parse_map(
+    args: &[String],
+    body: &[Stmt],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<Map, ConfigError> {
+    let [source, dest] = args else {
+        return Err(placed.invalid("map: источник и переменная"));
+    };
+    let source = source_var(source, placed, known)?;
+    let dest = dest_var(dest, placed)?;
+    let mut default = vars::Template::literal("");
+    let mut saw_default = false;
+    let mut exact = Vec::new();
+    let mut regexes = Vec::new();
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "default" => {
+                if saw_default {
+                    return Err(placed.invalid("default повторяется"));
+                }
+                saw_default = true;
+                default = map_value(args, &placed, known)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "hostnames" || name == "volatile" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid(format!("{name} ещё не принимается")));
+                }
+            }
+            Stmt::Dir { name, .. } if name == "include" => {
+                return Err(placed.invalid("include ещё не принимается"));
+            }
+            Stmt::Dir { name, args, .. } => {
+                push_map_key(name, args, &placed, known, &mut exact, &mut regexes)?;
+            }
+            _ => return Err(placed.invalid("map ещё не принимается")),
+        }
+    }
+    Ok(Map {
+        source,
+        dest,
+        default,
+        exact,
+        regexes,
+    })
+}
+
+fn push_map_key(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+    exact: &mut Vec<(String, vars::Template)>,
+    regexes: &mut Vec<MapRegex>,
+) -> Result<(), ConfigError> {
+    let (pattern, ignore_case, value_args) = if let Some(pattern) = name.strip_prefix("~*") {
+        if pattern.is_empty() {
+            let [pattern, value] = args else {
+                return Err(placed.invalid("map: значение"));
+            };
+            (pattern.as_str(), true, std::slice::from_ref(value))
+        } else {
+            (pattern, true, args)
+        }
+    } else if let Some(pattern) = name.strip_prefix('~') {
+        if pattern.is_empty() {
+            let [pattern, value] = args else {
+                return Err(placed.invalid("map: значение"));
+            };
+            (pattern.as_str(), false, std::slice::from_ref(value))
+        } else {
+            (pattern, false, args)
+        }
+    } else {
+        ("", false, args)
+    };
+    if !pattern.is_empty() {
+        if value_args.len() != 1 {
+            return Err(placed.invalid("map: значение"));
+        }
+        let value = vars::parse_template(&value_args[0], true, known)
+            .map_err(|err| placed.invalid(format!("map: {err}")))?;
+        let pattern = vars::compile_pattern(pattern, ignore_case)
+            .map_err(|err| placed.invalid(format!("map: {err}")))?;
+        regexes.push(MapRegex { pattern, value });
+        return Ok(());
+    }
+    let value = map_value(args, placed, known)?;
+    exact.push((name.to_string(), value));
+    Ok(())
+}
+
+fn map_value(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<vars::Template, ConfigError> {
+    let [value] = args else {
+        return Err(placed.invalid("map: значение"));
+    };
+    vars::parse_template(value, true, known).map_err(|err| placed.invalid(format!("map: {err}")))
+}
+
+fn parse_geo(
+    args: &[String],
+    body: &[Stmt],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<Geo, ConfigError> {
+    let (source, dest) = match args {
+        [dest] => ("$remote_addr".to_string(), dest.as_str()),
+        [source, dest] => (source.clone(), dest.as_str()),
+        _ => return Err(placed.invalid("geo: переменная")),
+    };
+    let source = source_var(&source, placed, known)?;
+    let dest = dest_var(dest, placed)?;
+    let mut default = vars::Template::literal("");
+    let mut saw_default = false;
+    let mut rules = Vec::new();
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "default" => {
+                if saw_default {
+                    return Err(placed.invalid("default повторяется"));
+                }
+                saw_default = true;
+                default = plain_value(args, &placed, known, "geo")?;
+            }
+            Stmt::Dir { name, .. } if name == "include" || name == "ranges" => {
+                return Err(placed.invalid(format!("{name} ещё не принимается")));
+            }
+            Stmt::Dir { name, args, .. } => {
+                let net = parse_geo_net(name).map_err(|_| placed.invalid("geo: адрес"))?;
+                let value = plain_value(args, &placed, known, "geo")?;
+                rules.push((net, value));
+            }
+            _ => return Err(placed.invalid("geo ещё не принимается")),
+        }
+    }
+    Ok(Geo {
+        source,
+        dest,
+        default,
+        rules,
+    })
+}
+
+fn parse_geo_net(text: &str) -> Result<crate::access::Net, ()> {
+    if text.contains('-') {
+        return Err(());
+    }
+    if let Some((ip, prefix)) = text.split_once('/') {
+        let prefix: u8 = prefix.parse().map_err(|_| ())?;
+        let ip: IpAddr = ip.parse().map_err(|_| ())?;
+        return match ip {
+            IpAddr::V4(addr) if prefix <= 32 => Ok(crate::access::Net::V4 { addr, prefix }),
+            IpAddr::V6(addr) if prefix <= 128 => Ok(crate::access::Net::V6 { addr, prefix }),
+            _ => Err(()),
+        };
+    }
+    let ip: IpAddr = text.parse().map_err(|_| ())?;
+    match ip {
+        IpAddr::V4(addr) => Ok(crate::access::Net::V4 { addr, prefix: 32 }),
+        IpAddr::V6(addr) => Ok(crate::access::Net::V6 { addr, prefix: 128 }),
+    }
+}
+
+fn parse_split(
+    args: &[String],
+    body: &[Stmt],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<Split, ConfigError> {
+    let [key, dest] = args else {
+        return Err(placed.invalid("split_clients: строка и переменная"));
+    };
+    if key.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+        return Err(placed.invalid("split_clients: перевод строки"));
+    }
+    let key = vars::parse_template(key, false, known)
+        .map_err(|err| placed.invalid(format!("split_clients: {err}")))?;
+    let dest = dest_var(dest, placed)?;
+    let mut arms = Vec::new();
+    let mut sum = 0u32;
+    let mut starred = false;
+    for stmt in body {
+        let placed = place_of(stmt);
+        let Stmt::Dir { name, args, .. } = stmt else {
+            return Err(placed.invalid("split_clients ещё не принимается"));
+        };
+        if starred {
+            return Err(placed.invalid("split_clients: *"));
+        }
+        let value = plain_value(args, &placed, known, "split_clients")?;
+        if name == "*" {
+            starred = true;
+            arms.push(SplitArm { share: None, value });
+            continue;
+        }
+        let share =
+            vars::parse_share(name).map_err(|_| placed.invalid("split_clients: процент"))?;
+        sum = sum.saturating_add(share);
+        if sum > 10_000 {
+            return Err(placed.invalid("split_clients: процент"));
+        }
+        arms.push(SplitArm {
+            share: Some(share),
+            value,
+        });
+    }
+    if !starred && sum != 10_000 {
+        return Err(placed.invalid("split_clients: процент"));
+    }
+    if arms.is_empty() {
+        return Err(placed.invalid("split_clients пуст"));
+    }
+    Ok(Split { key, dest, arms })
+}
+
+fn plain_value(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+    what: &str,
+) -> Result<vars::Template, ConfigError> {
+    let [value] = args else {
+        return Err(placed.invalid(format!("{what}: значение")));
+    };
+    vars::parse_template(value, false, known)
+        .map_err(|err| placed.invalid(format!("{what}: {err}")))
+}
+
+fn source_var(raw: &str, placed: &Placed, known: &HashSet<String>) -> Result<String, ConfigError> {
+    let Some(name) = raw.strip_prefix('$') else {
+        return Err(placed.invalid("источник: ещё не принимается"));
+    };
+    if !vars::var_known(name, known) || name.is_empty() {
+        return Err(placed.invalid(format!("${name}: ещё не принимается")));
+    }
+    Ok(name.to_string())
+}
+
+fn dest_var(raw: &str, placed: &Placed) -> Result<String, ConfigError> {
+    vars::def_name(raw).ok_or_else(|| placed.invalid("переменная"))
+}
+
+fn check_duration(name: &str, value: Duration) -> Result<Duration, ConfigError> {
+    if value < Duration::from_secs(MIN_TIMEOUT_SECS)
+        || value > Duration::from_secs(MAX_TIMEOUT_SECS)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{name} должен быть от {MIN_TIMEOUT_SECS} до {MAX_TIMEOUT_SECS} секунд"
+        )));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::FileBase;
+    use super::*;
+
+    fn text_config(text: &str) -> Result<Config, ConfigError> {
+        let stmts = parse_source(Path::new("test.conf"), text, &mut HashSet::new(), 0)?;
+        build(stmts, Path::new("."))
+    }
+
+    #[test]
+    fn reads_stage_behavior_from_nginx_text() {
+        let config = text_config(
+            r#"
+            worker_shutdown_timeout 30s;
+            events { worker_connections 1024; }
+            http {
+                client_max_body_size 1m;
+                large_client_header_buffers 4 8k;
+                client_header_timeout 60s;
+                send_timeout 60s;
+                server {
+                    listen 127.0.0.1:8080 default_server;
+                    server_name App.Test;
+                    root public;
+                    index index.html;
+                    error_page 404 /404.html;
+                    location / { try_files $uri $uri/ =404; }
+                    location = /exact { root exact; }
+                    location ^~ /safe { alias safe; }
+                    location ~ \.txt$ { root notes; }
+                }
+                server {
+                    listen 127.0.0.1:8080;
+                    server_name other.test;
+                    root other;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.listen, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(config.max_connections, 1024);
+        assert_eq!(config.max_header_bytes, 8192);
+        assert_eq!(config.max_body_bytes, 1024 * 1024);
+        assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
+        assert!(config.sites[0].default);
+        assert_eq!(config.sites[0].names, vec!["app.test".to_string()]);
+        assert!(matches!(
+            config.sites[0].locations[1].kind,
+            LocationKind::Exact(ref path) if path == "/exact"
+        ));
+        assert!(matches!(
+            config.sites[0].locations[2].kind,
+            LocationKind::Prefix {
+                skip_regex: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &config.sites[0].locations[2].files.as_ref().unwrap().base,
+            FileBase::Alias(_)
+        ));
+        assert!(matches!(
+            config.sites[0].locations[3].kind,
+            LocationKind::Regex {
+                ignore_case: false,
+                ..
+            }
+        ));
+        assert_eq!(config.sites[1].names, vec!["other.test".to_string()]);
+    }
+
+    #[test]
+    fn rejects_if_unknown_directive_and_backref() {
+        let broken = text_config("http { server { if ($uri) { return 200; } } }").unwrap_err();
+        assert!(
+            broken.to_string().contains("ещё не принимается"),
+            "{broken}"
+        );
+        let unknown = text_config(
+            "http { server { listen 127.0.0.1:9; root t; location / { gzip_buffers 4 8k; } } }",
+        )
+        .unwrap_err();
+        assert!(
+            unknown
+                .to_string()
+                .contains("неизвестная директива gzip_buffers"),
+            "{unknown}"
+        );
+        let backref =
+            text_config("http { server { listen 127.0.0.1:9; root t; location ~ '(a)\\1' { } } }")
+                .unwrap_err();
+        assert!(backref.to_string().contains("обратная ссылка"), "{backref}");
+    }
+
+    #[test]
+    fn rejects_include_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.conf");
+        let b = dir.path().join("b.conf");
+        std::fs::write(&a, "include b.conf;\n").unwrap();
+        std::fs::write(&b, "include a.conf;\n").unwrap();
+        let err = load(&a).unwrap_err();
+        assert!(err.to_string().contains("зациклен"), "{err}");
+    }
+
+    #[test]
+    fn stage6_defaults_and_rejections() {
+        let config =
+            text_config("events {} http { server { listen 127.0.0.1:9; root t; location / {} } }")
+                .unwrap();
+        let reply = &config.sites[0].locations[0].reply;
+        assert!(!reply.gzip.on);
+        assert_eq!(reply.gzip.level, 1);
+        assert_eq!(reply.gzip.min_length, 20);
+        assert_eq!(reply.gzip.http_version, 11);
+        assert!(!reply.gzip.proxied_any);
+        assert!(reply.keepalive_timeout == Duration::from_secs(75));
+        assert_eq!(reply.keepalive_requests, 1000);
+
+        let parsed = text_config(
+            r#"
+            events { worker_connections 8; }
+            http {
+                gzip on;
+                gzip_comp_level 3;
+                gzip_min_length 40;
+                gzip_types text/plain;
+                gzip_vary on;
+                gzip_http_version 1.0;
+                gzip_proxied any;
+                gzip_disable msie;
+                gzip_static on;
+                max_ranges 1;
+                limit_rate 1k;
+                limit_rate_after 2k;
+                keepalive_timeout 0;
+                keepalive_requests 4;
+                add_header X-Http from-http;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    add_header X-Srv from-srv;
+                    location / { add_header X-Loc from-loc; }
+                    location /both {
+                        add_header_inherit merge;
+                        add_header X-Loc from-loc;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let replaced = &parsed.sites[0].locations[0].reply;
+        assert!(replaced.gzip.on);
+        assert_eq!(replaced.gzip.level, 3);
+        assert_eq!(replaced.gzip.min_length, 40);
+        assert!(replaced.gzip.types.iter().any(|item| item == "text/html"));
+        assert!(replaced.gzip.types.iter().any(|item| item == "text/plain"));
+        assert!(replaced.gzip.vary);
+        assert_eq!(replaced.gzip.http_version, 10);
+        assert!(replaced.gzip.proxied_any);
+        assert_eq!(replaced.gzip.disable.len(), 1);
+        assert!(matches!(replaced.gzip_static, super::super::GzipStatic::On));
+        assert_eq!(replaced.max_ranges, 1);
+        assert_eq!(replaced.limit_rate, 1024);
+        assert_eq!(replaced.limit_rate_after, 2048);
+        assert!(replaced.keepalive_timeout.is_zero());
+        assert_eq!(replaced.keepalive_requests, 4);
+        assert_eq!(replaced.headers.len(), 1);
+        assert_eq!(replaced.headers[0].name, "X-Loc");
+        let merged = &parsed.sites[0].locations[1].reply;
+        assert_eq!(merged.headers.len(), 2);
+
+        let level =
+            text_config("http { server { listen 127.0.0.1:9; root t; gzip_comp_level 0; } }")
+                .unwrap_err();
+        assert!(level.to_string().contains("gzip_comp_level"), "{level}");
+        let proxied =
+            text_config("http { server { listen 127.0.0.1:9; root t; gzip_proxied expired; } }")
+                .unwrap_err();
+        assert!(
+            proxied.to_string().contains("ещё не принимается"),
+            "{proxied}"
+        );
+        let variable = text_config(
+            "http { server { listen 127.0.0.1:9; root t; add_header X-A $hostname; } }",
+        )
+        .unwrap_err();
+        assert!(
+            variable.to_string().contains("ещё не принимается"),
+            "{variable}"
+        );
+        let newline = text_config(
+            "http { server { listen 127.0.0.1:9; root t; add_header X-A \"a\\r\\nb\"; } }",
+        )
+        .unwrap_err();
+        assert!(newline.to_string().contains("перевод строки"), "{newline}");
+        let timeout =
+            text_config("http { keepalive_timeout 601s; server { listen 127.0.0.1:9; root t; } }")
+                .unwrap_err();
+        assert!(
+            timeout.to_string().contains("keepalive_timeout"),
+            "{timeout}"
+        );
+        let backref =
+            text_config("http { gzip_disable '(a)\\1'; server { listen 127.0.0.1:9; root t; } }")
+                .unwrap_err();
+        assert!(backref.to_string().contains("обратная ссылка"), "{backref}");
+    }
+
+    #[tokio::test]
+    async fn loaded_conf_serves_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "FROMCONF").unwrap();
+        let root = dir.path().display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "events {{ worker_connections 64; }} http {{ server {{ listen 127.0.0.1:0; root {root}; location / {{ }} }} }}"
+            ),
+        )
+        .unwrap();
+        let config = load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use tokio::io::AsyncWriteExt;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let buf = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::http::read_response(&mut client),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("FROMCONF"), "{text}");
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[test]
+    fn stage7_rejects_unfinished_directives_and_keeps_zones_small() {
+        let unix = text_config("http { server { listen 127.0.0.1:9; root t; allow unix:; } }")
+            .unwrap_err();
+        assert!(unix.to_string().contains("ещё не принимается"), "{unix}");
+        let set =
+            text_config("http { server { listen 127.0.0.1:9; root t; auth_request_set $a b; } }")
+                .unwrap_err();
+        assert!(set.to_string().contains("ещё не принимается"), "{set}");
+        let protocol = text_config(
+            "http { server { listen 127.0.0.1:9; root t; real_ip_header proxy_protocol; } }",
+        )
+        .unwrap_err();
+        assert!(
+            protocol.to_string().contains("ещё не принимается"),
+            "{protocol}"
+        );
+        let delay = text_config(
+            "http { limit_req_zone $binary_remote_addr zone=one:1m rate=1r/s; server { listen 127.0.0.1:9; root t; limit_req zone=one delay=8; } }",
+        )
+        .unwrap_err();
+        assert!(delay.to_string().contains("ещё не принимается"), "{delay}");
+        let key = text_config(
+            "http { limit_conn_zone $uri zone=one:1m; server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap_err();
+        assert!(key.to_string().contains("ещё не принимается"), "{key}");
+        let zero = text_config(
+            "http { limit_conn_zone $remote_addr zone=one:0; server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap_err();
+        assert!(zero.to_string().contains("размер zone 0"), "{zero}");
+        let except = text_config(
+            "http { server { listen 127.0.0.1:9; root t; limit_except GET { deny all; } } }",
+        )
+        .unwrap_err();
+        assert!(
+            except
+                .to_string()
+                .contains("неизвестная директива limit_except"),
+            "{except}"
+        );
+        let realm =
+            text_config("http { server { listen 127.0.0.1:9; root t; auth_basic \"a\\r\\nb\"; } }")
+                .unwrap_err();
+        assert!(realm.to_string().contains("перевод строки"), "{realm}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let users = dir.path().join("users");
+        std::fs::write(&users, "alice:{SSHA}secretvalue\n").unwrap();
+        let path = users.display().to_string().replace('\\', "/");
+        let hashed = text_config(&format!(
+            "http {{ server {{ listen 127.0.0.1:9; root t; auth_basic site; auth_basic_user_file \"{path}\"; }} }}"
+        ))
+        .unwrap_err();
+        let message = hashed.to_string();
+        assert!(message.contains("{SSHA}"), "{message}");
+        assert!(!message.contains("secretvalue"), "{message}");
+
+        let config = text_config(
+            "http { limit_conn_zone $binary_remote_addr zone=big:1g; deny all; server { listen 127.0.0.1:9; root t; location /open { allow all; } location / {} } }",
+        )
+        .unwrap();
+        let zone = config.zones.conn("big").unwrap();
+        assert_eq!(zone.declared(), 1024 * 1024 * 1024);
+        let open = config.sites[0]
+            .locations
+            .iter()
+            .find(|item| matches!(&item.kind, LocationKind::Prefix { path, .. } if path == "/open"))
+            .unwrap();
+        assert!(open.access.rules[0].allow);
+        let closed = config.sites[0]
+            .locations
+            .iter()
+            .find(|item| matches!(&item.kind, LocationKind::Prefix { path, .. } if path == "/"))
+            .unwrap();
+        assert!(!closed.access.rules[0].allow);
+        assert!(closed
+            .access
+            .rules
+            .iter()
+            .any(|rule| matches!(rule.target, crate::access::Target::All)));
+    }
+
+    #[test]
+    fn stage8_rejects_paths_files_and_unknown_names() {
+        let cases = [
+            (
+                "http { server { listen 127.0.0.1:9; return 200 $hostname; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root $uri; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate $host; ssl_certificate_key k; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; if (-f /tmp) { return 200 x; } } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; location / { if ($uri = /) { root /elsewhere; } } } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; location / { if ($uri = /) { proxy_pass http://127.0.0.1:9; } } } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { map $uri $name { include other.conf; } server { listen 127.0.0.1:9; root t; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { image_filter_buffer 8k; server { listen 127.0.0.1:9; root t; } }",
+                "неизвестная директива",
+            ),
+            (
+                "http { map_hash_bucket_size 64; server { listen 127.0.0.1:9; root t; } }",
+                "неизвестная директива",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; location / { rewrite (a)\\1 /x break; } } }",
+                "обратная ссылка",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass http://$host; } } }",
+                "переменные в proxy_pass",
+            ),
+        ];
+        for (text, needle) in cases {
+            let err = text_config(text).unwrap_err();
+            assert!(err.to_string().contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stage8_variables_stay_data_and_inside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let jail = dir.path().join("jail");
+        let elsewhere = dir.path().join("elsewhere");
+        let side_a = dir.path().join("side-a");
+        let side_b = dir.path().join("side-b");
+        std::fs::create_dir_all(jail.join("b")).unwrap();
+        std::fs::create_dir_all(jail.join("if-b")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&side_a).unwrap();
+        std::fs::create_dir_all(&side_b).unwrap();
+        std::fs::write(jail.join("index.html"), "INDEX").unwrap();
+        std::fs::write(jail.join("b").join("only.txt"), "ONLYB").unwrap();
+        std::fs::write(jail.join("a-mark.txt"), "ONLYA").unwrap();
+        std::fs::write(jail.join("if-b").join("mark.txt"), "NEIGHBOR").unwrap();
+        std::fs::write(elsewhere.join("index.html"), "ELSE").unwrap();
+        std::fs::write(side_a.join("only.txt"), "ONLYA").unwrap();
+        std::fs::write(side_b.join("only.txt"), "ONLYB").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "SECRET").unwrap();
+        let root = jail.display().to_string().replace('\\', "/");
+        let alias_a = side_a.display().to_string().replace('\\', "/");
+        let alias_b = side_b.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 32; }}
+                http {{
+                    geo $remote_addr $place {{
+                        default out;
+                        10.9.8.7 in;
+                    }}
+                    map $uri $mapped {{
+                        hostnames;
+                        volatile;
+                        default miss;
+                        /map hit;
+                        ~^/map/ regex;
+                    }}
+                    split_clients $arg_k $bucket {{
+                        100% only;
+                    }}
+                    split_clients $arg_k $half {{
+                        50% one;
+                        * two;
+                    }}
+                    server {{
+                        listen 127.0.0.1:0;
+                        rewrite_log on;
+                        set_real_ip_from 127.0.0.1;
+                        real_ip_header X-Forwarded-For;
+                        root {root};
+                        set $greet hello;
+                        location /echo {{ return 200 $http_x_inject; }}
+                        location /hi {{ return 200 ${{greet}}; }}
+                        location /map {{ return 200 $mapped; }}
+                        location /geo {{ return 200 $place; }}
+                        location /ab {{ return 200 $bucket; }}
+                        location /half {{ return 200 $half; }}
+                        location /who {{ add_header X-Uri $uri always; return 200 ok; }}
+                        location /hdr {{
+                            set $bad "ok\r\nX-Evil: pwn";
+                            add_header X-A $bad;
+                            return 200 hdr-ok;
+                        }}
+                        location /badredir {{
+                            set $to "http://ok\r\nX-Evil: yes";
+                            return 302 $to;
+                        }}
+                        location /a {{
+                            alias {alias_a};
+                            rewrite ^/a/evil/(.*)$ /$1 break;
+                            rewrite ^/a/abs$ /secret.txt break;
+                            rewrite ^/a/jump$ /b/only.txt break;
+                        }}
+                        location /b {{
+                            alias {alias_b};
+                        }}
+                        location /if-a {{
+                            if ($uri = /if-a) {{ return 200 from-if; }}
+                        }}
+                        location /if-b {{ }}
+                        location /old {{ rewrite ^/old$ /b/only.txt redirect; }}
+                        location /perm {{ rewrite ^/perm$ /gone permanent; }}
+                        location /stop {{
+                            rewrite ^/stop$ /b/only.txt break;
+                            rewrite ^ /a-mark.txt last;
+                        }}
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let injected = ask(addr, "GET /echo HTTP/1.1\r\nHost: t\r\nConnection: close\r\nX-Inject: server { root /elsewhere\r\n\r\n").await;
+        assert!(injected.contains("200"), "{injected}");
+        assert!(injected.contains("server {"), "{injected}");
+        assert!(injected.contains("root /elsewhere"), "{injected}");
+        assert!(!injected.contains("ELSE"), "{injected}");
+
+        let home = ask(
+            addr,
+            "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(home.contains("200"), "{home}");
+        assert!(home.contains("INDEX"), "{home}");
+        assert!(!home.contains("ELSE"), "{home}");
+        assert!(!home.contains("SECRET"), "{home}");
+
+        let greet = ask(
+            addr,
+            "GET /hi HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(greet.contains("hello"), "{greet}");
+        let mapped = ask(
+            addr,
+            "GET /map HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(mapped.contains("hit"), "{mapped}");
+        let mapped_re = ask(
+            addr,
+            "GET /map/extra HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(mapped_re.contains("regex"), "{mapped_re}");
+        let geo_in = ask(addr, "GET /geo HTTP/1.1\r\nHost: t\r\nConnection: close\r\nX-Forwarded-For: 10.9.8.7\r\n\r\n").await;
+        assert!(geo_in.contains("200"), "{geo_in}");
+        assert_eq!(body_of(&geo_in), "in", "{geo_in}");
+        let geo_out = ask(
+            addr,
+            "GET /geo HTTP/1.1\r\nHost: t\r\nConnection: close\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n",
+        )
+        .await;
+        assert_eq!(body_of(&geo_out), "out", "{geo_out}");
+        let bucket = ask(
+            addr,
+            "GET /ab?k=alpha HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(bucket.contains("only"), "{bucket}");
+        let half_a = ask(
+            addr,
+            "GET /half?k=same HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let half_b = ask(
+            addr,
+            "GET /half?k=same HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let body_a = body_of(&half_a);
+        let body_b = body_of(&half_b);
+        assert_eq!(body_a, body_b, "{half_a} vs {half_b}");
+        assert!(body_a == "one" || body_a == "two", "{half_a}");
+
+        let who = ask(
+            addr,
+            "GET /who HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(who.to_ascii_lowercase().contains("x-uri: /who"), "{who}");
+        let hdr = ask(
+            addr,
+            "GET /hdr HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(hdr.contains("200"), "{hdr}");
+        assert!(hdr.contains("hdr-ok"), "{hdr}");
+        assert!(!hdr.to_ascii_lowercase().contains("x-evil"), "{hdr}");
+        assert!(!hdr.to_ascii_lowercase().contains("x-a:"), "{hdr}");
+        let bad = ask(
+            addr,
+            "GET /badredir HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(bad.contains("400"), "{bad}");
+        assert!(!bad.to_ascii_lowercase().contains("x-evil"), "{bad}");
+
+        let dots = ask(
+            addr,
+            "GET /a/evil/%2e%2e/secret.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(dots.contains("400"), "{dots}");
+        assert!(!dots.contains("SECRET"), "{dots}");
+        let dotdot = ask(
+            addr,
+            "GET /a/evil/../../secret.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(dotdot.contains("400") || dotdot.contains("404"), "{dotdot}");
+        assert!(!dotdot.contains("SECRET"), "{dotdot}");
+        let absolute = ask(
+            addr,
+            "GET /a/abs HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(!absolute.contains("SECRET"), "{absolute}");
+        assert!(
+            absolute.contains("404") || absolute.contains("400"),
+            "{absolute}"
+        );
+        let jumped = ask(
+            addr,
+            "GET /a/jump HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(!jumped.contains("ONLYB"), "{jumped}");
+        let own = ask(
+            addr,
+            "GET /a/only.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(own.contains("ONLYA"), "{own}");
+        let neighbor = ask(
+            addr,
+            "GET /b/only.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(neighbor.contains("200"), "{neighbor}");
+        assert!(neighbor.contains("ONLYB"), "{neighbor}");
+
+        let from_if = ask(
+            addr,
+            "GET /if-a HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(from_if.contains("from-if"), "{from_if}");
+        let other = ask(
+            addr,
+            "GET /if-b/mark.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(other.contains("NEIGHBOR"), "{other}");
+        assert!(!other.contains("from-if"), "{other}");
+
+        let redirected = ask(
+            addr,
+            "GET /old HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(redirected.contains("302"), "{redirected}");
+        assert!(
+            redirected
+                .to_ascii_lowercase()
+                .contains("location: /b/only.txt"),
+            "{redirected}"
+        );
+        let permanent = ask(
+            addr,
+            "GET /perm HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(permanent.contains("301"), "{permanent}");
+        let stopped = ask(
+            addr,
+            "GET /stop HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(stopped.contains("ONLYB"), "{stopped}");
+        assert!(!stopped.contains("ONLYA"), "{stopped}");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[test]
+    fn stage9_http2_defaults_inherit_and_rejections() {
+        let off = text_config("http { server { listen 127.0.0.1:9; root t; } }").unwrap();
+        assert!(!off.http2.on);
+        assert_eq!(off.http2.max_concurrent_streams, 128);
+        assert_eq!(off.http2.max_header_size, 16 * 1024);
+        assert_eq!(off.http2.max_field_size, 4 * 1024);
+        assert_eq!(off.http2.max_requests, 1000);
+        assert_eq!(off.http2.chunk_size, 8 * 1024);
+        assert_eq!(off.http2.idle_timeout, Duration::from_secs(180));
+        assert_eq!(off.http2.recv_timeout, Duration::from_secs(30));
+
+        let on = text_config(
+            "http { http2 on; http2_max_concurrent_streams 10; server { listen 127.0.0.1:9; root t; http2_max_concurrent_streams 2; http2_push off; http2_push_preload off; http2_max_concurrent_pushes 0; } }",
+        )
+        .unwrap();
+        assert!(on.http2.on);
+        assert_eq!(on.http2.max_concurrent_streams, 2);
+
+        let flagged = text_config("http { server { listen 127.0.0.1:9 http2; root t; } }").unwrap();
+        assert!(flagged.http2.on);
+
+        let cases = [
+            (
+                "http { server { listen 127.0.0.1:9 http2; root a; } server { listen 127.0.0.1:9; root b; } }",
+                "различается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 http2; http2 off; root t; } }",
+                "по-разному",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 quic; root t; } }",
+                "quic без сертификата",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 proxy_protocol; root t; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_max_concurrent_streams 0; } }",
+                "http2_max_concurrent_streams",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_max_concurrent_streams 65536; } }",
+                "http2_max_concurrent_streams",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_max_header_size 512; } }",
+                "http2_max_header_size",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_max_header_size 2m; } }",
+                "http2_max_header_size",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_idle_timeout 0; } }",
+                "http2_idle_timeout",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_recv_timeout 601s; } }",
+                "http2_recv_timeout",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_push /app.js; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_push_preload on; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_max_concurrent_pushes 8; } }",
+                "ещё не принимается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_body_preread_size 16k; } }",
+                "неизвестная директива",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; http2_recv_buffer_size 256k; } }",
+                "неизвестная директива",
+            ),
+        ];
+        for (text, needle) in cases {
+            let err = text_config(text).unwrap_err();
+            assert!(err.to_string().contains(needle), "{text} -> {err}");
+        }
+    }
+
+    fn body_of(response: &str) -> &str {
+        response.split("\r\n\r\n").nth(1).unwrap_or("")
+    }
+
+    async fn ask(addr: std::net::SocketAddr, request: &str) -> String {
+        use tokio::io::AsyncWriteExt;
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let buf = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::http::read_response(&mut client),
+        )
+        .await
+        .expect("ответ не пришёл")
+        .unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn stage10_rejects_unfinished_cache_and_records_zone_size() {
+        let cases = [
+            "http { proxy_cache_path c keys_zone=one:1m manager_files=1; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
+            "http { proxy_cache_path c keys_zone=one:1m loader_files=1; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
+            "http { proxy_cache_path c keys_zone=one:1m purger=on; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
+            "http { proxy_cache_path c keys_zone=one:1m min_free=1g; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_lock on; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_background_update on; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_revalidate on; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_bypass $cookie; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_min_uses 2; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_purge on; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_convert_head off; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_max_range_offset 1; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_store on; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_store_access user:rw; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_use_stale updating; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_key $scheme$upstream_addr; proxy_pass http://127.0.0.1:1; } } }",
+        ];
+        for text in cases {
+            let err = text_config(text).unwrap_err();
+            assert!(
+                err.to_string().contains("ещё не принимается"),
+                "{text} -> {err}"
+            );
+        }
+        let config = text_config(
+            "http { proxy_cache_path c keys_zone=big:1g max_size=2m inactive=1m levels=1:2 use_temp_path=off; server { listen 127.0.0.1:9; location / { proxy_cache big; proxy_pass http://127.0.0.1:1; } } }",
+        )
+        .unwrap();
+        let zone = config.sites[0].locations[0]
+            .proxy
+            .as_ref()
+            .unwrap()
+            .cache
+            .as_ref()
+            .unwrap();
+        assert_eq!(zone.declared, 1024 * 1024 * 1024);
+    }
+}
