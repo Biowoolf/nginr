@@ -32,6 +32,12 @@ if ($geiger -notmatch ':\)\s+nginr ') {
     exit 1
 }
 
+# cargo audit: локальный cargo-audit или Docker-образ nginr-audit
+# (см. scripts/check-security.ps1); порядок semgrep/geiger/sonar не меняется.
+Write-Host "cargo audit"
+& (Join-Path $PSScriptRoot "check-security.ps1") -AuditOnly
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 if (-not $env:SONAR_HOST_URL -or -not $env:SONAR_TOKEN) {
     Write-Host "SonarQube: задайте SONAR_HOST_URL и SONAR_TOKEN"
     exit 1

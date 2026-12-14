@@ -1,0 +1,142 @@
+# Рабочий CI проекта для GitLab (gitlab.biowoolf.ru).
+# .github/workflows/* остаётся заготовкой для будущего зеркала на GitHub.
+#
+# Нужен GitLab Runner с docker executor: задания используют image/services.
+# Для bench-nightly нужен privileged runner: docker:dind поднимает Docker daemon.
+
+stages:
+  - fmt
+  - test
+  - audit
+  - nightly
+
+variables:
+  RUST_IMAGE: "rust:1.100.1-bookworm"
+  PYTHON_IMAGE: "python:3.12-slim"
+  DOCKER_IMAGE: "docker:27-cli"
+  DOCKER_DIND_IMAGE: "docker:27-dind"
+
+  # Кэш cargo должен лежать внутри каталога проекта, иначе GitLab cache его не видит.
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  CARGO_TERM_COLOR: "always"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUTF8: "1"
+
+default:
+  interruptible: true
+
+# Общая часть rust-заданий: закреплённый образ и компоненты toolchain.
+.rust:
+  image: $RUST_IMAGE
+  before_script:
+    - rustc --version
+    - cargo --version
+    - rustup component add rustfmt clippy
+
+rustfmt:
+  extends: .rust
+  stage: fmt
+  script:
+    - cargo fmt --all -- --check
+
+clippy-test:
+  extends: .rust
+  stage: test
+  cache:
+    key:
+      prefix: cargo
+      files:
+        - Cargo.lock
+    paths:
+      - .cargo/registry/
+      - .cargo/git/
+      - target/
+  script:
+    - cargo clippy --locked --all-targets -- -D warnings
+    - cargo build --locked --all-targets
+    - cargo test --locked
+
+python-tests:
+  stage: test
+  image: $PYTHON_IMAGE
+  cache:
+    key:
+      prefix: pip
+      files:
+        - .github/requirements-ci.txt
+    paths:
+      - .cache/pip/
+  script:
+    - python -m pip install -r .github/requirements-ci.txt
+    - python -m unittest scripts.test_compare_backends scripts.test_locust_common -v
+    - python -m compileall -q locust scripts
+
+cargo-audit:
+  stage: audit
+  image: $RUST_IMAGE
+  cache:
+    key:
+      prefix: cargo-audit
+      files:
+        - Cargo.lock
+    paths:
+      - .cargo/registry/
+      - .cargo/git/
+      - .cargo/bin/
+  before_script:
+    - rustc --version
+    - cargo --version
+  script:
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit --locked
+    - cargo audit
+  allow_failure: false
+
+bench-nightly:
+  stage: nightly
+  image: $DOCKER_IMAGE
+  services:
+    - name: $DOCKER_DIND_IMAGE
+      alias: docker
+  variables:
+    # dind без TLS: daemon доступен по имени сервиса docker в сети job-контейнера.
+    DOCKER_HOST: "tcp://docker:2375"
+    DOCKER_TLS_CERTDIR: ""
+    BENCH_IMAGE: "nginr-bench:ci"
+    BENCH_SCENARIO: "http"
+    BENCH_USERS: "50"
+    BENCH_SECONDS: "60"
+    BENCH_RUN_DIR: "$CI_PROJECT_DIR/tmp/ci"
+  interruptible: false
+  before_script:
+    # В docker:27-cli (Alpine) нет python, curl, bash и pip.
+    - apk add --no-cache bash curl ca-certificates python3 py3-pip
+    - python3 -m pip install --break-system-packages --no-cache-dir -r .github/requirements-ci.txt
+  script:
+    - python3 scripts/compare_backends.py check
+    - docker info
+    - docker build -f docker/bench/Dockerfile -t "$BENCH_IMAGE" .
+    - bash scripts/bench-nightly.sh
+  artifacts:
+    when: always
+    expire_in: "14 days"
+    paths:
+      - tmp/ci/
+  rules:
+    # Плановый ночной прогон запускается сам; его падение валит пайплайн.
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      allow_failure: false
+    # Ручной запуск из UI (Run pipeline) или API: job ждёт кнопку Play.
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "api"'
+      when: manual
+      allow_failure: true
+    # В остальных пайплайнах (push/MR) — только необязательная ручная кнопка Play.
+    - when: manual
+      allow_failure: true

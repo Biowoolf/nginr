@@ -1,0 +1,74 @@
+name: Nightly benchmark smoke
+
+# Ночной smoke-бенчмарк: собирает docker-образ nginr и гоняет Locust по
+# одному автономному сценарию (без nginx и внешних апстримов).
+# Полное сравнение с nginx, все сценарии и отчёты — scripts/compare.ps1
+# (Windows/PowerShell); на Linux-раннере он не работает.
+# Запускается только по расписанию или вручную, не на push/pull_request.
+
+"on":
+  schedule:
+    # 02:40 UTC ежедневно.
+    - cron: "40 2 * * *"
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Автономный сценарий nginr (без nginx и апстримов)"
+        type: choice
+        default: http
+        options:
+          - http
+          - reply
+          - access
+          - vars
+          - extra
+          - acme
+      users:
+        description: "Число пользователей Locust (1..500)"
+        default: "50"
+      seconds:
+        description: "Длительность нагрузки в секундах (5..900)"
+        default: "60"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bench-smoke:
+    name: Docker + Locust smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BENCH_IMAGE: nginr-bench:ci
+      # github.event.inputs, а не inputs: у schedule события inputs пуст.
+      BENCH_SCENARIO: ${{ github.event.inputs.scenario || 'http' }}
+      BENCH_USERS: ${{ github.event.inputs.users || '50' }}
+      BENCH_SECONDS: ${{ github.event.inputs.seconds || '60' }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements-ci.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r .github/requirements-ci.txt
+      - name: Check comparison configs
+        run: python scripts/compare_backends.py check
+      - name: Build benchmark image
+        run: docker build -f docker/bench/Dockerfile -t "$BENCH_IMAGE" .
+      - name: Run Locust smoke
+        run: bash scripts/bench-nightly.sh
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tmp/ci/
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,5 +1,7 @@
 # Карта вшивки
 
+Актуальное состояние и итоги оптимизаций — в [optimization-log.md](optimization-log.md). Ниже — имена для навигации по коду.
+
 Читать эту страницу вместо прохода по `src/nginx_conf.rs`, `src/http.rs` и `src/proxy.rs`. Файлы длинные. Ниже — имена, которые уже есть, и куда добавлять соседний `*_pass`.
 
 Поведение модулей — в [components/_index.md](components/_index.md). Эта страница про места в коде.
@@ -94,11 +96,11 @@ UDP для HTTP/3 — отдельный приём рядом с TCP, не че
 
 ## Четвёртая часть открытого набора
 
-Те же `fresh_extra`, `child_extra`, `is_extra_directive`, `apply_extra`. `known_directive` зовёт `is_extra_directive`. В список входят `geoip_country`, `geoip_city`, `geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`, `otel_trace`, `otel_trace_context`, `otel_service_name`, `otel_span_name`, `otel_span_attr`, `otel_resource_attr` и `otel_exporter`. `geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`, `otel_trace` с `$` и `otel_trace_context` кроме `ignore` дают «ещё не принимается». `geoip_country` и `geoip_city` только в http. Копии `geoip_country`, `geoip_city` и `geoip_org` в `stream` тоже «ещё не принимается»: они в `stream_unready`. База открывается в `GeoIp::install_country` и `GeoIp::install_city`. Поиск — `Req::builtin` по `$remote_addr` после `real_ip`. Span — `note_span` в `http::handle` и `answer_h3`, затем `emit_span`. Тело, `Authorization`, `Cookie` и `Set-Cookie` в span не входят.
+Те же `fresh_extra`, `child_extra`, `is_extra_directive`, `apply_extra`. `known_directive` зовёт `is_extra_directive`. В список входят `geoip_country`, `geoip_city`, `geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`, `otel_trace`, `otel_trace_context`, `otel_service_name`, `otel_span_name`, `otel_span_attr`, `otel_resource_attr` и `otel_exporter`. `geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`, `otel_trace` с `$` и `otel_trace_context` кроме `ignore` дают «ещё не принимается». `geoip_country` и `geoip_city` только в http. Копии `geoip_country`, `geoip_city` и `geoip_org` в `stream` тоже «ещё не принимается»: они в `stream_unready`. База открывается в `GeoIp::install_country` и `GeoIp::install_city`. Поиск — `Req::builtin` по `$remote_addr` после `real_ip`. Span готовит `note_span` в `http::handle` и `answer_h3`; owned `SpanNote` хранится в `AccessBody`, а `emit_span` вызывается из `AccessBody::finish` с длительностью до конца тела. Тело, `Authorization`, `Cookie` и `Set-Cookie` в span не входят.
 
 ## Чего нет в коде и не надо искать
 
 - Своего разбора кадров HTTP, HTTP/2, HPACK, QUIC.
 - HTTP/2 к обычному `proxy_pass`. Он остаётся HTTP/1.1. HTTP/2 к апстриму есть только у `grpc_pass`.
 - Сокет `unix:` в HTTP. В `stream` путь принимается, сам сокет открывается в `cfg(unix)` и проверяется `scripts/test-linux.ps1`.
-- Выделения `keys_zone` и зон лимита массивом на указанный размер. Это карта с потолком ключей.
+- Выделения `keys_zone` и зон лимита массивом на указанный размер. `keys_zone=N` в `proxy_cache_path` — ленивый бюджет payload горячего RAM-слоя (одна запись ≤ `min(N, 1 МиБ)`), не карта ключей; `max_size` ограничивает диск. Зоны лимита — карта с потолком ключей.

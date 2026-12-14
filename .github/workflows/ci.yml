@@ -1,0 +1,96 @@
+name: CI
+
+# Заготовка для GitHub Actions. Основной репозиторий живёт на GitLab, поэтому
+# workflow начнёт работать только после переноса/зеркалирования на GitHub.
+# Конфигурация GitLab CI этим файлом не заменяется.
+
+"on":
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+
+jobs:
+  rustfmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Версия Rust и компоненты зафиксированы в rust-toolchain.toml (1.100.1).
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt
+          cache: false
+          rustflags: ""
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+  clippy-build-test:
+    name: clippy + build + test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # toolchain берётся из rust-toolchain.toml, clippy ставится явно.
+          components: clippy
+          cache: false
+          rustflags: ""
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: cargo build
+        run: cargo build --locked --all-targets
+      - name: cargo test (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --locked
+      - name: cargo test (Windows, sequential)
+        if: runner.os == 'Windows'
+        run: cargo test --locked -- --test-threads=1
+
+  python-tests:
+    name: Python unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements-ci.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r .github/requirements-ci.txt
+      - name: Python unit tests
+        run: python -m unittest scripts.test_compare_backends scripts.test_locust_common -v
+      - name: Byte-compile Python sources
+        run: python -m compileall -q locust scripts
+
+  security-audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+          rustflags: ""
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        run: cargo audit

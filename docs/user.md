@@ -62,16 +62,47 @@ TLS на `listen ssl`: сертификат из файла, протоколы 
 
 Переменные `$имя` подставляются в момент запроса и не читаются снова как конфиг. Есть `set`, `map`, `geo`, `split_clients`, `rewrite` и узкий `if`. В `root`, `alias`, путях сертификатов и `proxy_pass` переменные не подставляются.
 
-Кэш прокси пишет файлы с именем-хэшем и не растёт выше `max_size`. Зеркало не задерживает ответ клиенту. `slice` режет только GET.
+Кэш прокси пишет файлы с именем-хэшем и не растёт выше `max_size`; как устроены горячая память и диск — в разделе [«Кэш прокси: память и диск»](#кэш-прокси-память-и-диск). Зеркало не задерживает ответ клиенту. `slice` режет только GET.
 
 Блок `stream` стоит рядом с `http`, не внутри него. `server` с `listen` и `proxy_pass` пересылает байты TCP в обе стороны. Имени HTTP-ответа на этом пути нет. `listen … udp` отдаёт одну датаграмму одному апстриму. `ssl_preread on` выбирает сервер по имени из ClientHello и отправляет те же байты дальше, без расшифровки. `listen … proxy_protocol` доверяет заголовок PROXY v1 только адресу из `set_real_ip_from`. `allow`, `deny` и `limit_conn` закрывают клиента до прокси. Имена `upstream` в `stream` не совпадают с именами в `http`. Сокет `unix:` в `listen` и `proxy_pass` проверяется скриптом `scripts/test-linux.ps1` в Docker, не прогоном на Windows-хосте.
 
 Блок `mail` стоит рядом с `http` и `stream`. Сервер принимает IMAP, POP3 или SMTP, один раз проверяет логин запросом HTTP и склеивает байты с почтовым сервером. `starttls on` и `only` поднимают TLS на уже открытом соединении. Пароль в журнал не пишется.
 
-## Чего в этом запуске нет
+## Кэш прокси: память и диск
 
-`geoip_country` и `geoip_city` читают локальный файл MMDB. `$geoip_country_code` и `$geoip_city` берутся по адресу клиента после `real_ip`. Адреса нет в базе — пустая строка. `otel_trace` по умолчанию выключен. `on` пишет один span после ответа. `otel_exporter` с `endpoint` шлёт один JSON POST и не задерживает клиента.
+`proxy_cache_path ... keys_zone=one:N` задаёт ленивый бюджет памяти горячего RAM-слоя: до N байт payload тел, без заголовков и служебных структур. Память под бюджет заранее не выделяется. В горячий слой попадает только запись, тело которой не больше `min(N, 1 МиБ)`; остальные ответы идут через диск. Это отличие от nginx: там `keys_zone` — размер общей памяти для ключей и метаданных, а в nginr это ещё и бюджет данных в RAM.
 
-Очередь ещё не закрыта. Нет функций Plus. Буферные директивы вроде `gzip_buffers`, `fastcgi_buffer_size`, `http3_stream_buffer_size`, `imap_client_buffer`, `mp4_buffer_size` и `mp4_max_buffer_size` остаются неизвестными и не дают стартовать. `referer_hash_bucket_size`, `referer_hash_max_size` и `image_filter_buffer` тоже неизвестны. `dav_access`, `mp4_limit_rate`, `mp4_limit_rate_after`, `image_filter_interlace`, `image_filter_sharpen`, `image_filter_transparency`, `image_filter_webp_quality`, `xml_entities`, `geoip_org`, `geoip_proxy` и `geoip_proxy_recursive` ещё не принимаются. Копии `geoip_country`, `geoip_city` и `geoip_org` в `stream` тоже. `otel_trace` с переменной и `otel_trace_context` кроме `ignore` ещё не принимаются. `xml_external_entities on` и `xslt_last_modified on` не дают стартовать.
+Горячий слой вытесняет записи по LRU, когда бюджет исчерпан. Вытеснение из RAM не удаляет файл на диске. Попадание на диск прогревает горячую копию, если тело влезает в лимит. Срок свежести (`proxy_cache_valid`), `proxy_cache_use_stale` и `inactive` работают как раньше: истечение срока свежести не удаляет запись, а помечает её stale для штатной логики; `inactive` может убрать давно не используемую запись из RAM, и следующее чтение пойдёт с диска. После перезапуска горячий слой прогревается с диска.
 
-Сравнение скорости с nginx запланировано отдельным прогоном и в этот запуск не входит.
+Ответ больше лимита горячей записи (`min(N, 1 МиБ)`), а также chunked-ответы и ответы без `Content-Length` пишутся в кэш потоково, по мере приёма от апстрима, пока запись помещается в `max_size`. Если места не хватает, кэширование прекращается, а ответ клиенту продолжает идти. В частности, тела больше 1 МиБ в RAM не попадают. `max_size` по-прежнему ограничивает суммарный объём файлов на диске; вытеснение с диска удаляет файл.
+
+## Эксплуатационные метрики
+
+Периодический снимок счётчиков включается переменной окружения `NGINR_METRICS_INTERVAL_MS` — целым числом миллисекунд от 1000 до 600000. По умолчанию метрики выключены; пустое значение или `0` тоже выключают. Некорректное значение пишет одну ошибку в target `metrics` и оставляет процесс работать без метрик. При включении первый снимок делается сразу, затем раз в интервал, а при штатной остановке — финальный.
+
+Снимок — одна строка JSON в событии `tracing` с target `metrics` (сообщение `metrics`, поле `metrics`). В нём четыре раздела: `http` (`active`, `accepts`, `handled`, `requests`, `responses` по классам 1xx…5xx и other), `caches` (имя зоны и счётчики горячего и дискового слоёв: попадания, вставки, вытеснения, замены, истечения, `hot_bytes`, `hot_entries`, `hot_budget`, `hot_max_entry`), `grpc_pools` (счётчики пулов и фаз, число адресов без самих адресов) и `proxy_upstreams` (счётчики запросов, попыток, повторов, ошибок и таймаутов connect и send, ответов, суммы микросекунд connect и заголовков). Только счётчики и имя зоны кэша: адресов, URL, ключей, заголовков, тел и пользовательских данных нет.
+
+Длительности хранятся суммами микросекунд; среднее значение — `имя_micros_total / имя_count`, например `connect_micros_total / connect_count` и `headers_micros_total / headers_count`. Гистограмм и перцентилей пока нет. Снимок неатомарный (счётчики читаются с Relaxed).
+
+## Журнал доступа и OpenTelemetry
+
+События журнала доступа пишутся в target `access` после завершения тела для HTTP/1.1, HTTP/2 и HTTP/3. Поля: `request_id`, `peer`, `method`, `path`, `status`, `bytes_sent`, `duration_ms`, `outcome` (`complete`, `aborted` или `error`). `duration_ms` считается до конца тела (для H3 — до успешного FIN), `bytes_sent` — сумма отданных data-байт без заголовков и трейлеров; при обрыве или ошибке фиксируется уже отданный объём. `request_id` монотонный в пределах процесса, начиная с 1. Query, заголовки, cookie, `Authorization` и тела в событие не входят; токен ACME в пути схлопывается до статического префикса.
+
+`otel_trace on` по умолчанию выключен. Включённый оставляет один span с финальным статусом и полной длительностью — до конца тела, обрыва или ошибки — для H1, H2 и H3. `otel_exporter` отправляет его одним JSON POST отдельной задачей, не задерживая клиента. HTTP/3-трейлеры не отправляются.
+
+## Ограничения и что ещё не принимается
+
+`geoip_country` и `geoip_city` читают локальный файл MMDB. `$geoip_country_code` и `$geoip_city` берутся по адресу клиента после `real_ip`. Адреса нет в базе — пустая строка. `otel_trace` и `otel_exporter` описаны в разделе [«Журнал доступа и OpenTelemetry»](#журнал-доступа-и-opentelemetry).
+
+Открытый набор этапов 1–18 и оптимизации выполнены; функций Plus нет. Буферные директивы вроде `gzip_buffers`, `fastcgi_buffer_size`, `http3_stream_buffer_size`, `imap_client_buffer`, `mp4_buffer_size` и `mp4_max_buffer_size` остаются неизвестными и не дают стартовать. `referer_hash_bucket_size`, `referer_hash_max_size` и `image_filter_buffer` тоже неизвестны. `dav_access`, `mp4_limit_rate`, `mp4_limit_rate_after`, `image_filter_interlace`, `image_filter_sharpen`, `image_filter_transparency`, `image_filter_webp_quality`, `xml_entities`, `geoip_org`, `geoip_proxy` и `geoip_proxy_recursive` ещё не принимаются. Копии `geoip_country`, `geoip_city` и `geoip_org` в `stream` тоже. `otel_trace` с переменной и `otel_trace_context` кроме `ignore` ещё не принимаются. `xml_external_entities on` и `xslt_last_modified on` не дают стартовать.
+
+## Сравнение скорости с nginx
+
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter9`; числа ниже сняты на release-образах итераций 3–8.
+
+- gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
+- Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).
+- Длинный файл 32 МиБ, один клиент: plain HTTP/1.1 — около 94,1% nginx, TLS HTTP/1.1 — около 88,5%, HTTPS HTTP/2 — около 101,5%. `sendfile` не реализован; файлы читаются порциями по 64 КиБ, HTTP/2 режет их на DATA-кадры без копирования.
+- Холодный `proxy` без keepalive в Docker-стенде зависает через несколько секунд: это ограничение окружения (Docker NAT и старый Python-апстрим), а не ошибка кода и не показатель скорости nginr. Для сравнения используйте `proxy_pooled`.
+
+Plus не начат. Следующая задача — [трассировка критичных операций](tracing-task.md).

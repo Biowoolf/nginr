@@ -1,0 +1,4 @@
+# Python-зависимости для .github/workflows/ci.yml (python-tests) и
+# .github/workflows/nightly-bench.yml. Версии — как в рабочем окружении.
+locust==2.48.0
+h2==4.4.1
