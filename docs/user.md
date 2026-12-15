@@ -68,6 +68,18 @@ Response/log-phase переменные: `$status`, `$request_time` (секун�
 
 `gunzip on|off` по умолчанию `off`; работает в `http`, `server`, `location` с наследованием. Разжимает только при `gunzip on`, ровно одном `Content-Encoding: gzip` (без учёта регистра) и клиенте, который **не** проходит `gzip_ok` (`Accept-Encoding`, `gzip_http_version`, `gzip_proxied`, `gzip_disable`). Gzip-ok клиент получает исходное сжатое тело без изменений. Используется `MultiGzDecoder`; конкатенированные, streaming- и chunked-ответы буферизуются. При успехе снимаются `Content-Encoding`, `Accept-Ranges`, `Transfer-Encoding` и пересчитывается `Content-Length`; ETag ослабляется до `W/`; `Content-Type`, `Last-Modified` и `Content-MD5` сохраняются; `gzip_vary` добавляет `Vary`. HEAD/204/304 снимают CE/CL/Accept-Ranges и ослабляют ETag. Malformed, truncated, trailing garbage, пустое тело, ошибка чтения тела или превышение лимита дают fail-closed 500 без stale-заголовков. Лимит распаковки — `client_max_body_size`, входной лимит — `max_body + 0,1% + 64 КиБ`. Ограничения: не потоковый (память до `client_max_body_size`), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. Порядок `polish`: `expires` → `add_header` → `gunzip` → `edit_body` → `maybe_gzip`.
 
+## Серверный TLS-профиль (P0-05)
+
+P0-05 реализован для поддержанных директив. `ssl_*` наследуются `http` → `server` с переопределением; дубли и конфликт эффективной политики на одном `listen` отвергаются, предупреждения объединяются.
+
+- `ssl_verify_client on|off|optional`: `optional` использует `allow_unauthenticated` (без сертификата можно; предъявленный невалидный/чужой/истёкший/отозванный — отказ); `optional_no_ca` reject. Verifier общий для TCP TLS и QUIC/HTTP/3.
+- `ssl_trusted_certificate` объединяет корни с `ssl_client_certificate`; `ssl_crl` — PEM-список или один DER ≤1 МиБ, `with_crls` + `enforce_revocation_expiration` (unknown reject).
+- `ssl_ciphers` — только двоеточийный список шести точных OpenSSL-имён TLS 1.2 (`ECDHE-ECDSA`/`ECDHE-RSA` × `AES128-GCM`/`AES256-GCM`/`CHACHA20-POLY1305`); порядок задаёт порядок ring suites. TLS 1.3 — три фиксированных набора; три Mozilla DHE-имени — SHIM+WARN, только если остаётся поддерживаемый suite. `ssl_prefer_server_ciphers on|off` default off → `ignore_client_order`; rustls применяет флаг и к TLS 1.3.
+- `ssl_ecdh_curve auto|X25519|prime256v1|P-256|secp384r1` (алиасы; при `auto` — текущий порядок rustls).
+- `ssl_session_cache off|none|builtin[:N]|shared:name:size` — настоящий TTL `StoresServerSessions`, shared с байтовым бюджетом и fingerprint политики (certs/roots/CRL/verify/ALPN), ACME изолирован; `ssl_session_timeout 1s..30d`; `ssl_session_tickets on|off` — настоящий ring Ticketer/disable.
+
+REJECT: `optional_no_ca`, `ssl_dhparam`, `ssl_verify_depth`, `ssl_session_ticket_key`, `ssl_stapling`/`verify`, `ssl_ocsp`/`ssl_ocsp_cache`/`ssl_ocsp_responder`, `ssl_conf_command`, `ssl_password_file`, отсутствие roots для on/optional, `client_ca`/trusted/crl без verify, invalid CRL, unknown. Ограничения: TLS 1.3 suites не конфигурируются; нет DHE/CBC/RC4/3DES/RSA-kx/OpenSSL-выражений; нет OCSP/сетевого обновления CRL (restart-only); нет ticket key/межпроцессного shared session/OpenSSL stateless lifetime; нет `$ssl_client_*`/495/496; `prefer` действует и на TLS 1.3; отсутствующие директивы = defaults rustls, не nginx.
+
 ## HTTPS к upstream (P0-06)
 
 `proxy_pass https://...` работает для direct и `upstream`-группы. Логический `tls_host`/`$proxy_host` сохраняется до преобразования в `SocketAddr`: у direct порт по умолчанию 443, у группы TLS-имя и Host по умолчанию — имя группы. Директивы действуют в `http`, `server`, `location` с наследованием:
@@ -84,7 +96,7 @@ Response/log-phase переменные: `$status`, `$request_time` (секун�
 
 ALPN только `http/1.1`; ошибка TLS/проверки → 502 (существующие retry-правила), timeout → 504, plaintext fallback нет. Ключ пула — addr+secure+profile_id+server_name+verify+mtls; одинаковый TLS-профиль в разных location не разделяет пул/resumption, обычный HTTP не затронут. Host/`$proxy_host` — логический `proxy.host_label`, а не выбранный `SocketAddr`. Покрыто +17 тестами с реальными локальными TLS-серверами: trusted CA 200, без trust 502 без HTTP-запроса, verify off 200+warning, SNI on/off/mismatch, mTLS без cert 502/с парой 200/битый ключ, TLS1.2/1.3, h2-only ALPN 502, handshake timeout 504, keepalive same profile accepts1 vs different name accepts2, resumption Full/Resumed, plain Host. Ограничения: нет DNS-resolver (только IP/localhost/upstream), только HTTP/1.1 upstream, нет CRL/OCSP.
 
-**P0-05-0 закрыт:** общий client verifier для TCP TLS и QUIC/HTTP/3, обхода mTLS при `ssl_verify_client on` больше нет. Остальные директивы P0-05 (`ssl_ciphers`, session/tickets/curves/CRL/optional и т.д.) **не реализованы**; матрица и ADR — [docs/nginx-tls-compat-plan.md](nginx-tls-compat-plan.md).
+**P0-05 реализован для поддержанных директив** (см. раздел выше); P0-05-0 (общий QUIC/TLS verifier) закрыт ранее. Матрица и ADR — [docs/nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). P1 `secure_link`/`fastcgi_index`/`proxy_redirect`/cache-lock/resolver — backlog.
 
 ## Что уже отвечает
 
@@ -185,7 +197,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter19`; числа сняты на release-образах итераций 3–19. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter20`; числа сняты на release-образах итераций 3–20. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

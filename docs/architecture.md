@@ -169,7 +169,7 @@ flowchart TD
 | `accepts_gzip` | клиент прислал подходящий `Accept-Encoding` |
 | `add_vary` | дописывает `Vary` |
 
-`maybe_gunzip` ограничен `client_max_body_size` на распаковку (входной лимит — `max_body + 0,1% + 64 КиБ`), не потоковый (память до лимита), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. `Content-MD5` и `Last-Modified` сохраняются. P0-05-0 закрыт: общий client verifier для TCP TLS и QUIC/HTTP/3; остальные директивы P0-05 — backlog (см. ADR ниже). P0-06 реализован в `proxy.rs`/`tls.rs`.
+`maybe_gunzip` ограничен `client_max_body_size` на распаковку (входной лимит — `max_body + 0,1% + 64 КиБ`), не потоковый (память до лимита), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. `Content-MD5` и `Last-Modified` сохраняются. P0-05 реализован для поддержанных директив (см. «TLS»), общий client verifier для TCP TLS и QUIC/HTTP/3; P0-06 реализован в `proxy.rs`/`tls.rs`.
 
 ### Прокси
 
@@ -181,7 +181,7 @@ flowchart TD
 | `default_cache_key` | ключ по умолчанию |
 | `cache_methods` | методы, которые можно класть в кэш |
 
-P0-06: `proxy_pass https://...` для direct и `upstream`-группы; логический `tls_host`/`$proxy_host` сохраняется до `SocketAddr` (direct default 443; для группы TLS-имя и Host по умолчанию — имя группы). `TlsClientProfile` собирает rustls-клиент: ring, ALPN только `http/1.1`, TLS 1.2/1.3, roots/verifier, mTLS, SNI, resumption. `proxy_ssl_verify` default **on** (безопасное отличие от nginx off; off → warning); `proxy_ssl_session_reuse` управляет только TLS resumption. Ключ пула — addr+secure+profile_id+server_name+verify+mtls; профили разных location не делят пул/resumption. TLS/verify fail → 502 (существующие retry-правила ConnectReset), timeout → 504, plaintext fallback нет. Host — логический `proxy.host_label`, не выбранный `SocketAddr`. Ограничения: нет DNS-resolver, только HTTP/1.1 upstream, нет CRL/OCSP. Остальные директивы P0-05 (`ssl_ciphers`, session/tickets/curves/CRL/optional) не реализованы — [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md).
+P0-06: `proxy_pass https://...` для direct и `upstream`-группы; логический `tls_host`/`$proxy_host` сохраняется до `SocketAddr` (direct default 443; для группы TLS-имя и Host по умолчанию — имя группы). `TlsClientProfile` собирает rustls-клиент: ring, ALPN только `http/1.1`, TLS 1.2/1.3, roots/verifier, mTLS, SNI, resumption. `proxy_ssl_verify` default **on** (безопасное отличие от nginx off; off → warning); `proxy_ssl_session_reuse` управляет только TLS resumption. Ключ пула — addr+secure+profile_id+server_name+verify+mtls; профили разных location не делят пул/resumption. TLS/verify fail → 502 (существующие retry-правила ConnectReset), timeout → 504, plaintext fallback нет. Host — логический `proxy.host_label`, не выбранный `SocketAddr`. Ограничения: нет DNS-resolver, только HTTP/1.1 upstream, нет CRL/OCSP. P0-05 реализован для поддержанных директив (см. «TLS»).
 
 ### gRPC
 
@@ -227,6 +227,8 @@ P0-06: `proxy_pass https://...` для direct и `upstream`-группы; лог
 | `ring_provider` | криптопровайдер, который собирается на этой машине |
 | `TlsSetup.client_verifier` | общий `WebPkiClientVerifier` для TCP TLS и QUIC/HTTP/3; при `ssl_verify_client on` сертификат обязателен в обоих |
 | `TlsClientProfile` | клиентский профиль HTTPS-upstream: roots/verifier, mTLS, SNI, resumption, ALPN http/1.1, TLS 1.2/1.3 |
+
+P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_unauthenticated`, `optional_no_ca` reject) использует общий `WebPkiClientVerifier` для TCP и QUIC; `ssl_trusted_certificate` объединяет корни с `ssl_client_certificate`; `ssl_crl` — PEM-список или один DER ≤1 МиБ (`with_crls` + `enforce_revocation_expiration`, unknown reject); `ssl_ciphers` — строгий allowlist шести точных OpenSSL-имён TLS 1.2 → порядок ring suites (TLS 1.3 фиксированные три; три Mozilla DHE-имени — SHIM+WARN только если поддерживаемый suite остаётся); `ssl_prefer_server_ciphers` → `ignore_client_order`; `ssl_ecdh_curve auto|X25519|prime256v1|P-256|secp384r1`; `ssl_session_cache off|none|builtin[:N]|shared:name:size` — TTL `StoresServerSessions` с byte budget и policy fingerprint (certs/roots/CRL/verify/ALPN; ACME изолирован), `ssl_session_timeout 1s..30d`, `ssl_session_tickets on|off` — настоящий ring Ticketer/disable. Parser проверяет http/server inheritance/override, дубли и конфликт эффективной политики на одном listen; warnings объединяются. REJECT: `optional_no_ca`, `ssl_dhparam`, `ssl_verify_depth`, `ssl_session_ticket_key`, `ssl_stapling`/`verify`/`ssl_ocsp`/`cache`/`responder`, `ssl_conf_command`, `ssl_password_file`, отсутствие roots для on/optional, `client_ca`/trusted/crl без verify, invalid CRL, unknown. Ограничения: TLS 1.3 suites не конфигурируются; нет DHE/CBC/RC4/3DES/RSA-kx/OpenSSL-выражений; OCSP/сетевого CRL нет (restart-only); нет ticket key/межпроцессного session/OpenSSL stateless lifetime; нет `$ssl_client_*`/495/496; prefer действует и на TLS 1.3; отсутствующие директивы = defaults rustls. Матрица — [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md).
 
 ### ACME
 

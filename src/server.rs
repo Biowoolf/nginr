@@ -2789,6 +2789,73 @@ mod tests {
         );
         live.stop().await;
 
+        let optional = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_client_certificate \"{ca_arg}\"; ssl_verify_client optional; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+        ))
+        .await;
+        // optional: без сертификата TCP и HTTP/3 одинаково успешны.
+        let (status, body) = h3_get(optional.addr, issued.der.clone(), "/hello.txt")
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"H3MTLS");
+        let tcp_none = tls_text_with_identity(
+            optional.addr,
+            issued.der.clone(),
+            None,
+            b"http/1.1",
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert!(tcp_none.contains("H3MTLS"), "{tcp_none}");
+        // optional: доверенный сертификат успешен.
+        let (status, body) = h3_get_with_identity(
+            optional.addr,
+            issued.der.clone(),
+            Some((trusted.0.clone(), trusted.1.clone_key())),
+            "/hello.txt",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"H3MTLS");
+        // optional: предъявленный невалидный сертификат — TLS-ошибка до HTTP.
+        let bad_key = rcgen::KeyPair::generate().unwrap();
+        let mut bad_params =
+            rcgen::CertificateParams::new(vec!["optional-stranger.example".to_string()]).unwrap();
+        bad_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let bad_cert = bad_params.self_signed(&bad_key).unwrap();
+        let bad_der = rustls::pki_types::CertificateDer::from(bad_cert.der().to_vec());
+        let bad_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(bad_key.serialize_der()),
+        );
+        let bad_quic = h3_get_with_identity(
+            optional.addr,
+            issued.der.clone(),
+            Some((vec![bad_der.clone()], bad_key.clone_key())),
+            "/hello.txt",
+        )
+        .await;
+        let bad_quic_error = bad_quic.expect_err("HTTP/3 optional принял невалидный сертификат");
+        assert!(
+            !bad_quic_error.contains("таймаут"),
+            "QUIC optional с невалидным сертификатом не завершился ошибкой: {bad_quic_error}"
+        );
+        let bad_tcp = tls_text_with_identity(
+            optional.addr,
+            issued.der.clone(),
+            Some((vec![bad_der], bad_key)),
+            b"http/1.1",
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            bad_tcp.is_err(),
+            "TCP TLS optional принял невалидный сертификат: {bad_tcp:?}"
+        );
+        optional.stop().await;
+
         let off = Live::boot(&format!(
             "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_verify_client off; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
         ))

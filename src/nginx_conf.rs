@@ -662,6 +662,57 @@ struct Inherit {
     http2: Http2Draft,
     http3: Http3Draft,
     extra: ExtraDraft,
+    ssl: SslDraft,
+}
+
+/// Серверные TLS-директивы в http/server. Локальные значения перекрывают
+/// унаследованные из http по каждой директиве отдельно.
+#[derive(Clone, Debug, Default)]
+struct SslDraft {
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
+    protocols: Option<(bool, bool)>,
+    verify_client: Option<crate::tls::ClientVerify>,
+    client_ca: Option<PathBuf>,
+    trusted_ca: Option<PathBuf>,
+    crl: Option<PathBuf>,
+    ciphers: Option<crate::tls::CipherPolicy>,
+    prefer_server_ciphers: Option<bool>,
+    curves: Option<crate::tls::CurveChoice>,
+    sessions: crate::tls::SessionSettings,
+}
+
+impl SslDraft {
+    /// Перекрыть `parent` (http) значениями `self` (server) по директивам.
+    fn over(&self, parent: &SslDraft) -> SslDraft {
+        SslDraft {
+            certificate: self
+                .certificate
+                .clone()
+                .or_else(|| parent.certificate.clone()),
+            key: self.key.clone().or_else(|| parent.key.clone()),
+            protocols: self.protocols.or(parent.protocols),
+            verify_client: self.verify_client.or(parent.verify_client),
+            client_ca: self.client_ca.clone().or_else(|| parent.client_ca.clone()),
+            trusted_ca: self
+                .trusted_ca
+                .clone()
+                .or_else(|| parent.trusted_ca.clone()),
+            crl: self.crl.clone().or_else(|| parent.crl.clone()),
+            ciphers: self.ciphers.clone().or_else(|| parent.ciphers.clone()),
+            prefer_server_ciphers: self.prefer_server_ciphers.or(parent.prefer_server_ciphers),
+            curves: self.curves.clone().or_else(|| parent.curves.clone()),
+            sessions: crate::tls::SessionSettings {
+                cache: self
+                    .sessions
+                    .cache
+                    .clone()
+                    .or_else(|| parent.sessions.cache.clone()),
+                timeout: self.sessions.timeout.or(parent.sessions.timeout),
+                tickets: self.sessions.tickets.or(parent.sessions.tickets),
+            },
+        }
+    }
 }
 
 struct Placed {
@@ -1084,6 +1135,7 @@ fn parse_http(
         http2: fresh_http2(),
         http3: fresh_http3(),
         extra: fresh_extra(),
+        ssl: SslDraft::default(),
     };
     let mut zones = Zones::default();
     let mut servers = Vec::new();
@@ -1191,6 +1243,9 @@ fn parse_http(
             }
             Stmt::Dir { name, args, .. } if is_compat_hint_name(name) => {
                 apply_compat_hint(name, args, &placed, HintScope::Http, limits)?;
+            }
+            Stmt::Dir { name, args, .. } if is_ssl_directive(name) => {
+                apply_ssl(name, args, &placed, base, &mut inherit.ssl)?;
             }
             Stmt::Dir { name, args, .. } if name == "proxy_cache_path" => {
                 let zone = parse_cache_path(args, &placed, base)?;
@@ -1372,7 +1427,7 @@ fn parse_http(
         endpoint: inherit.extra.otel_endpoint.clone(),
     };
     let zones = Arc::new(zones);
-    let (endpoints, jobs) = assemble(servers, &upstreams, &issuers, &zones, &caches)?;
+    let (endpoints, jobs) = assemble(servers, &upstreams, &issuers, &zones, &caches, limits)?;
     Ok((endpoints, jobs, zones, Arc::new(http_vars), error_log))
 }
 
@@ -1556,6 +1611,7 @@ fn assemble(
     issuers: &BTreeMap<String, IssuerDraft>,
     zones: &Zones,
     caches: &BTreeMap<String, Arc<CacheZone>>,
+    limits: &mut Limits,
 ) -> Result<(Vec<super::Endpoint>, Vec<crate::acme::Job>), ConfigError> {
     let mut order = Vec::new();
     let mut groups: BTreeMap<SocketAddr, Vec<BuiltServer>> = BTreeMap::new();
@@ -1572,7 +1628,8 @@ fn assemble(
     let mut jobs = Vec::new();
     for addr in order {
         let group = groups.remove(&addr).unwrap_or_default();
-        let (endpoint, more) = finish_group(addr, group, upstreams, issuers, zones, caches)?;
+        let (endpoint, more) =
+            finish_group(addr, group, upstreams, issuers, zones, caches, limits)?;
         endpoints.push(endpoint);
         jobs.extend(more);
     }
@@ -1602,6 +1659,7 @@ fn finish_group(
     issuers: &BTreeMap<String, IssuerDraft>,
     zones: &Zones,
     caches: &BTreeMap<String, Arc<CacheZone>>,
+    limits: &mut Limits,
 ) -> Result<(super::Endpoint, Vec<crate::acme::Job>), ConfigError> {
     if servers.is_empty() {
         return Err(ConfigError::Invalid("нет listen".into()));
@@ -1635,12 +1693,62 @@ fn finish_group(
         servers[0].default = true;
     }
     let protocols = same_value(
-        servers.iter().map(|server| server.protocols),
+        servers.iter().map(|server| server.ssl_draft.protocols),
         "ssl_protocols различается на одном адресе",
     )?;
+    let verify_client = same_value(
+        servers.iter().map(|server| server.ssl_draft.verify_client),
+        "ssl_verify_client различается на одном адресе",
+    )?;
     let client_ca = same_value(
-        servers.iter().map(|server| server.client_ca.clone()),
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.client_ca.clone()),
         "ssl_client_certificate различается на одном адресе",
+    )?;
+    let trusted_ca = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.trusted_ca.clone()),
+        "ssl_trusted_certificate различается на одном адресе",
+    )?;
+    let crl = same_value(
+        servers.iter().map(|server| server.ssl_draft.crl.clone()),
+        "ssl_crl различается на одном адресе",
+    )?;
+    let ciphers = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.ciphers.clone()),
+        "ssl_ciphers различается на одном адресе",
+    )?;
+    let prefer_server_ciphers = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.prefer_server_ciphers),
+        "ssl_prefer_server_ciphers различается на одном адресе",
+    )?;
+    let curves = same_value(
+        servers.iter().map(|server| server.ssl_draft.curves.clone()),
+        "ssl_ecdh_curve различается на одном адресе",
+    )?;
+    let session_cache = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.sessions.cache.clone()),
+        "ssl_session_cache различается на одном адресе",
+    )?;
+    let session_timeout = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.sessions.timeout),
+        "ssl_session_timeout различается на одном адресе",
+    )?;
+    let session_tickets = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.sessions.tickets),
+        "ssl_session_tickets различается на одном адресе",
     )?;
     let http2 = same_value(
         servers
@@ -1683,10 +1791,12 @@ fn finish_group(
             pending.push((issuer, names, server.default));
         } else if ssl {
             let cert = server
+                .ssl_draft
                 .certificate
                 .clone()
                 .ok_or_else(|| ConfigError::Invalid("ssl без сертификата или ключа".into()))?;
             let key = server
+                .ssl_draft
                 .key
                 .clone()
                 .ok_or_else(|| ConfigError::Invalid("ssl без сертификата или ключа".into()))?;
@@ -1710,19 +1820,32 @@ fn finish_group(
     }
     let tls = if ssl {
         let (tls12, tls13) = protocols.unwrap_or((true, true));
-        let setup = if identities.is_empty() {
-            crate::tls::build_waiting(tls12, tls13, client_ca.as_deref(), http2.on)
-                .map_err(ConfigError::Invalid)?
-        } else {
-            crate::tls::build(crate::tls::TlsRequest {
-                identities,
-                tls12,
-                tls13,
-                client_ca,
-                http2: http2.on,
-            })
-            .map_err(ConfigError::Invalid)?
+        let request = crate::tls::TlsRequest {
+            identities,
+            tls12,
+            tls13,
+            client_ca,
+            trusted_ca,
+            verify_client: verify_client.unwrap_or(crate::tls::ClientVerify::Off),
+            crl,
+            http2: http2.on,
+            ciphers,
+            prefer_server_ciphers: prefer_server_ciphers.unwrap_or(false),
+            curves: curves.unwrap_or_default(),
+            sessions: crate::tls::SessionSettings {
+                cache: session_cache,
+                timeout: session_timeout,
+                tickets: session_tickets,
+            },
         };
+        let setup = if request.identities.is_empty() {
+            crate::tls::build_without_identities(request).map_err(ConfigError::Invalid)?
+        } else {
+            crate::tls::build(request).map_err(ConfigError::Invalid)?
+        };
+        for warning in &setup.warnings {
+            limits.warnings.insert(warning.clone());
+        }
         let mut jobs = Vec::new();
         for (issuer, names, default) in pending {
             jobs.push(crate::acme::Job {
@@ -1778,11 +1901,10 @@ struct BuiltServer {
     ssl: bool,
     listen_http2: bool,
     listen_quic: bool,
-    certificate: Option<PathBuf>,
-    key: Option<PathBuf>,
-    protocols: Option<(bool, bool)>,
-    verify_client: Option<bool>,
-    client_ca: Option<PathBuf>,
+    ssl_draft: SslDraft,
+    /// В этом server явно стояла хотя бы одна ssl-директива (а не только
+    /// унаследованная из http).
+    ssl_explicit: bool,
     acme_issuer: Option<String>,
     acme_names: Option<Vec<String>>,
     redirect: Option<super::ReturnTo>,
@@ -1839,11 +1961,8 @@ fn parse_server(
         ssl: false,
         listen_http2: false,
         listen_quic: false,
-        certificate: None,
-        key: None,
-        protocols: None,
-        verify_client: None,
-        client_ca: None,
+        ssl_draft: SslDraft::default(),
+        ssl_explicit: false,
         acme_issuer: None,
         acme_names: None,
         redirect: None,
@@ -1893,53 +2012,9 @@ fn parse_server(
                     server.default = true;
                 }
             }
-            Stmt::Dir { name, args, .. } if name == "ssl_certificate" => {
-                if server.certificate.is_some() {
-                    return Err(placed.invalid("ssl_certificate повторяется"));
-                }
-                let text = one_string(args, &placed)?;
-                reject_var_path(&text, &placed, name)?;
-                server.certificate = Some(config_file(base, &text, &placed, name)?);
-            }
-            Stmt::Dir { name, args, .. } if name == "ssl_certificate_key" => {
-                if server.key.is_some() {
-                    return Err(placed.invalid("ssl_certificate_key повторяется"));
-                }
-                let text = one_string(args, &placed)?;
-                reject_var_path(&text, &placed, name)?;
-                server.key = Some(config_file(base, &text, &placed, name)?);
-            }
-            Stmt::Dir { name, args, .. } if name == "ssl_protocols" => {
-                if server.protocols.is_some() {
-                    return Err(placed.invalid("ssl_protocols повторяется"));
-                }
-                server.protocols = Some(parse_protocols(args, &placed)?);
-            }
-            Stmt::Dir { name, args, .. } if name == "ssl_client_certificate" => {
-                if server.client_ca.is_some() {
-                    return Err(placed.invalid("ssl_client_certificate повторяется"));
-                }
-                server.client_ca = Some(config_file(
-                    base,
-                    &one_string(args, &placed)?,
-                    &placed,
-                    name,
-                )?);
-            }
-            Stmt::Dir { name, args, .. } if name == "ssl_verify_client" => {
-                let value = one_string(args, &placed)?;
-                let enabled = match value.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    "optional" | "optional_no_ca" => {
-                        return Err(placed.invalid("ssl_verify_client optional ещё не принимается"));
-                    }
-                    _ => return Err(placed.invalid("ssl_verify_client")),
-                };
-                if server.verify_client.is_some() {
-                    return Err(placed.invalid("ssl_verify_client повторяется"));
-                }
-                server.verify_client = Some(enabled);
+            Stmt::Dir { name, args, .. } if is_ssl_directive(name) => {
+                apply_ssl(name, args, &placed, base, &mut server.ssl_draft)?;
+                server.ssl_explicit = true;
             }
             Stmt::Dir { name, args, .. } if name == "acme_certificate" => {
                 let (issuer, names) = parse_acme_certificate(args, &placed)?;
@@ -2100,27 +2175,28 @@ fn parse_server(
             }
         }
     }
+    server.ssl_draft = server.ssl_draft.over(&inherit.ssl);
     check_ssl(&server)?;
     Ok(server)
 }
 
 fn check_ssl(server: &BuiltServer) -> Result<(), ConfigError> {
-    let has_files = server.certificate.is_some() || server.key.is_some();
-    let has_material = has_files
-        || server.protocols.is_some()
-        || server.verify_client.is_some()
-        || server.client_ca.is_some();
+    let ssl = &server.ssl_draft;
     if !server.ssl {
         if server.acme_issuer.is_some() {
             return Err(ConfigError::Invalid(
                 "acme_certificate без listen ssl".into(),
             ));
         }
-        if has_material {
+        // Унаследованные из http ssl_* директивы не делают обычный server
+        // TLS-сервером и не являются ошибкой. Явная ssl-директива в server
+        // без listen ssl по-прежнему отвергается.
+        if server.ssl_explicit {
             return Err(ConfigError::Invalid("ssl-директива без listen ssl".into()));
         }
         return Ok(());
     }
+    let has_files = ssl.certificate.is_some() || ssl.key.is_some();
     if has_files && server.acme_issuer.is_some() {
         return Err(ConfigError::Invalid(
             "ssl_certificate вместе с acme_certificate".into(),
@@ -2129,21 +2205,46 @@ fn check_ssl(server: &BuiltServer) -> Result<(), ConfigError> {
     if !has_files && server.acme_issuer.is_none() {
         return Err(ConfigError::Invalid("ssl без сертификата или ключа".into()));
     }
-    if has_files && (server.certificate.is_none() || server.key.is_none()) {
+    if has_files && (ssl.certificate.is_none() || ssl.key.is_none()) {
         return Err(ConfigError::Invalid("ssl без сертификата или ключа".into()));
     }
-    match (server.verify_client, server.client_ca.is_some()) {
-        (Some(true), false) => {
-            return Err(ConfigError::Invalid(
-                "ssl_verify_client без ssl_client_certificate".into(),
-            ));
-        }
-        (Some(false) | None, true) => {
-            return Err(ConfigError::Invalid(
-                "ssl_client_certificate без ssl_verify_client on".into(),
-            ));
-        }
-        _ => {}
+    let verify = ssl.verify_client.unwrap_or(crate::tls::ClientVerify::Off);
+    let needs_clients = verify != crate::tls::ClientVerify::Off;
+    let has_roots = ssl.client_ca.is_some() || ssl.trusted_ca.is_some();
+    if needs_clients && !has_roots {
+        return Err(ConfigError::Invalid(
+            "ssl_verify_client on|optional без ssl_client_certificate или ssl_trusted_certificate"
+                .into(),
+        ));
+    }
+    if !needs_clients && has_roots {
+        return Err(ConfigError::Invalid(
+            "ssl_client_certificate/ssl_trusted_certificate без ssl_verify_client on|optional"
+                .into(),
+        ));
+    }
+    if !needs_clients && ssl.crl.is_some() {
+        return Err(ConfigError::Invalid(
+            "ssl_crl без ssl_verify_client on|optional".into(),
+        ));
+    }
+    if matches!(
+        ssl.sessions.cache,
+        Some(crate::tls::SessionCacheConfig::Off)
+    ) && ssl.sessions.tickets == Some(true)
+    {
+        return Err(ConfigError::Invalid(
+            "ssl_session_cache off несовместим с ssl_session_tickets on".into(),
+        ));
+    }
+    if matches!(
+        ssl.sessions.cache,
+        Some(crate::tls::SessionCacheConfig::Off) | Some(crate::tls::SessionCacheConfig::None)
+    ) && ssl.sessions.timeout.is_some()
+    {
+        return Err(ConfigError::Invalid(
+            "ssl_session_timeout несовместим с ssl_session_cache off|none".into(),
+        ));
     }
     Ok(())
 }
@@ -2669,6 +2770,349 @@ fn parse_protocols(args: &[String], placed: &Placed) -> Result<(bool, bool), Con
         return Err(placed.invalid("ssl_protocols пуст"));
     }
     Ok((tls12, tls13))
+}
+
+const SSL_CIPHER_ALLOWLIST: &str = "ECDHE-ECDSA-AES128-GCM-SHA256, ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-ECDSA-CHACHA20-POLY1305, ECDHE-RSA-AES128-GCM-SHA256, ECDHE-RSA-AES256-GCM-SHA384, ECDHE-RSA-CHACHA20-POLY1305";
+const SSL_DHE_SHIM: [&str; 3] = [
+    "DHE-RSA-AES128-GCM-SHA256",
+    "DHE-RSA-AES256-GCM-SHA384",
+    "DHE-RSA-CHACHA20-POLY1305",
+];
+
+fn ssl_cipher_suite(name: &str) -> Option<rustls::CipherSuite> {
+    Some(match name {
+        "ECDHE-ECDSA-AES128-GCM-SHA256" => {
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        }
+        "ECDHE-ECDSA-AES256-GCM-SHA384" => {
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        }
+        "ECDHE-ECDSA-CHACHA20-POLY1305" => {
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        }
+        "ECDHE-RSA-AES128-GCM-SHA256" => rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        "ECDHE-RSA-AES256-GCM-SHA384" => rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        "ECDHE-RSA-CHACHA20-POLY1305" => {
+            rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        }
+        _ => return None,
+    })
+}
+
+fn parse_ssl_ciphers(
+    args: &[String],
+    placed: &Placed,
+) -> Result<crate::tls::CipherPolicy, ConfigError> {
+    let [text] = args else {
+        return Err(placed.invalid(
+            "ssl_ciphers: одно двоеточийное значение (OpenSSL-выражения не принимаются)",
+        ));
+    };
+    if text.is_empty() {
+        return Err(placed.invalid(format!(
+            "ssl_ciphers пуст; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}; DHE-имена {SSL_DHE_SHIM:?} только SHIM+WARN"
+        )));
+    }
+    let mut suites = Vec::new();
+    let mut skipped_dhe = Vec::new();
+    for token in text.split(':') {
+        if token.is_empty() {
+            return Err(placed.invalid(format!(
+                "ssl_ciphers: пустой токен; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}"
+            )));
+        }
+        if let Some(suite) = ssl_cipher_suite(token) {
+            if !suites.contains(&suite) {
+                suites.push(suite);
+            }
+            continue;
+        }
+        if let Some(name) = SSL_DHE_SHIM.iter().find(|name| **name == token) {
+            if !skipped_dhe.contains(name) {
+                skipped_dhe.push(*name);
+            }
+            continue;
+        }
+        return Err(placed.invalid(format!(
+            "ssl_ciphers: неизвестный или неподдерживаемый набор {token}; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}; селекторы HIGH/DEFAULT/ALL, !/@/+/- и CBC/RC4/3DES не принимаются"
+        )));
+    }
+    if suites.is_empty() {
+        return Err(placed.invalid(format!(
+            "ssl_ciphers: не осталось ни одного поддерживаемого TLS1.2-набора (DHE отсутствует в ring); допустимы: {SSL_CIPHER_ALLOWLIST}"
+        )));
+    }
+    Ok(crate::tls::CipherPolicy {
+        suites,
+        skipped_dhe,
+    })
+}
+
+fn parse_ecdh_curve(
+    args: &[String],
+    placed: &Placed,
+) -> Result<crate::tls::CurveChoice, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(
+            "ssl_ecdh_curve: нужна группа или список; допустимы X25519, prime256v1/P-256, secp384r1/P-384, auto",
+        ));
+    }
+    let joined = args.join(":");
+    if joined == "auto" {
+        return Ok(crate::tls::CurveChoice::Auto);
+    }
+    let mut curves = Vec::new();
+    for token in joined.split(':') {
+        let curve = match token {
+            "X25519" => crate::tls::Curve::X25519,
+            "prime256v1" | "secp256r1" | "P-256" => crate::tls::Curve::P256,
+            "secp384r1" | "P-384" => crate::tls::Curve::P384,
+            "auto" => {
+                return Err(
+                    placed.invalid("ssl_ecdh_curve: auto нельзя смешивать с явными группами")
+                );
+            }
+            other => {
+                return Err(placed.invalid(format!(
+                    "ssl_ecdh_curve: неизвестная или неподдерживаемая группа {other}; допустимы X25519, prime256v1/P-256, secp384r1/P-384, auto"
+                )));
+            }
+        };
+        if !curves.contains(&curve) {
+            curves.push(curve);
+        }
+    }
+    if curves.is_empty() {
+        return Err(placed.invalid("ssl_ecdh_curve: пустой список групп"));
+    }
+    Ok(crate::tls::CurveChoice::Selected(curves))
+}
+
+fn parse_session_cache(
+    args: &[String],
+    placed: &Placed,
+) -> Result<crate::tls::SessionCacheConfig, ConfigError> {
+    let [text] = args else {
+        return Err(placed.invalid(
+            "ssl_session_cache: одна форма off|none|builtin[:N]|shared:name:size (builtin и shared не смешиваются)",
+        ));
+    };
+    match text.as_str() {
+        "off" => return Ok(crate::tls::SessionCacheConfig::Off),
+        "none" => return Ok(crate::tls::SessionCacheConfig::None),
+        "builtin" => return Ok(crate::tls::SessionCacheConfig::Builtin(20480)),
+        _ => {}
+    }
+    if let Some(rest) = text.strip_prefix("builtin:") {
+        let max: u64 = rest.parse().map_err(|_| {
+            placed.invalid(format!(
+                "ssl_session_cache: builtin:N — N положительное число ({text})"
+            ))
+        })?;
+        if max == 0 {
+            return Err(placed.invalid("ssl_session_cache: builtin:N должен быть > 0"));
+        }
+        let max = usize::try_from(max)
+            .map_err(|_| placed.invalid("ssl_session_cache: builtin:N слишком велико"))?;
+        return Ok(crate::tls::SessionCacheConfig::Builtin(max));
+    }
+    if let Some(rest) = text.strip_prefix("shared:") {
+        let Some((name, size)) = rest.rsplit_once(':') else {
+            return Err(placed.invalid("ssl_session_cache: форма shared:name:size"));
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(placed.invalid("ssl_session_cache: имя зоны — [A-Za-z0-9_.-]+"));
+        }
+        let bytes = parse_size(size).map_err(|_| {
+            placed.invalid(format!(
+                "ssl_session_cache: shared:name:size — не размер ({size})"
+            ))
+        })?;
+        if bytes == 0 {
+            return Err(placed.invalid("ssl_session_cache: shared:name:size должен быть > 0"));
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| placed.invalid("ssl_session_cache: shared:name:size слишком велик"))?;
+        return Ok(crate::tls::SessionCacheConfig::Shared {
+            name: name.to_string(),
+            bytes,
+        });
+    }
+    Err(placed.invalid(format!(
+        "ssl_session_cache: неизвестная форма {text}; допустимо off|none|builtin[:N]|shared:name:size"
+    )))
+}
+
+fn parse_session_timeout(args: &[String], placed: &Placed) -> Result<Duration, ConfigError> {
+    let text = one_string(args, placed)?;
+    let value = parse_time(&text)
+        .map_err(|_| placed.invalid(format!("ssl_session_timeout: не время ({text})")))?;
+    if value < Duration::from_secs(1) || value > Duration::from_secs(30 * 24 * 3600) {
+        return Err(placed.invalid(
+            "ssl_session_timeout должен быть от 1s до 30d (отдельный диапазон, без 600-секундного предела)",
+        ));
+    }
+    Ok(value)
+}
+
+fn is_ssl_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "ssl_certificate"
+            | "ssl_certificate_key"
+            | "ssl_protocols"
+            | "ssl_client_certificate"
+            | "ssl_trusted_certificate"
+            | "ssl_verify_client"
+            | "ssl_crl"
+            | "ssl_ciphers"
+            | "ssl_prefer_server_ciphers"
+            | "ssl_ecdh_curve"
+            | "ssl_session_cache"
+            | "ssl_session_timeout"
+            | "ssl_session_tickets"
+            | "ssl_session_ticket_key"
+            | "ssl_dhparam"
+            | "ssl_verify_depth"
+            | "ssl_stapling"
+            | "ssl_stapling_verify"
+            | "ssl_ocsp"
+            | "ssl_ocsp_cache"
+            | "ssl_ocsp_responder"
+            | "ssl_conf_command"
+            | "ssl_password_file"
+    )
+}
+
+fn set_ssl_once<T>(
+    slot: &mut Option<T>,
+    value: T,
+    placed: &Placed,
+    name: &str,
+) -> Result<(), ConfigError> {
+    if slot.is_some() {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn apply_ssl(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+    draft: &mut SslDraft,
+) -> Result<(), ConfigError> {
+    match name {
+        "ssl_session_ticket_key" => {
+            return Err(placed.invalid(
+                "ssl_session_ticket_key не поддерживается: ring Ticketer не принимает внешний ключ, общий ключ между процессами/перезапусками недостижим",
+            ));
+        }
+        "ssl_dhparam" => {
+            return Err(placed
+                .invalid("ssl_dhparam не поддерживается: DHE/DH-параметров нет в ring provider"));
+        }
+        "ssl_verify_depth" => {
+            return Err(placed.invalid(
+                "ssl_verify_depth не поддерживается: webpki не даёт числового ограничения глубины цепочки",
+            ));
+        }
+        "ssl_stapling"
+        | "ssl_stapling_verify"
+        | "ssl_ocsp"
+        | "ssl_ocsp_cache"
+        | "ssl_ocsp_responder" => {
+            return Err(placed.invalid(format!(
+                "{name} не поддерживается: OCSP/stapling не входят в P0-05 и не принимаются как no-op"
+            )));
+        }
+        "ssl_conf_command" | "ssl_password_file" => {
+            return Err(placed.invalid(format!("{name} не поддерживается")));
+        }
+        _ => {}
+    }
+    match name {
+        "ssl_certificate" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            let path = config_file(base, &text, placed, name)?;
+            set_ssl_once(&mut draft.certificate, path, placed, name)
+        }
+        "ssl_certificate_key" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            let path = config_file(base, &text, placed, name)?;
+            set_ssl_once(&mut draft.key, path, placed, name)
+        }
+        "ssl_protocols" => {
+            let value = parse_protocols(args, placed)?;
+            set_ssl_once(&mut draft.protocols, value, placed, name)
+        }
+        "ssl_client_certificate" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            let path = config_file(base, &text, placed, name)?;
+            set_ssl_once(&mut draft.client_ca, path, placed, name)
+        }
+        "ssl_trusted_certificate" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            let path = config_file(base, &text, placed, name)?;
+            set_ssl_once(&mut draft.trusted_ca, path, placed, name)
+        }
+        "ssl_verify_client" => {
+            let text = one_string(args, placed)?;
+            let value = match text.as_str() {
+                "on" => crate::tls::ClientVerify::On,
+                "off" => crate::tls::ClientVerify::Off,
+                "optional" => crate::tls::ClientVerify::Optional,
+                "optional_no_ca" => {
+                    return Err(placed.invalid(
+                        "ssl_verify_client optional_no_ca не поддерживается: нужен отдельный verifier недоверенной цепочки и канал $ssl_client_* в приложение",
+                    ));
+                }
+                _ => return Err(placed.invalid("ssl_verify_client")),
+            };
+            set_ssl_once(&mut draft.verify_client, value, placed, name)
+        }
+        "ssl_crl" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            let path = config_file(base, &text, placed, name)?;
+            set_ssl_once(&mut draft.crl, path, placed, name)
+        }
+        "ssl_ciphers" => {
+            let value = parse_ssl_ciphers(args, placed)?;
+            set_ssl_once(&mut draft.ciphers, value, placed, name)
+        }
+        "ssl_prefer_server_ciphers" => {
+            let value = on_off(args, placed, name)?;
+            set_ssl_once(&mut draft.prefer_server_ciphers, value, placed, name)
+        }
+        "ssl_ecdh_curve" => {
+            let value = parse_ecdh_curve(args, placed)?;
+            set_ssl_once(&mut draft.curves, value, placed, name)
+        }
+        "ssl_session_cache" => {
+            let value = parse_session_cache(args, placed)?;
+            set_ssl_once(&mut draft.sessions.cache, value, placed, name)
+        }
+        "ssl_session_timeout" => {
+            let value = parse_session_timeout(args, placed)?;
+            set_ssl_once(&mut draft.sessions.timeout, value, placed, name)
+        }
+        "ssl_session_tickets" => {
+            let value = on_off(args, placed, name)?;
+            set_ssl_once(&mut draft.sessions.tickets, value, placed, name)
+        }
+        _ => Err(placed.invalid(format!("ssl-директива {name} не поддерживается"))),
+    }
 }
 
 fn parse_return(
@@ -10008,11 +10452,6 @@ mod tests {
                 "client_body_buffer_size 16k;",
                 "client_body_buffer_size",
             ),
-            (
-                "http",
-                "ssl_session_cache shared:SSL:10m;",
-                "ssl_session_cache",
-            ),
         ];
         for (scope, line, name) in cases {
             let err = hint_in(scope, line).unwrap_err();
@@ -10741,5 +11180,203 @@ mod tests {
         let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
         assert!(proxy.tls.as_ref().unwrap().verify, "secure default");
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
+    fn write_self_signed(dir: &Path) -> (PathBuf, PathBuf) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        (cert_path, key_path)
+    }
+
+    fn write_nginx(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn server_cert_text(cert: &Path, key: &Path) -> String {
+        let cert = cert.to_string_lossy().replace('\\', "/");
+        let key = key.to_string_lossy().replace('\\', "/");
+        format!("ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\";")
+    }
+
+    #[test]
+    fn ssl_allowlists_reject_selectors_unknown_and_unsupported() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "ssl_ciphers HIGH:!aNULL:!MD5;",
+                "неизвестный или неподдерживаемый набор",
+            ),
+            ("ssl_ciphers DEFAULT;", "допустимы только точные TLS1.2-имена"),
+            (
+                "ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:UNKNOWN;",
+                "UNKNOWN",
+            ),
+            ("ssl_ciphers DHE-RSA-AES128-GCM-SHA256;", "не осталось ни одного"),
+            ("ssl_ciphers '';", "ssl_ciphers пуст"),
+            ("ssl_ciphers ECDHE-ECDSA-CHACHA20-POLY1305-SHA256;", "неизвестный"),
+            ("ssl_ecdh_curve secp521r1;", "ssl_ecdh_curve"),
+            ("ssl_ecdh_curve X448;", "ssl_ecdh_curve"),
+            ("ssl_ecdh_curve brainpoolP256r1;", "ssl_ecdh_curve"),
+            ("ssl_ecdh_curve auto:X25519;", "auto"),
+            ("ssl_verify_client optional_no_ca;", "optional_no_ca"),
+            ("ssl_verify_client maybe;", "ssl_verify_client"),
+            ("ssl_dhparam dh.pem;", "ssl_dhparam не поддерживается"),
+            ("ssl_verify_depth 1;", "ssl_verify_depth не поддерживается"),
+            ("ssl_session_ticket_key ticket.key;", "ssl_session_ticket_key не поддерживается"),
+            ("ssl_stapling on;", "ssl_stapling не поддерживается"),
+            ("ssl_ocsp on;", "ssl_ocsp не поддерживается"),
+            ("ssl_conf_command Options;", "ssl_conf_command не поддерживается"),
+            ("ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384;", "повторяется"),
+            ("ssl_session_cache builtin:10 shared:SSL:1m;", "ssl_session_cache"),
+            ("ssl_session_cache shared:SSL;", "shared:name:size"),
+            ("ssl_session_cache shared::1m;", "имя зоны"),
+            ("ssl_session_cache builtin:0;", "> 0"),
+            ("ssl_session_cache builtin:not-a-number;", "builtin:N"),
+            ("ssl_session_timeout 600ms;", "от 1s до 30d"),
+            ("ssl_session_timeout 31d;", "от 1s до 30d"),
+            (
+                "ssl_trusted_certificate ca.pem; ssl_verify_client off;",
+                "ssl_trusted_certificate",
+            ),
+            ("ssl_crl crl.pem; ssl_verify_client off;", "ssl_crl"),
+        ];
+        for (directive, needle) in cases {
+            // Для ошибок парсера/check_ssl файлы сертификата ещё не читаются.
+            let text = format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; {directive} }} }}"
+            );
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{directive} -> {err}");
+        }
+        for text in [
+            "http { server { listen 127.0.0.1:9; location / { ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; } } }",
+            "http { server { listen 127.0.0.1:9; location / { ssl_session_cache none; } } }",
+        ] {
+            let err = text_config(text).unwrap_err().to_string();
+            assert!(err.contains("не в этом блоке"), "{text} -> {err}");
+        }
+
+        // Дубликат точного имени внутри списка не ошибка: он схлопывается.
+        let config = text_config(
+            "http { ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256; server { listen 127.0.0.1:9; root \"/\"; } }",
+        );
+        assert!(config.is_ok(), "{config:?}");
+
+        for (text, needle) in [
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_session_cache off; ssl_session_tickets on; } }",
+                "несовместим",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_session_cache none; ssl_session_timeout 5m; } }",
+                "несовместим",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_verify_client optional; } }",
+                "без ssl_client_certificate или ssl_trusted_certificate",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_client_certificate ca.pem; } }",
+                "без ssl_verify_client on|optional",
+            ),
+            (
+                "http { ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; server { listen 127.0.0.1:9; ssl_protocols TLSv1.2; } }",
+                "ssl-директива без listen ssl",
+            ),
+        ] {
+            let err = text_config(text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn ssl_http_inheritance_warns_for_dhe_and_allows_server_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        // http-level cert/key тоже наследуются.
+        let cert_files = server_cert_text(&cert, &key);
+        let text = format!(
+            r#"
+            events {{}}
+            http {{
+                {cert_files}
+                ssl_protocols TLSv1.2 TLSv1.3;
+                ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
+                ssl_prefer_server_ciphers on;
+                ssl_ecdh_curve prime256v1:X25519;
+                ssl_session_cache builtin:8;
+                ssl_session_timeout 1d;
+                ssl_session_tickets off;
+                server {{
+                    listen 127.0.0.1:0 ssl;
+                    server_name localhost;
+                    root "/";
+                }}
+                server {{
+                    listen 127.0.0.1:1 ssl;
+                    server_name override.test;
+                    root "/";
+                    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;
+                    ssl_prefer_server_ciphers off;
+                    ssl_ecdh_curve auto;
+                }}
+            }}
+            "#
+        );
+        let path = write_nginx(dir.path(), &text);
+        let config = load(&path).unwrap();
+        assert!(
+            config
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("DHE-RSA-AES128-GCM-SHA256")),
+            "{:?}",
+            config.warnings
+        );
+        let inherited = config.tls.as_ref().unwrap();
+        assert!(inherited.ignore_client_order);
+        assert_eq!(inherited.provider.cipher_suites.len(), 9);
+        let group_names = |setup: &crate::tls::TlsSetup| {
+            setup
+                .provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            group_names(inherited),
+            vec![rustls::NamedGroup::X25519, rustls::NamedGroup::secp256r1]
+        );
+        let overridden = config.others[0].tls.as_ref().unwrap();
+        assert!(!overridden.ignore_client_order);
+        assert_eq!(
+            overridden
+                .provider
+                .cipher_suites
+                .iter()
+                .map(|suite| suite.suite())
+                .collect::<Vec<_>>(),
+            vec![
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            ]
+        );
+        assert_eq!(
+            group_names(overridden),
+            vec![
+                rustls::NamedGroup::secp384r1,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1,
+            ]
+        );
     }
 }
