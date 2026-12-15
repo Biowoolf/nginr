@@ -597,6 +597,13 @@ Nginr сохранил ~98,2 % goodput nginx, показал чуть выше �
 - [scripts/bench-nightly.sh](../scripts/bench-nightly.sh) оставлен как отдельный Docker-вариант для локального запуска; в GitLab job больше не используется. Правила запуска job сохранены: schedule — автоматически, web/api/обычные — manual.
 - Проверка: YAML parses, оба bash-скрипта проходят `bash -n`. Собран Windows release `target/release/nginr.exe`; native smoke из Git Bash: http10 пользователей×5с — **8299 запросов,0 ошибок, p50 3мс**; reply, access, vars, extra и acme по5 пользователей×5с — все exit0 и0 ошибок. В ходе проверки найден и исправлен readiness-баг обоих скриптов: они стучались в `/hello.txt` для всех сценариев, а у acme этот путь законно404 (настроен только `/.well-known/acme-challenge/`). Теперь путь проверки зависит от сценария: http/reply `/hello.txt`, access/vars `/`, extra `/clip.bin`, acme `/.well-known/acme-challenge/idle`. После исправления acme прошёл. Docker-вариант ранее проверен на iter9/iter10. Следующий GitLab pipeline должен подтвердить job на реальном Linux shell runner'е.
 
+## Итерация 14 — 2026-12-15: native job сам подключает .ci-python
+
+- Следующий реальный запуск GitLab shell runner успешно собрал release-бинарник (59,1с), но `bench-nightly-native.sh` остановился на проверке `import locust, h2`, хотя before_script установил зависимости в `.ci-python`. Проверка подавляла stderr и не показывала причину; передача `PYTHONPATH` из строки `script` дочернему `bash` оказалась ненадёжной.
+- Исправление в [scripts/bench-nightly-native.sh](../scripts/bench-nightly-native.sh): сразу после вычисления `ROOT` скрипт сам проверяет наличие `$ROOT/.ci-python` и добавляет его в начало `PYTHONPATH`, не полагаясь на родительский shell. Это работает и для Linux `/home/gitlab-runner/...`, и для локального Git Bash. Проверка импорта больше не подавляет stderr; при ошибке печатаются реальный traceback, выбранный python, текущий `PYTHONPATH` и `ROOT` для диагностики.
+- В `.gitlab-ci.yml` убрана хрупкая строка экспорта `PYTHONPATH`; `export BENCH_PYTHON=python` и установка `--target .ci-python` сохранены.
+- Проверка: YAML parses, `bash -n` чистый, native smoke из Git Bash (http,5 пользователей×5с) — **9082 запроса,0 ошибок, p50 2мс**, exit0. Ранее все шесть допустимых сценариев прошли; после этой правки проверен http. Следующий GitLab pipeline должен подтвердить job на реальном shell runner'е.
+
 ## Следующие действия
 
 1. Реализовать TRACE-001 по отдельному плану [tracing-task.md](tracing-task.md): сначала контекст/HTTP root/OTLP bounded exporter, затем критические дочерние спаны.

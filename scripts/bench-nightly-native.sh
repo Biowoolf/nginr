@@ -14,6 +14,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# GitLab shell executor и before_script ставят зависимости в проектный
+# .ci-python (PEP668-safe pip --target). Подключаем его прямо здесь, не
+# полагаясь только на экспорт PYTHONPATH родительским shell'ом.
+if [[ -d "$ROOT/.ci-python" ]]; then
+    export PYTHONPATH="$ROOT/.ci-python${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
 SCENARIO="${BENCH_SCENARIO:-http}"
 USERS="${BENCH_USERS:-50}"
 DURATION="${BENCH_SECONDS:-60}"
@@ -81,8 +88,9 @@ if ! command -v curl >/dev/null 2>&1; then
     echo "curl не найден (нужен для проверки готовности)" >&2
     exit 1
 fi
-if ! "$PYTHON" -c "import locust, h2" >/dev/null 2>&1; then
-    echo "нужны Python-зависимости: $PYTHON -m pip install -r .github/requirements-ci.txt" >&2
+if ! "$PYTHON" -c "import locust, h2"; then
+    echo "нужны Python-зависимости: $PYTHON -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt" >&2
+    echo "python=$PYTHON PYTHONPATH=${PYTHONPATH:-<пусто>} ROOT=$ROOT" >&2
     exit 1
 fi
 

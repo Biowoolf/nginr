@@ -120,7 +120,6 @@ bench-nightly:
     - rm -rf .ci-python
     - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
   script:
-    - export PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}"
     - export BENCH_PYTHON=python
     - python scripts/compare_backends.py check
     - cargo build --release --locked --bin nginr
