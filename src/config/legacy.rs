@@ -464,14 +464,11 @@ pub(super) fn build_files(
     let try_files = match own.try_files {
         None => inherited
             .map(|parent| parent.try_files.clone())
-            .unwrap_or_else(|| vec![TryItem::Uri, TryItem::UriDir, TryItem::Status(404)]),
+            .unwrap_or_default(),
         Some(items) if items.is_empty() => {
             return Err(ConfigError::Invalid("try_files пуст".into()));
         }
-        Some(items) => items
-            .iter()
-            .map(|item| parse_try_item(item))
-            .collect::<Result<_, _>>()?,
+        Some(items) => parse_try_items(items)?,
     };
     let error_page = match own.error_page {
         None => inherited
@@ -495,6 +492,19 @@ fn check_dir(name: &str, path: &str) -> Result<PathBuf, ConfigError> {
 }
 
 fn check_index(name: &str) -> Result<(), ConfigError> {
+    // nginx allows an absolute URI as an index: it is used as a fallback
+    // internal redirect (normally the last item in the list) and is not
+    // looked up under the document root first.
+    if name.starts_with('/') {
+        if name.contains(['\\', '%', '\0', '?', ':'])
+            || name.split('/').any(|part| part == "." || part == "..")
+        {
+            return Err(ConfigError::Invalid(format!(
+                "index: абсолютный URI ({name})"
+            )));
+        }
+        return Ok(());
+    }
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '%', '\0', ':'])
     {
         return Err(ConfigError::Invalid(format!(
@@ -504,26 +514,102 @@ fn check_index(name: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn parse_try_item(item: &str) -> Result<TryItem, ConfigError> {
-    match item {
-        "$uri" => Ok(TryItem::Uri),
-        "$uri/" => Ok(TryItem::UriDir),
-        other if other.starts_with('=') => {
-            let code: u16 = other[1..]
-                .parse()
-                .map_err(|_| ConfigError::Invalid(format!("try_files: не код ответа ({other})")))?;
-            if !(100..600).contains(&code) {
-                return Err(ConfigError::Invalid(format!(
-                    "try_files: код {code} вне диапазона"
-                )));
-            }
-            Ok(TryItem::Status(code))
-        }
-        other if safe_uri_path(other) => Ok(TryItem::File(other.to_string())),
-        other => Err(ConfigError::Invalid(format!(
-            "try_files: неподдерживаемый элемент {other}"
-        ))),
+/// Разобрать аргументы `try_files`. Последний аргумент nginx никогда не
+/// проверяет как файл: это `=код`, именованный location (`@name`, пока не
+/// поддерживается) или URI внутреннего redirect (с необязательным `?query`).
+fn parse_try_items(items: &[String]) -> Result<Vec<TryItem>, ConfigError> {
+    if items.len() < 2 {
+        return Err(ConfigError::Invalid(
+            "try_files: нужны кандидаты и последний аргумент".into(),
+        ));
     }
+    let (candidates, last) = items.split_at(items.len() - 1);
+    let mut out = Vec::with_capacity(items.len());
+    for item in candidates {
+        out.push(parse_try_candidate(item)?);
+    }
+    out.push(parse_try_last(&last[0])?);
+    Ok(out)
+}
+
+fn parse_try_candidate(item: &str) -> Result<TryItem, ConfigError> {
+    let (name, dir) = match item.strip_suffix('/') {
+        Some(name) => (name, true),
+        None => (item, false),
+    };
+    if name == "$uri" {
+        return Ok(if dir { TryItem::UriDir } else { TryItem::Uri });
+    }
+    if !try_name_chars_ok(name) || name.contains('?') {
+        return Err(ConfigError::Invalid(format!(
+            "try_files: неподдерживаемый элемент {item}"
+        )));
+    }
+    if !(name.starts_with('/') || name.starts_with('$')) {
+        return Err(ConfigError::Invalid(format!(
+            "try_files: неподдерживаемый элемент {item}"
+        )));
+    }
+    if name.starts_with('/') && !safe_uri_path(name) {
+        return Err(ConfigError::Invalid(format!(
+            "try_files: неподдерживаемый элемент {item}"
+        )));
+    }
+    Ok(if dir {
+        TryItem::FileDir(name.to_string())
+    } else {
+        TryItem::File(name.to_string())
+    })
+}
+
+fn parse_try_last(item: &str) -> Result<TryItem, ConfigError> {
+    if let Some(code_text) = item.strip_prefix('=') {
+        let code: u16 = code_text
+            .parse()
+            .map_err(|_| ConfigError::Invalid(format!("try_files: не код ответа ({item})")))?;
+        if !(100..600).contains(&code) {
+            return Err(ConfigError::Invalid(format!(
+                "try_files: код {code} вне диапазона"
+            )));
+        }
+        return Ok(TryItem::Status(code));
+    }
+    if item.starts_with('@') {
+        return Err(ConfigError::Invalid(format!(
+            "try_files: именованный location {item} не поддерживается"
+        )));
+    }
+    let path = item.split('?').next().unwrap_or("");
+    if path.is_empty()
+        || !(path.starts_with('/') || path.starts_with('$'))
+        || !try_name_chars_ok(item)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "try_files: неподдерживаемый элемент {item}"
+        )));
+    }
+    // Без переменных путь должен быть уже нормализованным: никаких `..`,
+    // `.` и процент-кодирования в конфигурации (как у error_page).
+    if !path.contains('$') && !safe_try_path(path) {
+        return Err(ConfigError::Invalid(format!(
+            "try_files: неподдерживаемый элемент {item}"
+        )));
+    }
+    Ok(TryItem::Fallback(item.to_string()))
+}
+
+/// Путь последнего аргумента try_files: в отличие от имени файла это URI,
+/// поэтому `/` и повторные слеши допустимы; `..`, `.` и опасные символы — нет.
+fn safe_try_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains(['\\', '%', '\0', ':'])
+        && !path.split('/').any(|part| part == "." || part == "..")
+}
+
+fn try_name_chars_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['\\', '%', '\0', ':'])
+        && !name.split('/').any(|part| part == "." || part == "..")
 }
 
 fn parse_error_page(map: &BTreeMap<String, String>) -> Result<BTreeMap<u16, String>, ConfigError> {

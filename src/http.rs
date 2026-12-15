@@ -1866,351 +1866,437 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
     } else {
         0
     };
-    loop {
-        req.extra.truncate(server_headers);
-        let location = &site.locations[index];
-        // Свой root/alias location — приоритетно; location без файлов
-        // (proxy/grpc/stub_status) наследует root сервера, как в nginx.
-        let document_root = location
-            .files
-            .as_ref()
-            .map(|files| (files.base.clone(), location.kind.clone()))
-            .or_else(|| {
-                site.reply
-                    .body
-                    .jail
-                    .as_ref()
-                    .map(|jail| (jail.base.clone(), jail.kind.clone()))
-            });
-        req.set_document_root(document_root);
-        req.set_secure(location.extra.secure_link.clone());
-        req.set_fastcgi(
-            location
-                .app
+    // ROUTE-03: try_files/index делают внутренние redirect'ы уже после
+    // access-фазы. Как и nginx, limit_conn/limit_req списываются один раз на
+    // главный запрос; слот limit_conn удерживается до конца обработки.
+    let mut charged = false;
+    let mut held_guard = SlotGuard::default();
+    'route: loop {
+        loop {
+            req.extra.truncate(server_headers);
+            let location = &site.locations[index];
+            // Свой root/alias location — приоритетно; location без файлов
+            // (proxy/grpc/stub_status) наследует root сервера, как в nginx.
+            let document_root = location
+                .files
                 .as_ref()
-                .and_then(crate::apps::App::fastcgi_policy),
-        );
-        let mut rewrite = (!location.script.is_empty())
-            .then(|| trace::start_child("vars.rewrite", trace::SpanKind::Internal));
-        if let Some(span) = rewrite.as_mut() {
-            if span.is_recording() {
-                span.set_str("rewrite.scope", "location".to_string());
-                span.set_i64("rewrite.hop", i64::from(hops));
-                span.set_i64(
-                    "rewrite.rules",
-                    i64::try_from(location.script.len()).unwrap_or(i64::MAX),
-                );
+                .map(|files| (files.base.clone(), location.kind.clone()))
+                .or_else(|| {
+                    site.reply
+                        .body
+                        .jail
+                        .as_ref()
+                        .map(|jail| (jail.base.clone(), jail.kind.clone()))
+                });
+            req.set_document_root(document_root);
+            req.set_secure(location.extra.secure_link.clone());
+            req.set_fastcgi(
+                location
+                    .app
+                    .as_ref()
+                    .and_then(crate::apps::App::fastcgi_policy),
+            );
+            let mut rewrite = (!location.script.is_empty())
+                .then(|| trace::start_child("vars.rewrite", trace::SpanKind::Internal));
+            if let Some(span) = rewrite.as_mut() {
+                if span.is_recording() {
+                    span.set_str("rewrite.scope", "location".to_string());
+                    span.set_i64("rewrite.hop", i64::from(hops));
+                    span.set_i64(
+                        "rewrite.rules",
+                        i64::try_from(location.script.len()).unwrap_or(i64::MAX),
+                    );
+                }
+            }
+            let effect = vars::run_ops(&location.script, &mut req, location.rewrite_log);
+            if let Some(mut span) = rewrite.take() {
+                if span.is_recording() {
+                    span.set_str("rewrite.effect", effect_kind(&effect).to_string());
+                }
+                span.finish();
+            }
+            match effect {
+                Effect::Last => {
+                    hops = hops.saturating_add(1);
+                    if hops > 10 {
+                        tracing::error!(
+                            target: "rewrite",
+                            "rewrite or internal redirection cycle while processing \"{}\"",
+                            vars::sanitize_log_path(&req.uri)
+                        );
+                        let reply = bake_reply(&location.reply, &mut req);
+                        return finish(
+                            text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                            reply,
+                            false,
+                            SlotGuard::default(),
+                            &req,
+                        );
+                    }
+                    let Some(next) = location_index(&site.locations, &req.uri) else {
+                        let reply = bake_reply(&site.reply, &mut req);
+                        return finish(
+                            text_response(StatusCode::NOT_FOUND),
+                            reply,
+                            false,
+                            SlotGuard::default(),
+                            &req,
+                        );
+                    };
+                    // rewrite ... last — внутреннее перенаправление nginx. С этого
+                    // момента запрос вправе попасть в internal-location, и маркер
+                    // сохраняется до конца обработки (как r->internal в nginx).
+                    req.internal_request = true;
+                    index = next;
+                }
+                Effect::BadRequest => {
+                    let reply = bake_reply(&site.locations[index].reply, &mut req);
+                    return finish(
+                        text_response(StatusCode::BAD_REQUEST),
+                        reply,
+                        false,
+                        SlotGuard::default(),
+                        &req,
+                    );
+                }
+                Effect::Redirect { .. } | Effect::Body { .. } => {
+                    let reply = bake_reply(&site.locations[index].reply, &mut req);
+                    return finish(
+                        effect_response(effect, &req),
+                        reply,
+                        false,
+                        SlotGuard::default(),
+                        &req,
+                    );
+                }
+                Effect::Break | Effect::Fallthrough => break,
             }
         }
-        let effect = vars::run_ops(&location.script, &mut req, location.rewrite_log);
-        if let Some(mut span) = rewrite.take() {
-            if span.is_recording() {
-                span.set_str("rewrite.effect", effect_kind(&effect).to_string());
+        let effective_access = site.locations[index].access.for_method(ask.method.as_str());
+        let screened = if charged {
+            screen_req_uncharged(&effective_access, peer, &ask.headers, gate, &mut req).await
+        } else {
+            screen_req(&effective_access, peer, &ask.headers, gate, true, &mut req).await
+        };
+        if let Some((status, realm)) = screened.stop {
+            if !charged {
+                held_guard = screened.guard;
             }
-            span.finish();
+            let reply = bake_reply(&site.locations[index].reply, &mut req);
+            return finish(
+                deny_response(status, realm.as_deref(), &screened.challenge),
+                reply,
+                false,
+                held_guard,
+                &req,
+            );
         }
-        match effect {
-            Effect::Last => {
+        if !charged {
+            held_guard = screened.guard;
+            charged = true;
+        }
+        req.set_remote(screened.client.to_string());
+        let client = screened.client;
+        let guard = std::mem::take(&mut held_guard);
+        let location = &site.locations[index];
+        // Для proxy add_header со $upstream_cache_status вычисляется после
+        // получения ответа upstream (request-time переменные уже раскрыты).
+        let (mut reply, deferred_headers) = if location.proxy.is_some() {
+            bake_reply_with(&location.reply, &mut req, true)
+        } else {
+            (bake_reply(&location.reply, &mut req), Vec::new())
+        };
+        // ROUTE-03: try_files (precontent) и index (content статического
+        // location'а) выполняются до выбора обработчика; найденный index или
+        // последний URI try_files — внутренний redirect с новым поиском location,
+        // rewrite и access. Тело/метод при этом не трогаем.
+        let pre = if let Some(files) = &location.files {
+            precontent(
+                files,
+                &location.kind,
+                location.proxy.is_none() && location.grpc.is_none() && location.app.is_none(),
+                location.extra.random_index,
+                matches!(ask.method, Method::GET | Method::HEAD | Method::POST),
+                &mut req,
+            )
+            .await
+        } else {
+            Ok(PreContent::Proceed {
+                uri: req.uri.clone(),
+            })
+        };
+        match pre {
+            Err(status) | Ok(PreContent::Error(status)) => {
+                let Some(files) = location.files.as_ref() else {
+                    let reply = bake_reply(&location.reply, &mut req);
+                    return finish(text_response(status), reply, false, guard, &req);
+                };
+                let reply = bake_reply(&location.reply, &mut req);
+                let head = ask.method == Method::HEAD;
+                let response = error_response(files, status, head, &reply, &ask.headers).await;
+                return finish(response, reply, false, guard, &req);
+            }
+            Ok(PreContent::Redirect { uri, args }) => {
                 hops = hops.saturating_add(1);
                 if hops > 10 {
                     tracing::error!(
                         target: "rewrite",
                         "rewrite or internal redirection cycle while processing \"{}\"",
-                        vars::sanitize_log_path(&req.uri)
+                        vars::sanitize_log_path(&uri)
                     );
                     let reply = bake_reply(&location.reply, &mut req);
                     return finish(
                         text_response(StatusCode::INTERNAL_SERVER_ERROR),
                         reply,
                         false,
-                        SlotGuard::default(),
+                        guard,
                         &req,
                     );
                 }
+                req.uri = uri;
+                req.args = args;
+                req.internal_request = true;
+                held_guard = guard;
                 let Some(next) = location_index(&site.locations, &req.uri) else {
                     let reply = bake_reply(&site.reply, &mut req);
                     return finish(
                         text_response(StatusCode::NOT_FOUND),
                         reply,
                         false,
-                        SlotGuard::default(),
+                        held_guard,
                         &req,
                     );
                 };
-                // rewrite ... last — внутреннее перенаправление nginx. С этого
-                // момента запрос вправе попасть в internal-location, и маркер
-                // сохраняется до конца обработки (как r->internal в nginx).
-                req.internal_request = true;
                 index = next;
+                continue 'route;
             }
-            Effect::BadRequest => {
-                let reply = bake_reply(&site.locations[index].reply, &mut req);
-                return finish(
-                    text_response(StatusCode::BAD_REQUEST),
-                    reply,
-                    false,
-                    SlotGuard::default(),
-                    &req,
-                );
+            Ok(PreContent::Proceed { uri }) => {
+                req.uri = uri;
             }
-            Effect::Redirect { .. } | Effect::Body { .. } => {
-                let reply = bake_reply(&site.locations[index].reply, &mut req);
-                return finish(
-                    effect_response(effect, &req),
-                    reply,
-                    false,
-                    SlotGuard::default(),
-                    &req,
-                );
-            }
-            Effect::Break | Effect::Fallthrough => break,
         }
-    }
-    let effective_access = site.locations[index].access.for_method(ask.method.as_str());
-    let screened = screen_req(&effective_access, peer, &ask.headers, gate, true, &mut req).await;
-    if let Some((status, realm)) = screened.stop {
-        let reply = bake_reply(&site.locations[index].reply, &mut req);
-        return finish(
-            deny_response(status, realm.as_deref(), &screened.challenge),
-            reply,
-            false,
-            screened.guard,
-            &req,
-        );
-    }
-    req.set_remote(screened.client.to_string());
-    let client = screened.client;
-    let guard = screened.guard;
-    let location = &site.locations[index];
-    let target_uri = req.uri.clone();
-    // Для proxy add_header со $upstream_cache_status вычисляется после
-    // получения ответа upstream (request-time переменные уже раскрыты).
-    let (mut reply, deferred_headers) = if location.proxy.is_some() {
-        bake_reply_with(&location.reply, &mut req, true)
-    } else {
-        (bake_reply(&location.reply, &mut req), Vec::new())
-    };
-    if let Some(proxy) = &location.proxy {
-        if files_only {
-            return finish(
-                text_response(StatusCode::NOT_IMPLEMENTED),
-                reply,
-                false,
-                guard,
-                &req,
-            );
-        }
-        let Some(request) = carried.take() else {
-            return finish(
-                text_response(StatusCode::NOT_IMPLEMENTED),
-                reply,
-                false,
-                guard,
-                &req,
-            );
-        };
-        if request.method() == Method::CONNECT {
-            let response = crate::apps::connect(request, proxy, max_body).await;
-            return finish(response, reply, true, guard, &req);
-        }
-        let request = match retarget(request, &target_uri, &req.args) {
-            Ok(request) => request,
-            Err(response) => return finish(response, reply, true, guard, &req),
-        };
-        // `proxy_set_header`/`proxy_method`/`proxy_set_body` с переменными
-        // раскрываются здесь, ПОСЛЕ access/auth, поэтому видят значения
-        // `auth_request_set`; legacy-значения раскрывает proxy::protocol.
-        let resolved_proxy;
-        let proxy: &crate::proxy::Proxy = match resolve_proxy_request(proxy, &mut req) {
-            Ok(Some(resolved)) => {
-                resolved_proxy = resolved;
-                &resolved_proxy
-            }
-            Ok(None) => proxy,
-            Err(()) => {
+        let target_uri = req.uri.clone();
+        if let Some(proxy) = &location.proxy {
+            if files_only {
                 return finish(
-                    text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                    text_response(StatusCode::NOT_IMPLEMENTED),
                     reply,
                     false,
                     guard,
                     &req,
-                )
+                );
             }
-        };
-        let authorized = request.headers().contains_key(header::AUTHORIZATION);
-        let cache_key = if authorized {
-            None
-        } else {
-            proxy_cache_key(proxy, &mut req)
-        };
-        let (cache_bypass, cache_no_cache) = if authorized || proxy.cache.is_none() {
-            (false, false)
-        } else {
+            let Some(request) = carried.take() else {
+                return finish(
+                    text_response(StatusCode::NOT_IMPLEMENTED),
+                    reply,
+                    false,
+                    guard,
+                    &req,
+                );
+            };
+            if request.method() == Method::CONNECT {
+                let response = crate::apps::connect(request, proxy, max_body).await;
+                return finish(response, reply, true, guard, &req);
+            }
+            let request = match retarget(request, &target_uri, &req.args) {
+                Ok(request) => request,
+                Err(response) => return finish(response, reply, true, guard, &req),
+            };
+            // `proxy_set_header`/`proxy_method`/`proxy_set_body` с переменными
+            // раскрываются здесь, ПОСЛЕ access/auth, поэтому видят значения
+            // `auth_request_set`; legacy-значения раскрывает proxy::protocol.
+            let resolved_proxy;
+            let proxy: &crate::proxy::Proxy = match resolve_proxy_request(proxy, &mut req) {
+                Ok(Some(resolved)) => {
+                    resolved_proxy = resolved;
+                    &resolved_proxy
+                }
+                Ok(None) => proxy,
+                Err(()) => {
+                    return finish(
+                        text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                        reply,
+                        false,
+                        guard,
+                        &req,
+                    )
+                }
+            };
+            let authorized = request.headers().contains_key(header::AUTHORIZATION);
+            let cache_key = if authorized {
+                None
+            } else {
+                proxy_cache_key(proxy, &mut req)
+            };
+            let (cache_bypass, cache_no_cache) = if authorized || proxy.cache.is_none() {
+                (false, false)
+            } else {
+                req.bind("proxy_host", proxy.host_label.clone());
+                (
+                    cache_predicate(proxy, &proxy.cache_bypass, &mut req),
+                    cache_predicate(proxy, &proxy.cache_no_cache, &mut req),
+                )
+            };
+            let mirror = mirror_dest(proxy, &site.locations, &mut req, authorized);
+            // mirror_dest перебиндивает proxy_host на цель зеркала; вернём
+            // основной, чтобы отложенные add_header видели правильную переменную.
             req.bind("proxy_host", proxy.host_label.clone());
-            (
-                cache_predicate(proxy, &proxy.cache_bypass, &mut req),
-                cache_predicate(proxy, &proxy.cache_no_cache, &mut req),
+            let response = crate::proxy::forward(
+                request,
+                &location.kind,
+                proxy,
+                mirror,
+                crate::proxy::Ctx {
+                    peer: SocketAddr::new(client, peer.port()),
+                    max_body,
+                    max_header,
+                    cache_key,
+                    mirror_hop: false,
+                    slice: location.reply.slice,
+                    cache_bypass,
+                    cache_no_cache,
+                    https,
+                    server_name: req.server_name.clone(),
+                    server_addr: local.ip().to_string(),
+                    server_port: local.port(),
+                    request_id: format!("{request_id:016x}"),
+                    cache_refresh: false,
+                },
+                &target_uri,
             )
-        };
-        let mirror = mirror_dest(proxy, &site.locations, &mut req, authorized);
-        // mirror_dest перебиндивает proxy_host на цель зеркала; вернём
-        // основной, чтобы отложенные add_header видели правильную переменную.
-        req.bind("proxy_host", proxy.host_label.clone());
-        let response = crate::proxy::forward(
-            request,
-            &location.kind,
-            proxy,
-            mirror,
-            crate::proxy::Ctx {
-                peer: SocketAddr::new(client, peer.port()),
-                max_body,
-                max_header,
-                cache_key,
-                mirror_hop: false,
-                slice: location.reply.slice,
-                cache_bypass,
-                cache_no_cache,
-                https,
-                server_name: req.server_name.clone(),
-                server_addr: local.ip().to_string(),
-                server_port: local.port(),
-                request_id: format!("{request_id:016x}"),
-                cache_refresh: false,
-            },
-            &target_uri,
-        )
-        .await;
-        if !deferred_headers.is_empty() {
-            let status = response
-                .extensions()
-                .get::<crate::proxy::CacheStatus>()
-                .map(|status| status.as_str())
-                .unwrap_or("");
-            req.bind("upstream_cache_status", status.to_string());
-            finish_deferred_headers(&mut reply, &deferred_headers, &mut req);
+            .await;
+            if !deferred_headers.is_empty() {
+                let status = response
+                    .extensions()
+                    .get::<crate::proxy::CacheStatus>()
+                    .map(|status| status.as_str())
+                    .unwrap_or("");
+                req.bind("upstream_cache_status", status.to_string());
+                finish_deferred_headers(&mut reply, &deferred_headers, &mut req);
+            }
+            return finish(response, reply, true, guard, &req);
         }
-        return finish(response, reply, true, guard, &req);
-    }
-    if let Some(grpc) = &location.grpc {
-        if files_only {
-            return finish(
-                text_response(StatusCode::NOT_IMPLEMENTED),
-                reply,
-                false,
-                guard,
-                &req,
-            );
+        if let Some(grpc) = &location.grpc {
+            if files_only {
+                return finish(
+                    text_response(StatusCode::NOT_IMPLEMENTED),
+                    reply,
+                    false,
+                    guard,
+                    &req,
+                );
+            }
+            let Some(request) = carried.take() else {
+                return finish(
+                    text_response(StatusCode::NOT_IMPLEMENTED),
+                    reply,
+                    false,
+                    guard,
+                    &req,
+                );
+            };
+            if request.method() == Method::CONNECT {
+                return finish(method_not_allowed(), reply, true, guard, &req);
+            }
+            let http2 = request.version() == Version::HTTP_2;
+            let request = match retarget(request, &target_uri, &req.args) {
+                Ok(request) => request,
+                Err(response) => return finish(response, reply, true, guard, &req),
+            };
+            let response = crate::grpc::forward(
+                request,
+                grpc,
+                crate::grpc::Ctx {
+                    peer: SocketAddr::new(client, peer.port()),
+                    max_body,
+                    http2,
+                },
+            )
+            .await;
+            return finish(response, reply, true, guard, &req);
         }
-        let Some(request) = carried.take() else {
-            return finish(
-                text_response(StatusCode::NOT_IMPLEMENTED),
-                reply,
-                false,
-                guard,
-                &req,
-            );
-        };
-        if request.method() == Method::CONNECT {
-            return finish(method_not_allowed(), reply, true, guard, &req);
-        }
-        let http2 = request.version() == Version::HTTP_2;
-        let request = match retarget(request, &target_uri, &req.args) {
-            Ok(request) => request,
-            Err(response) => return finish(response, reply, true, guard, &req),
-        };
-        let response = crate::grpc::forward(
-            request,
-            grpc,
-            crate::grpc::Ctx {
-                peer: SocketAddr::new(client, peer.port()),
-                max_body,
-                http2,
-            },
-        )
-        .await;
-        return finish(response, reply, true, guard, &req);
-    }
-    if let Some(app) = &location.app {
-        if files_only {
-            return finish(
-                text_response(StatusCode::NOT_IMPLEMENTED),
-                reply,
-                false,
-                guard,
-                &req,
-            );
-        }
-        let Some(request) = carried.take() else {
-            return finish(
-                text_response(StatusCode::NOT_IMPLEMENTED),
-                reply,
-                false,
-                guard,
-                &req,
-            );
-        };
-        if request.method() == Method::CONNECT {
-            return finish(method_not_allowed(), reply, false, guard, &req);
-        }
-        let response = crate::apps::forward(request, app, &mut req, max_body).await;
-        // FCGI-02: nginx only intercepts a FastCGI response when
-        // `fastcgi_intercept_errors on` and the effective error_page map has
-        // an entry for the upstream status. Without a matching entry the
-        // upstream response passes through unchanged
-        // (ngx_http_upstream_intercept_errors returns NGX_DECLINED).
-        // On a match the upstream body/headers are dropped and the existing
-        // error_page machinery serves the configured internal file with the
-        // original status.
-        if app.intercept_errors() {
-            let status = response.status();
-            if status.as_u16() >= 300 {
-                if let Some(files) = &location.files {
-                    if files.error_page.contains_key(&status.as_u16()) {
-                        let head = ask.method == Method::HEAD;
-                        let mut page =
-                            error_response(files, status, head, &reply, &ask.headers).await;
-                        // nginx carries WWW-Authenticate from an intercepted
-                        // 401 response to the error page (and nothing else).
-                        if status == StatusCode::UNAUTHORIZED {
-                            for value in response.headers().get_all(header::WWW_AUTHENTICATE) {
-                                page.headers_mut()
-                                    .append(header::WWW_AUTHENTICATE, value.clone());
+        if let Some(app) = &location.app {
+            if files_only {
+                return finish(
+                    text_response(StatusCode::NOT_IMPLEMENTED),
+                    reply,
+                    false,
+                    guard,
+                    &req,
+                );
+            }
+            let Some(request) = carried.take() else {
+                return finish(
+                    text_response(StatusCode::NOT_IMPLEMENTED),
+                    reply,
+                    false,
+                    guard,
+                    &req,
+                );
+            };
+            if request.method() == Method::CONNECT {
+                return finish(method_not_allowed(), reply, false, guard, &req);
+            }
+            let response = crate::apps::forward(request, app, &mut req, max_body).await;
+            // FCGI-02: nginx only intercepts a FastCGI response when
+            // `fastcgi_intercept_errors on` and the effective error_page map has
+            // an entry for the upstream status. Without a matching entry the
+            // upstream response passes through unchanged
+            // (ngx_http_upstream_intercept_errors returns NGX_DECLINED).
+            // On a match the upstream body/headers are dropped and the existing
+            // error_page machinery serves the configured internal file with the
+            // original status.
+            if app.intercept_errors() {
+                let status = response.status();
+                if status.as_u16() >= 300 {
+                    if let Some(files) = &location.files {
+                        if files.error_page.contains_key(&status.as_u16()) {
+                            let head = ask.method == Method::HEAD;
+                            let mut page =
+                                error_response(files, status, head, &reply, &ask.headers).await;
+                            // nginx carries WWW-Authenticate from an intercepted
+                            // 401 response to the error page (and nothing else).
+                            if status == StatusCode::UNAUTHORIZED {
+                                for value in response.headers().get_all(header::WWW_AUTHENTICATE) {
+                                    page.headers_mut()
+                                        .append(header::WWW_AUTHENTICATE, value.clone());
+                                }
                             }
+                            return finish(page, reply, false, guard, &req);
                         }
-                        return finish(page, reply, false, guard, &req);
                     }
                 }
             }
+            return finish(response, reply, true, guard, &req);
         }
-        return finish(response, reply, true, guard, &req);
-    }
-    let head = ask.method == Method::HEAD;
-    if head || ask.method == Method::GET {
+        let head = ask.method == Method::HEAD;
+        if head || ask.method == Method::GET {
+            drop(carried);
+            let xslt_values = extra::xslt_values(&location.extra, Some(&mut req));
+            let response = static_answer(
+                location,
+                &target_uri,
+                FileRead {
+                    head,
+                    query: ask.uri.query(),
+                    max_body,
+                    xslt: &xslt_values,
+                },
+                &ask.headers,
+                https,
+                live,
+                &reply,
+            )
+            .await;
+            return finish(response, reply, false, guard, &req);
+        }
+        if location.extra.dav.allows(ask.method.as_str()) {
+            let response = dav_answer(location, &target_uri, ask, carried, max_body, https).await;
+            return finish(response, reply, false, guard, &req);
+        }
         drop(carried);
-        let xslt_values = extra::xslt_values(&location.extra, Some(&mut req));
-        let response = static_answer(
-            location,
-            &target_uri,
-            FileRead {
-                head,
-                query: ask.uri.query(),
-                max_body,
-                xslt: &xslt_values,
-            },
-            &ask.headers,
-            https,
-            live,
-            &reply,
-        )
-        .await;
-        return finish(response, reply, false, guard, &req);
+        return finish(method_denied(location.extra.dav), reply, false, guard, &req);
     }
-    if location.extra.dav.allows(ask.method.as_str()) {
-        let response = dav_answer(location, &target_uri, ask, carried, max_body, https).await;
-        return finish(response, reply, false, guard, &req);
-    }
-    drop(carried);
-    finish(method_denied(location.extra.dav), reply, false, guard, &req)
 }
 
 struct Screened {
@@ -2388,6 +2474,18 @@ async fn screen_req(
     req: &mut vars::Req<'_>,
 ) -> Screened {
     screen_with(access, peer, headers, gate, run_auth, Some(req), true).await
+}
+
+/// Повторная access-проверка после внутреннего redirect из try_files/index:
+/// auth/IP проверки выполняются заново, но limit_conn/limit_req уже списаны.
+async fn screen_req_uncharged(
+    access: &crate::access::Access,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    gate: Gate<'_>,
+    req: &mut vars::Req<'_>,
+) -> Screened {
+    screen_with(access, peer, headers, gate, true, Some(req), false).await
 }
 
 /// Как `screen`, но `charge_limits = false` не списывает limit_conn/limit_req
@@ -3469,7 +3567,19 @@ fn mapped_path(base: &FileBase, kind: &LocationKind, decoded: &str) -> Result<St
         FileBase::Root(_) => Ok(decoded.to_string()),
         FileBase::Alias(_) => match kind {
             LocationKind::Regex { .. } => Err(StatusCode::INTERNAL_SERVER_ERROR),
-            LocationKind::Exact(_) => Ok("/".to_string()),
+            LocationKind::Exact(path) => {
+                // Обычно exact-URI совпадает с путём location и даёт `/`;
+                // после try_files r->uri может быть `path + candidate`, как в
+                // nginx alias-location (`alias` = длина имени location).
+                match decoded.strip_prefix(path.as_str()) {
+                    Some("") | None => Ok("/".to_string()),
+                    Some(rest) if rest.starts_with('/') => Ok(rest.to_string()),
+                    // exact "/" + alias: nginx склеивает имя location ("/")
+                    // с относительным путём файла, поэтому остаток без
+                    // ведущего слеша — это путь внутри alias.
+                    Some(rest) => Ok(format!("/{rest}")),
+                }
+            }
             LocationKind::Prefix { path, .. } => {
                 Ok(strip_location_prefix(path, decoded).to_string())
             }
@@ -3530,10 +3640,43 @@ async fn static_answer(
     let Some(files) = &location.files else {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let relative = match mapped_path(&files.base, &location.kind, &path) {
+    let mut relative = match mapped_path(&files.base, &location.kind, &path) {
         Ok(relative) => relative,
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
+    // Совместимость: exact-location не перенаправляется на `path/` (такой URI
+    // уже не попал бы в него). Если его URI отображается на каталог, отдаём
+    // первый существующий index статически, как это делал прежний runtime.
+    if matches!(location.kind, LocationKind::Exact(_)) && !path.ends_with('/') {
+        if let Ok(base) = cached_root(files.base.path()).await {
+            if let Ok(directory) = join_decoded(&base, &relative) {
+                if existing_dir(&base, &directory).await.unwrap_or(false) {
+                    for name in &files.index {
+                        if name.starts_with('/') {
+                            continue;
+                        }
+                        let candidate_uri = format!("{}/{}", path.trim_end_matches('/'), name);
+                        let Ok(candidate_rel) =
+                            mapped_path(&files.base, &location.kind, &candidate_uri)
+                        else {
+                            continue;
+                        };
+                        let Ok(candidate) = join_decoded(&base, &candidate_rel) else {
+                            continue;
+                        };
+                        if existing_file(&base, &candidate)
+                            .await
+                            .unwrap_or(None)
+                            .is_some()
+                        {
+                            relative = candidate_rel;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let response = open_mapped(
         files,
         &relative,
@@ -3609,38 +3752,52 @@ async fn open_mapped_inner(
         Ok(path) => path,
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
-    let is_dir = match existing_dir(&base, &candidate).await {
-        Ok(dir) => dir,
+    let resolved = match resolve_under(&base, &candidate).await {
+        Ok(Some((path, file_type))) => Some((path, file_type)),
+        Ok(None) => None,
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
+    let is_dir = resolved
+        .as_ref()
+        .map(|(_, file_type)| file_type.is_dir())
+        .unwrap_or(false);
     if is_dir && spec.random_index {
         return match extra::random_regular(&base, &candidate).await {
             Ok(path) => file_response(&base, path, head, StatusCode::OK, reply, headers).await,
             Err(status) => text_response(status),
         };
     }
-    match locate(files, &base, relative).await {
-        Ok(file) => {
-            if let Some(response) = media_response(&file, spec, query, head).await {
-                return response;
-            }
-            if spec.image != extra::ImageFilter::Off {
-                return filtered_file(&file, spec, head, max_body).await;
-            }
-            let kind = content_type(&file, &reply.types);
-            if spec.xslt.is_some() && type_matches(kind, &spec.xslt_types) {
-                return transformed_file(&file, spec, xslt, head, max_body).await;
-            }
-            file_response(&base, file, head, StatusCode::OK, reply, headers).await
-        }
-        Err(_) if is_dir && spec.autoindex => {
-            match extra::autoindex(&base, &candidate, uri, spec).await {
+    if is_dir {
+        if spec.autoindex {
+            return match extra::autoindex(&base, &candidate, uri, spec).await {
                 Ok(page) => page_response(StatusCode::OK, page.content_type, page.body, head),
                 Err(status) => error_response(files, status, head, reply, headers).await,
-            }
+            };
         }
-        Err(status) => error_response(files, status, head, reply, headers).await,
+        // Каталог существует, но index не найден (index-модуль вернул
+        // NGX_DECLINED): nginx отдаёт 403, если autoindex выключен.
+        return error_response(files, StatusCode::FORBIDDEN, head, reply, headers).await;
     }
+    let is_file = resolved
+        .as_ref()
+        .map(|(_, file_type)| file_type.is_file())
+        .unwrap_or(false);
+    if !is_file || relative.ends_with('/') {
+        // `/file/` (завершающий слеш у обычного файла) — не файл: ENOTDIR.
+        return error_response(files, StatusCode::NOT_FOUND, head, reply, headers).await;
+    }
+    let file = resolved.expect("is_file").0;
+    if let Some(response) = media_response(&file, spec, query, head).await {
+        return response;
+    }
+    if spec.image != extra::ImageFilter::Off {
+        return filtered_file(&file, spec, head, max_body).await;
+    }
+    let content_kind = content_type(&file, &reply.types);
+    if spec.xslt.is_some() && type_matches(content_kind, &spec.xslt_types) {
+        return transformed_file(&file, spec, xslt, head, max_body).await;
+    }
+    file_response(&base, file, head, StatusCode::OK, reply, headers).await
 }
 
 fn stamp_userid(
@@ -4075,38 +4232,304 @@ fn page_response(
     response
 }
 
-async fn locate(files: &Files, base: &Path, request_path: &str) -> Result<PathBuf, StatusCode> {
+/// Решение precontent/контент-фазы ROUTE-03.
+enum PreContent {
+    /// Продолжить с обработчиком location; `uri` — URI после try_files.
+    Proceed { uri: String },
+    /// Внутренний redirect (новый поиск location, rewrite и access).
+    Redirect { uri: String, args: String },
+    /// Завершить запрос кодом (error_page обслуживается вызывающим).
+    Error(StatusCode),
+}
+
+enum TryFilesResult {
+    Status(StatusCode),
+    Redirect { uri: String, args: String },
+    File(String),
+    Dir(String),
+}
+
+/// Раскрыть переменные nginx в элементе try_files через тот же runtime, что
+/// `rewrite`/`fastcgi_param`. `$fastcgi_script_name`/`$fastcgi_path_info` видят
+/// fastcgi_split_path_info текущего location (важно для Debian snippet с
+/// `try_files $fastcgi_script_name =404;`).
+fn try_text(text: &str, req: &mut vars::Req<'_>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + req.uri.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'$' {
+            let Some(ch) = text[at..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            at += ch.len_utf8();
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let name_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        let name = &rest[..name_len];
+        if name.is_empty() {
+            out.push('$');
+            at += 1;
+            continue;
+        }
+        out.push_str(&req.get(name));
+        at += 1 + name_len;
+    }
+    out
+}
+
+/// Перевести кандидата try_files (абсолютный URI-путь) в URI и путь
+/// относительно `root`/`alias`. Для root URI и путь совпадают; alias
+/// отрезает префикс location, а кандидат вне префикса приклеивается к нему
+/// так, чтобы повторное `mapped_path` дало тот же файл.
+fn try_candidate_mapping(
+    base: &FileBase,
+    kind: &LocationKind,
+    candidate: &str,
+) -> (String, String) {
+    match base {
+        FileBase::Root(_) => (candidate.to_string(), candidate.to_string()),
+        FileBase::Alias(_) => match kind {
+            LocationKind::Prefix { path, .. } => {
+                if prefix_matches(path, candidate) {
+                    (
+                        candidate.to_string(),
+                        strip_location_prefix(path, candidate).to_string(),
+                    )
+                } else {
+                    let joined = format!(
+                        "{}/{}",
+                        path.trim_end_matches('/'),
+                        candidate.trim_start_matches('/')
+                    );
+                    let uri = if joined.starts_with('/') {
+                        joined
+                    } else {
+                        format!("/{joined}")
+                    };
+                    let relative = strip_location_prefix(path, &uri).to_string();
+                    (uri, relative)
+                }
+            }
+            LocationKind::Exact(path) => {
+                let uri = format!("{}{}", path.trim_end_matches('/'), candidate);
+                let uri = if uri.is_empty() { "/".to_string() } else { uri };
+                let relative = if let Some(rest) = uri.strip_prefix(path.as_str()) {
+                    if rest.is_empty() {
+                        "/".to_string()
+                    } else if rest.starts_with('/') {
+                        rest.to_string()
+                    } else {
+                        "/".to_string()
+                    }
+                } else {
+                    "/".to_string()
+                };
+                (uri, relative)
+            }
+            // alias у regex-location отклоняется парсером.
+            LocationKind::Regex { .. } => (candidate.to_string(), candidate.to_string()),
+        },
+    }
+}
+
+async fn resolve_try_files(
+    files: &Files,
+    kind: &LocationKind,
+    req: &mut vars::Req<'_>,
+) -> Result<TryFilesResult, StatusCode> {
+    let uri = req.uri.clone();
+    // Если корень не существует/недоступен, ни один кандидат не совпадает,
+    // но последний fallback (URI/код) всё равно должен сработать.
+    let base = cached_root(files.base.path()).await.ok();
     for item in &files.try_files {
         match item {
             TryItem::Status(code) => {
-                return Err(StatusCode::from_u16(*code).unwrap_or(StatusCode::NOT_FOUND));
+                return Ok(TryFilesResult::Status(
+                    StatusCode::from_u16(*code).unwrap_or(StatusCode::NOT_FOUND),
+                ));
             }
-            TryItem::Uri => {
-                let candidate = join_decoded(base, request_path)?;
-                if let Some(path) = existing_file(base, &candidate).await? {
-                    return Ok(path);
+            TryItem::Fallback(template) => {
+                let expanded = try_text(template, req);
+                let (path, query) = match expanded.split_once('?') {
+                    Some((path, query)) => (path, Some(query)),
+                    None => (expanded.as_str(), None),
+                };
+                if !path.starts_with('/')
+                    || path.contains(['\\', '\0'])
+                    || path.split('/').any(|part| part == "." || part == "..")
+                {
+                    return Err(StatusCode::BAD_REQUEST);
                 }
+                // Как ngx_http_split_args: параметры fallback-URI заменяют
+                // исходные args целиком; без `?` они очищаются. Сохранить
+                // исходные можно только явным `?$args`.
+                let args = query.unwrap_or("").to_string();
+                return Ok(TryFilesResult::Redirect {
+                    uri: path.to_string(),
+                    args,
+                });
             }
-            TryItem::UriDir => {
-                let candidate = join_decoded(base, request_path)?;
-                if existing_dir(base, &candidate).await? {
-                    for name in &files.index {
-                        let index_path = candidate.join(name);
-                        if let Some(path) = existing_file(base, &index_path).await? {
-                            return Ok(path);
-                        }
-                    }
+            TryItem::Uri | TryItem::UriDir => {
+                let Some(base) = &base else {
+                    continue;
+                };
+                let relative = mapped_path(&files.base, kind, &uri)?;
+                let candidate = join_decoded(base, &relative)?;
+                let found = if matches!(item, TryItem::Uri) {
+                    existing_file(base, &candidate).await?.is_some()
+                } else {
+                    existing_dir(base, &candidate).await?
+                };
+                if !found {
+                    continue;
                 }
+                return Ok(if matches!(item, TryItem::Uri) {
+                    TryFilesResult::File(uri.clone())
+                } else {
+                    TryFilesResult::Dir(uri.clone())
+                });
             }
-            TryItem::File(internal) => {
-                let candidate = join_decoded(base, internal)?;
-                if let Some(path) = existing_file(base, &candidate).await? {
-                    return Ok(path);
+            TryItem::File(template) | TryItem::FileDir(template) => {
+                let expanded = try_text(template, req);
+                if !expanded.starts_with('/') {
+                    continue;
                 }
+                let (new_uri, relative) = try_candidate_mapping(&files.base, kind, &expanded);
+                let Some(base) = &base else {
+                    continue;
+                };
+                let candidate = join_decoded(base, &relative)?;
+                let found = if matches!(item, TryItem::File(_)) {
+                    existing_file(base, &candidate).await?.is_some()
+                } else {
+                    existing_dir(base, &candidate).await?
+                };
+                if !found {
+                    continue;
+                }
+                return Ok(if matches!(item, TryItem::File(_)) {
+                    TryFilesResult::File(new_uri)
+                } else {
+                    TryFilesResult::Dir(new_uri)
+                });
             }
         }
     }
     Err(StatusCode::NOT_FOUND)
+}
+
+/// Index-модуль: ищет кандидатов только для URI, заканчивающегося `/`.
+/// Возвращает URI для внутреннего redirect (авторские args сохраняются) или
+/// None, если ни один индекс не найден.
+async fn resolve_index(
+    files: &Files,
+    kind: &LocationKind,
+    uri: &str,
+) -> Result<Option<String>, StatusCode> {
+    let current = if uri.is_empty() { "/" } else { uri };
+    let base = cached_root(files.base.path()).await.ok();
+    let mut dir_checked = false;
+    for name in &files.index {
+        if name.starts_with('/') {
+            // nginx: абсолютный index — сразу internal redirect, без stat.
+            return Ok(Some(name.clone()));
+        }
+        let Some(base) = &base else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if !dir_checked {
+            let relative = mapped_path(&files.base, kind, current)?;
+            let directory = join_decoded(base, &relative)?;
+            if !existing_dir(base, &directory).await? {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            dir_checked = true;
+        }
+        let candidate_uri = format!("{current}{name}");
+        let relative = mapped_path(&files.base, kind, &candidate_uri)?;
+        let candidate = join_decoded(base, &relative)?;
+        if existing_file(base, &candidate).await?.is_some() {
+            return Ok(Some(candidate_uri));
+        }
+    }
+    Ok(None)
+}
+
+async fn directory_exists(
+    files: &Files,
+    kind: &LocationKind,
+    uri: &str,
+) -> Result<bool, StatusCode> {
+    let Ok(base) = cached_root(files.base.path()).await else {
+        return Ok(false);
+    };
+    let relative = mapped_path(&files.base, kind, uri)?;
+    let candidate = join_decoded(&base, &relative)?;
+    existing_dir(&base, &candidate).await
+}
+
+/// Precontent-фаза: try_files, затем index. Index-модуль nginx — content-фазовый
+/// обработчик, поэтому он работает только там, где нет собственного content
+/// handler'а (proxy/grpc/app): для app-location'ов индекс подставляет
+/// `fastcgi_index`/само приложение (например, `/folder/` + fastcgi_index).
+async fn precontent(
+    files: &Files,
+    kind: &LocationKind,
+    is_static: bool,
+    random_index: bool,
+    allow_index: bool,
+    req: &mut vars::Req<'_>,
+) -> Result<PreContent, StatusCode> {
+    let mut current = req.uri.clone();
+    let args = req.args.clone();
+    let mut tried_dir = false;
+    if !files.try_files.is_empty() {
+        match resolve_try_files(files, kind, req).await? {
+            TryFilesResult::Status(code) => return Ok(PreContent::Error(code)),
+            TryFilesResult::Redirect { uri, args } => {
+                return Ok(PreContent::Redirect { uri, args });
+            }
+            TryFilesResult::File(new_uri) => {
+                return Ok(PreContent::Proceed { uri: new_uri });
+            }
+            TryFilesResult::Dir(new_uri) => {
+                current = new_uri;
+                tried_dir = true;
+            }
+        }
+    }
+    let trailing = current.is_empty() || current.ends_with('/');
+    if is_static && allow_index && !random_index && trailing && !files.index.is_empty() {
+        if let Some(new_uri) = resolve_index(files, kind, &current).await? {
+            return Ok(PreContent::Redirect {
+                uri: new_uri,
+                args: args.to_string(),
+            });
+        }
+    }
+    // Каталог без завершающего `/`: для статического location nginx отдаёт
+    // внешний 301. Здесь сохраняем прежнее поведение (сервис индекса) через
+    // внутренний redirect; exact-location не перенаправляем — его URI не
+    // должен попадать в другой location (обрабатывается в static_answer).
+    let exact = matches!(kind, LocationKind::Exact(_));
+    if (is_static || tried_dir)
+        && !exact
+        && !current.is_empty()
+        && !current.ends_with('/')
+        && directory_exists(files, kind, &current).await?
+    {
+        return Ok(PreContent::Redirect {
+            uri: format!("{current}/"),
+            args: args.to_string(),
+        });
+    }
+    Ok(PreContent::Proceed { uri: current })
 }
 
 async fn error_response(
@@ -9300,7 +9723,9 @@ mod tests {
             .map(|value| value.is_empty())
             .unwrap_or(true));
         assert!(headers.get(header::SET_COOKIE).is_none());
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // ROUTE-03: GET / — index-модуль делает внутренний redirect на
+        // /index.html; access-фаза (включая auth_request) выполняется заново.
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
 
         let (status, headers, _) =
             h1_parsed(addr, &h1_request("GET", "/", "X-Want: 401\r\n")).await;
@@ -9329,7 +9754,8 @@ mod tests {
             headers.get("x-auth-chain").unwrap().to_str().unwrap(),
             "denied-user-canary::401"
         );
-        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        // 401 останавливает запрос в access-фазе, до index-модуля.
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
 
         let (status, headers, _) =
             h1_parsed(addr, &h1_request("GET", "/", "X-Want: 403\r\n")).await;
@@ -9347,7 +9773,7 @@ mod tests {
             headers.get("x-auth-status").unwrap().to_str().unwrap(),
             "403"
         );
-        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
 
         // Один и тот же снимок значений доступен лог-фазе, включая 401/403.
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -9375,19 +9801,19 @@ mod tests {
             .get("x-early")
             .map(|value| value.is_empty())
             .unwrap_or(true));
-        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
 
         // return из server rewrite (через if) тоже до access/auth.
         let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/?early_server=1", "")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"server[]");
-        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
 
         // Тот же auth_request_set на HTTP/2.
         let (status, body) = h2_call(addr, Method::GET, "/").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"allowed-body");
-        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        assert_eq!(hits.load(Ordering::Relaxed), 6);
 
         shutdown.cancel();
         serve.await.unwrap();
@@ -10117,5 +10543,694 @@ mod tests {
         upstream_task.await.unwrap();
         shutdown.cancel();
         serve.await.unwrap();
+    }
+
+    #[derive(Clone, Debug)]
+    struct FcgiSeen {
+        method: String,
+        script_name: String,
+        script_filename: String,
+        path_info: String,
+        query: String,
+        request_uri: String,
+        content_type: String,
+        body: Vec<u8>,
+    }
+
+    fn fcgi_record(kind: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + content.len());
+        out.push(1);
+        out.push(kind);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(content);
+        out
+    }
+
+    async fn read_fcgi_record(socket: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 8];
+        socket.read_exact(&mut head).await.ok()?;
+        let kind = head[1];
+        let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
+        let pad = usize::from(head[6]);
+        let mut content = vec![0u8; len];
+        socket.read_exact(&mut content).await.ok()?;
+        if pad > 0 {
+            let mut padding = vec![0u8; pad];
+            socket.read_exact(&mut padding).await.ok()?;
+        }
+        Some((kind, content))
+    }
+
+    fn fcgi_nv_length(raw: &[u8], at: &mut usize) -> Option<usize> {
+        let first = *raw.get(*at)?;
+        if first < 0x80 {
+            *at += 1;
+            return Some(usize::from(first));
+        }
+        let bytes = raw.get(*at..*at + 4)?;
+        let len = u32::from_be_bytes([bytes[0] & 0x7f, bytes[1], bytes[2], bytes[3]]) as usize;
+        *at += 4;
+        Some(len)
+    }
+
+    fn fcgi_params(raw: &[u8]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut at = 0;
+        while at < raw.len() {
+            let Some(name_len) = fcgi_nv_length(raw, &mut at) else {
+                break;
+            };
+            let Some(value_len) = fcgi_nv_length(raw, &mut at) else {
+                break;
+            };
+            let Some(name) = raw.get(at..at + name_len) else {
+                break;
+            };
+            at += name_len;
+            let Some(value) = raw.get(at..at + value_len) else {
+                break;
+            };
+            at += value_len;
+            out.insert(
+                String::from_utf8_lossy(name).into_owned(),
+                String::from_utf8_lossy(value).into_owned(),
+            );
+        }
+        out
+    }
+
+    /// Минимальный FastCGI-responder для ROUTE-03: собирает PARAMS/STDIN и
+    /// отвечает маркером, по которому видны method/script/query/path_info/body.
+    async fn start_fcgi_mock() -> (
+        SocketAddr,
+        Arc<std::sync::Mutex<Vec<FcgiSeen>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<FcgiSeen>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector = Arc::clone(&seen);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let collector = Arc::clone(&collector);
+                tokio::spawn(async move {
+                    let mut params_raw = Vec::new();
+                    let mut body = Vec::new();
+                    loop {
+                        let Some((kind, content)) = read_fcgi_record(&mut socket).await else {
+                            return;
+                        };
+                        match kind {
+                            4 => params_raw.extend_from_slice(&content),
+                            5 => {
+                                if content.is_empty() {
+                                    break;
+                                }
+                                body.extend_from_slice(&content);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let params = fcgi_params(&params_raw);
+                    let get = |name: &str| params.get(name).cloned().unwrap_or_default();
+                    let item = FcgiSeen {
+                        method: get("REQUEST_METHOD"),
+                        script_name: get("SCRIPT_NAME"),
+                        script_filename: get("SCRIPT_FILENAME"),
+                        path_info: get("PATH_INFO"),
+                        query: get("QUERY_STRING"),
+                        request_uri: get("REQUEST_URI"),
+                        content_type: get("CONTENT_TYPE"),
+                        body: body.clone(),
+                    };
+                    let text = format!(
+                        "Status: 200 OK\r\nContent-Type: text/plain\r\nX-Fcgi-Mock: yes\r\n\r\nFCGI_OK script={} query={} method={} path={} uri={} body={}\n",
+                        item.script_name,
+                        item.query,
+                        item.method,
+                        item.path_info,
+                        item.request_uri,
+                        String::from_utf8_lossy(&body)
+                    );
+                    collector.lock().unwrap().push(item);
+                    let mut response = fcgi_record(6, text.as_bytes());
+                    response.extend_from_slice(&fcgi_record(6, &[]));
+                    response.extend_from_slice(&fcgi_record(3, &[0, 0, 0, 0, 0, 0, 0, 0]));
+                    let _ = socket.write_all(&response).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, seen, task)
+    }
+
+    fn last_fcgi_seen(seen: &Arc<std::sync::Mutex<Vec<FcgiSeen>>>) -> FcgiSeen {
+        seen.lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("FastCGI mock не получил запрос")
+    }
+
+    #[tokio::test]
+    async fn route03_index_internal_redirect_executes_php_and_never_leaks_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("index.php"), b"<?php SECRET_SOURCE ?>\n").unwrap();
+        std::fs::write(root.join("sub").join("index.php"), b"<?php SUB_SECRET ?>\n").unwrap();
+        std::fs::write(root.join("index.html"), b"STATIC_HOME").unwrap();
+        std::fs::write(root.join("plain.txt"), b"STATIC_OK").unwrap();
+        let (backend, seen, mock) = start_fcgi_mock().await;
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        index index.php index.html;
+                        location / {{ try_files $uri $uri/ =404; }}
+                        location ~ \.php$ {{ fastcgi_pass {backend}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // GET /: try_files находит каталог, index-module внутренне
+        // перенаправляет на /index.php, и его уже исполняет FastCGI-location.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.contains("FCGI_OK script=/index.php"), "{text}");
+        assert!(!text.contains("SECRET_SOURCE"), "{text}");
+        assert!(!text.contains("<?php"), "{text}");
+        let first = last_fcgi_seen(&seen);
+        assert_eq!(first.method, "GET");
+        assert_eq!(first.script_name, "/index.php");
+        assert_eq!(first.script_filename, format!("{root_text}/index.php"));
+        assert_eq!(first.request_uri, "/");
+        assert_eq!(first.query, "");
+
+        // Вложенный каталог: index.php выбирается внутри /sub/ и исполняется.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/sub/", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.contains("FCGI_OK script=/sub/index.php"), "{text}");
+        assert!(!text.contains("SUB_SECRET"), "{text}");
+
+        // /sub без слеша: внутренний redirect на /sub/ и тот же index.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/sub", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("FCGI_OK script=/sub/index.php"));
+
+        // Статический файл и статический index.html не идут в FastCGI.
+        let calls = seen.lock().unwrap().len();
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/plain.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"STATIC_OK");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/index.html", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"STATIC_HOME");
+        assert_eq!(seen.lock().unwrap().len(), calls);
+
+        // Отсутствующий файл/каталог — 404, без исходника PHP.
+        for target in ["/missing", "/missing/"] {
+            let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{target}");
+            assert!(
+                !String::from_utf8_lossy(&body).contains("<?php"),
+                "{target}"
+            );
+        }
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn route03_try_files_front_controller_preserves_post_body_and_query_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.php"), b"<?php FRONT_SECRET ?>\n").unwrap();
+        std::fs::write(root.join("plain.txt"), b"STATIC_OK").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), b"OUTSIDE_SECRET").unwrap();
+        let (backend, seen, mock) = start_fcgi_mock().await;
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        index index.php;
+                        location / {{ try_files $uri $uri/ /index.php?$args; }}
+                        location /noq/ {{ try_files $uri /index.php; }}
+                        location ~ \.php$ {{ fastcgi_pass {backend}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // Front controller с ?$args: исходная строка запроса доходит до PHP.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/foo/bar?x=1&y=two", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            text.contains("FCGI_OK script=/index.php query=x=1&y=two"),
+            "{text}"
+        );
+        assert!(!text.contains("FRONT_SECRET"), "{text}");
+        let seen_get = last_fcgi_seen(&seen);
+        assert_eq!(seen_get.request_uri, "/foo/bar?x=1&y=two");
+        assert_eq!(seen_get.script_name, "/index.php");
+        assert_eq!(seen_get.method, "GET");
+
+        // POST к несуществующему статическому пути: method и тело сохраняются.
+        let payload = "a=hello&b=2";
+        let request = format!(
+            "POST /foo/bar?x=1 HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (status, _, body) = h1_parsed(addr, &request).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            text.contains("FCGI_OK script=/index.php query=x=1 method=POST"),
+            "{text}"
+        );
+        assert!(text.contains("body=a=hello&b=2"), "{text}");
+        let seen_post = last_fcgi_seen(&seen);
+        assert_eq!(seen_post.method, "POST");
+        assert_eq!(seen_post.body, b"a=hello&b=2");
+        assert_eq!(seen_post.content_type, "application/x-www-form-urlencoded");
+
+        // Существующий статический файл обрабатывается статикой, не PHP.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/plain.txt?z=9", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"STATIC_OK");
+
+        // try_files /index.php без `?` очищает args (ngx_http_split_args),
+        // как nginx; REQUEST_URI при этом остаётся исходным.
+        let before = seen.lock().unwrap().len();
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/noq/missing?x=1", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            text.contains("FCGI_OK script=/index.php query= method=GET"),
+            "{text}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), before + 1);
+        assert_eq!(last_fcgi_seen(&seen).request_uri, "/noq/missing?x=1");
+
+        // Traversal (сырой и percent-encoded) не должен выйти из root.
+        for target in [
+            "/../secret.txt",
+            "/%2e%2e/secret.txt",
+            "/%2E%2E%5Csecret.txt",
+        ] {
+            let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert!(
+                matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND),
+                "{target}: {status}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&body).contains("OUTSIDE_SECRET"),
+                "{target}"
+            );
+        }
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn route03_try_files_status_app_candidate_and_cycle_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("app.php"), b"<?php APP_SOURCE ?>\n").unwrap();
+        let (backend, seen, mock) = start_fcgi_mock().await;
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        index index.html;
+                        location = /deny {{ try_files /nope =418; }}
+                        location = /a {{ try_files /nope /b; }}
+                        location = /b {{ try_files /nope /a; }}
+                        location = /app.php {{
+                            try_files $uri =404;
+                            fastcgi_pass {backend};
+                        }}
+                        location = /front {{
+                            try_files /app.php =404;
+                            fastcgi_pass {backend};
+                        }}
+                        location ~ \.php$ {{
+                            try_files $uri =404;
+                            fastcgi_pass {backend};
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // try_files =418 завершает запрос без статики/приложения.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/deny", "")).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(seen.lock().unwrap().len(), 0, "{body:?}");
+
+        // Найденный файл в app-location идёт в fastcgi_pass, а не в статику.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/app.php", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.contains("FCGI_OK script=/app.php"), "{text}");
+        assert!(!text.contains("APP_SOURCE"), "{text}");
+
+        // Последний аргумент — URI (не candidat-файл): внутренний redirect в
+        // том же location, r->uri = /app.php, SCRIPT_NAME приложения — /app.php.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/front", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.contains("FCGI_OK script=/app.php"), "{text}");
+        assert!(!text.contains("APP_SOURCE"), "{text}");
+
+        // try_files $uri =404 в PHP location: несуществующий .php — 404 от
+        // nginx, в FastCGI не уходит.
+        let calls = seen.lock().unwrap().len();
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/nope.php", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+        assert_eq!(seen.lock().unwrap().len(), calls);
+
+        // Взаимный fallback /a → /b → /a ограничен общим ROUTE-02 лимитом.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/a", "")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn route03_internal_marker_limit_except_and_static_directory_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::create_dir_all(root.join("list")).unwrap();
+        std::fs::write(root.join("dir").join("index.html"), b"DIR_INDEX").unwrap();
+        std::fs::write(root.join("list").join("a.txt"), b"A").unwrap();
+        std::fs::write(root.join("locked.html"), b"LOCKED").unwrap();
+        std::fs::write(root.join("private.php"), b"<?php PRIVATE_SOURCE ?>\n").unwrap();
+        let (backend, seen, mock) = start_fcgi_mock().await;
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        index index.html;
+                        location = /go {{ try_files /nope /locked.html; }}
+                        location = /locked.html {{
+                            internal;
+                            limit_except GET {{ deny all; }}
+                        }}
+                        location = /gate-php {{ try_files /nope /private.php; }}
+                        location = /private.php {{
+                            internal;
+                            fastcgi_pass {backend};
+                        }}
+                        location /list/ {{ autoindex on; }}
+                        location / {{ try_files $uri $uri/ =404; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // internal-location доступен только после внутреннего redirect.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/go", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"LOCKED");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/locked.html", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_ne!(body, b"LOCKED");
+
+        // limit_except целевого location перепроверяется после redirect:
+        // GET разрешён, POST — 403 (метод/тело сохранены).
+        let (status, _, _) =
+            h1_parsed(addr, &h1_request("POST", "/go", "Content-Length: 0\r\n")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // PHP-location с internal; после try_files redirect попадает внутрь.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/gate-php", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.contains("FCGI_OK script=/private.php"), "{text}");
+        assert!(!text.contains("PRIVATE_SOURCE"), "{text}");
+        let calls = seen.lock().unwrap().len();
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/private.php", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(seen.lock().unwrap().len(), calls);
+
+        // Статический index.html: /dir/ и /dir срабатывают через внутренний
+        // redirect, содержимое отдаётся статикой.
+        for target in ["/dir/", "/dir"] {
+            let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert_eq!(status, StatusCode::OK, "{target}");
+            assert_eq!(body, b"DIR_INDEX", "{target}");
+        }
+
+        // Каталог без index: autoindex on — листинг, off — 403.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/list/", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("a.txt"));
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/empty/", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/missing/", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn route03_absolute_index_is_last_resort_and_named_try_files_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("index.php"), b"<?php ABS_SECRET ?>\n").unwrap();
+        let (backend, _, mock) = start_fcgi_mock().await;
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        index index.html /index.php;
+                        location / {{ try_files $uri $uri/ =404; }}
+                        location ~ \.php$ {{ fastcgi_pass {backend}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        // /sub/ не содержит index.html → абсолютный /index.php как fallback.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/sub/", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.contains("FCGI_OK script=/index.php"), "{text}");
+        assert!(!text.contains("ABS_SECRET"), "{text}");
+        shutdown.cancel();
+        serve.await.unwrap();
+        mock.abort();
+
+        // Именованные location в try_files пока не поддерживаются: явный
+        // отказ при загрузке конфига (а не тихий поиск файла с именем @name).
+        let named = dir.path().join("named.conf");
+        std::fs::write(
+            &named,
+            format!(
+                "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; root \"{root_text}\"; location / {{ try_files $uri @fallback; }} }} }}"
+            ),
+        )
+        .unwrap();
+        let err = crate::config::load(&named).unwrap_err().to_string();
+        assert!(err.contains("именованный"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn route03_alias_try_files_and_static_index_stay_inside_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let alias_dir = dir.path().join("aliases");
+        std::fs::create_dir_all(&alias_dir).unwrap();
+        std::fs::write(alias_dir.join("index.html"), b"ALIAS_HOME").unwrap();
+        std::fs::write(alias_dir.join("file.txt"), b"ALIAS_FILE").unwrap();
+        std::fs::write(alias_dir.join("other.txt"), b"ALIAS_OTHER").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), b"OUTSIDE_SECRET").unwrap();
+        let alias_text = slash_text(&alias_dir);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{alias_text}";
+                        location /a/ {{
+                            alias "{alias_text}";
+                            index index.html;
+                            try_files $uri $uri/ =404;
+                        }}
+                        location /b/ {{
+                            alias "{alias_text}";
+                            try_files /other.txt =404;
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/a/file.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ALIAS_FILE");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/a/", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ALIAS_HOME");
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/a/missing", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Литеральный try_files-кандидат в alias-location остаётся внутри alias.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/b/anything", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ALIAS_OTHER");
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/a/%2e%2e/secret.txt", "")).await;
+        assert!(matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+        ));
+        assert!(!String::from_utf8_lossy(&body).contains("OUTSIDE_SECRET"));
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route03_try_files_expands_fastcgi_script_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.php"), b"<?php SNIPPET_SECRET ?>\n").unwrap();
+        let (backend, seen, mock) = start_fcgi_mock().await;
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location ~ \.php(/|$) {{
+                            fastcgi_split_path_info ^(.+?\.php)(/.*)$;
+                            fastcgi_index index.php;
+                            try_files $fastcgi_script_name =404;
+                            fastcgi_pass {backend};
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/index.php/extra?x=1", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            text.contains("FCGI_OK script=/index.php query=x=1"),
+            "{text}"
+        );
+        assert!(!text.contains("SNIPPET_SECRET"), "{text}");
+        let got = last_fcgi_seen(&seen);
+        assert_eq!(got.script_name, "/index.php");
+        assert_eq!(got.request_uri, "/index.php/extra?x=1");
+
+        let calls = seen.lock().unwrap().len();
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/missing.php/extra", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(seen.lock().unwrap().len(), calls);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        mock.abort();
     }
 }

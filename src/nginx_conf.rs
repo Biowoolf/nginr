@@ -7,9 +7,9 @@ use std::time::Duration;
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
     AccessLogSink, AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes, ErrorLog,
-    ErrorLogTarget, Expires, FileBase, Files, GzipStatic, Location, LocationKind, LogFile,
-    LogFormat, LogLevel, Reply, Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS,
-    MAX_HEADER_BYTES, MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
+    ErrorLogTarget, Expires, Files, GzipStatic, Location, LocationKind, LogFile, LogFormat,
+    LogLevel, Reply, Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES,
+    MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
     self, Access, AuthSet, BasicAuth, ConnLimit, KeyKind, LimitExcept, RealHeader, RealIp,
@@ -2644,41 +2644,38 @@ fn finish_server(
                 continue;
             }
             if let Some(parsed) = location.app {
-                let has_non_root_files = location.alias.is_some()
-                    || location.index.is_some()
-                    || location.try_files.is_some();
-                if has_non_root_files {
-                    return Err(ConfigError::Invalid(format!(
-                        "{} вместе с файлами",
-                        parsed.directive
-                    )));
-                }
-                // root совместим с *_pass (в том числе в типовом PHP-FPM
-                // location); он нужен для SCRIPT_FILENAME/DOCUMENT_ROOT.
-                let app_root = location.root.clone().or_else(|| server.root.clone());
-                // FCGI-02: the effective error_page map (location replaces the
-                // inherited list, otherwise server/http entries are used) is
-                // carried on the app location Files so the existing
-                // error_response machinery can serve the internal error file.
-                let app_error_page = match location
+                // ROUTE-03: `root`/`alias`, `index`, `try_files` и `error_page`
+                // совместимы с *_pass. Files остаётся метаданными для
+                // $document_root/$request_filename, но try_files/index теперь
+                // исполняются и до content-обработчика приложения.
+                let (app_root, app_alias) = if location.alias.is_some() {
+                    (None, location.alias.clone())
+                } else {
+                    (location.root.clone().or_else(|| server.root.clone()), None)
+                };
+                // `index` и `error_page` наследуются из server/http как в nginx.
+                // try_files — только собственный, location-level (в nginx он
+                // вообще не задаётся на server; не переносим его в приложение
+                // из server-уровня, иначе типовой PATH_INFO location сломался бы).
+                let app_index = location.index.clone().or_else(|| server.index.clone());
+                let app_error_page = location
                     .error_page
                     .clone()
-                    .or_else(|| server.error_page.clone())
-                {
-                    Some(map) => app_error_pages(&map)?,
-                    None => BTreeMap::new(),
+                    .or_else(|| server.error_page.clone());
+                let app_own = file_args(
+                    &app_root,
+                    &app_alias,
+                    &app_index,
+                    &location.try_files,
+                    &app_error_page,
+                );
+                let app_files = if app_own.any() {
+                    Some(build_files(&app_own, server_files.as_ref())?)
+                } else {
+                    server_files.clone()
                 };
-                // Сохраняем root и в Files, чтобы `$document_root` и
-                // `$request_filename` (в том числе в `if (-f ...)`) видели
-                // тот же каталог, что и приложение. Runtime выбирает
-                // app-ветку раньше статики, поэтому это только метаданные.
-                let app_files = app_root.as_ref().map(|root| Files {
-                    base: FileBase::Root(std::path::PathBuf::from(root)),
-                    index: Vec::new(),
-                    try_files: Vec::new(),
-                    error_page: app_error_page,
-                });
-                let app = build_app(parsed, &location.app_draft, upstreams, app_root)?;
+                let app_docroot = app_root.clone().or_else(|| app_alias.clone());
+                let app = build_app(parsed, &location.app_draft, upstreams, app_docroot)?;
                 locations.push(Location {
                     kind: location.kind,
                     files: app_files,
@@ -3290,38 +3287,6 @@ fn merge_error_page(
         }
     }
     Ok(())
-}
-
-/// Validate an app location's effective `error_page` map into the `Files`
-/// representation used by the runtime. Mirrors the path rules of
-/// `parse_error_page` (which lives in the config module and is not visible
-/// here): only safe, root-relative internal URIs are accepted.
-fn app_error_pages(map: &BTreeMap<String, String>) -> Result<BTreeMap<u16, String>, ConfigError> {
-    let mut out = BTreeMap::new();
-    for (key, value) in map {
-        let code: u16 = key
-            .parse()
-            .map_err(|_| ConfigError::Invalid(format!("error_page: не код ({key})")))?;
-        if !(100..600).contains(&code) {
-            return Err(ConfigError::Invalid(format!(
-                "error_page: код {code} вне диапазона"
-            )));
-        }
-        if !safe_error_page_path(value) {
-            return Err(ConfigError::Invalid(format!("error_page: путь {value}")));
-        }
-        out.insert(code, value.clone());
-    }
-    Ok(out)
-}
-
-fn safe_error_page_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.contains(['\\', '%', '\0']) {
-        return false;
-    }
-    path.split('/')
-        .skip(1)
-        .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(':'))
 }
 
 fn one_string(args: &[String], placed: &Placed) -> Result<String, ConfigError> {

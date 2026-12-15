@@ -38,6 +38,25 @@ function Assert-True([bool]$Condition, [string]$Message) {
     Write-Host "PASS: $Message"
 }
 
+function Start-Nginr([string]$Config) {
+    Invoke-Docker -DockerArgs @('rm', '-f', $nginr) | Out-Null
+    $started = Invoke-Docker -DockerArgs @(
+        'run', '-d', '--name', $nginr, '--network', $network,
+        '-p', "127.0.0.1:${Port}:18080",
+        '-v', "${here}:/test:ro",
+        '-v', "${www}:/var/www/html:ro",
+        '-v', "${volume}:/run/php",
+        $NginrImage, "/test/conf/$Config"
+    )
+    Assert-True ($started.Code -eq 0) "nginr container started ($Config)"
+    for ($i = 0; $i -lt 15; $i++) {
+        $probe = Invoke-Curl -CurlArgs @('-sS', '--max-time', '2', "http://127.0.0.1:${Port}/plain.txt")
+        if ($probe.Code -eq 0 -and $probe.Text.Contains('STATIC_OK')) { return }
+        Start-Sleep -Seconds 1
+    }
+    throw "FAIL: nginr does not serve the static probe ($Config)"
+}
+
 try {
     Assert-True ([bool](Get-Command docker -ErrorAction SilentlyContinue)) 'docker is on PATH'
     Assert-True ([bool](Get-Command curl.exe -ErrorAction SilentlyContinue)) 'curl.exe is on PATH'
@@ -69,7 +88,10 @@ try {
     }
     Assert-True $ready 'PHP-FPM reports ready to handle connections'
 
-    foreach ($cfg in @('minimal-tcp.conf', 'safe-tcp.conf', 'split-path.conf')) {
+    foreach ($cfg in @(
+        'minimal-tcp.conf', 'safe-tcp.conf', 'split-path.conf',
+        'static-index.conf', 'front-controller-plain.conf', 'front-controller-args.conf'
+    )) {
         $r = Invoke-Docker -DockerArgs @(
             'run', '--rm', '--network', $network, '--entrypoint', '/src/target/release/nginr',
             '-v', "${here}:/test:ro", $NginrImage, '--test', "/test/conf/$cfg"
@@ -123,6 +145,41 @@ try {
 
     $missing = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/foo/bar")
     Assert-True ($missing.Text.Contains('404 Not Found') -and -not $missing.Text.Contains('<?php')) 'unknown non-PHP path is 404 (no source leak)'
+
+    # ROUTE-03: stock index/try_files configs used to return the raw PHP source.
+    Start-Nginr 'static-index.conf'
+    $index = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/")
+    Assert-True ($index.Code -eq 0 -and $index.Text.Contains('PHP_OK ')) 'static-index.conf: GET / executes index.php'
+    Assert-True (-not $index.Text.Contains('<?php')) 'static-index.conf: GET / does not expose PHP source'
+    $direct = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/index.php?x=1")
+    Assert-True ($direct.Code -eq 0 -and $direct.Text.Contains('PHP_OK ') -and -not $direct.Text.Contains('<?php')) 'static-index.conf: GET /index.php executes PHP'
+    $static = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/plain.txt")
+    Assert-True ($static.Code -eq 0 -and $static.Text.Contains('STATIC_OK') -and -not $static.Text.Contains('<?php')) 'static-index.conf: static file still works'
+    $miss = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/missing")
+    Assert-True ($miss.Text.Contains('404 Not Found') -and -not $miss.Text.Contains('<?php')) 'static-index.conf: missing file is 404 without source'
+
+    Start-Nginr 'front-controller-plain.conf'
+    $root = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/")
+    Assert-True ($root.Code -eq 0 -and $root.Text.Contains('PHP_OK ') -and -not $root.Text.Contains('<?php')) 'front-controller-plain.conf: GET / executes index.php'
+    $fallback = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/foo/bar?x=1")
+    Assert-True ($fallback.Code -eq 0 -and $fallback.Text.Contains('PHP_OK ') -and -not $fallback.Text.Contains('<?php')) 'front-controller-plain.conf: GET /foo/bar reaches PHP'
+    $static = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/plain.txt")
+    Assert-True ($static.Code -eq 0 -and $static.Text.Contains('STATIC_OK') -and -not $static.Text.Contains('<?php')) 'front-controller-plain.conf: static file still works'
+
+    Start-Nginr 'front-controller-args.conf'
+    $root = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/")
+    Assert-True ($root.Code -eq 0 -and $root.Text.Contains('PHP_OK ') -and -not $root.Text.Contains('<?php')) 'front-controller-args.conf: GET / executes index.php'
+    $fallback = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/foo/bar?x=1&y=two")
+    Assert-True ($fallback.Code -eq 0 -and $fallback.Text.Contains('PHP_OK ') -and -not $fallback.Text.Contains('<?php')) 'front-controller-args.conf: GET /foo/bar executes PHP'
+    Assert-True ($fallback.Text.Contains('QUERY_STRING=x=1&y=two') -and $fallback.Text.Contains('REQUEST_URI=/foo/bar?x=1&y=two')) 'front-controller-args.conf: fallback preserves the query string'
+    $post = Invoke-Curl -CurlArgs @(
+        '-sS', '--max-time', '10', '-X', 'POST', '--data', 'a=hello+world&x=7',
+        "$base/foo/bar?x=1"
+    )
+    Assert-True ($post.Code -eq 0 -and $post.Text.Contains('PHP_OK ') -and -not $post.Text.Contains('<?php')) 'front-controller-args.conf: POST fallback executes PHP'
+    Assert-True ($post.Text.Contains('REQUEST_METHOD=POST') -and $post.Text.Contains('POST_A=hello world') -and $post.Text.Contains('INPUT=a=hello+world&x=7') -and $post.Text.Contains('QUERY_STRING=x=1')) 'front-controller-args.conf: POST method/body/query survive the fallback'
+    $static = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/plain.txt")
+    Assert-True ($static.Code -eq 0 -and $static.Text.Contains('STATIC_OK') -and -not $static.Text.Contains('<?php')) 'front-controller-args.conf: static file still works'
 
     Write-Host 'SMOKE OK'
 } finally {

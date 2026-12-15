@@ -344,8 +344,16 @@ impl FileBase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryItem {
+    /// Candidate `$uri`: exists as a regular file.
     Uri,
+    /// Candidate `$uri/`: exists as a directory.
     UriDir,
+    /// Final argument `=code`.
     Status(u16),
+    /// Literal or variable-template regular-file candidate (see runtime try_text).
     File(String),
+    /// Literal directory candidate; the trailing slash was stripped.
+    FileDir(String),
+    /// Final URI fallback, applied with an internal redirect.
+    Fallback(String),
 }

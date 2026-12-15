@@ -1,11 +1,7 @@
 # PHP-FPM: фактическая проверка совместимости
 
-**Статус:** проверено 2026-12-15 на реальном `php:8.3-fpm` и `nginr-bench:iter33`.
-**Коротко:** PHP уже работает через TCP FastCGI с nginr-специфичным минимальным
-конфигом. Типовой Debian/Ubuntu-конфиг и Unix-сокет пока не работают. Отдельно
-нашлась опасная особенность ROUTE-03: связка `index index.php;` +
-`try_files ... $uri/ ...` + PHP-location отдаёт клиенту **исходный код PHP**.
-До исправления ROUTE-03 типовые конфиги nginx использовать нельзя.
+**Статус:** проверено 2026-12-15 на реальном `php:8.3-fpm` (PHP 8.3.37) и `nginr-bench:iter33`; после ROUTE-03 перепроверено на свежем `nginr-bench:php-route03`.
+**Коротко:** **ROUTE-03 исправлен — raw-source leak закрыт.** Типовые `static-index.conf`, `front-controller-plain.conf` и `front-controller-args.conf` проходят `--test`; `GET /` и front-controller fallback дают `PHP_OK`, а не исходник `<?php`; проверены `/index.php`, статика, missing404, `/foo/bar`, query string и POST через fallback. PHP через TCP FastCGI работает типовыми конфигами; **stock PHP-FPM всё ещё не считать полностью рабочим** из-за оставшихся блокеров: stock `fastcgi_params`/переменные, относительный `include`, Unix-сокет, прямой hostname в `fastcgi_pass`, `fastcgi_buffering`/`invalid_header` и др. Рабочие и workaround-конфиги сохранены в harness; workaround больше не обязателен для закрытого leak.
 
 Связанные материалы: [apps.md](components/apps.md),
 [completion-board.md](completion-board.md) (ROUTE-03), [user.md](user.md).
@@ -274,151 +270,36 @@ location ~ \.php$ {
 Вывод: блокер Unix-сокета — только nginr (`fastcgi_pass`/транспорт/пул), а не
 PHP-FPM и не права Docker-volume.
 
-## 5. ROUTE-03: `try_files`/`index` отдают исходники PHP (критично)
+## 5. ROUTE-03: `try_files`/`index` — ИСПРАВЛЕНО (2026-12-15)
 
-Это не «красивые URL не работают», а раскрытие исходного кода. Воспроизведение
-на [static-index.conf](../tests/php_fpm/conf/static-index.conf):
+В `nginr-bench:iter33` типовой `index index.php;` + `try_files $uri $uri/ =404;` + PHP-location отдавал на `GET /` **исходник index.php** (`200 application/octet-stream`), а front-controller fallback давал raw source/404/args-ошибку. Это был критичный P0. **На свежем образе `nginr-bench:php-route03` дефект закрыт:** `static-index.conf`, `front-controller-plain.conf` и `front-controller-args.conf` проходят `--test`; `GET /` → `PHP_OK 8.3.37` (нет `<?php`), `/index.php`, статика, missing404, front fallback `/foo/bar`, query string и POST body/POST_A/INPUT проверены. Smoke-скрипт обновлён под эти последовательности.
 
-```nginx
-server {
-    listen 0.0.0.0:18080;
-    root /var/www/html;
-    index index.php index.html;
+Реализация ROUTE-03 (7 новых тестов с FastCGI mock): `try_files` последний аргумент никогда не файл — это `=code` или URI fallback с `?query`, `@name` — явная ошибка конфига; предыдущие аргументы file/dir/литералы/шаблоны через `Files.base` root/alias, `mapped_path`, `join_decoded`/`resolve_under` отвергают `..`, `%2e%2e`, backslash, NUL и symlink escape. Найденный файл: static→static, app location→fastcgi/scgi/uwsgi/memcached handler (не static). Найденный каталог: static→index. Fallback — общий internal redirect ROUTE-02: лимит 10 hops, cycle→500; `req.uri`/args обновляются, `internal_request=true`, заново выполняются location/rewrite/access/precontent. Method/body сохраняются включая POST. Query: `?$args` сохраняет, `?new` заменяет, `?` очищает, **без `?` args очищаются**; `try_files` раскрывает `$uri`, `$args`, `$is_args`, `$request_uri`, `$fastcgi_script_name`, `$fastcgi_path_info`. `index` — relative & absolute URI; absolute fallback делает internal redirect без stat; relative проверяется через root/alias только для URI, заканчивающегося `/`, затем redirect и повтор location/rewrite/access/handler с сохранением args. `index` — только static module; для app handler приоритет у `fastcgi_index`. `index.php` больше не отдаётся как статика: `/` и `/sub/` уходят internal redirect в `/index.php`/`/sub/index.php` → regex PHP-location → FastCGI. `static index.html` работает; каталог без index → autoindex/403 (было 404); `/file/`→404; missing→404. Default `try_files` теперь пуст как в nginx (default index.html сохранён), static-поведение покрыто тестами. Для app locations снято общее запрещение `fastcgi_pass`+files для всех app passes: Files effective root/alias, inherited index/error_page, location-level try_files (server-level try_files не переносится в app, чтобы сохранить PATH_INFO), default `SCRIPT_FILENAME` root/alias+uri, `SCRIPT_NAME`/`PATH_INFO` после try_files split. `=code` использует error_response/error_page. Proxy/gRPC pass по-прежнему отвергают try_files. Access: first screen заряжает limit_conn/req; после try_files/index redirect access перезапускается, но лимиты повторно не заряжаются; guard держится до конца запроса. В `auth_request_set` тестах ожидания обновлены (GET / с index.html теперь auth-подзапрос дважды из-за rerun; 401/403 один раз; логи без изменений). Ограничения: named @locations reject; try_files всё ещё не с proxy/grpc_pass; alias regex reject, prefix/exact works; переменные в index-именах reject; absolute index без query; literal try_files `%`/`..` reject; каталог без trailing `/` в static non-exact → internal redirect `<uri>/` (не external 301); exact direct index; error_page остаётся файлом, не internal redirect; `REQUEST_URI` оригинальный.
 
-    location / { try_files $uri $uri/ =404; }
-    location ~ \.php$ { fastcgi_pass php_backend; }
-}
-```
+Workaround-конфиги (`safe-tcp.conf`, `front-controller-workaround.conf`) сохранены для сравнения и старых образов; для свежего образа они больше не обязательны.
 
-`nginr --test` проходит. Фактические ответы:
-
-| Запрос | Ответ |
-|---|---|
-| `GET /` | `200 OK`, `content-type: application/octet-stream`, тело начинается с `<?php declare(strict_types=1);` — **исходник index.php** |
-| `GET /index.php?x=1` | `200 OK`, `PHP_OK 8.3.37` (прямой запрос к PHP-location исполняется) |
-| `GET /plain.txt` | `200 OK`, `STATIC_OK` |
-
-Причина в текущем `locate` для `try_files`: `$uri/` находит индексный файл и
-возвращает его как статический файл, без внутреннего redirect в PHP-location.
-`try_files` с fallback-файлом ведёт себя так же. В
-[front-controller-plain.conf](../tests/php_fpm/conf/front-controller-plain.conf):
-
-```nginx
-index index.php;
-location / { try_files $uri $uri/ /index.php; }
-location ~ \.php$ { fastcgi_pass php_backend; }
-```
-
-`GET /` и `GET /foo/bar?x=1` возвращают `200` и **исходник index.php**
-(`application/octet-stream`).
-
-Типичный Laravel/Symfony-вариант с query string
-([front-controller-args.conf](../tests/php_fpm/conf/front-controller-args.conf)):
-
-```nginx
-location / { try_files $uri $uri/ /index.php?$args; }
-location ~ \.php$ { fastcgi_pass php_backend; }
-```
-
-`nginr --test` его принимает, но это не внутренний redirect: `/index.php?$args`
-считается литеральным именем файла. Поэтому `/foo/bar?x=1` возвращает `404`
-«не найдено»; параметры запроса в fallback не подставляются. При этом `/` всё
-равно отдаёт исходник через `$uri/` + `index index.php;`.
-
-### 5.1. Что можно использовать как безопасный обход сейчас
-
-**Консервативный вариант** — [safe-tcp.conf](../tests/php_fpm/conf/safe-tcp.conf):
-не задавать `index index.php;`, не использовать `$uri/` и файловые fallback;
-корень явно отправлять в PHP через `fastcgi_index`.
-
-```nginx
-server {
-    listen 0.0.0.0:18080;
-    root /var/www/html;
-
-    location = / {
-        fastcgi_index index.php;
-        fastcgi_pass php_backend;
-    }
-
-    location / { try_files $uri =404; }
-    location ~ \.php$ { fastcgi_pass php_backend; }
-}
-```
-
-Проверено: `/` → `200` / `PHP_OK 8.3.37`, `/index.php?x=1` → `200` /
-`PHP_OK 8.3.37`, `/plain.txt` → `200` / `STATIC_OK`, `/foo/bar` → `404`,
-`/index.php/extra` → `404`. Исходники PHP не отдаются. Красивые URL при этом не
-работают; для PATH_INFO нужен отдельный location из п. 2.3.
-
-**Экспериментальный обход для front-controller** —
-[front-controller-workaround.conf](../tests/php_fpm/conf/front-controller-workaround.conf):
-статические расширения обслуживает regex-location с `try_files $uri =404;`,
-`.php` идут в PHP, а `location /` сам подставляет front controller:
-
-```nginx
-location ~* \.(?:css|js|mjs|png|jpe?g|gif|ico|svg|webp|txt|html?|xml|woff2?)$ {
-    try_files $uri =404;
-}
-location ~ \.php$ { fastcgi_pass php_backend; }
-location / {
-    fastcgi_param SCRIPT_FILENAME $document_root/index.php;
-    fastcgi_param SCRIPT_NAME /index.php;
-    fastcgi_pass php_backend;
-}
-```
-
-Проверено: `/` → `200` / `PHP_OK 8.3.37`; `/foo/bar?x=7` → `200` /
-`PHP_OK 8.3.37`, `REQUEST_URI=/foo/bar?x=7`, `QUERY_STRING=x=7`,
-`SCRIPT_NAME=/index.php`, `SCRIPT_FILENAME=/var/www/html/index.php`;
-`/plain.txt` → `STATIC_OK`; `/index.php?x=2` → `PHP_OK`; `/missing.css` → `404`.
-Это не замена ROUTE-03: список статических расширений нужно поддерживать вручную,
-`try_files` для приложения не выполняется, `SCRIPT_NAME` переопределён, а
-`/index.php/extra` уходит в front controller с пустым `PATH_INFO`. Для продакшена
-до исправления ROUTE-03 такой обход следует считать временным и проверять на
-конкретном приложении.
-
-## 6. Блокеры и приоритеты
+## 6. Блокеры и приоритеты (после исправления ROUTE-03)
 
 | Приоритет | Что | Почему / что именно |
 |---|---|---|
-| **P0 (безопасность)** | **ROUTE-03**: `index`/`try_files` в статических location должны делать внутренний redirect в app-location, а не отдавать файл как статику | Сейчас типовой `index index.php;` + `try_files $uri $uri/ =404;` отдаёт **исходник PHP** на `/`; `try_files ... /index.php;` — на произвольный путь. Это блокер для любых типовых конфигов. |
-| **P1 (совместимость)** | `try_files`/`index`/`alias` рядом с `fastcgi_pass` | Без этого не проходит `snippets/fastcgi-php.conf`; ошибка `fastcgi_pass вместе с файлами`. Нужно, как минимум, `try_files $fastcgi_script_name =404;` для app-location. |
-| **P1 (совместимость)** | Stock `fastcgi_params`/`fastcgi.conf` | Нет `$query_string` (алиас `$args`), `$server_protocol`, `$nginx_version`; нет `if_not_empty`; нет `$realpath_root`; `$request_scheme` не поддерживается. Ошибки — в п. 3.1. |
-| **P1 (совместимость)** | Семантика `include` | Относительный include сейчас от каталога включающего файла; nginx — от префикса конфигурации. Из-за этого stock Debian-сниппет после `include fastcgi.conf;` ищет `snippets/fastcgi.conf`. |
-| **P1 (инфраструктура)** | Unix domain socket для FastCGI | `fastcgi_pass: unix ещё не принимается`; нужен `unix:` в парсере, `UnixStream` в транспорте и ключ пула для sockaddr. Многие образы PHP-FPM по умолчанию используют Unix-сокет. Плюс документировать права (`listen.mode=0666` или общая группа; nginr под non-root). |
-| **P1 (удобство/Docker)** | Имя хоста прямо в `fastcgi_pass` | Сейчас `fastcgi_pass php:9000` → `адрес или upstream`; обход — `upstream php_backend { server php:9000; }`. Для compose-примеров это неочевидно; можно либо принять host:port в `fastcgi_pass`, либо явно документировать upstream. |
-| **P2 (удобство)** | `fastcgi_buffering`, остальные `next_upstream`-токены, `fastcgi_index` в `location = /` и т.п. | Не блокируют базовый PHP; `fastcgi_buffering off` → `ещё не принимается`, `invalid_header` → `ещё не принимается`. |
+| **P0 (исправлен)** | **ROUTE-03**: `index`/`try_files` в static location теперь внутренние redirect в app-location, а не статическая отдача | На `nginr-bench:php-route03` raw-source не воспроизводится; типовые static-index/front-controller тесты дают PHP_OK. Остаётся следить регрессионными тестами. |
+| **P1 (совместимость)** | Stock `fastcgi_params`/`fastcgi.conf` | Нет `$query_string` (алиас `$args`), `$server_protocol`, `$nginx_version`; нет `if_not_empty`; нет `$realpath_root`; `$request_scheme` не поддерживается. |
+| **P1 (совместимость)** | Семантика `include` | Относительный include сейчас от каталога включающего файла; nginx — от префикса конфигурации; Debian-сниппет после `include fastcgi.conf;` ищет `snippets/fastcgi.conf`. |
+| **P1 (инфраструктура)** | Unix domain socket для FastCGI | `fastcgi_pass: unix ещё не принимается`; нужен `unix:` в парсере, `UnixStream` в транспорте и ключ пула для sockaddr. Многие образы PHP-FPM по умолчанию используют Unix-сокет. |
+| **P1 (удобство/Docker)** | Имя хоста прямо в `fastcgi_pass` | `fastcgi_pass php:9000` → `адрес или upstream`; обход — `upstream php_backend { server php:9000; }`. |
+| **P2 (удобство)** | `fastcgi_buffering`, остальные `next_upstream`-токены, `fastcgi_index` в `location = /` и т.п. | Не блокируют базовый PHP; `fastcgi_buffering off` → «ещё не принимается», `invalid_header` → «ещё не принимается». |
 
 ### Предлагаемый порядок работ
 
-1. **ROUTE-03 / безопасность:** реализовать внутренний redirect для index-файлов
-   и `try_files`-fallback (включая app-location и query args), закрыть утечку
-   исходников регрессионными тестами: `/` с `index index.php` + `try_files $uri $uri/ =404;`
-   должен исполняться, `/foo/bar` с `/index.php`-fallback — попадать в PHP, а не
-   отдавать `<?php`.
-2. **App-location `try_files`/`index`:** разрешить
-   `try_files $fastcgi_script_name =404;` (и `index`) вместе с `fastcgi_pass`,
-   проверить split/path-info как в Debian-сниппете.
-3. **Параметры и include:** добавить `$query_string` = `$args`,
-   `$server_protocol`, `$nginx_version` (или `nginx/$nginx_version` литерал),
-   `$realpath_root`; поддержать `fastcgi_param ... if_not_empty`; привести
-   относительный `include` к семантике nginx (префикс конфигурации) и покрыть
-   тестами `fastcgi_params`/`fastcgi.conf`.
-4. **Unix-сокет:** парсер `fastcgi_pass unix:/path`, Unix-транспорт и пул;
-   тест с реальным PHP-FPM на общем volume; в документации — mode/группа и
-   поведение non-root nginr.
-5. **Хост в `fastcgi_pass`:** принять `host:port` (резолв на старте, как у
-   upstream) или оставить upstream как обязательный документированный способ.
-6. **CI:** вынести [tests/php_fpm](../tests/php_fpm) в nightly/тегируемый
-   Docker-тест: поднять `php:8.3-fpm` + `nginr-bench`, прогнать рабочие
-   конфиги (`minimal-tcp.conf`, `safe-tcp.conf`, `split-path.conf`) и
-   отрицательные проверки stock-конфигов. Реальный PHP-FPM, не mock.
+1. **Параметры и include:** добавить `$query_string` = `$args`, `$server_protocol`, `$nginx_version` (или `nginx/$nginx_version` литерал), `$realpath_root`; поддержать `fastcgi_param ... if_not_empty`; привести относительный `include` к семантике nginx (префикс конфигурации) и покрыть тестами `fastcgi_params`/`fastcgi.conf`.
+2. **Unix-сокет:** парсер `fastcgi_pass unix:/path`, Unix-транспорт и пул; тест с реальным PHP-FPM на общем volume; права (`mode=0666`/группа) и non-root nginr.
+3. **Хост в `fastcgi_pass`:** принять `host:port` (резолв на старте, как у upstream) или оставить upstream как обязательный документированный способ.
+4. **Buffering/next_upstream:** `fastcgi_buffering`, `invalid_header` и остальные app-буферные режимы (P2).
+5. **CI:** вынести [tests/php_fpm](../tests/php_fpm) в nightly/тегируемый Docker-тест: `php:8.3-fpm` + свежий образ nginr, рабочие конфиги (`minimal-tcp.conf`, `safe-tcp.conf`, `split-path.conf`, `static-index.conf`, `front-controller-plain.conf`, `front-controller-args.conf`) и отрицательные stock-проверки. Реальный PHP-FPM, не mock.
 
 ## 7. Артефакты и воспроизведение
 
-Новые файлы только в [tests/php_fpm](../tests/php_fpm); эта документация —
-единственный новый файл в `docs/`. Исходники не менялись, коммитов нет.
+Новые файлы — преимущественно в [tests/php_fpm](../tests/php_fpm); эта документация — новый файл в `docs/`. После ROUTE-03 исходники исправления и smoke обновлены; коммитов нет.
 
 ```text
 tests/php_fpm/
@@ -428,7 +309,7 @@ tests/php_fpm/
   conf/minimal-tcp.conf                 # проверенный TCP-минимум
   conf/safe-tcp.conf                    # безопасный обход без $uri/ и index
   conf/split-path.conf                  # split_path_info + fastcgi_index
-  conf/static-index.conf                # воспроизводит утечку исходников (ROUTE-03)
+  conf/static-index.conf                # типовой index/try_files; на свежем образе PHP_OK без raw source
   conf/front-controller-{args,plain,workaround}.conf
   conf/stock-params.conf                # include nginx:stable fastcgi_params
   conf/nginx-stable/fastcgi_params
@@ -475,20 +356,11 @@ curl -i -X POST 'http://127.0.0.1:18080/index.php?x=1&y=two' \
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\php_fpm\smoke.ps1
 ```
 
-`smoke.ps1` использует `nginr-bench:iter33` и `php:8.3-fpm` по умолчанию,
-порт `18090` (меняется `-Port`), `-Keep` оставляет контейнеры для отладки.
-Скрипт проверяет только рабочий безопасный путь; известные пробелы
-(stock-параметры, Unix, ROUTE-03) описаны выше и воспроизводятся отдельными
-конфигами из `tests/php_fpm/conf`.
+`smoke.ps1` использует `nginr-bench:iter33` и `php:8.3-fpm` по умолчанию, порт `18090` (меняется `-Port`), `-Keep` оставляет контейнеры для отладки. Для проверки ROUTE-03 передайте свежий образ: `-NginrImage nginr-bench:php-route03`. Скрипт поднимает safe/minimal, затем static-index, front-controller-plain и front-controller-args и проверяет `PHP_OK`, отсутствие `<?php`, статику, query string и POST через fallback; старый iter33 содержит прежний дефект. Оставшиеся пробелы (stock-параметры, Unix и др.) описаны выше и воспроизводятся отдельными конфигами из `tests/php_fpm/conf`.
 
-Для воспроизведения утечки ROUTE-03 остановить nginr-контейнер и запустить его с
-`/test/conf/static-index.conf` (при тех же volume-монтированиях), затем:
-
-```bash
-curl -i 'http://127.0.0.1:18080/'   # ожидается сейчас: 200 + исходник <?php
-```
+ROUTE-03 raw-source leak больше не воспроизводится на `nginr-bench:php-route03`: `GET /` с `static-index.conf` должен дать `PHP_OK 8.3.37`, не текст `<?php`.
 
 Очистка после проверки: `docker rm -f nginr-php-fpm-test nginr-php-nginr-test`
 (и контрольные `nginr-php-nginx-control*`), затем
 `docker network rm nginr-php-test; docker volume rm nginr-php-test-run`.
-Образы `php:8.3-fpm` и `nginr-bench:iter33` в рамках проверки не удалялись.
+Образы `php:8.3-fpm`, `nginr-bench:iter33` и свежий `nginr-bench:php-route03` в рамках проверки не удалялись.

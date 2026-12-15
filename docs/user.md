@@ -4,7 +4,7 @@
 
 Техническая схема и список функций: [architecture.md](architecture.md).
 
-**PHP-FPM-статус:** минимальный TCP upstream-путь проверен, но типовой stock `index index.php` + `try_files` сейчас отдаёт raw PHP source (P0 ROUTE-03); не считать PHP-FPM готовым. [php-fpm-status.md](php-fpm-status.md) · [harness](../tests/php_fpm/README.md).
+**PHP-FPM-статус: ROUTE-03 исправлен.** Типовые `static-index`/`front-controller` конфиги проходят на реальном PHP 8.3.37 и свежем `nginr-bench:php-route03` (GET / и fallback — `PHP_OK`, не исходник); PHP работает типовыми TCP upstream-конфигами. Остаются блокеры полного stock PHP-FPM: `fastcgi_params`-переменные, относительный `include`, Unix-сокет, hostname прямо в `fastcgi_pass`, `fastcgi_buffering`/`invalid_header`. [php-fpm-status.md](php-fpm-status.md) · [harness](../tests/php_fpm/README.md).
 
 ## Запуск
 
@@ -184,6 +184,12 @@ Basic также проверяет `{SSHA}`, `$apr1$` и bcrypt (`$2a$`/`$2b$`/
 
 Ответ больше лимита горячей записи (`min(N, 1 МиБ)`), а также chunked-ответы и ответы без `Content-Length` пишутся в кэш потоково, по мере приёма от апстрима, пока запись помещается в `max_size`. Если места не хватает, кэширование прекращается, а ответ клиенту продолжает идти. В частности, тела больше 1 МиБ в RAM не попадают. `max_size` по-прежнему ограничивает суммарный объём файлов на диске; вытеснение с диска удаляет файл.
 
+## ROUTE-03: try_files, index и app-location (raw-source leak исправлен)
+
+`try_files`: последний аргумент никогда не файл — `=code` или URI fallback с `?query`; `@name` — явная ошибка конфига. Предыдущие file/dir/литералы/шаблоны через `Files.base` root/alias, `mapped_path`, `join_decoded`/`resolve_under` отвергают `..`, `%2e%2e`, backslash, NUL и symlink escape. Найденный файл: static→static, app location→FastCGI/SCGI/uwsgi/memcached handler (не static); найденный каталог: static→index. Fallback — internal redirect общего ROUTE-02: 10 hops, cycle→500; `req.uri`/args обновляются, `internal_request=true`, location/rewrite/access/precontent rerun. Method/body сохраняются включая POST. Query: `?$args` сохраняет, `?new` заменяет, `?` очищает, **без `?` args очищаются**; try_files раскрывает `$uri`, `$args`, `$is_args`, `$request_uri`, `$fastcgi_script_name`, `$fastcgi_path_info`. `index` — relative/absolute URI; absolute fallback internal redirect без stat; relative проверяется через root/alias только для URI с завершающим `/`, затем redirect и повтор location/rewrite/access/handler с args. `index` — static only; у app handler приоритет `fastcgi_index`. `index.php` больше не static: `/` и `/sub/` → `/index.php`/`/sub/index.php` → regex PHP-location → FastCGI. Static `index.html` работает; каталог без index → autoindex/403 (было 404); `/file/`→404, missing→404. Default try_files теперь пуст как nginx (index.html сохранён).
+
+App locations: снят общий запрет `fastcgi_pass`+files для всех app passes; Files effective root/alias, inherited index/error_page, location-level try_files (server-level не переносится в app — сохраняет PATH_INFO), default SCRIPT_FILENAME root/alias+uri, SCRIPT_NAME/PATH_INFO после split. `=code` — error_response/error_page; proxy/gRPC pass по-прежнему отвергают try_files. Access: первый проход заряжает limit_conn/req; после try_files/index redirect access повторяется, но лимиты повторно не заряжаются; guard до конца запроса. auth_request_set ожидания обновлены (GET / index.html — auth-подзапрос дважды из-за rerun; 401/403 один раз; логи не менялись). Ограничения: named @locations reject; try_files не с proxy/gRPC pass; alias regex reject, prefix/exact works; vars in index names reject; absolute index no query; literal try_files %/.. reject; каталог без trailing / static non-exact → internal redirect `<uri>/` (не external 301), exact direct index; error_page остаётся файлом, не internal redirect; REQUEST_URI оригинальный. +7 FastCGI mock tests; PHP typical configs теперь проходят (см. [php-fpm-status.md](php-fpm-status.md)).
+
 ## PROXY-03: управление запросом
 
 `proxy_method`, `proxy_set_body`, `proxy_pass_request_headers`/`proxy_pass_request_body` (default on), `proxy_pass_header`/`proxy_hide_header`, `proxy_ignore_headers`, `proxy_set_header` — http/server/location, наследование/override, дубли — ошибка. `proxy_method` — литерал/шаблон после auth; invalid после раскрытия → 500 без upstream; меняется только request-line к upstream, исходный метод остаётся для `limit_except`/access/кэша/`proxy_cache_methods`/`$request_method`/retry; приоритет у `proxy_cache_convert_head`. `proxy_set_body` — шаблон после access, `Content-Length` по длине (пустое →0), binary, перекрывает `proxy_pass_request_body off`; клиентское тело вычитывается bounded buffer с `client_max_body_size`/timeouts и replay при `next_upstream`.
@@ -318,7 +324,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter34`; числа сняты на release-образах итераций 3–34. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter35`; числа сняты на release-образах итераций 3–35. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).
