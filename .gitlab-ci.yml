@@ -5,7 +5,8 @@
 # игнорируются, команды выполняются установленными на хосте rust/cargo/python.
 # На docker executor те же задания используют образы. Python-зависимости
 # ставятся в .ci-python внутри workspace, чтобы не упираться в PEP 668.
-# Для bench-nightly нужен docker executor/privileged runner: docker:dind.
+# bench-nightly запускает release-бинарник nginr нативно (без Docker).
+# scripts/bench-nightly.sh остаётся отдельным Docker-вариантом для локального запуска.
 
 stages:
   - fmt
@@ -16,8 +17,6 @@ stages:
 variables:
   RUST_IMAGE: "rust:1.100.1-bookworm"
   PYTHON_IMAGE: "python:3.12-slim"
-  DOCKER_IMAGE: "docker:27-cli"
-  DOCKER_DIND_IMAGE: "docker:27-dind"
 
   # Кэш cargo должен лежать внутри каталога проекта, иначе GitLab cache его не видит.
   CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
@@ -102,29 +101,30 @@ cargo-audit:
 
 bench-nightly:
   stage: nightly
-  image: $DOCKER_IMAGE
-  services:
-    - name: $DOCKER_DIND_IMAGE
-      alias: docker
   variables:
-    # dind без TLS: daemon доступен по имени сервиса docker в сети job-контейнера.
-    DOCKER_HOST: "tcp://docker:2375"
-    DOCKER_TLS_CERTDIR: ""
-    BENCH_IMAGE: "nginr-bench:ci"
     BENCH_SCENARIO: "http"
     BENCH_USERS: "50"
     BENCH_SECONDS: "60"
     BENCH_RUN_DIR: "$CI_PROJECT_DIR/tmp/ci"
   interruptible: false
+  cache:
+    key:
+      prefix: cargo-bench
+      files:
+        - Cargo.lock
+    paths:
+      - .cargo/registry/
+      - .cargo/git/
+      - target/release/
   before_script:
-    # В docker:27-cli (Alpine) нет python, curl, bash и pip.
-    - apk add --no-cache bash curl ca-certificates python3 py3-pip
-    - python3 -m pip install --break-system-packages --no-cache-dir -r .github/requirements-ci.txt
+    - rm -rf .ci-python
+    - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
   script:
-    - python3 scripts/compare_backends.py check
-    - docker info
-    - docker build -f docker/bench/Dockerfile -t "$BENCH_IMAGE" .
-    - bash scripts/bench-nightly.sh
+    - export PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}"
+    - export BENCH_PYTHON=python
+    - python scripts/compare_backends.py check
+    - cargo build --release --locked --bin nginr
+    - bash scripts/bench-nightly-native.sh
   artifacts:
     when: always
     expire_in: "14 days"

@@ -44,6 +44,12 @@ if [[ ! "$SCENARIO" =~ ^(http|reply|access|vars|extra|acme)$ ]]; then
     echo "BENCH_SCENARIO='$SCENARIO' не поддерживается; допустимы: http reply access vars extra acme" >&2
     exit 2
 fi
+case "$SCENARIO" in
+    http|reply) READY_PATH="/hello.txt" ;;
+    access|vars) READY_PATH="/" ;;
+    extra) READY_PATH="/clip.bin" ;;
+    acme) READY_PATH="/.well-known/acme-challenge/idle" ;;
+esac
 if [[ ! "$USERS" =~ ^[0-9]+$ ]] || (( 10#$USERS < 1 || 10#$USERS > 500 )); then
     echo "BENCH_USERS='$USERS' должен быть целым в диапазоне 1..500" >&2
     exit 2
@@ -118,7 +124,7 @@ docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 
 ready=0
 for _ in $(seq 1 80); do
-    if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/hello.txt" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}${READY_PATH}" >/dev/null 2>&1; then
         ready=1
         break
     fi
