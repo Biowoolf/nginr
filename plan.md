@@ -431,3 +431,16 @@ ADR P0-05/P0-06: матрица ENFORCED/SHIM+WARN/REJECT; `proxy_ssl_verify on`
 ## Следующий план возможностей открытого nginx
 
 Очередь функциональных пробелов — [docs/nginx-gap-plan.md](docs/nginx-gap-plan.md). Это исследование и backlog, не этап из plan.md и не разрешение начинать Plus. Реализованы: P0-01–P0-04 (итерации 25–26) и P1 quick wins `expires`/`gunzip` (итерация 27). Для P0-05/P0-06 есть только ADR [docs/nginx-tls-compat-plan.md](docs/nginx-tls-compat-plan.md); они **не реализованы**, критичная дыра — QUIC mTLS verifier. Исходные числа аудита (до P0-01–P0-04): 1011 строк/842 уникальных имён/101 модуль; открытый код — 841 строка/80 модулей; accepted 229 строк (205 уникальных имён), recognized-rejected 298, known-other 68, unknown 416; из оставшихся открытых 653 строк принято 226 (34,6%), не принято 427; после реализаций пересчёт не публиковался. Оставшиеся главные пробелы: P0-05 TLS-профиль/OCSP, P0-06 HTTPS upstream, `secure_link`, `fastcgi_index`/split_path_info, `proxy_redirect`/cookies, `proxy_cache_lock`/bypass, resolver/DNS, `fastcgi_index`/auth и др. Plus не начат.
+
+## Распространение и упаковка (deb, rpm, архивы, OCI, Windows/macOS)
+
+**Статус: запланировано, артефакты ещё не собираются.** Отдельный трек от функциональной совместимости nginx; полный план — [docs/distribution-plan.md](docs/distribution-plan.md).
+
+- **D0 — релизная инженерия:** `nginr --version`/`--test`/`--print-default-config`, SemVer-теги, LICENSE и NOTICE, man-страницы, воспроизводимые сборки с закреплённым toolchain, SBOM (CycloneDX/SPDX), SHA-256/подписи, security rebuilds.
+- **D1 — первый публичный релиз:** `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL/openSUSE), `tar.gz` x86_64/aarch64 (glibc и отдельно musl static), systemd unit/tmpfiles, пользователь `nginr` и каталоги `/etc/nginr`, `/var/lib/nginr`, `/var/log/nginr`; conffile сохраняет пользовательский конфиг; install/upgrade/purge smoke в чистых контейнерах/VM и подписанные apt/rpm-метаданные.
+- **D2 — контейнеры:** подписанные multi-arch OCI-образы (amd64/arm64), non-root, distroless/static runtime, SIGTERM graceful, health по `/healthz`, SBOM/provenance/cosign, неизменяемые digest-теги.
+- **D3 — Windows/macOS:** Windows zip/MSI (+winget после стабилизации, service wrapper отдельно), macOS tar/pkg/Homebrew formula после macOS runner; неподписанные артефакты не считать stable.
+- **D4 — репозитории и каналы:** собственные apt/rpm repo (InRelease/repomd signed), stable/RC/security каналы, при спросе Alpine apk/Arch AUR/COPR/OBS.
+- **D5 — после релиза:** автоматический smoke из опубликованных repo/registry, rollback procedure, ротация ключей, проверка воспроизводимости/SBOM.
+
+**Рекомендуемый первый спринт:** D0 + D1 параллельно P0/P1-совместимости. Не обещать `systemctl reload` до реализации reload-сигнала; использовать restart/graceful stop. Пакеты не должны автоматически запускать сервис в CI/контейнерах (policy-rc.d/systemctl mask). Полная матрица приёмки, риски лицензий/glibc/SELinux/подписи — в [docs/distribution-plan.md](docs/distribution-plan.md).

@@ -22,6 +22,7 @@
 12. [Каталог директив](../README.md) — снимок документации nginx, не описание сервера
 13. [NGINX gap plan](nginx-gap-plan.md) — что ещё не реализовано из открытого nginx, приоритеты и следующий спринт
 14. [TLS compatibility ADR: P0-05/P0-06](nginx-tls-compat-plan.md) — план и матрица решений; код TLS ещё не менялся
+15. [План распространения и упаковки](distribution-plan.md) — deb/rpm, архивы, OCI, Windows/macOS, подписи и релизный CI
 
 ## Компоненты
 
