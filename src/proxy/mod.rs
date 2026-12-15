@@ -15,8 +15,12 @@ pub use rewrite::{
     COOKIE_HTTPONLY_ON, COOKIE_SAMESITE_LAX, COOKIE_SAMESITE_NONE, COOKIE_SAMESITE_OFF,
     COOKIE_SAMESITE_STRICT, COOKIE_SECURE_OFF, COOKIE_SECURE_ON,
 };
+pub use upstream::{
+    ignore_header_bit, Group, HeaderVal, HostTarget, Peer, ProxyBody, ProxyMethod, SetHeader,
+    Target, DEFAULT_HIDE_HEADERS, IGNORE_CACHE_CONTROL, IGNORE_EXPIRES, IGNORE_SET_COOKIE,
+    IGNORE_VARY, IGNORE_X_ACCEL_BUFFERING, IGNORE_X_ACCEL_EXPIRES,
+};
 pub(crate) use upstream::{Balance, HashKey, RandomTwo, Sticky};
-pub use upstream::{Group, HeaderVal, HostTarget, Peer, SetHeader, Target};
 
 use buffer::*;
 use cache::*;
@@ -69,7 +73,18 @@ pub struct Proxy {
     pub uri: Option<String>,
     pub headers: Vec<SetHeader>,
     pub headers_custom: bool,
+    /// `proxy_hide_header` + дефолтный nginx-список минус `proxy_pass_header`.
     pub hide: Vec<String>,
+    /// `proxy_method`; `None` — метод исходного клиентского запроса.
+    pub method: Option<ProxyMethod>,
+    /// `proxy_set_body`; `None` — тело исходного запроса.
+    pub set_body: Option<ProxyBody>,
+    /// `proxy_pass_request_headers` (по умолчанию on).
+    pub pass_request_headers: bool,
+    /// `proxy_pass_request_body` (по умолчанию on).
+    pub pass_request_body: bool,
+    /// Битовая маска `proxy_ignore_headers` (`IGNORE_*`).
+    pub ignore_headers: u32,
     /// `proxy_redirect`: пусто — не переписывать (явный `off`).
     pub redirects: Vec<RewriteRule>,
     /// `proxy_cookie_domain`; пусто — выключено.
@@ -518,24 +533,63 @@ async fn drive_inner(
             spawn_mirror(&spec, &dest, &input, copy, &ctx);
         }
     }
-    // `proxy_request_buffering on` (по умолчанию): тело клиента читается
-    // целиком до обращения к апстриму (и до чтения кэша), чтобы его можно
-    // было повторить по `proxy_next_upstream`. Для `off` тело остаётся
-    // потоковым, кроме chunked-запроса с исходящим HTTP/1.0: в nginx такой
-    // запрос всё равно буферизуется, иначе длину не передать.
-    let force_buffer = !proxy.buffers.request_buffering
-        && !proxy.http_11
-        && input.headers.contains_key(header::TRANSFER_ENCODING);
-    if (proxy.buffers.request_buffering || force_buffer) && input.replay.is_none() && !input.empty {
-        if let Some(incoming) = input.carry.take() {
-            match buffer_request(incoming, ctx.max_body, &proxy.buffers, proxy.send_timeout).await {
-                Ok((replay, len)) => {
-                    input.empty = len == 0;
-                    input.replay = Some(replay);
+    // `proxy_set_body` заменяет тело, но nginx всё равно дочитывает исходное
+    // клиентское тело (при `request_buffering off` он не включает
+    // no_buffering, когда задан body_values). Ошибки чтения — те же 413/504/500.
+    let set_body = match &proxy.set_body {
+        Some(ProxyBody::Literal(body)) => Some(body.clone()),
+        Some(ProxyBody::Template(_)) | None => None,
+    };
+    if let Some(body) = set_body {
+        if input.replay.is_none() && !input.empty {
+            if let Some(incoming) = input.carry.take() {
+                if let Err(fail) =
+                    buffer_request(incoming, ctx.max_body, &proxy.buffers, proxy.send_timeout).await
+                {
+                    return text_response(match fail {
+                        BufferFail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+                        BufferFail::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                        BufferFail::Io => StatusCode::INTERNAL_SERVER_ERROR,
+                    });
                 }
-                Err(BufferFail::Limit) => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
-                Err(BufferFail::Timeout) => return text_response(StatusCode::GATEWAY_TIMEOUT),
-                Err(BufferFail::Io) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+            }
+        }
+        input.carry = None;
+        input.empty = body.is_empty();
+        input.replay = Some(Replay::Memory(body));
+    } else if !proxy.pass_request_body {
+        // `proxy_pass_request_body off`: оригинальное тело не уходит и не
+        // буферизуется. Incoming отпускается — hyper сам дренирует/закроет
+        // клиентское соединение; ответ не ждёт конца большого тела (как в
+        // FastCGI pass_request_body off).
+        input.carry = None;
+        input.replay = None;
+        input.empty = true;
+    } else {
+        // `proxy_request_buffering on` (по умолчанию): тело клиента читается
+        // целиком до обращения к апстриму (и до чтения кэша), чтобы его можно
+        // было повторить по `proxy_next_upstream`. Для `off` тело остаётся
+        // потоковым, кроме chunked-запроса с исходящим HTTP/1.0: в nginx такой
+        // запрос всё равно буферизуется, иначе длину не передать.
+        let force_buffer = !proxy.buffers.request_buffering
+            && !proxy.http_11
+            && input.headers.contains_key(header::TRANSFER_ENCODING);
+        if (proxy.buffers.request_buffering || force_buffer)
+            && input.replay.is_none()
+            && !input.empty
+        {
+            if let Some(incoming) = input.carry.take() {
+                match buffer_request(incoming, ctx.max_body, &proxy.buffers, proxy.send_timeout)
+                    .await
+                {
+                    Ok((replay, len)) => {
+                        input.empty = len == 0;
+                        input.replay = Some(replay);
+                    }
+                    Err(BufferFail::Limit) => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
+                    Err(BufferFail::Timeout) => return text_response(StatusCode::GATEWAY_TIMEOUT),
+                    Err(BufferFail::Io) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                }
             }
         }
     }
@@ -638,6 +692,18 @@ async fn drive_inner(
         cache_save_ok = false;
     }
     let upstream_method = if convert_head {
+        Method::GET
+    } else {
+        match &proxy.method {
+            Some(ProxyMethod::Literal(method)) => method.clone(),
+            // Шаблон без раскрытия (внутренний auth-подзапрос) — исходный метод.
+            Some(ProxyMethod::Template(_)) | None => input.method.clone(),
+        }
+    };
+    // Метод для решений кэша (сохранение/проверка cache_methods): как в nginx
+    // `proxy_method` на него не влияет; учитывается только convert_head
+    // (HEAD->GET), хранящий полный GET-ответ под GET-ключом.
+    let cache_method = if convert_head {
         Method::GET
     } else {
         input.method.clone()
@@ -874,6 +940,7 @@ async fn drive_inner(
                         input.headers.clone(),
                         attempt_seq,
                         rewrite_vars.as_ref(),
+                        &upstream_method,
                     )
                     .await;
                 }
@@ -895,7 +962,7 @@ async fn drive_inner(
                     delivered,
                     proxy,
                     input.client_up.take(),
-                    &upstream_method,
+                    &cache_method,
                     cache_save_ok,
                     &ctx,
                     rewrite_vars.as_ref(),
@@ -929,7 +996,7 @@ async fn drive_inner(
             delivered,
             proxy,
             input.client_up.take(),
-            &upstream_method,
+            &cache_method,
             cache_save_ok,
             &ctx,
             rewrite_vars.as_ref(),

@@ -2017,6 +2017,26 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             Ok(request) => request,
             Err(response) => return finish(response, reply, true, guard, &req),
         };
+        // `proxy_set_header`/`proxy_method`/`proxy_set_body` с переменными
+        // раскрываются здесь, ПОСЛЕ access/auth, поэтому видят значения
+        // `auth_request_set`; legacy-значения раскрывает proxy::protocol.
+        let resolved_proxy;
+        let proxy: &crate::proxy::Proxy = match resolve_proxy_request(proxy, &mut req) {
+            Ok(Some(resolved)) => {
+                resolved_proxy = resolved;
+                &resolved_proxy
+            }
+            Ok(None) => proxy,
+            Err(()) => {
+                return finish(
+                    text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                    reply,
+                    false,
+                    guard,
+                    &req,
+                )
+            }
+        };
         let authorized = request.headers().contains_key(header::AUTHORIZATION);
         let cache_key = if authorized {
             None
@@ -3341,6 +3361,18 @@ fn mirror_dest(
     } else {
         cache_predicate(&target, &target.cache_no_cache, req)
     };
+    // Шаблоны заголовков/метода/тела зеркала раскрываются в контексте URI
+    // зеркального подзапроса (`$uri` уже подменён выше). Ошибка раскрытия
+    // пропускает зеркало, но не основной ответ.
+    let target = match resolve_proxy_request(&target, req) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => target,
+        Err(()) => {
+            req.uri = saved_uri;
+            req.request_uri = saved_request;
+            return None;
+        }
+    };
     req.uri = saved_uri;
     req.request_uri = saved_request;
     Some(crate::proxy::MirrorDest {
@@ -3353,6 +3385,41 @@ fn mirror_dest(
         raw,
         path,
     })
+}
+
+/// Раскрыть шаблонные `proxy_set_header` / `proxy_method` / `proxy_set_body`
+/// после access-фазы (включая `auth_request_set`). Legacy-значения
+/// (`$proxy_host`, `$remote_addr`, `$http_*`, ...) остаются `HeaderVal` и
+/// вычисляются в `proxy::protocol`. `Ok(None)` — раскрывать нечего.
+fn resolve_proxy_request(
+    proxy: &crate::proxy::Proxy,
+    req: &mut vars::Req<'_>,
+) -> Result<Option<crate::proxy::Proxy>, ()> {
+    use crate::proxy::{HeaderVal, ProxyBody, ProxyMethod};
+    let needs = matches!(proxy.method, Some(ProxyMethod::Template(_)))
+        || matches!(proxy.set_body, Some(ProxyBody::Template(_)))
+        || proxy.headers.iter().any(|set| set.template.is_some());
+    if !needs {
+        return Ok(None);
+    }
+    let mut resolved = proxy.clone();
+    if let Some(ProxyMethod::Template(template)) = &resolved.method {
+        let text = req.expand(template)?;
+        let method = Method::from_bytes(text.as_bytes()).map_err(|_| ())?;
+        resolved.method = Some(ProxyMethod::Literal(method));
+    }
+    if let Some(ProxyBody::Template(template)) = &resolved.set_body {
+        let text = req.expand(template)?;
+        resolved.set_body = Some(ProxyBody::Literal(Bytes::from(text)));
+    }
+    for set in &mut resolved.headers {
+        if let Some(template) = &set.template {
+            let text = req.expand(template)?;
+            set.value = HeaderVal::Literal(text);
+            set.template = None;
+        }
+    }
+    Ok(Some(resolved))
 }
 
 pub(crate) fn select_location<'a>(locations: &'a [Location], path: &str) -> Option<&'a Location> {

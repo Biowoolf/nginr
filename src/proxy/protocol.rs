@@ -36,6 +36,22 @@ pub(super) async fn dispatch(
             Some(_) => body_budget(headers, ctx.max_body),
         },
     };
+    // Длина тела для дефолтного `Content-Length: $proxy_internal_body_length`:
+    // сохранённое/заданное тело — всегда (включая 0), потоковое — только если
+    // длина известна; chunked-поток кодирует hyper (HTTP/1.1).
+    let content_length = match replay_len {
+        Some(len) => Some(len),
+        None => match &incoming {
+            Some(_) => exact.then_some(left),
+            // Пустой запрос с явным `Content-Length: 0` сохраняет дефолтный
+            // заголовок как nginx; для подавленного тела (`pass_request_body
+            // off`) непустой клиентский CL не переносим.
+            None => content_length(headers)
+                .ok()
+                .flatten()
+                .filter(|len| *len == 0),
+        },
+    };
     let req_body = ReqBody {
         inner: incoming,
         full,
@@ -63,7 +79,7 @@ pub(super) async fn dispatch(
             return Attempt::SendReset;
         }
     };
-    *outgoing.headers_mut() = outgoing_headers(headers, proxy, ctx);
+    *outgoing.headers_mut() = outgoing_headers(headers, proxy, ctx, content_length);
     if let Some(trace_ctx) = attempt.propagation_context() {
         let outgoing_headers = outgoing.headers_mut();
         for (name, value) in [
@@ -213,6 +229,18 @@ pub(super) async fn finish_response(
     let sticky = guard
         .as_ref()
         .and_then(|guard| sticky_cookie(&guard.group, guard.index));
+    // Исходные заголовки нужны и после `strip_response`: `X-Accel-Expires`
+    // скрыт дефолтным hide-списком, а кэшируемость от него зависит.
+    let plan = cache_plan(
+        proxy,
+        ctx,
+        method,
+        status,
+        &headers,
+        response.headers(),
+        cache_save,
+    );
+    let accel_buffering = accel_buffering_override(response.headers(), proxy.ignore_headers);
     let body = UpstreamBody {
         inner: response.into_body(),
         timeout: proxy.read_timeout,
@@ -223,7 +251,7 @@ pub(super) async fn finish_response(
         closer,
         trace,
     };
-    let body = match cache_plan(proxy, ctx, method, status, &headers, cache_save) {
+    let body = match plan {
         Some(plan) => StoreBody::new(body, plan, lock).boxed(),
         None => {
             // Ответ не будет сохранён (no_cache, неподходящий статус,
@@ -236,7 +264,16 @@ pub(super) async fn finish_response(
     // `proxy_buffering on`: тело читает фоновая задача в ограниченную память
     // с вытеснением в temp-файл; клиенту оно отдаётся после busy-порога,
     // завершения ответа или заполнения памяти при запрещённых temp-файлах.
-    let body = buffer_response(body, &proxy.buffers);
+    // `X-Accel-Buffering: no|yes` от апстрима (если не игнорируется) меняет
+    // режим для этого ответа.
+    let body = match accel_buffering {
+        Some(flag) if flag != proxy.buffers.buffering => {
+            let mut buffers = proxy.buffers.clone();
+            buffers.buffering = flag;
+            buffer_response(body, &buffers)
+        }
+        _ => buffer_response(body, &proxy.buffers),
+    };
     let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
@@ -369,29 +406,63 @@ pub(super) fn join_uri(base: &str, rest: &str) -> String {
     }
 }
 
-pub(super) fn outgoing_headers(client: &HeaderMap, proxy: &Proxy, ctx: &Ctx) -> HeaderMap {
+pub(super) fn outgoing_headers(
+    client: &HeaderMap,
+    proxy: &Proxy,
+    ctx: &Ctx,
+    content_length: Option<u64>,
+) -> HeaderMap {
     // HTTP Host/$proxy_host — логическая цель proxy_pass (или имя upstream-
     // группы), а не выбранный SocketAddr и не TLS-имя. SNI/проверка сертификата
     // считаются отдельно из TlsClientProfile.
     let host = proxy.host_label.clone();
     let mut headers = HeaderMap::new();
-    let skip = hop_names(client);
-    for (name, value) in client.iter() {
-        if skip.contains(name) || name == header::TRANSFER_ENCODING || name == header::HOST {
-            continue;
+    if proxy.pass_request_headers {
+        let skip = hop_names(client);
+        for (name, value) in client.iter() {
+            // Host/Connection/Content-Length/Transfer-Encoding/TE/Keep-Alive/
+            // Expect/Upgrade — генерируемые nginx-дефолты, а не копии клиента.
+            if skip.contains(name)
+                || name == header::TRANSFER_ENCODING
+                || name == header::HOST
+                || name == header::CONTENT_LENGTH
+                || name == header::EXPECT
+            {
+                continue;
+            }
+            headers.append(name.clone(), value.clone());
         }
-        headers.append(name.clone(), value.clone());
     }
     if proxy.headers_custom {
         for set in &proxy.headers {
+            // Нераскрытый шаблон возможен только у внутреннего auth-подзапроса
+            // (у него нет vars::Req) — такой заголовок не отправляем.
+            if set.template.is_some() {
+                continue;
+            }
             apply_set(&mut headers, set, &host, client, ctx);
         }
-    } else if let Ok(value) = HeaderValue::from_str(&host) {
-        headers.insert(header::HOST, value);
     }
-    if !headers.contains_key(header::HOST) {
+    let configured = |needle: &str| {
+        proxy
+            .headers
+            .iter()
+            .any(|set| set.name.eq_ignore_ascii_case(needle))
+    };
+    // `proxy_set_header Host ""` отменяет дефолтный Host; иначе default
+    // `Host: $proxy_host` (как ngx_http_proxy_headers).
+    if !configured("host") && !headers.contains_key(header::HOST) {
         if let Ok(value) = HeaderValue::from_str(&host) {
             headers.insert(header::HOST, value);
+        }
+    }
+    // Default `Content-Length: $proxy_internal_body_length`; явный
+    // proxy_set_header Content-Length (в том числе пустой) его отменяет.
+    if !configured("content-length") {
+        if let Some(len) = content_length {
+            if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+                headers.insert(header::CONTENT_LENGTH, value);
+            }
         }
     }
     let pool = match &proxy.target {
@@ -786,6 +857,7 @@ pub(super) async fn read_capped(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_slice(
     delivered: Delivered,
     proxy: &Proxy,
@@ -794,6 +866,7 @@ pub(super) async fn finish_slice(
     client_headers: HeaderMap,
     last_attempt: u64,
     vars: Option<&RewriteVars>,
+    method: &Method,
 ) -> Response<RespBody> {
     if delivered.response.status() != StatusCode::PARTIAL_CONTENT {
         return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars, None).await;
@@ -826,6 +899,7 @@ pub(super) async fn finish_slice(
                 next,
                 total,
                 next_attempt: last_attempt.saturating_add(1),
+                method: method.clone(),
             }),
             pending: None,
         }
@@ -913,6 +987,8 @@ pub(super) struct SliceCont {
     pub(super) next: u64,
     pub(super) total: u64,
     pub(super) next_attempt: u64,
+    /// Метод продолжений среза: `proxy_method`, если задан, иначе GET.
+    pub(super) method: Method,
 }
 
 pub(super) type SliceFetch =
@@ -985,7 +1061,7 @@ pub(super) async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64
     let mut carry = None;
     match send_once(
         Once {
-            method: &Method::GET,
+            method: &cont.method,
             headers: &headers,
             path: &cont.path,
             choice: &choice,

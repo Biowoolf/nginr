@@ -921,6 +921,7 @@ pub(super) fn cache_plan(
     method: &Method,
     status: StatusCode,
     headers: &HeaderMap,
+    raw: &HeaderMap,
     save: bool,
 ) -> Option<CachePlan> {
     if !save || ctx.cache_no_cache {
@@ -932,10 +933,18 @@ pub(super) fn cache_plan(
     if !proxy.cache_methods.iter().any(|item| item == method) {
         return None;
     }
-    if uncacheable(headers) {
+    // `X-Accel-Buffering: no` (если не игнорируется) выключает буферизацию и,
+    // как в nginx, сохранение ответа в кэш.
+    if accel_buffering_override(raw, proxy.ignore_headers) == Some(false) {
         return None;
     }
-    let ttl = fresh_for(proxy, status.as_u16())?;
+    // Заголовки кэшируемости смотрим в исходном ответе апстрима: часть из них
+    // (`X-Accel-Expires`) к этому моменту уже скрыта `proxy_hide_header`.
+    let ttl = match header_cache_ttl(raw, proxy.ignore_headers) {
+        Ok(Some(ttl)) => ttl,
+        Ok(None) => fresh_for(proxy, status.as_u16())?,
+        Err(()) => return None,
+    };
     Some(CachePlan {
         zone: Arc::clone(proxy.cache.as_ref()?),
         key: ctx.cache_key.clone()?,
@@ -943,6 +952,21 @@ pub(super) fn cache_plan(
         headers: headers.clone(),
         status: status.as_u16(),
     })
+}
+
+/// `X-Accel-Buffering: no|yes` (регистр не важен), если поле не игнорируется.
+pub(super) fn accel_buffering_override(headers: &HeaderMap, ignore: u32) -> Option<bool> {
+    if ignore & IGNORE_X_ACCEL_BUFFERING != 0 {
+        return None;
+    }
+    let text = headers.get("x-accel-buffering")?.to_str().ok()?.trim();
+    if text.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else if text.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 pub(super) fn fresh_for(proxy: &Proxy, status: u16) -> Option<Duration> {
@@ -969,18 +993,161 @@ pub(super) fn fresh_for(proxy: &Proxy, status: u16) -> Option<Duration> {
     }
 }
 
-pub(super) fn uncacheable(headers: &HeaderMap) -> bool {
-    if headers.contains_key(header::SET_COOKIE) {
-        return true;
+/// Заголовки кэшируемости ответа как в `ngx_http_upstream_process_headers`:
+/// `Err(())` — ответ не кэшируется, `Ok(Some(ttl))` — явный TTL из заголовка,
+/// `Ok(None)` — заголовки TTL не задают (действует `proxy_cache_valid`).
+fn header_cache_ttl(headers: &HeaderMap, ignore: u32) -> Result<Option<Duration>, ()> {
+    if ignore & IGNORE_SET_COOKIE == 0 && headers.contains_key(header::SET_COOKIE) {
+        return Err(());
     }
-    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
-        value.to_str().ok().is_some_and(|text| {
-            text.split(',').any(|part| {
-                let token = part.split('=').next().unwrap_or("").trim();
-                token.eq_ignore_ascii_case("no-store") || token.eq_ignore_ascii_case("private")
-            })
-        })
-    })
+    if ignore & IGNORE_VARY == 0 {
+        for value in headers.get_all(header::VARY).iter() {
+            if value
+                .to_str()
+                .ok()
+                .is_some_and(|text| text.split(',').any(|part| part.trim() == "*"))
+            {
+                return Err(());
+            }
+        }
+    }
+    let mut cache_control_ttl: Option<u64> = None;
+    if ignore & IGNORE_CACHE_CONTROL == 0 {
+        for value in headers.get_all(header::CACHE_CONTROL).iter() {
+            let Ok(text) = value.to_str() else { continue };
+            for part in text.split(',') {
+                let token = part.trim();
+                let lower = token.to_ascii_lowercase();
+                let name = lower.split('=').next().unwrap_or("").trim();
+                if name == "no-cache" || name == "no-store" || name == "private" {
+                    return Err(());
+                }
+                for prefix in ["s-maxage=", "max-age="] {
+                    if let Some(raw) = lower.strip_prefix(prefix) {
+                        let Ok(seconds) = raw.trim().parse::<u64>() else {
+                            return Err(());
+                        };
+                        if seconds == 0 {
+                            return Err(());
+                        }
+                        cache_control_ttl = Some(seconds);
+                    }
+                }
+            }
+        }
+    }
+    // `X-Accel-Expires`: секунды либо `@unix-time`; 0 — не кэшировать.
+    if ignore & IGNORE_X_ACCEL_EXPIRES == 0 {
+        if let Some(text) = headers
+            .get("x-accel-expires")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+        {
+            if let Some(stamp) = text.strip_prefix('@') {
+                if let Ok(epoch) = stamp.parse::<i64>() {
+                    let ttl = (epoch.max(0) - now_seconds()).max(0) as u64;
+                    return Ok(Some(Duration::from_secs(ttl)));
+                }
+            } else if let Ok(seconds) = text.parse::<i64>() {
+                if seconds == 0 {
+                    return Err(());
+                }
+                if seconds > 0 {
+                    return Ok(Some(Duration::from_secs(seconds as u64)));
+                }
+            }
+        }
+    }
+    if let Some(seconds) = cache_control_ttl {
+        return Ok(Some(Duration::from_secs(seconds)));
+    }
+    // `Expires` (HTTP-date): только если более приоритетные заголовки TTL не
+    // задали; просроченная/невалидная дата — не кэшировать.
+    if ignore & IGNORE_EXPIRES == 0 {
+        if let Some(text) = headers
+            .get(header::EXPIRES)
+            .and_then(|value| value.to_str().ok())
+        {
+            let Some(expires) = parse_http_date_utc(text) else {
+                return Err(());
+            };
+            let now = now_seconds();
+            if expires <= now {
+                return Err(());
+            }
+            return Ok(Some(Duration::from_secs((expires - now) as u64)));
+        }
+    }
+    Ok(None)
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// HTTP-date (`IMF-fixdate`, RFC 850, asctime) — минимальная копия парсера
+/// `reply::headers::parse_http_date`, чтобы не менять чужой модуль.
+fn parse_http_date_utc(raw: &str) -> Option<i64> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    match tokens.as_slice() {
+        [weekday, day, month, year, clock, zone]
+            if weekday.ends_with(',') && zone.eq_ignore_ascii_case("GMT") =>
+        {
+            http_date_from_parts(day, month, year.parse().ok()?, clock)
+        }
+        [weekday, date, clock, zone]
+            if weekday.ends_with(',') && zone.eq_ignore_ascii_case("GMT") =>
+        {
+            let mut pieces = date.split('-');
+            let day = pieces.next()?;
+            let month = pieces.next()?;
+            let year = pieces.next()?.parse::<i32>().ok()?;
+            if pieces.next().is_some() {
+                return None;
+            }
+            let year = if year < 70 { year + 2000 } else { year + 1900 };
+            http_date_from_parts(day, month, year, clock)
+        }
+        [weekday, month, day, clock, year] if !weekday.ends_with(',') => {
+            http_date_from_parts(day, month, year.parse().ok()?, clock)
+        }
+        _ => None,
+    }
+}
+
+fn http_date_from_parts(day: &str, month: &str, year: i32, clock: &str) -> Option<i64> {
+    let month = match month {
+        "Jan" => time::Month::January,
+        "Feb" => time::Month::February,
+        "Mar" => time::Month::March,
+        "Apr" => time::Month::April,
+        "May" => time::Month::May,
+        "Jun" => time::Month::June,
+        "Jul" => time::Month::July,
+        "Aug" => time::Month::August,
+        "Sep" => time::Month::September,
+        "Oct" => time::Month::October,
+        "Nov" => time::Month::November,
+        "Dec" => time::Month::December,
+        _ => return None,
+    };
+    let mut pieces = clock.split(':');
+    let hour = pieces.next()?.parse::<u8>().ok()?;
+    let minute = pieces.next()?.parse::<u8>().ok()?;
+    let second = pieces.next()?.parse::<u8>().ok()?;
+    if pieces.next().is_some() {
+        return None;
+    }
+    let date = time::Date::from_calendar_date(year, month, day.parse().ok()?).ok()?;
+    let clock = time::Time::from_hms(hour, minute, second).ok()?;
+    Some(
+        time::PrimitiveDateTime::new(date, clock)
+            .assume_utc()
+            .unix_timestamp(),
+    )
 }
 
 pub(super) const STREAM_WRITE_QUEUE: usize = 4;

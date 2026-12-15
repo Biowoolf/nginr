@@ -3030,3 +3030,571 @@ async fn worker_grpc_retries_http_503_and_429() {
     assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
     server.abort();
 }
+
+// ---------- TRACE-PROP-01: baggage decoding и vendor merge tracestate ----------
+
+#[test]
+fn baggage_decodes_w3c_examples_and_percent_octets() {
+    // Примеры из W3C Baggage (включая UTF-8, закодированный в value).
+    let header = "userId=Am%C3%A9lie,serverNode=DF%2028,isProduction=false";
+    let entries: Vec<BaggageEntry> = baggage_iter(header).unwrap().collect();
+    assert_eq!(
+        entries,
+        vec![
+            BaggageEntry {
+                key: "userId".into(),
+                value: "Amélie".into(),
+            },
+            BaggageEntry {
+                key: "serverNode".into(),
+                value: "DF 28".into(),
+            },
+            BaggageEntry {
+                key: "isProduction".into(),
+                value: "false".into(),
+            },
+        ]
+    );
+    assert_eq!(baggage_value(header, "userId").as_deref(), Some("Amélie"));
+    assert_eq!(
+        baggage_value(header, "serverNode").as_deref(),
+        Some("DF 28")
+    );
+    assert_eq!(baggage_value(header, "missing"), None);
+
+    // W3C: value MAY содержать '='; percent-encoding декодируется только в
+    // значении; '+' — литеральный плюс, а не пробел.
+    let header = "a=hello%20world%2Cnext%3Btail%3Dend,b=1+1,c=%2B,d=100%25,e=a=b=c";
+    let state = RemoteState::new(None, Some(header));
+    assert_eq!(state.baggage(), Some(header));
+    let entries: Vec<(String, String)> = state
+        .baggage_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            ("a".into(), "hello world,next;tail=end".into()),
+            ("b".into(), "1+1".into()),
+            ("c".into(), "+".into()),
+            ("d".into(), "100%".into()),
+            ("e".into(), "a=b=c".into()),
+        ]
+    );
+    assert_eq!(
+        state.baggage_value("a").as_deref(),
+        Some("hello world,next;tail=end")
+    );
+    assert_eq!(state.baggage_value("b").as_deref(), Some("1+1"));
+    // Нижний регистр hex и невалидные UTF-8 октеты (W3C требует U+FFFD).
+    assert_eq!(
+        decode_baggage_value("x%2fy%ffz").as_deref(),
+        Some("x/y\u{FFFD}z")
+    );
+    assert_eq!(
+        baggage_value("x=low%2fhigh", "x").as_deref(),
+        Some("low/high")
+    );
+    // OWS вокруг разделителей не попадает в ключ/значение; properties
+    // сохраняются в нормализованной строке для дальнейшей передачи.
+    let state = RemoteState::new(
+        None,
+        Some("  key1 = value1 ; property1 ; property2 , key2 = value2  "),
+    );
+    assert_eq!(
+        state.baggage(),
+        Some("key1=value1;property1;property2,key2=value2")
+    );
+    assert_eq!(state.baggage_value("key1").as_deref(), Some("value1"));
+    assert_eq!(state.baggage_value("key2").as_deref(), Some("value2"));
+}
+
+#[test]
+fn baggage_duplicates_keep_order_and_single_lookup_takes_first() {
+    let header = "a=first,a=second,b=plain;prop=1,a=third";
+    let state = RemoteState::new(None, Some(header));
+    // W3C не гарантирует уникальность: исходный порядок и все дубликаты
+    // сохраняются как в строке распространения, так и в итераторе.
+    assert_eq!(state.baggage(), Some(header));
+    let entries: Vec<(String, String)> = state
+        .baggage_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            ("a".into(), "first".into()),
+            ("a".into(), "second".into()),
+            ("b".into(), "plain".into()),
+            ("a".into(), "third".into()),
+        ]
+    );
+    assert_eq!(state.baggage_value("a").as_deref(), Some("first"));
+    assert_eq!(state.baggage_value("b").as_deref(), Some("plain"));
+    // Ключи сравниваются точно: регистр не нормализуется.
+    assert_eq!(state.baggage_value("A"), None);
+    assert_eq!(
+        baggage_value(header, "a").as_deref(),
+        Some("first"),
+        "свободная функция следует тем же правилам"
+    );
+}
+
+#[test]
+fn baggage_rejects_malformed_percent_and_enforces_limits() {
+    for value in [
+        "%",
+        "%2",
+        "%ZZ",
+        "%G1",
+        "with space",
+        "quote\"x",
+        "slash\\x",
+    ] {
+        assert_eq!(
+            decode_baggage_value(value),
+            None,
+            "невалидное значение baggage должно отклоняться: {value:?}"
+        );
+    }
+    for header in [
+        "a=%",
+        "a=%2",
+        "a=%GG",
+        "a=b;prop=%GG",
+        "a=b;prop=%2",
+        "a=hello world",
+        "a=quote\"x",
+        "a=slash\\x",
+    ] {
+        assert!(validate_baggage(header).is_none(), "{header:?}");
+        assert!(baggage_iter(header).is_none(), "{header:?}");
+        assert_eq!(baggage_value(header, "a"), None, "{header:?}");
+    }
+    // Ровно 4096 байт допустимы, на байт больше — заголовок отбрасывается.
+    let exact = format!("a={}", "b".repeat(4094));
+    assert_eq!(exact.len(), 4096);
+    assert_eq!(validate_baggage(&exact).as_deref(), Some(exact.as_str()));
+    assert!(baggage_iter(&exact).is_some());
+    let over = format!("{exact}b");
+    assert_eq!(over.len(), 4097);
+    assert!(validate_baggage(&over).is_none());
+    assert!(baggage_iter(&over).is_none());
+    // 180 членов — предел, 181 отклоняется.
+    let max_members = (0..180)
+        .map(|index| format!("k{index}=v"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(baggage_iter(&max_members).unwrap().count(), 180);
+    let too_many = format!("{max_members},k180=v");
+    assert!(baggage_iter(&too_many).is_none());
+}
+
+#[test]
+fn tracestate_vendor_merge_follows_w3c_mutation_rules() {
+    // Нет входящего tracestate — создаётся только собственная запись.
+    assert_eq!(
+        merge_tracestate(None, "nginr=own").as_deref(),
+        Some("nginr=own")
+    );
+    // Входящий tracestate сохраняет порядок остальных vendor-ов.
+    assert_eq!(
+        merge_tracestate(Some("rojo=1,congo=2"), "nginr=own").as_deref(),
+        Some("nginr=own,rojo=1,congo=2")
+    );
+    // Свой ключ удаляется из старой позиции и вставляется в начало с новым
+    // значением; порядок остальных не меняется.
+    assert_eq!(
+        merge_tracestate(Some("rojo=1,nginr=old,congo=2"), "nginr=new").as_deref(),
+        Some("nginr=new,rojo=1,congo=2")
+    );
+    assert_eq!(
+        merge_tracestate(Some("rojo=1,congo=2"), "nginr=new").as_deref(),
+        Some("nginr=new,rojo=1,congo=2")
+    );
+    // Tenant@system — допустимый ключ vendor-а.
+    assert_eq!(
+        validate_tracestate_vendor(" tenant@system = v ").as_deref(),
+        None
+    );
+    assert_eq!(
+        validate_tracestate_vendor(" tenant@system=v ").as_deref(),
+        Some("tenant@system=v")
+    );
+    assert_eq!(
+        merge_tracestate(None, "tenant@system=v").as_deref(),
+        Some("tenant@system=v")
+    );
+    // Невалидный vendor или входящий tracestate отклоняется без мутации.
+    for vendor in [
+        "",
+        "nginr",
+        "=v",
+        "nginr=",
+        "NGINR=v",
+        "1nginr=v",
+        "a=1,b=2",
+        "a=1,a=2",
+        "a=1=2",
+        "a=bad\tvalue",
+        "a=1\n",
+        "tenant@=v",
+        "@sys=v",
+        "a=1;b=2",
+    ] {
+        assert_eq!(validate_tracestate_vendor(vendor), None, "{vendor:?}");
+        assert_eq!(merge_tracestate(None, vendor), None, "{vendor:?}");
+        assert_eq!(merge_tracestate(Some("rojo=1"), vendor), None, "{vendor:?}");
+    }
+    assert_eq!(merge_tracestate(Some("Bad=1"), "nginr=v"), None);
+    assert_eq!(merge_tracestate(Some("rojo=1,rojo=2"), "nginr=v"), None);
+    assert_eq!(merge_tracestate(Some(""), "nginr=v"), None);
+    // Запись vendor-а длиннее 512 байт (как и входящий tracestate) не
+    // принимается: валидация использует существующие правила tracestate.
+    let oversized = format!("a={}", "b".repeat(511));
+    assert!(oversized.len() > 512);
+    assert_eq!(validate_tracestate_vendor(&oversized), None);
+    assert_eq!(merge_tracestate(None, &oversized), None);
+}
+
+#[test]
+fn tracestate_vendor_merge_enforces_member_limit_keeping_own() {
+    let incoming = (0..32)
+        .map(|index| format!("k{index:02}=v"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        validate_tracestate(&incoming).as_deref(),
+        Some(incoming.as_str())
+    );
+    let merged = merge_tracestate(Some(&incoming), "nginx=own").unwrap();
+    let members: Vec<&str> = merged.split(',').collect();
+    assert_eq!(members.len(), 32);
+    assert_eq!(members[0], "nginx=own");
+    assert_eq!(members[1], "k00=v");
+    assert_eq!(*members.last().unwrap(), "k30=v");
+    assert!(
+        !members.contains(&"k31=v"),
+        "самая правая запись вытесняется"
+    );
+    assert!(merged.len() <= 512);
+    assert_eq!(
+        validate_tracestate(&merged).as_deref(),
+        Some(merged.as_str())
+    );
+
+    // Если собственный ключ уже был среди 32, он не дублируется, а список
+    // после заполнения всё равно ограничен 32 членам.
+    let with_own = (0..32)
+        .map(|index| {
+            if index == 31 {
+                "nginx=old".to_string()
+            } else {
+                format!("k{index:02}=v")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let merged = merge_tracestate(Some(&with_own), "nginx=new").unwrap();
+    let members: Vec<&str> = merged.split(',').collect();
+    assert_eq!(members.len(), 32);
+    assert_eq!(members[0], "nginx=new");
+    assert_eq!(members[31], "k30=v");
+    assert!(!merged.contains("nginx=old"));
+}
+
+#[test]
+fn tracestate_vendor_merge_enforces_byte_limit_keeping_own() {
+    // 31 член по 15 байт: 31*15 + 30 запятых = 495 байт.
+    let incoming = (0..31)
+        .map(|index| format!("k{index:02}=abcdefghijk"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(incoming.len(), 495);
+    assert_eq!(
+        validate_tracestate(&incoming).as_deref(),
+        Some(incoming.as_str())
+    );
+
+    // own 16 байт + запятая = 17; 495 + 17 = ровно 512 — ничего не теряем.
+    let exact_vendor = "nginr=0123456789";
+    assert_eq!(exact_vendor.len(), 16);
+    let merged = merge_tracestate(Some(&incoming), exact_vendor).unwrap();
+    assert_eq!(merged.len(), 512);
+    assert_eq!(merged.split(',').count(), 32);
+    assert!(merged.starts_with("nginr=0123456789,k00="));
+    assert!(merged.ends_with("k30=abcdefghijk"));
+    assert_eq!(
+        validate_tracestate(&merged).as_deref(),
+        Some(merged.as_str())
+    );
+
+    // own 22 байта + запятая = 23; 495 + 23 = 518 > 512 — вытесняем самую
+    // правую запись; own остаётся первой.
+    let long_vendor = "nginr=0123456789abcdef";
+    assert_eq!(long_vendor.len(), 22);
+    let merged = merge_tracestate(Some(&incoming), long_vendor).unwrap();
+    assert_eq!(merged.len(), 502);
+    assert_eq!(merged.split(',').count(), 31);
+    assert!(merged.starts_with("nginr=0123456789abcdef,k00="));
+    assert!(merged.ends_with("k29=abcdefghijk"));
+    assert!(!merged.contains("k30=abcdefghijk"));
+    assert!(merged.len() <= 512);
+    assert_eq!(
+        validate_tracestate(&merged).as_deref(),
+        Some(merged.as_str())
+    );
+}
+
+#[test]
+fn config_tracestate_vendor_default_valid_and_invalid() {
+    let cfg = TraceConfig::parse(|_| Ok(None)).unwrap();
+    assert_eq!(cfg.tracestate_vendor, None);
+    assert_eq!(TraceConfig::default().tracestate_vendor, None);
+    for empty in ["", "   ", "\t \t"] {
+        let cfg = trace_config_from_env(&[("NGINR_TRACE_TRACESTATE_VENDOR", empty)]).unwrap();
+        assert_eq!(cfg.tracestate_vendor, None, "{empty:?}");
+    }
+    let cfg = trace_config_from_env(&[("NGINR_TRACE_TRACESTATE_VENDOR", " nginr=v1 ")]).unwrap();
+    assert_eq!(cfg.tracestate_vendor.as_deref(), Some("nginr=v1"));
+    let cfg =
+        trace_config_from_env(&[("NGINR_TRACE_TRACESTATE_VENDOR", "tenant@system=value_1-2/3")])
+            .unwrap();
+    assert_eq!(
+        cfg.tracestate_vendor.as_deref(),
+        Some("tenant@system=value_1-2/3")
+    );
+
+    let long_value = format!("a={}", "b".repeat(257));
+    let long_key = format!("{}=v", "a".repeat(257));
+    let oversized = format!("a={}", "b".repeat(511));
+    for raw in [
+        "nginr",
+        "=v",
+        "nginr=",
+        "NGINR=v",
+        "1nginr=v",
+        "a=1,b=2",
+        "a=1,a=2",
+        "a=1=2",
+        "a=bad\tvalue",
+        "a=1\n",
+        "tenant@=v",
+        "@sys=v",
+        "a=1;b=2",
+        long_value.as_str(),
+        long_key.as_str(),
+        oversized.as_str(),
+    ] {
+        let err = trace_config_from_env(&[
+            ("NGINR_TRACE_SAMPLE_PERCENT", "100"),
+            ("NGINR_TRACE_TRACESTATE_VENDOR", raw),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("NGINR_TRACE_TRACESTATE_VENDOR"),
+            "ошибка должна называть переменную: {err}"
+        );
+    }
+    let secret = "vendor=super-secret-value";
+    let err = trace_config_from_env(&[("NGINR_TRACE_TRACESTATE_VENDOR", "Bad=super-secret-value")])
+        .unwrap_err();
+    assert!(!err.contains(secret));
+    assert!(!err.contains("super-secret-value"));
+}
+
+#[tokio::test]
+async fn vendor_entry_is_merged_into_root_and_inherited_by_children() {
+    let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+    let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+    let state = RemoteState::new(
+        Some("rojo=1, nginr=old, congo=2"),
+        Some("userId=alice%20smith;prop=1"),
+    );
+    let (root, captured) = build_test_root_full_with_vendor(
+        "http.request",
+        17,
+        Some(remote),
+        state,
+        true,
+        1_000,
+        8,
+        TraceTail::Errors,
+        Some("nginr=new"),
+    );
+    let root_ctx = root.context();
+    assert_eq!(
+        root_ctx.tracestate.as_deref(),
+        Some("nginr=new,rojo=1,congo=2")
+    );
+    assert_eq!(
+        root_ctx.baggage.as_deref(),
+        Some("userId=alice%20smith;prop=1")
+    );
+    assert_eq!(
+        root_ctx.baggage_value("userId").as_deref(),
+        Some("alice smith")
+    );
+    let scope_ctx = root_ctx.clone();
+    let child_ctx = in_context(scope_ctx, async move {
+        let child = start_child("upstream.proxy.attempt", SpanKind::Client);
+        child.context()
+    })
+    .await;
+    assert_eq!(
+        child_ctx.tracestate.as_deref(),
+        Some("nginr=new,rojo=1,congo=2")
+    );
+    assert_eq!(child_ctx.baggage, root_ctx.baggage);
+    assert_eq!(
+        child_ctx.baggage_value("userId").as_deref(),
+        Some("alice smith")
+    );
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    // Ни tracestate, ни baggage не попадают в OTLP-атрибуты.
+    for span in &batches[0].spans {
+        assert!(span.attributes.iter().all(|attribute| {
+            !matches!(
+                &attribute.value,
+                AttributeValue::Str(text)
+                    if text.contains("alice")
+                        || text.contains("smith")
+                        || text.contains("nginr")
+                        || text.contains("rojo")
+                        || text.contains("prop")
+            )
+        }));
+    }
+
+    // Без входящего tracestate, но с настроенным vendor-ом контекст получает
+    // только собственную запись.
+    let (root, _captured) = build_test_root_full_with_vendor(
+        "http.request",
+        18,
+        None,
+        RemoteState::default(),
+        true,
+        1_000,
+        8,
+        TraceTail::Errors,
+        Some("nginr=solo"),
+    );
+    let context = root.context();
+    assert_eq!(context.tracestate.as_deref(), Some("nginr=solo"));
+    assert_eq!(context.baggage, None);
+    assert_eq!(context.baggage_value("anything"), None);
+    drop(root);
+}
+
+#[test]
+fn tail_off_with_vendor_keeps_ids_state_and_sampling() {
+    let state = RemoteState::new(Some("rojo=1"), Some("a=hello%20world"));
+    let (root, captured) = build_test_root_full_with_vendor(
+        "http.request",
+        19,
+        None,
+        state,
+        false,
+        0,
+        8,
+        TraceTail::Off,
+        Some("nginr=own"),
+    );
+    let context = root.context();
+    assert!(context.is_valid());
+    assert_ne!(context.trace_id, [0; 16]);
+    assert_ne!(context.span_id, [0; 8]);
+    assert!(!context.sampled);
+    assert_eq!(context.flags, 0);
+    assert!(!root.is_recording());
+    assert_eq!(context.tracestate.as_deref(), Some("nginr=own,rojo=1"));
+    assert_eq!(context.baggage_value("a").as_deref(), Some("hello world"));
+    assert!(parse_traceparent(&context.traceparent()).is_some());
+    root.finish();
+    assert!(exported(&captured).is_empty());
+}
+
+#[test]
+fn baggage_values_and_properties_never_reach_attributes_or_logs() {
+    use std::io;
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+    struct Writer<'a>(std::sync::MutexGuard<'a, Vec<u8>>);
+    impl io::Write for Writer<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Writer<'a>;
+        fn make_writer(&'a self) -> Self::Writer {
+            Writer(self.0.lock().unwrap())
+        }
+    }
+
+    let log_capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log_capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let baggage = "userId=s3cr3t-value%20tail;prop=visible-prop-value";
+        let state = RemoteState::new(Some("rojo=1"), Some(baggage));
+        let (root, captured) = build_test_root_full_with_vendor(
+            "http.request",
+            20,
+            None,
+            state,
+            true,
+            1_000,
+            8,
+            TraceTail::Errors,
+            Some("acme=vendor-secret-789"),
+        );
+        let context = root.context();
+        assert_eq!(
+            context.baggage_value("userId").as_deref(),
+            Some("s3cr3t-value tail")
+        );
+        let entries: Vec<BaggageEntry> = context.baggage_iter().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value, "s3cr3t-value tail");
+        let child = root.start_child("child", SpanKind::Internal);
+        assert_eq!(
+            child.context().baggage_value("userId").as_deref(),
+            Some("s3cr3t-value tail")
+        );
+        child.finish();
+        root.finish();
+        let batches = exported(&captured);
+        assert_eq!(batches.len(), 1);
+        let json = String::from_utf8(otlp_json(&batches, "svc")).unwrap();
+        for forbidden in [
+            "s3cr3t-value",
+            "s3cr3t-value tail",
+            "visible-prop-value",
+            "userId",
+            "acme",
+            "vendor-secret-789",
+            "rojo",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "значение propagation не должно попадать в OTLP: {forbidden}"
+            );
+        }
+    });
+    let logs = String::from_utf8(log_capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.is_empty(),
+        "чтение baggage не должно логировать значения: {logs}"
+    );
+}

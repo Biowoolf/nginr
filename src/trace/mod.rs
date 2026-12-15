@@ -115,9 +115,13 @@ pub use model::{
     SpanData, SpanKind, TraceBatch, TraceContext,
 };
 pub use otlp::{otlp_json, otlp_protobuf};
-pub use propagation::{parse_traceparent, validate_baggage, validate_tracestate, RemoteState};
+pub use propagation::{
+    baggage_iter, baggage_value, decode_baggage_value, merge_tracestate, parse_traceparent,
+    validate_baggage, validate_tracestate, validate_tracestate_vendor, BaggageEntry, RemoteState,
+};
 
 #[cfg(test)]
 pub(crate) use export::{
-    build_test_root, build_test_root_full, build_test_root_remote, build_test_root_tail, Capture,
+    build_test_root, build_test_root_full, build_test_root_full_with_vendor,
+    build_test_root_remote, build_test_root_tail, Capture,
 };

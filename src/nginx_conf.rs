@@ -3423,6 +3423,26 @@ struct ProxyDraft {
     headers: Vec<SetHeader>,
     headers_local: bool,
     hide: Vec<String>,
+    /// `proxy_hide_header` текущего уровня (первый на уровне заменяет
+    /// унаследованный список, как `ngx_conf_set_str_array_slot`).
+    hide_local: bool,
+    /// `proxy_pass_header` текущего уровня: снимает дефолтный запрет nginx.
+    pass_headers: Vec<String>,
+    pass_headers_local: bool,
+    /// `proxy_method` и `proxy_set_body` (значение владеет своим уровнем).
+    method: Option<crate::proxy::ProxyMethod>,
+    method_local: bool,
+    set_body: Option<crate::proxy::ProxyBody>,
+    set_body_local: bool,
+    /// `proxy_pass_request_headers` / `proxy_pass_request_body`.
+    pass_request_headers: Option<bool>,
+    pass_request_headers_local: bool,
+    pass_request_body: Option<bool>,
+    pass_request_body_local: bool,
+    /// `proxy_ignore_headers`: битовая маска; на уровне накапливается, первый
+    /// `proxy_ignore_headers` уровня заменяет унаследованную маску.
+    ignore_headers: u32,
+    ignore_headers_local: bool,
     /// `proxy_redirect` текущего уровня. `None` — директива не задана
     /// (наследуется), `Some(vec![])` — явный `off`. Первое правило на уровне
     /// заменяет унаследованный набор целиком, как в nginx.
@@ -3565,6 +3585,19 @@ fn fresh_draft() -> ProxyDraft {
         headers: Vec::new(),
         headers_local: false,
         hide: Vec::new(),
+        hide_local: false,
+        pass_headers: Vec::new(),
+        pass_headers_local: false,
+        method: None,
+        method_local: false,
+        set_body: None,
+        set_body_local: false,
+        pass_request_headers: None,
+        pass_request_headers_local: false,
+        pass_request_body: None,
+        pass_request_body_local: false,
+        ignore_headers: 0,
+        ignore_headers_local: false,
         redirects: None,
         redirects_local: false,
         cookie_domains: None,
@@ -3652,6 +3685,13 @@ fn fresh_draft() -> ProxyDraft {
 fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     let mut draft = parent.clone();
     draft.headers_local = false;
+    draft.hide_local = false;
+    draft.pass_headers_local = false;
+    draft.method_local = false;
+    draft.set_body_local = false;
+    draft.pass_request_headers_local = false;
+    draft.pass_request_body_local = false;
+    draft.ignore_headers_local = false;
     draft.valid_here = false;
     draft.methods_here = false;
     draft.bypass_here = false;
@@ -3702,6 +3742,12 @@ fn is_proxy_directive(name: &str) -> bool {
         name,
         "proxy_set_header"
             | "proxy_hide_header"
+            | "proxy_pass_header"
+            | "proxy_ignore_headers"
+            | "proxy_method"
+            | "proxy_set_body"
+            | "proxy_pass_request_headers"
+            | "proxy_pass_request_body"
             | "proxy_redirect"
             | "proxy_cookie_domain"
             | "proxy_cookie_path"
@@ -3776,7 +3822,28 @@ fn apply_proxy(
             if !header_token(&args[0]) {
                 return Err(placed.invalid("proxy_set_header: имя"));
             }
-            let value = header_val(name, &args[1], placed)?;
+            let text = &args[1];
+            if text
+                .bytes()
+                .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+            {
+                return Err(placed.invalid("proxy_set_header: перевод строки в значении"));
+            }
+            let (value, template) = match header_val(name, text, placed) {
+                Ok(value) => (value, None),
+                Err(legacy) => {
+                    // Переменные сверх legacy-набора (`$host`, `$remote_addr`,
+                    // `$http_*`, `$proxy_add_x_forwarded_for`) — полноценный
+                    // шаблон, в том числе с `auth_request_set`-переменными.
+                    if !text.contains('$') {
+                        return Err(legacy);
+                    }
+                    let template = vars::parse_template(text, false, known).map_err(|message| {
+                        placed.invalid(format!("proxy_set_header: {message}"))
+                    })?;
+                    (HeaderVal::Literal(String::new()), Some(template))
+                }
+            };
             if !draft.headers_local {
                 draft.headers.clear();
                 draft.headers_local = true;
@@ -3784,6 +3851,7 @@ fn apply_proxy(
             draft.headers.push(SetHeader {
                 name: args[0].clone(),
                 value,
+                template,
             });
         }
         "proxy_hide_header" => {
@@ -3791,7 +3859,80 @@ fn apply_proxy(
             if !header_token(&name) {
                 return Err(placed.invalid("proxy_hide_header: имя"));
             }
+            if !draft.hide_local {
+                draft.hide.clear();
+                draft.hide_local = true;
+            }
             draft.hide.push(name.to_ascii_lowercase());
+        }
+        "proxy_pass_header" => {
+            let name = one_string(args, placed)?;
+            if !header_token(&name) {
+                return Err(placed.invalid("proxy_pass_header: имя"));
+            }
+            if !draft.pass_headers_local {
+                draft.pass_headers.clear();
+                draft.pass_headers_local = true;
+            }
+            draft.pass_headers.push(name.to_ascii_lowercase());
+        }
+        "proxy_ignore_headers" => {
+            if args.is_empty() {
+                return Err(placed.invalid("proxy_ignore_headers: field ..."));
+            }
+            let mut mask = 0u32;
+            for arg in args {
+                let Some(bit) = crate::proxy::ignore_header_bit(arg) else {
+                    return Err(placed.invalid(format!("proxy_ignore_headers: {arg}")));
+                };
+                mask |= bit;
+            }
+            if !draft.ignore_headers_local {
+                draft.ignore_headers = 0;
+                draft.ignore_headers_local = true;
+            }
+            draft.ignore_headers |= mask;
+        }
+        "proxy_method" => {
+            if args.len() != 1 {
+                return Err(placed.invalid("proxy_method: method"));
+            }
+            if draft.method_local {
+                return Err(placed.invalid("proxy_method: директива уже задана"));
+            }
+            draft.method = Some(parse_proxy_method(&args[0], placed, known)?);
+            draft.method_local = true;
+        }
+        "proxy_set_body" => {
+            if args.len() != 1 {
+                return Err(placed.invalid("proxy_set_body: value"));
+            }
+            if draft.set_body_local {
+                return Err(placed.invalid("proxy_set_body: директива уже задана"));
+            }
+            let template = vars::parse_template(&args[0], false, known)
+                .map_err(|message| placed.invalid(format!("proxy_set_body: {message}")))?;
+            draft.set_body = Some(match template.as_static() {
+                Some(text) => {
+                    crate::proxy::ProxyBody::Literal(bytes::Bytes::copy_from_slice(text.as_bytes()))
+                }
+                None => crate::proxy::ProxyBody::Template(template),
+            });
+            draft.set_body_local = true;
+        }
+        "proxy_pass_request_headers" => {
+            if draft.pass_request_headers_local {
+                return Err(placed.invalid("proxy_pass_request_headers: директива уже задана"));
+            }
+            draft.pass_request_headers = Some(on_off(args, placed, name)?);
+            draft.pass_request_headers_local = true;
+        }
+        "proxy_pass_request_body" => {
+            if draft.pass_request_body_local {
+                return Err(placed.invalid("proxy_pass_request_body: директива уже задана"));
+            }
+            draft.pass_request_body = Some(on_off(args, placed, name)?);
+            draft.pass_request_body_local = true;
         }
         "proxy_redirect" => {
             if args.is_empty() || args.len() > 2 {
@@ -4879,6 +5020,64 @@ fn header_val(directive: &str, text: &str, placed: &Placed) -> Result<HeaderVal,
     }
 }
 
+/// `proxy_method`: литерал проверяется как HTTP-token сразу; шаблон
+/// (nginx 1.11.6+) разбирается как complex value и проверяется на допустимые
+/// литеральные части. Пустое/пробельное/управляющее значение — ошибка.
+fn parse_proxy_method(
+    text: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<crate::proxy::ProxyMethod, ConfigError> {
+    if text.is_empty() {
+        return Err(placed.invalid("proxy_method: пустой метод"));
+    }
+    if !text.contains('$') {
+        let method = hyper::Method::from_bytes(text.as_bytes()).map_err(|_| {
+            placed.invalid(format!("proxy_method: недопустимый HTTP-метод ({text})"))
+        })?;
+        return Ok(crate::proxy::ProxyMethod::Literal(method));
+    }
+    let template = vars::parse_template(text, false, known)
+        .map_err(|message| placed.invalid(format!("proxy_method: {message}")))?;
+    if !method_template_literal_ok(text) {
+        return Err(placed.invalid("proxy_method: недопустимый HTTP-метод"));
+    }
+    Ok(crate::proxy::ProxyMethod::Template(template))
+}
+
+/// Литеральные куски шаблона метода — только символы HTTP-token (RFC 7230
+/// tchar); `$var`/`${var}` пропускаются. Защищает от пробелов и CRLF в
+/// request-line (в т.ч. после подстановки).
+fn method_template_literal_ok(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at] == b'$' {
+            at += 1;
+            if at < bytes.len() && bytes[at] == b'{' {
+                match text[at..].find('}') {
+                    Some(end) => at += end + 1,
+                    None => return false,
+                }
+            } else {
+                while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                    at += 1;
+                }
+            }
+            continue;
+        }
+        if !method_token_byte(bytes[at]) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+fn method_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
 fn parse_upstream(
     args: &[String],
     body: &[Stmt],
@@ -5696,6 +5895,23 @@ fn build_proxy(
         .temp_path
         .clone()
         .unwrap_or_else(|| (defaults.temp_path.clone(), defaults.temp_levels.clone()));
+    // ngx_http_upstream_hide_headers_hash: дефолтный nginx hide-список минус
+    // proxy_pass_header, затем явные proxy_hide_header (явный hide сильнее).
+    let mut hide: Vec<String> = crate::proxy::DEFAULT_HIDE_HEADERS
+        .iter()
+        .filter(|field| {
+            !draft
+                .pass_headers
+                .iter()
+                .any(|passed| passed.eq_ignore_ascii_case(field))
+        })
+        .map(|field| (*field).to_string())
+        .collect();
+    for field in &draft.hide {
+        if !hide.iter().any(|hidden| hidden.eq_ignore_ascii_case(field)) {
+            hide.push(field.clone());
+        }
+    }
     Ok(Proxy {
         target,
         resolver: draft.resolver.clone(),
@@ -5703,7 +5919,12 @@ fn build_proxy(
         uri,
         headers: draft.headers.clone(),
         headers_custom: !draft.headers.is_empty(),
-        hide: draft.hide.clone(),
+        hide,
+        method: draft.method.clone(),
+        set_body: draft.set_body.clone(),
+        pass_request_headers: draft.pass_request_headers.unwrap_or(true),
+        pass_request_body: draft.pass_request_body.unwrap_or(true),
+        ignore_headers: draft.ignore_headers,
         redirects,
         cookie_domains: draft.cookie_domains.clone().unwrap_or_default(),
         cookie_paths: draft.cookie_paths.clone().unwrap_or_default(),
@@ -5864,6 +6085,7 @@ fn apply_grpc(
             draft.headers.push(SetHeader {
                 name: args[0].clone(),
                 value,
+                template: None,
             });
         }
         "grpc_hide_header" => {

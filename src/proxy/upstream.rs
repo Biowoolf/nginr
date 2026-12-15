@@ -64,6 +64,11 @@ pub struct Peer {
 pub struct SetHeader {
     pub name: String,
     pub value: HeaderVal,
+    /// Значение-шаблон, не входящее в legacy-набор (`$host`, `$remote_addr`,
+    /// `$http_*`, `$proxy_add_x_forwarded_for`). Раскрывается в `http.rs`
+    /// после access/auth (там доступны `auth_request_set`-переменные) и
+    /// заменяется на `HeaderVal::Literal`; `None` — legacy-значение.
+    pub template: Option<Template>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +80,61 @@ pub enum HeaderVal {
     Http(String),
     ForwardedFor,
 }
+
+/// `proxy_method`: литеральный HTTP-метод (проверен при загрузке) либо
+/// шаблон, раскрываемый на запросе.
+#[derive(Debug, Clone)]
+pub enum ProxyMethod {
+    Literal(Method),
+    Template(Template),
+}
+
+/// `proxy_set_body`: готовые байты либо шаблон для раскрытия на запросе.
+#[derive(Debug, Clone)]
+pub enum ProxyBody {
+    Literal(Bytes),
+    Template(Template),
+}
+
+/// `proxy_ignore_headers` — битовая маска, как `ngx_http_upstream_ignore_headers_masks`.
+pub const IGNORE_X_ACCEL_REDIRECT: u32 = 1 << 0;
+pub const IGNORE_X_ACCEL_EXPIRES: u32 = 1 << 1;
+pub const IGNORE_X_ACCEL_LIMIT_RATE: u32 = 1 << 2;
+pub const IGNORE_X_ACCEL_BUFFERING: u32 = 1 << 3;
+pub const IGNORE_X_ACCEL_CHARSET: u32 = 1 << 4;
+pub const IGNORE_EXPIRES: u32 = 1 << 5;
+pub const IGNORE_CACHE_CONTROL: u32 = 1 << 6;
+pub const IGNORE_SET_COOKIE: u32 = 1 << 7;
+pub const IGNORE_VARY: u32 = 1 << 8;
+
+/// Имена `proxy_ignore_headers` (nginx принимает их без учёта регистра).
+pub fn ignore_header_bit(name: &str) -> Option<u32> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "x-accel-redirect" => IGNORE_X_ACCEL_REDIRECT,
+        "x-accel-expires" => IGNORE_X_ACCEL_EXPIRES,
+        "x-accel-limit-rate" => IGNORE_X_ACCEL_LIMIT_RATE,
+        "x-accel-buffering" => IGNORE_X_ACCEL_BUFFERING,
+        "x-accel-charset" => IGNORE_X_ACCEL_CHARSET,
+        "expires" => IGNORE_EXPIRES,
+        "cache-control" => IGNORE_CACHE_CONTROL,
+        "set-cookie" => IGNORE_SET_COOKIE,
+        "vary" => IGNORE_VARY,
+        _ => return None,
+    })
+}
+
+/// Заголовки, которые nginx по умолчанию не отдаёт клиенту
+/// (`ngx_http_proxy_hide_headers`); `proxy_pass_header` снимает запрет.
+pub const DEFAULT_HIDE_HEADERS: &[&str] = &[
+    "date",
+    "server",
+    "x-pad",
+    "x-accel-expires",
+    "x-accel-redirect",
+    "x-accel-limit-rate",
+    "x-accel-buffering",
+    "x-accel-charset",
+];
 
 #[derive(Debug)]
 pub struct Group {

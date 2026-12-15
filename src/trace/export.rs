@@ -699,6 +699,33 @@ pub(crate) fn build_test_root_full(
     max_spans: usize,
     tail: TraceTail,
 ) -> (Span, Capture) {
+    build_test_root_full_with_vendor(
+        name,
+        request_id,
+        parent,
+        remote,
+        local_head_sampled,
+        slow_ms,
+        max_spans,
+        tail,
+        None,
+    )
+}
+
+/// Тестовый конструктор root-спана с явной vendor-записью tracestate.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_test_root_full_with_vendor(
+    name: &'static str,
+    request_id: u64,
+    parent: Option<TraceContext>,
+    remote: RemoteState,
+    local_head_sampled: bool,
+    slow_ms: u64,
+    max_spans: usize,
+    tail: TraceTail,
+    tracestate_vendor: Option<&str>,
+) -> (Span, Capture) {
     let sink: Capture = Arc::new(Mutex::new(Vec::new()));
     let span = root_span(
         name,
@@ -709,6 +736,7 @@ pub(crate) fn build_test_root_full(
         slow_ms,
         max_spans,
         tail,
+        tracestate_vendor,
         Emit::Capture(Arc::clone(&sink)),
     );
     (span, sink)

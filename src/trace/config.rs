@@ -8,6 +8,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
 
+use super::propagation::validate_tracestate_vendor;
+
 const DEFAULT_SLOW_MS: u64 = 1_000;
 const DEFAULT_MAX_SPANS_PER_TRACE: usize = 64;
 const DEFAULT_QUEUE_CAPACITY: usize = 1024;
@@ -282,6 +284,11 @@ pub struct TraceConfig {
     pub ca_certificate: Option<PathBuf>,
     /// Разобранные корни из `ca_certificate`; `None` — встроенные webpki-roots.
     pub(crate) custom_ca: Option<TraceCa>,
+    /// Собственная vendor-запись `key=value` для исходящего `tracestate`
+    /// (`NGINR_TRACE_TRACESTATE_VENDOR`). `None` — исходный tracestate
+    /// передаётся без изменений. Значение не является секретом, но и не
+    /// логируется.
+    pub tracestate_vendor: Option<String>,
 }
 
 impl Default for TraceConfig {
@@ -302,6 +309,7 @@ impl Default for TraceConfig {
             export_backoff: Duration::from_millis(DEFAULT_EXPORT_BACKOFF_MS),
             ca_certificate: None,
             custom_ca: None,
+            tracestate_vendor: None,
         }
     }
 }
@@ -409,6 +417,14 @@ impl TraceConfig {
             Some(raw) if !raw.trim().is_empty() => Some(TraceEndpoint::parse(&raw)?),
             _ => None,
         };
+        let tracestate_vendor = match get("NGINR_TRACE_TRACESTATE_VENDOR")? {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(validate_tracestate_vendor(&raw).ok_or_else(|| {
+                    "NGINR_TRACE_TRACESTATE_VENDOR: ожидается один валидный key=value".to_string()
+                })?)
+            }
+            _ => None,
+        };
         let service_name = match get("NGINR_TRACE_SERVICE_NAME")? {
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -440,6 +456,7 @@ impl TraceConfig {
             export_backoff,
             ca_certificate,
             custom_ca,
+            tracestate_vendor,
         })
     }
 }

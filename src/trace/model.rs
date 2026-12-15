@@ -10,7 +10,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use super::config::TraceTail;
 use super::export::{enqueue_batch, CONFIG, COUNTERS, ENABLED};
-use super::propagation::RemoteState;
+use super::propagation::{merge_tracestate, validate_tracestate_vendor, BaggageEntry, RemoteState};
 use super::util::{all_zero, hex, lock};
 
 /// Контекст спана: W3C-идентификаторы и ссылка на recorder трейса.
@@ -78,6 +78,24 @@ impl TraceContext {
     /// 16 шестнадцатеричных символов в нижнем регистре.
     pub fn span_id_hex(&self) -> String {
         hex(&self.span_id)
+    }
+
+    /// Записи baggage с декодированными значениями в исходном порядке.
+    ///
+    /// Дубликаты ключей сохраняются; исходная нормализованная строка с
+    /// properties остаётся в [`TraceContext::baggage`] для передачи дальше.
+    /// Метод не пишет значения в логи и атрибуты.
+    pub fn baggage_iter(&self) -> std::vec::IntoIter<BaggageEntry> {
+        super::propagation::baggage_iter(self.baggage.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| Vec::new().into_iter())
+    }
+
+    /// Декодированное значение первого вхождения `name` (точное совпадение
+    /// ключа). `None`, если baggage отсутствует или такого ключа нет.
+    pub fn baggage_value(&self, name: &str) -> Option<String> {
+        self.baggage_iter()
+            .find(|entry| entry.key == name)
+            .map(|entry| entry.value)
     }
 
     /// Заголовок `traceparent` для исходящей передачи. Для нулевого контекста
@@ -663,6 +681,7 @@ pub fn start_root_with_remote(
         config.slow_ms,
         config.max_spans_per_trace,
         config.tail,
+        config.tracestate_vendor.as_deref(),
         Emit::Global,
     )
 }
@@ -677,6 +696,7 @@ pub(super) fn root_span(
     slow_ms: u64,
     max_spans: usize,
     tail: TraceTail,
+    tracestate_vendor: Option<&str>,
     emit: Emit,
 ) -> Span {
     let started = Instant::now();
@@ -703,12 +723,23 @@ pub(super) fn root_span(
     } else {
         None
     };
-    let propagation = if remote.is_empty() {
+    // Собственная vendor-запись применяется к уже провалидированному
+    // входящему состоянию и попадает в root-контекст, поэтому все дочерние
+    // спаны и существующие исходящие proxy/gRPC-вызовы видят один и тот же
+    // merged tracestate без изменения потребителей.
+    let tracestate = match tracestate_vendor {
+        Some(vendor) if validate_tracestate_vendor(vendor).is_some() => {
+            merge_tracestate(remote.tracestate.as_deref(), vendor)
+        }
+        _ => remote.tracestate,
+    };
+    let baggage = remote.baggage;
+    let propagation = if tracestate.is_none() && baggage.is_none() {
         None
     } else {
         Some(Arc::new(Propagation {
-            tracestate: remote.tracestate,
-            baggage: remote.baggage,
+            tracestate,
+            baggage,
         }))
     };
     let request_id = i64::try_from(request_id).unwrap_or(i64::MAX);
