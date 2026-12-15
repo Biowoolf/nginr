@@ -23,7 +23,7 @@
 | [extra/mod.rs](../src/extra/mod.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex/stub_status, image/XSLT, secure link, FLV/MP4 и OTel-спаны; каталог уже разбит на подмодули, подробности ниже. | ~4,6 тыс. строк в каталоге |
 | [tls/mod.rs](../src/tls/mod.rs) | Профили rustls: серверный конфиг, сертификаты/SNI, CRL, mTLS, сессии, клиентский TLS и QUIC; каталог уже разбит на подмодули, подробности ниже. | ~2,2 тыс. строк в каталоге |
 | [acme/mod.rs](../src/acme/mod.rs) | ACME-клиент: заказы, проверки владения, получение и продление сертификатов; каталог уже разбит на подмодули, подробности ниже. | ~2,1 тыс. строк в каталоге |
-| [dns/mod.rs](../src/dns/mod.rs) | Отдельное async DNS-ядро (DNS-01 partial): `Resolver`/`ResolverConfig`, A/AAAA, failover, TTL/negative cache, singleflight; в parser/proxy пока не подключено. | ~2,3 тыс. строк в каталоге (25 тестов) |
+| [dns/mod.rs](../src/dns/mod.rs) | async DNS-ядро и интеграция DNS-01/02/03: `Resolver`/`ResolverConfig`, A/AAAA, failover, TTL/negative cache, singleflight; resolver и proxy_pass hostname, upstream hostname при старте. | ~2,4 тыс. строк в каталоге (26 тестов) |
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
 | [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
 | [vars.rs](../src/vars.rs) | Переменные запроса: подстановка в шаблоны, rewrite и access log. | ~1,8 тыс. строк, ~61 КБ |
@@ -135,15 +135,15 @@
 
 ## Каталог `dns/`
 
-Новый отдельный async DNS-модуль для будущей DNS-01; в `src/lib.rs` подключён только `mod dns`, parser/proxy его пока не вызывают. Подмодули:
+Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, per-request resolve в proxy_pass, hostname в upstream при старте; `src/lib.rs` подключает `mod dns`. Подмодули:
 
 | Файл | Ответственность | Строк |
 |---|---|---|
-| [mod.rs](../src/dns/mod.rs) | `Resolver`/`ResolverConfig`/`ResolveError`: shared cache/round-robin, absolute timeout, A/AAAA concurrent, UDP→TCP fallback, CNAME, TTL/`valid`/negative cache, bounded LRU, singleflight до 64. | 765 |
+| [mod.rs](../src/dns/mod.rs) | `Resolver`/`ResolverConfig`/`ResolveError`: shared cache/round-robin, absolute timeout, A/AAAA concurrent, UDP→TCP fallback, CNAME, TTL/`valid`/negative cache, bounded LRU, singleflight до 64; интеграция resolver/proxy. | 788 |
 | [wire.rs](../src/dns/wire.rs) | DNS wire: нормализация имени, encode query, разбор response/records A/AAAA/CNAME/SOA, compression pointers/loop limits. | 340 |
-| [tests.rs](../src/dns/tests.rs) | 25 модульных тестов с fake UDP+TCP: TTL/valid/negative/NODATA/NXDOMAIN/failover/timeout/malformed/TC TCP/CNAME/loop/concurrent/bounded. | 1 171 |
+| [tests.rs](../src/dns/tests.rs) | 26 модульных тестов с fake UDP+TCP: TTL/valid/negative/NODATA/NXDOMAIN/failover/timeout/malformed/TC TCP/CNAME/loop/concurrent/bounded/ipv4=false. | 1 206 |
 
-Пока это standalone core: `resolver` в конфиге не принимается, EDNS0/DNSSEC/SRV/search/`ipv4=off`/persistent cache отсутствуют; DNS-01 остаётся открытым (ядро готово).
+Ограничения: upstream hostname не делает TTL dynamic re-resolution (всегда ОС при старте); `proxy_pass` с `$` не поддержан; CONNECT только startup addrs; hostname gRPC/FastCGI и др. не поддержан; EDNS0/DNSSEC/SRV/search/persistent cache отсутствуют.
 
 ## Каталог `mail/`
 
@@ -255,7 +255,7 @@
 Тесты `proxy::tests` разнесены по тематическим файлам без изменения сценариев.
 [tests.rs](../src/proxy/tests.rs) остался фасадом: общие `use` и `include!("tests/<group>.rs")`.
 Фрагменты включаются в тот же модуль, поэтому путь `proxy::tests` и полные имена всех
-139 тестов сохранены. `common.rs` содержит общие помощники (`Mock`, `Running`, `conf`, `ask`,
+146 тестов сохранены/добавлены. `common.rs` содержит общие помощники (`Mock`, `Running`, `conf`, `ask`,
 `read_message`), остальные файлы — тесты и их локальные помощники.
 
 | Файл | Ответственность | Строк | Тестов |
@@ -279,6 +279,7 @@
 | [rewrite.rs](../src/proxy/tests/rewrite.rs) | Host для plain HTTP, `proxy_redirect`/Refresh, cookie domain/path/flags, наследование/валидация, rewrite заголовков в HTTP/2. | 684 | 13 |
 | [cache_policy.rs](../src/proxy/tests/cache_policy.rs) | Политика кэша: разбор, bypass/no-cache, методы и HEAD→GET, min_uses, статус кэша. | 696 | 11 |
 | [cache_refresh.rs](../src/proxy/tests/cache_refresh.rs) | Ревалидация 304/200, background update/use_stale updating, single-flight, refresh-слоты, HEAD. | 871 | 8 |
+| [dns.rs](../src/proxy/tests/dns.rs) | DNS-01/02/03: fake DNS TTL1 change/RR, dead адрес fallback, slow DNS не блокирует IP, NXDOMAIN, upstream все OS A/AAAA, localhost startup. | 518 | 7 |
 
 ## Куда добавлять код
 

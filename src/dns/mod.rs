@@ -12,10 +12,11 @@
 //! * Nameservers are tried round-robin, then cyclically for failover. SERVFAIL,
 //!   other error RCODEs, malformed replies and transport errors move to the
 //!   next server while the deadline permits. NOERROR and NXDOMAIN are final.
-//! * `ipv6` defaults to true. With true, A and AAAA are queried concurrently.
-//!   A successful family is returned even if the other family fails; if both
-//!   fail, the more significant error is returned (timeout/transport/server,
-//!   then NXDOMAIN, then NODATA). With false, no AAAA query is made.
+//! * `ipv6` and `ipv4` both default to true. With both true, A and AAAA are
+//!   queried concurrently. A successful family is returned even if the other
+//!   family fails; if both fail, the more significant error is returned
+//!   (timeout/transport/server, then NXDOMAIN, then NODATA). With one family
+//!   disabled, no query of that type is made.
 //! * Returned addresses are deduplicated and sorted (IPv4 before IPv6), so the
 //!   order is stable. A positive entry's DNS lifetime is the minimum TTL over
 //!   the returned records and every CNAME on the path. A TTL of zero is not
@@ -31,10 +32,6 @@
 //!   The default capacity is 1024 (A and AAAA entries each occupy one slot).
 //!   At most 64 in-flight single-flight tasks are created; beyond that lookups
 //!   run inline instead of spawning.
-
-// The parser/proxy wiring is intentionally a separate follow-up: until then
-// this independent core is compiled and exercised by its own unit tests.
-#![allow(dead_code)]
 
 mod wire;
 
@@ -73,6 +70,10 @@ pub(crate) struct ResolverConfig {
     pub(crate) timeout: Duration,
     /// Query AAAA in addition to A. Defaults to true.
     pub(crate) ipv6: bool,
+    /// Query A in addition to AAAA. Defaults to true. Added for the nginx
+    /// `resolver ... ipv4=off` parser option; disabling both families is not
+    /// useful and the parser rejects it.
+    pub(crate) ipv4: bool,
     /// Override cache lifetimes for positive and negative entries. Zero means
     /// "do not cache".
     pub(crate) valid: Option<Duration>,
@@ -92,6 +93,7 @@ impl ResolverConfig {
             nameservers,
             timeout,
             ipv6: true,
+            ipv4: true,
             valid: None,
             cache_capacity: Self::DEFAULT_CACHE_CAPACITY,
         }
@@ -210,6 +212,15 @@ pub(crate) struct Resolver {
     state: Arc<State>,
 }
 
+impl std::fmt::Debug for Resolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Resolver")
+            .field("config", &self.state.config)
+            .finish()
+    }
+}
+
 impl Resolver {
     pub(crate) fn new(config: ResolverConfig) -> Self {
         Self {
@@ -229,17 +240,28 @@ impl Resolver {
         }
 
         let deadline = deadline_after(self.state.config.timeout);
-        if self.state.config.ipv6 {
-            let a = self.resolve_qtype(&canonical, Qtype::A, deadline);
-            let aaaa = self.resolve_qtype(&canonical, Qtype::Aaaa, deadline);
-            let (a, aaaa) = tokio::join!(a, aaaa);
-            combine_family_results(a, aaaa)
-        } else {
-            self.resolve_qtype(&canonical, Qtype::A, deadline).await
+        match (self.state.config.ipv4, self.state.config.ipv6) {
+            (true, true) => {
+                let a = self.resolve_qtype(&canonical, Qtype::A, deadline);
+                let aaaa = self.resolve_qtype(&canonical, Qtype::Aaaa, deadline);
+                let (a, aaaa) = tokio::join!(a, aaaa);
+                combine_family_results(a, aaaa)
+            }
+            (true, false) => self.resolve_qtype(&canonical, Qtype::A, deadline).await,
+            (false, true) => self.resolve_qtype(&canonical, Qtype::Aaaa, deadline).await,
+            (false, false) => Err(ResolveError::NoData),
         }
     }
 
+    /// Effective resolver configuration. Used by the parser/proxy tests and
+    /// diagnostics; cloning it does not clone the shared cache.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn config(&self) -> &ResolverConfig {
+        &self.state.config
+    }
+
     /// Number of unexpired cache entries (positive and negative).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn cache_len(&self) -> usize {
         let now = Instant::now();
         let mut inner = self.state.inner.lock().await;
@@ -249,6 +271,7 @@ impl Resolver {
 
     /// Remove all stored cache entries. In-flight lookups may populate the
     /// cache again when they finish.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn clear(&self) {
         self.state.inner.lock().await.cache.clear();
     }

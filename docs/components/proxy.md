@@ -10,6 +10,7 @@
 ## Контракты
 
 - `https://` работает для direct и `upstream`-группы (логический host/TLS-имя сохраняются); `$` в `proxy_pass` по-прежнему отвергается. `proxy_ssl_verify` по умолчанию on; поддерживаемые `proxy_ssl_*` и ограничения — в [user.md](../user.md).
+- DNS-01/02/03: `proxy_pass http://host[:port][/uri]` без `$`: без `resolver` startup OS resolve всех A/AAAA (dedup, IPv4 первыми) в static `HostTarget`; с resolver — async `src/dns/` на каждый запрос, TTL/negative cache/singleflight, Timeout→504, NXDOMAIN/NODATA/SERVFAIL/format/transport→502, bounded `resolver_timeout`. RR-курсор на запрос сдвигает стартовый адрес; connect timeout/reset ротирует оставшиеся адреса по `*_next_upstream` (GET/HEAD/OPTIONS default); TLS `tls_host` остаётся hostname, пул учитывает addr; hostname не keepalive-пулится. Ограничения: `upstream server hostname` всегда startup OS (без TTL dynamic re-resolution), `proxy_pass` с `$` и hostname в gRPC/FastCGI и др. не поддержаны, CONNECT только startup addrs.
 - PROXY-01: `src/proxy/rewrite.rs` до кэша переписывает `Location`/`Refresh` (`proxy_redirect`) и `Domain`/`Path`/флаги в `Set-Cookie` (`proxy_cookie_domain`/`path`/`flags`); правила наследуются/переопределяются, regex без capture-replacement, значения `Set-Cookie` не логируются.
 - В группе один способ выбора. Липкая кука перекрывает его, пока её сервер жив. `sticky route` и `sticky learn` не принимаются.
 - Повтор на другом сервере — для GET, HEAD и OPTIONS, плюс методы из `proxy_next_upstream`, если назван `non_idempotent`.

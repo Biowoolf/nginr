@@ -19,6 +19,8 @@
 | `packaging/oci/compose.yaml` | Пример Compose: read-only rootfs, tmpfs `/tmp`, named volume `/var/lib/nginr`, `cap_drop: ALL`, `no-new-privileges`, публикация только на `127.0.0.1:8080`. |
 | `scripts/build-oci.ps1` | Сборка через `docker buildx build` из Windows PowerShell 5.1+/PowerShell 7: `-ImageTag`, `-Version`, `-Commit`, `-Arch`, `-MultiArch`, `-Push`, `-Attest`, `-Builder`. |
 | `scripts/build-oci.sh` | То же для POSIX sh/Linux (`--tag`, `--version`, `--commit`, `--arch`, `--multiarch`, `--push`, `--attest`, `--builder`). |
+| `scripts/sign-release.sh`, `scripts/sign-release.ps1` | Подпись только внешними ключами: deb/rpm (GPG), `cosign-image`/`verify-image` (digest-pinned OCI), `cosign-blob`. `cosign-image`/`verify-image` проверены только `--dry-run`/`-DryRun`; реальной подписи образа нет. |
+| `packaging/ci/release.gitlab-ci.yml` | **Шаблон, не подключён к `.gitlab-ci.yml`.** Manual-only задания для тегов `vX.Y.Z`: `release:deb/rpm/oci/sbom/checksums`; OCI-задание собирает `linux/amd64` через `scripts/build-oci.sh --load` и сохраняет `docker save` tar. Публикации, подписи и attest нет; задания не запускались. |
 
 ## Что внутри образа
 
@@ -413,8 +415,32 @@ registry digest.
 
 **Не проверено:** сборка/запуск `linux/arm64` (только наличие arm64 в
 индексах базовых образов), реальный push в registry, digest pin из registry,
-подпись cosign и её проверка, CI, TLS/8443/HTTP3, rootless Docker/Podman,
-Kubernetes/OpenShift. Список оставшихся работ для полного D2 — ниже.
+реальная подпись cosign OCI-образа и её проверка, запуск CI, TLS/8443/HTTP3,
+rootless Docker/Podman, Kubernetes/OpenShift. Список оставшихся работ для
+полного D2 — ниже.
+
+### Подпись и CI: добавлены только скрипты и шаблон (2026-12-15)
+
+- `scripts/sign-release.sh` и `scripts/sign-release.ps1` поддерживают
+  `cosign-image REF...` (`cosign sign --yes --key …`, только digest
+  `@sha256:<64 hex>`), `verify-image` (публичный ключ), `cosign-blob` и
+  GPG-подпись deb/rpm. Ключ только внешний; путь/GPG home внутри репозитория
+  отклоняется; `--dry-run`/`-DryRun` печатает команды. **Реальной подписи
+  OCI-образа нет**: `cosign-image` и `verify-image` проверены только
+  `--dry-run` (нет registry/образа для подписи). `cosign-blob` проверен на
+  cosign v3.1.6 с одноразовым тестовым ключом: bundle `.sigstore.json`
+  (3835 байт, mediaType `application/vnd.dev.sigstore.bundle.v0.3+json`,
+  1 tlog entry и timestamp), `cosign verify-blob --key … --bundle …` → OK,
+  порча блоба отклоняется. Это тестовая подпись блоба, не релизная подпись;
+  для key-based `sign-blob` v3 обращался к TUF (без сети — ошибка), так что
+  подпись не офлайн.
+- `packaging/ci/release.gitlab-ci.yml` — отдельный **шаблон**: manual
+  tag-задания `release:deb`, `release:rpm`, `release:oci`, `release:sbom`,
+  `release:checksums`. Активный `.gitlab-ci.yml` не менялся, шаблон не
+  подключён и ни разу не запускался (в т.ч. в GitLab); OCI-задание
+  собирает только `linux/amd64` с `--load`, без push и подписи.
+- D2 по-прежнему не принят: arm64, registry digest, реальная cosign-подпись
+  OCI, проверка attestations после публикации и запуск CI отсутствуют.
 
 ## Что остаётся для полного D2
 
@@ -422,10 +448,13 @@ Kubernetes/OpenShift. Список оставшихся работ для пол
   (нативно или через QEMU), проверка манифеста из двух платформ.
 - Публикация в реальный registry, получение и фиксация digest в примерах;
   проверка, что registry сохраняет и отдаёт BuildKit SBOM/provenance.
-- Cosign: подпись и проверка keyless/ключом, политика identity/issuer,
-  ротация ключей; ни подписи, ни ключей в репозитории сейчас нет.
+- Cosign: реальная подпись и проверка OCI-образа keyless/ключом, политика
+  identity/issuer, ротация ключей; скрипты `scripts/sign-release.*` и тест
+  `cosign-blob` на одноразовом ключе добавлены, но ни подписи OCI-образа, ни
+  ключей в репозитории сейчас нет.
 - CI-задания сборки/публикации/attestation/smoke, защищённые секреты
-  registry, release notes; `.gitlab-ci.yml` в этом изменении не менялся.
+  registry, release notes; шаблон `packaging/ci/release.gitlab-ci.yml` есть,
+  но не подключён и не запускался, `.gitlab-ci.yml` не менялся.
 - Выбор лицензии и `LICENSE`/`NOTICE` (блокер D1/public release), проверка
   лицензий зависимостей.
 - Сканирование уязвимостей образа, фиксация baseline digest базовых

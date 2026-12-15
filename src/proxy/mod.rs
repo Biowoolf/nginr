@@ -14,7 +14,7 @@ pub use rewrite::{
     COOKIE_SAMESITE_STRICT, COOKIE_SECURE_OFF, COOKIE_SECURE_ON,
 };
 pub(crate) use upstream::{Balance, HashKey, RandomTwo, Sticky};
-pub use upstream::{Group, HeaderVal, Peer, SetHeader, Target};
+pub use upstream::{Group, HeaderVal, HostTarget, Peer, SetHeader, Target};
 
 use cache::*;
 use protocol::*;
@@ -55,6 +55,10 @@ use crate::vars::Template;
 #[derive(Debug, Clone)]
 pub struct Proxy {
     pub target: Target,
+    /// nginx `resolver` effective for this location. Present only when the
+    /// configuration defines one; hostname targets are then resolved through
+    /// this async DNS core instead of being resolved once at startup.
+    pub(crate) resolver: Option<Arc<crate::dns::Resolver>>,
     /// TLS-профиль обычного HTTP/1.1 upstream; `None` для `http://`.
     /// Собирается один раз при загрузке конфига и неизменяем.
     pub(crate) tls: Option<Arc<crate::tls::TlsClientProfile>>,
@@ -659,6 +663,24 @@ async fn drive_inner(
         &input.headers
     };
     let allows = allows_retry(proxy, &input.method);
+    // A hostname target resolves once per request (the DNS core coalesces
+    // concurrent lookups and caches according to the record TTL). A resolver
+    // failure never reaches a plaintext retry: timeout -> 504, other DNS
+    // errors -> 502. The lookup is bounded by `resolver_timeout`.
+    let mut host_addrs: Vec<SocketAddr> = Vec::new();
+    let mut host_start = 0usize;
+    let mut host_next = 0usize;
+    let mut tried_addrs: Vec<SocketAddr> = Vec::new();
+    if let Target::Host(host) = &proxy.target {
+        match host_target_addrs(host, proxy.resolver.as_deref()).await {
+            Ok(addrs) if !addrs.is_empty() => {
+                host_start = host.next_start(addrs.len());
+                host_addrs = addrs;
+            }
+            Ok(_) => return text_response(StatusCode::BAD_GATEWAY),
+            Err(error) => return text_response(resolve_error_status(&error)),
+        }
+    }
     let mut tried = Vec::new();
     let mut single_used = false;
     let mut relaxed = false;
@@ -700,6 +722,26 @@ async fn drive_inner(
                         },
                         guard: Some(guard),
                     }
+                })
+            }
+            Target::Host(_) => {
+                // Walk the (rotated) address list until one has not been
+                // tried in this request. `continue` after a connect failure
+                // therefore rotates to the next resolved address.
+                let mut picked = None;
+                let total = host_addrs.len();
+                while host_next < total {
+                    let addr = host_addrs[(host_start + host_next) % total];
+                    host_next += 1;
+                    if !tried_addrs.contains(&addr) {
+                        tried_addrs.push(addr);
+                        picked = Some(addr);
+                        break;
+                    }
+                }
+                picked.map(|addr| Held {
+                    choice: Choice::Single(addr),
+                    guard: None,
                 })
             }
         };
@@ -1111,6 +1153,39 @@ struct Outgoing<'a> {
 
 fn allows_retry(proxy: &Proxy, method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || proxy.next_non_idempotent
+}
+
+/// Addresses for a `proxy_pass` hostname. With an nginx `resolver` the async
+/// DNS core is authoritative for both the lookup and the TTL cache; without
+/// one the startup OS resolution captured in the target is used.
+async fn host_target_addrs(
+    host: &HostTarget,
+    resolver: Option<&crate::dns::Resolver>,
+) -> Result<Vec<SocketAddr>, crate::dns::ResolveError> {
+    if let Some(resolver) = resolver {
+        // Box the DNS core's future: its combined A/AAAA lookup state is
+        // ~10 KiB. Keeping it inline in `drive_inner` would nearly double
+        // that future and the stack needed by every proxy request, even IP
+        // literal targets that never resolve a name.
+        let addrs = Box::pin(resolver.resolve(&host.host)).await?;
+        Ok(addrs
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, host.port))
+            .collect())
+    } else {
+        Ok(host.static_addrs.clone())
+    }
+}
+
+/// Documented mapping of DNS failures: an exhausted resolver budget -> 504;
+/// NXDOMAIN/NODATA/SERVFAIL/malformed/transport failures -> 502. No other
+/// upstream attempt is made (in particular there is no plaintext fallback).
+fn resolve_error_status(error: &crate::dns::ResolveError) -> StatusCode {
+    if matches!(error, crate::dns::ResolveError::Timeout) {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
 }
 
 /// Запустить отвязанное фоновое обновление просроченной записи GET/HEAD.

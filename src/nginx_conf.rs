@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,8 +23,8 @@ use crate::mail::{
     Door as MailDoor, Protocol as MailProtocol, Runtime as MailRuntime, Session, StartTls,
 };
 use crate::proxy::{
-    Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, MirrorTo, Peer, Proxy, RandomTwo,
-    SetHeader, Sticky, Target,
+    Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, HostTarget, MirrorTo, Peer, Proxy,
+    RandomTwo, SetHeader, Sticky, Target,
 };
 use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, Virt};
 use crate::vars::{
@@ -1368,6 +1368,7 @@ fn parse_http(
             other => return Err(reject(other)),
         }
     }
+    inherit.proxy.commit_resolver();
     for stmt in body {
         let placed = place_of(stmt);
         if let Stmt::Block {
@@ -2155,6 +2156,7 @@ fn parse_server(
             other => return Err(reject(other)),
         }
     }
+    draft.commit_resolver();
     let reply_parent = server.reply.clone();
     let body_parent = server.body.clone();
     let access_parent = server.access.clone();
@@ -2473,6 +2475,7 @@ fn parse_location_block(
     if matches!(location.kind, LocationKind::Regex { .. }) && location.alias.is_some() {
         return Err(placed.invalid("alias у регулярного location не задаётся"));
     }
+    draft.commit_resolver();
     location.draft = draft;
     location.grpc_draft = grpc_draft;
     location.app_draft = apps_draft;
@@ -3463,6 +3466,24 @@ struct ProxyDraft {
     /// Директивы proxy_ssl_*, уже заданные на этом уровне (nginx-подобный
     /// duplicate error). Сбрасывается при входе в дочерний контекст.
     ssl_seen: Vec<String>,
+    /// Effective nginx `resolver` settings (inherited unless overridden at
+    /// this level) and the committed async resolver instance. The instance is
+    /// rebuilt at the end of a context when `resolver_here` or
+    /// `resolver_timeout_here` is set; otherwise the parent's instance is
+    /// inherited (and its cache stays shared).
+    resolver_spec: Option<ResolverSpec>,
+    resolver_timeout: Duration,
+    resolver_here: bool,
+    resolver_timeout_here: bool,
+    resolver: Option<Arc<crate::dns::Resolver>>,
+}
+
+#[derive(Clone)]
+struct ResolverSpec {
+    nameservers: Vec<SocketAddr>,
+    ipv6: bool,
+    ipv4: bool,
+    valid: Option<Duration>,
 }
 
 struct ParsedPass {
@@ -3482,6 +3503,7 @@ struct ParsedPass {
 enum PassTarget {
     Addr(SocketAddr),
     Name(String),
+    Host { host: String, port: u16 },
 }
 
 fn fresh_draft() -> ProxyDraft {
@@ -3555,6 +3577,11 @@ fn fresh_draft() -> ProxyDraft {
         ssl_certificate_key: None,
         ssl_session_reuse: None,
         ssl_seen: Vec::new(),
+        resolver_spec: None,
+        resolver_timeout: Duration::from_secs(30),
+        resolver_here: false,
+        resolver_timeout_here: false,
+        resolver: None,
     }
 }
 
@@ -3579,7 +3606,30 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.cookie_paths_local = false;
     draft.cookie_flags_local = false;
     draft.ssl_seen.clear();
+    draft.resolver_here = false;
+    draft.resolver_timeout_here = false;
     draft
+}
+
+impl ProxyDraft {
+    /// Build the async resolver for this context when `resolver` or
+    /// `resolver_timeout` was set here. Without a local override the inherited
+    /// instance (shared cache) is kept.
+    fn commit_resolver(&mut self) {
+        if !(self.resolver_here || self.resolver_timeout_here) {
+            return;
+        }
+        self.resolver = self.resolver_spec.as_ref().map(|spec| {
+            Arc::new(crate::dns::Resolver::new(crate::dns::ResolverConfig {
+                nameservers: spec.nameservers.clone(),
+                timeout: self.resolver_timeout,
+                ipv6: spec.ipv6,
+                ipv4: spec.ipv4,
+                valid: spec.valid,
+                cache_capacity: crate::dns::ResolverConfig::DEFAULT_CACHE_CAPACITY,
+            }))
+        });
+    }
 }
 
 fn is_proxy_directive(name: &str) -> bool {
@@ -3631,6 +3681,8 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_ssl_conf_command"
             | "proxy_ssl_certificate_cache"
             | "proxy_ssl_key_log"
+            | "resolver"
+            | "resolver_timeout"
     )
 }
 
@@ -3960,6 +4012,20 @@ fn apply_proxy(
         "mirror" => parse_mirror(args, placed, draft)?,
         "mirror_request_body" => {
             draft.mirror_body = Some(on_off(args, placed, name)?);
+        }
+        "resolver" => {
+            if draft.resolver_here {
+                return Err(placed.invalid("resolver: директива уже задана на этом уровне"));
+            }
+            draft.resolver_spec = Some(parse_resolver(args, placed)?);
+            draft.resolver_here = true;
+        }
+        "resolver_timeout" => {
+            if draft.resolver_timeout_here {
+                return Err(placed.invalid("resolver_timeout: директива уже задана на этом уровне"));
+            }
+            draft.resolver_timeout = parse_resolver_timeout(args, placed)?;
+            draft.resolver_timeout_here = true;
         }
         "proxy_cache_purge"
         | "proxy_cache_max_range_offset"
@@ -4654,7 +4720,7 @@ fn parse_upstream(
         let placed = place_of(stmt);
         match stmt {
             Stmt::Dir { name, args, .. } if name == "server" => {
-                peers.push(parse_peer(args, &placed)?);
+                peers.extend(parse_peer(args, &placed)?);
             }
             Stmt::Dir { name, args, .. } if name == "keepalive" => {
                 if keepalive_set {
@@ -4861,11 +4927,27 @@ fn bad_cookie_byte(byte: u8) -> bool {
     byte == b'\r' || byte == b'\n' || byte == b';' || byte == b' ' || byte == 0
 }
 
-fn parse_peer(args: &[String], placed: &Placed) -> Result<Peer, ConfigError> {
+fn parse_peer(args: &[String], placed: &Placed) -> Result<Vec<Peer>, ConfigError> {
     let Some(address) = args.first() else {
         return Err(placed.invalid("server без адреса"));
     };
-    let addr = socket_from_host(address).map_err(|_| placed.invalid("адрес сервера"))?;
+    // An upstream server hostname is resolved once at configuration load with
+    // the system resolver, like nginx's plain `server name:port;`. Every
+    // returned A/AAAA address becomes a peer (IPv4 first). `localhost` and IP
+    // literals keep their previous single-address behaviour.
+    let addrs = if let Ok(addr) = socket_from_host(address) {
+        vec![addr]
+    } else if let Some((host, port)) = hostname_with_port(address) {
+        let port = port.unwrap_or(80);
+        let addrs = os_resolve_host(&host, port)
+            .map_err(|err| placed.invalid(format!("адрес сервера {address}: {err}")))?;
+        if addrs.is_empty() {
+            return Err(placed.invalid(format!("адрес сервера {address}: нет адресов")));
+        }
+        addrs
+    } else {
+        return Err(placed.invalid("адрес сервера"));
+    };
     let mut weight = 1u32;
     let mut max_fails = 1u32;
     let mut fail_timeout = Duration::from_secs(10);
@@ -4913,15 +4995,18 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<Peer, ConfigError> {
             _ => return Err(placed.invalid(format!("server: {key}"))),
         }
     }
-    Ok(Peer {
-        addr,
-        weight,
-        max_fails,
-        fail_timeout,
-        backup,
-        down,
-        route,
-    })
+    Ok(addrs
+        .into_iter()
+        .map(|addr| Peer {
+            addr,
+            weight,
+            max_fails,
+            fail_timeout,
+            backup,
+            down,
+            route: route.clone(),
+        })
+        .collect())
 }
 
 fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, ConfigError> {
@@ -4954,14 +5039,21 @@ fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, Conf
     let default_port = if tls { 443 } else { 80 };
     let target = if let Ok(addr) = socket_with_port(authority, default_port) {
         PassTarget::Addr(addr)
-    } else if upstream_name(authority) {
-        PassTarget::Name(authority.to_string())
+    } else if let Some((host, port)) = hostname_with_port(authority) {
+        match port {
+            // A bare name may refer to an upstream group defined in `http`.
+            // When no such group exists it is a hostname on the scheme's
+            // default port (resolved at load time or through `resolver`).
+            None => PassTarget::Name(host),
+            Some(port) => PassTarget::Host { host, port },
+        }
     } else {
         return Err(placed.invalid("proxy_pass: адрес или upstream"));
     };
     let tls_host = match &target {
         PassTarget::Addr(_) => authority_host(authority),
         PassTarget::Name(name) => name.clone(),
+        PassTarget::Host { host, .. } => host.clone(),
     };
     let host_label = match &target {
         PassTarget::Addr(addr) => {
@@ -4978,6 +5070,13 @@ fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, Conf
             }
         }
         PassTarget::Name(name) => name.clone(),
+        PassTarget::Host { host, port } => {
+            if *port == default_port {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            }
+        }
     };
     Ok(ParsedPass {
         target,
@@ -5042,6 +5141,181 @@ fn socket_with_port(text: &str, default_port: u16) -> Result<SocketAddr, ()> {
     Err(())
 }
 
+const RESOLVER_MAX_TIME_SECS: u64 = 365 * 24 * 60 * 60;
+
+fn parse_resolver(args: &[String], placed: &Placed) -> Result<ResolverSpec, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("resolver: требуется адрес DNS-сервера"));
+    }
+    let mut nameservers = Vec::new();
+    let mut ipv6 = true;
+    let mut ipv4 = true;
+    let mut valid = None;
+    let mut seen_valid = false;
+    let mut seen_ipv6 = false;
+    let mut seen_ipv4 = false;
+    for arg in args {
+        if let Some((key, value)) = arg.split_once('=') {
+            match key {
+                "valid" => {
+                    if seen_valid {
+                        return Err(placed.invalid("resolver: valid= уже задан"));
+                    }
+                    seen_valid = true;
+                    let parsed = parse_time(value)
+                        .map_err(|_| placed.invalid(format!("resolver: valid= ({value})")))?;
+                    if parsed > Duration::from_secs(RESOLVER_MAX_TIME_SECS) {
+                        return Err(placed.invalid("resolver: valid= больше 365 дней"));
+                    }
+                    valid = Some(parsed);
+                }
+                "ipv6" => {
+                    if seen_ipv6 {
+                        return Err(placed.invalid("resolver: ipv6= уже задан"));
+                    }
+                    seen_ipv6 = true;
+                    ipv6 = match value {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(placed.invalid(format!("resolver: ipv6={value}"))),
+                    };
+                }
+                "ipv4" => {
+                    if seen_ipv4 {
+                        return Err(placed.invalid("resolver: ipv4= уже задан"));
+                    }
+                    seen_ipv4 = true;
+                    ipv4 = match value {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(placed.invalid(format!("resolver: ipv4={value}"))),
+                    };
+                }
+                "status_zone" => {
+                    return Err(placed.invalid("resolver: status_zone не поддерживается"));
+                }
+                _ => {
+                    return Err(placed.invalid(format!("resolver: неизвестный параметр ({key})")));
+                }
+            }
+            continue;
+        }
+        match parse_nameserver(arg) {
+            Ok(addr) => nameservers.push(addr),
+            Err(()) => {
+                return Err(placed.invalid(format!("resolver: адрес DNS-сервера ({arg})")));
+            }
+        }
+    }
+    if nameservers.is_empty() {
+        return Err(placed.invalid("resolver: требуется хотя бы один адрес DNS-сервера"));
+    }
+    if !ipv4 && !ipv6 {
+        return Err(placed.invalid("resolver: ipv4=off и ipv6=off одновременно не поддерживаются"));
+    }
+    Ok(ResolverSpec {
+        nameservers,
+        ipv6,
+        ipv4,
+        valid,
+    })
+}
+
+fn parse_resolver_timeout(args: &[String], placed: &Placed) -> Result<Duration, ConfigError> {
+    let text = one_string(args, placed)?;
+    let value = parse_time(&text)
+        .map_err(|_| placed.invalid(format!("resolver_timeout: не время ({text})")))?;
+    if value.is_zero() {
+        return Err(placed.invalid("resolver_timeout: должен быть больше 0"));
+    }
+    if value > Duration::from_secs(RESOLVER_MAX_TIME_SECS) {
+        return Err(placed.invalid("resolver_timeout: больше 365 дней"));
+    }
+    Ok(value)
+}
+
+/// A `resolver` nameserver: `ip`, `ip:port`, `[ipv6]`, `[ipv6]:port` or a bare
+/// IPv6 address. The default port is 53. Hostnames are not accepted, like
+/// nginx's resolver directive.
+fn parse_nameserver(text: &str) -> Result<SocketAddr, ()> {
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return if addr.port() == 0 { Err(()) } else { Ok(addr) };
+    }
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let ip: IpAddr = host.parse().map_err(|_| ())?;
+            let port = if tail.is_empty() {
+                53
+            } else {
+                let port = tail.strip_prefix(':').ok_or(())?;
+                let port: u16 = port.parse().map_err(|_| ())?;
+                if port == 0 {
+                    return Err(());
+                }
+                port
+            };
+            return Ok(SocketAddr::new(ip, port));
+        }
+    }
+    Err(())
+}
+
+/// ASCII hostname accepted by the literal `proxy_pass`/upstream parser. Names
+/// are passed to the DNS core (which normalizes case and the trailing dot).
+fn valid_dns_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    })
+}
+
+/// Split a literal `host`/`host:port` authority. Returns the hostname and the
+/// optional explicit port. IPv6 literals and numeric IPv4 addresses are handled
+/// by [`socket_with_port`] before this helper is consulted.
+fn hostname_with_port(text: &str) -> Option<(String, Option<u16>)> {
+    if text.is_empty() || text.starts_with('[') {
+        return None;
+    }
+    let (host, port) = match text.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() {
+                return None;
+            }
+            let port: u16 = port.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (host, Some(port))
+        }
+        None => (text, None),
+    };
+    if !valid_dns_host(host) {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Startup system resolution of a hostname: collect every A/AAAA address,
+/// IPv4 first (stable) for deterministic round-robin, and deduplicate.
+fn os_resolve_host(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    addrs.sort_by_key(|addr| addr.is_ipv6());
+    addrs.dedup();
+    Ok(addrs)
+}
+
 /// Действующий набор `proxy_redirect` для location.
 ///
 /// Как в nginx (`ngx_http_proxy_merge_loc_conf`): без единой директивы во
@@ -5082,6 +5356,30 @@ fn redirect_rules(
     }
 }
 
+/// A literal hostname target. Without a `resolver` the system resolver is
+/// consulted once at configuration time and every returned A/AAAA address is
+/// kept (IPv4 first). With a `resolver` no OS lookup is made: the async DNS
+/// core resolves the name per request and caches it for the DNS TTL.
+fn build_host_target(
+    host: String,
+    port: u16,
+    resolver: Option<&Arc<crate::dns::Resolver>>,
+) -> Result<Target, ConfigError> {
+    let static_addrs = if resolver.is_some() {
+        Vec::new()
+    } else {
+        let addrs = os_resolve_host(&host, port)
+            .map_err(|err| ConfigError::Invalid(format!("не удалось разрешить {host}: {err}")))?;
+        if addrs.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "имя {host} не разрешается в адрес"
+            )));
+        }
+        addrs
+    };
+    Ok(Target::Host(HostTarget::new(host, port, static_addrs)))
+}
+
 fn build_proxy(
     kind: &LocationKind,
     pass: ParsedPass,
@@ -5103,14 +5401,22 @@ fn build_proxy(
         raw: pass_raw,
     } = pass;
     let redirects = redirect_rules(kind, &pass_raw, uri.is_some(), draft);
+    let default_port = if tls { 443 } else { 80 };
     let target = match pass_target {
         PassTarget::Addr(addr) => Target::Addr(addr),
         PassTarget::Name(ref name) => {
-            let group = upstreams
-                .get(name.as_str())
-                .cloned()
-                .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
-            Target::Group(group)
+            if let Some(group) = upstreams.get(name.as_str()) {
+                Target::Group(group.clone())
+            } else if valid_dns_host(name) {
+                // nginx treats a bare proxy_pass name without an upstream
+                // group as a hostname on the scheme's default port.
+                build_host_target(name.clone(), default_port, draft.resolver.as_ref())?
+            } else {
+                return Err(ConfigError::Invalid(format!("нет upstream {name}")));
+            }
+        }
+        PassTarget::Host { ref host, port } => {
+            build_host_target(host.clone(), port, draft.resolver.as_ref())?
         }
     };
     let seconds = Duration::from_secs(60);
@@ -5162,6 +5468,7 @@ fn build_proxy(
     });
     Ok(Proxy {
         target,
+        resolver: draft.resolver.clone(),
         tls: tls_profile,
         uri,
         headers: draft.headers.clone(),
@@ -5453,6 +5760,11 @@ fn build_grpc(
                 .cloned()
                 .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
             group.live_addrs()
+        }
+        PassTarget::Host { .. } => {
+            return Err(ConfigError::Invalid(
+                "grpc_pass: имя хоста пока не поддерживается".into(),
+            ));
         }
     };
     let (tls12, tls13) = draft.protocols.unwrap_or((true, true));
@@ -5835,6 +6147,12 @@ fn build_app(
                 .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
             let addrs = group.live_addrs();
             (addrs, Some(group))
+        }
+        PassTarget::Host { .. } => {
+            return Err(ConfigError::Invalid(
+                "имя хоста в fastcgi_pass/scgi_pass/uwsgi_pass/memcached_pass пока не поддерживается"
+                    .into(),
+            ));
         }
     };
     let seconds = Duration::from_secs(60);
@@ -12973,5 +13291,284 @@ mod tests {
 
         // auth_request_set не входит в limit_except.
         assert!(load("limit_except GET { auth_request_set $a b; }").is_err());
+    }
+
+    fn resolver_config(extra: &str, location: &str) -> Config {
+        text_config(&format!(
+            "events {{}} http {{ {extra} server {{ listen 127.0.0.1:0; {location} }} }}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn resolver_parses_addresses_options_defaults_and_contexts() {
+        let config = resolver_config(
+            "resolver 127.0.0.1 127.0.0.2:5353 [::1] [2001:db8::1]:5354 valid=7s ipv6=off; \
+             resolver_timeout 4500ms;",
+            "location / { proxy_pass http://127.0.0.1:9; }",
+        );
+        let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        let resolver = proxy
+            .resolver
+            .as_ref()
+            .expect("resolver is wired into Proxy");
+        let settings = resolver.config();
+        assert_eq!(
+            settings.nameservers,
+            vec![
+                "127.0.0.1:53".parse().unwrap(),
+                "127.0.0.2:5353".parse().unwrap(),
+                "[::1]:53".parse().unwrap(),
+                "[2001:db8::1]:5354".parse().unwrap(),
+            ]
+        );
+        assert_eq!(settings.timeout, Duration::from_millis(4500));
+        assert!(!settings.ipv6);
+        assert!(settings.ipv4);
+        assert_eq!(settings.valid, Some(Duration::from_secs(7)));
+
+        // Defaults: port 53, both families, DNS TTL, 30s timeout.
+        let config = resolver_config(
+            "resolver 127.0.0.1;",
+            "location / { proxy_pass http://127.0.0.1:9; }",
+        );
+        let settings = config.sites[0].locations[0]
+            .proxy
+            .as_ref()
+            .unwrap()
+            .resolver
+            .as_ref()
+            .unwrap()
+            .config()
+            .clone();
+        assert_eq!(settings.nameservers, vec!["127.0.0.1:53".parse().unwrap()]);
+        assert_eq!(settings.timeout, Duration::from_secs(30));
+        assert!(settings.ipv6 && settings.ipv4);
+        assert_eq!(settings.valid, None);
+
+        // ipv4=off is wired all the way to the core flag.
+        let config = resolver_config(
+            "resolver 127.0.0.1 ipv4=off valid=0;",
+            "location / { proxy_pass http://127.0.0.1:9; }",
+        );
+        let settings = config.sites[0].locations[0]
+            .proxy
+            .as_ref()
+            .unwrap()
+            .resolver
+            .as_ref()
+            .unwrap()
+            .config()
+            .clone();
+        assert!(!settings.ipv4 && settings.ipv6);
+        assert_eq!(settings.valid, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn resolver_inherits_per_level_and_location_override_rebuilds_it() {
+        let config = text_config(
+            "events {} http { \
+             resolver 127.0.0.1:5301 valid=11s; resolver_timeout 4s; \
+             server { listen 127.0.0.1:0; \
+               location /a { proxy_pass http://127.0.0.1:9; } \
+               location /b { proxy_pass http://127.0.0.1:9; } \
+               location /own { resolver 127.0.0.1:5302 ipv6=off; proxy_pass http://127.0.0.1:9; } \
+               location /timeout { resolver_timeout 2s; proxy_pass http://127.0.0.1:9; } \
+             } \
+             server { listen 127.0.0.1:0; resolver 127.0.0.1:5303; \
+               location /server-own { proxy_pass http://127.0.0.1:9; } \
+             } \
+             }",
+        )
+        .unwrap();
+        let a = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        let b = config.sites[0].locations[1].proxy.as_ref().unwrap();
+        let own = config.sites[0].locations[2].proxy.as_ref().unwrap();
+        let timeout = config.sites[0].locations[3].proxy.as_ref().unwrap();
+        let http_resolver = a.resolver.as_ref().unwrap();
+        assert!(Arc::ptr_eq(http_resolver, b.resolver.as_ref().unwrap()));
+        assert_eq!(http_resolver.config().valid, Some(Duration::from_secs(11)));
+        assert_eq!(http_resolver.config().timeout, Duration::from_secs(4));
+        assert!(http_resolver.config().ipv6 && http_resolver.config().ipv4);
+
+        let own_resolver = own.resolver.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(http_resolver, own_resolver));
+        assert_eq!(
+            own_resolver.config().nameservers,
+            vec!["127.0.0.1:5302".parse().unwrap()]
+        );
+        assert!(!own_resolver.config().ipv6);
+        // `resolver` overrides the whole directive (its `valid=`/family
+        // options reset), while `resolver_timeout` is inherited separately.
+        assert_eq!(own_resolver.config().valid, None);
+        assert_eq!(own_resolver.config().timeout, Duration::from_secs(4));
+
+        let timeout_resolver = timeout.resolver.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(http_resolver, timeout_resolver));
+        assert_eq!(timeout_resolver.config().timeout, Duration::from_secs(2));
+        assert_eq!(
+            timeout_resolver.config().nameservers,
+            http_resolver.config().nameservers
+        );
+
+        let server_own = config.sites[1].locations[0].proxy.as_ref().unwrap();
+        assert_eq!(
+            server_own.resolver.as_ref().unwrap().config().nameservers,
+            vec!["127.0.0.1:5303".parse().unwrap()]
+        );
+        assert_eq!(
+            server_own.resolver.as_ref().unwrap().config().timeout,
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn resolver_rejects_unknown_options_and_bad_values() {
+        let bad = [
+            "resolver;",
+            "resolver valid=30s;",
+            "resolver 300.1.1.1;",
+            "resolver 127.0.0.1:0;",
+            "resolver 127.0.0.1:70000;",
+            "resolver 127.0.0.1 valid=nope;",
+            "resolver 127.0.0.1 valid=30s valid=20s;",
+            "resolver 127.0.0.1 ipv6=maybe;",
+            "resolver 127.0.0.1 ipv6=on ipv6=off;",
+            "resolver 127.0.0.1 ipv4=maybe;",
+            "resolver 127.0.0.1 foo=bar;",
+            "resolver 127.0.0.1 status_zone=resolver_zone;",
+            "resolver 127.0.0.1 ipv4=off ipv6=off;",
+            "resolver 127.0.0.1; resolver 127.0.0.2;",
+            "resolver_timeout 0;",
+            "resolver_timeout 0ms;",
+            "resolver_timeout bogus;",
+            "resolver_timeout;",
+            "resolver_timeout 1s 2s;",
+            "resolver_timeout 1s; resolver_timeout 2s;",
+        ];
+        for directive in bad {
+            let text = format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:0; location / {{ {directive} proxy_pass http://127.0.0.1:9; }} }} }}"
+            );
+            assert!(
+                text_config(&text).is_err(),
+                "directive should be rejected: {directive}"
+            );
+        }
+        // resolver is an http/server/location directive, not an upstream or
+        // stream/main one.
+        assert!(text_config(
+            "events {} http { upstream u { resolver 127.0.0.1; server 127.0.0.1:9; } server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn proxy_pass_hostname_uses_resolver_instead_of_os_at_config_load() {
+        // With an effective resolver, a literal hostname must not be
+        // OS-resolved while loading the config.
+        let config = resolver_config(
+            "resolver 127.0.0.1:5353 ipv6=off;",
+            "location / { proxy_pass http://this-name-does-not-resolve.invalid:8080; }",
+        );
+        let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        match &proxy.target {
+            Target::Host(host) => {
+                assert!(host.startup_addrs().is_empty());
+            }
+            other => panic!("expected hostname target, got {other:?}"),
+        }
+        // The same config without a resolver fails at load: the startup OS
+        // resolution replaces the old "нет upstream" error.
+        let text = "events {} http { server { listen 127.0.0.1:0; location / { proxy_pass http://this-name-does-not-resolve.invalid:8080; } } }";
+        assert!(text_config(text).is_err());
+
+        // Inherited resolvers also make the hostname lazy.
+        let config = resolver_config(
+            "resolver 127.0.0.1:5353;",
+            "location / { resolver_timeout 1s; proxy_pass http://still-not-resolved.invalid; }",
+        );
+        let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        match &proxy.target {
+            Target::Host(host) => assert!(host.startup_addrs().is_empty()),
+            other => panic!("expected hostname target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_hostname_resolution_keeps_localhost_and_ip_literals_unchanged() {
+        let config = text_config(
+            "events {} http { server { listen 127.0.0.1:0; \
+             location /ip { proxy_pass http://127.0.0.1:9; } \
+             location /lh { proxy_pass http://localhost:9; } \
+             location /name { proxy_pass http://localhost.:9; } \
+             } }",
+        )
+        .unwrap();
+        let ip = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        assert!(matches!(ip.target, Target::Addr(addr) if addr == "127.0.0.1:9".parse().unwrap()));
+        let lh = config.sites[0].locations[1].proxy.as_ref().unwrap();
+        assert!(
+            matches!(&lh.target, Target::Addr(addr) if *addr == "127.0.0.1:9".parse().unwrap())
+        );
+        let name = config.sites[0].locations[2].proxy.as_ref().unwrap();
+        match &name.target {
+            Target::Host(host) => {
+                assert!(!host.startup_addrs().is_empty());
+                assert!(host
+                    .startup_addrs()
+                    .contains(&"127.0.0.1:9".parse().unwrap()));
+            }
+            other => panic!("expected hostname target, got {other:?}"),
+        }
+        // Startup OS resolution collects every address returned by the
+        // operating system, IPv4 first and deduplicated.
+        let mut expected: Vec<SocketAddr> =
+            ("localhost.", 9u16).to_socket_addrs().unwrap().collect();
+        expected.sort_by_key(|addr| addr.is_ipv6());
+        expected.dedup();
+        let host = match &name.target {
+            Target::Host(host) => host,
+            _ => unreachable!(),
+        };
+        assert_eq!(host.startup_addrs(), expected.as_slice());
+    }
+
+    #[test]
+    fn upstream_hostname_expands_to_all_startup_addresses() {
+        let config = text_config(
+            "events {} http { upstream u { server localhost.:8080; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .unwrap();
+        let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        let group = match &proxy.target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        let mut expected: Vec<SocketAddr> =
+            ("localhost.", 8080u16).to_socket_addrs().unwrap().collect();
+        expected.sort_by_key(|addr| addr.is_ipv6());
+        expected.dedup();
+        assert!(expected.contains(&"127.0.0.1:8080".parse().unwrap()));
+        assert_eq!(group.live_addrs(), expected);
+
+        // IP literals and bare localhost remain one peer.
+        let config = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; server localhost:10; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .unwrap();
+        let group = match &config.sites[0].locations[0].proxy.as_ref().unwrap().target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        assert_eq!(
+            group.live_addrs(),
+            vec![
+                "127.0.0.1:9".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:10".parse().unwrap(),
+            ]
+        );
     }
 }

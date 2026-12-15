@@ -1,0 +1,285 @@
+#!/bin/sh
+# Sign nginr release artifacts with operator-supplied, external key material.
+#
+# This helper is not called by any CI pipeline. It never generates, prints,
+# stores or embeds key material, and it never uploads or publishes artifacts.
+# The release key must live outside this checkout.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/sign-release.sh [options] <command> <target>...
+
+Sign nginr release artifacts with operator-supplied keys that live OUTSIDE
+this repository. The script never generates, prints, stores or embeds key
+material, and it never uploads or publishes artifacts.
+
+Commands:
+  deb <file>...          Detached OpenPGP signature <file>.asc for each .deb
+                         (gpg --detach-sign, GPG key from GNUPGHOME).
+  rpm <file>...          Embed an OpenPGP signature in each .rpm
+                         (rpmsign --addsign, GPG key from GNUPGHOME).
+  cosign-image <ref>...  cosign sign an OCI image reference.
+                         Every ref must be digest-pinned (@sha256:<64 hex>).
+  cosign-blob <file>...  cosign sign-blob each file; writes <file>.sigstore.json
+                         (cosign v3.1.6). cosign v2 also prints a base64
+                         signature to stdout, saved as <file>.sig.
+  verify-image <ref>...  cosign verify an OCI image reference.
+
+Options:
+  --dry-run         validate keys, tools and targets; print commands; do not sign
+  -h, --help        show this help
+  --key-id ID       GPG key id/fingerprint (8-64 hex digits); default:
+                    $NGINR_DEB_KEY_ID for deb, $NGINR_RPM_KEY_ID for rpm
+  --gpg-home DIR    external GNUPGHOME with the secret key; default: $GNUPGHOME
+  --key-ref REF     cosign --key value; default: $NGINR_COSIGN_KEY_REF.
+                    A local file must be outside this repository; a KMS/Vault
+                    style reference (scheme://...) is passed through unchanged.
+  --pub-ref REF     cosign public key for verify-image; default:
+                    $NGINR_COSIGN_PUB_REF (must be a file outside the repo).
+
+Environment (never printed by this script):
+  COSIGN_PASSWORD   optional; read directly by cosign for encrypted keys.
+
+A release key is never committed to this repository. The artifacts produced
+here are only as trustworthy as the operator-provided key; this script does
+not create, rotate or back up keys. Debian repository metadata signing
+(InRelease/Release.gpg) is NOT done here. After signing, regenerate
+dist/SHA256SUMS with scripts/release_checksums.py (it also hashes .asc/.sig).
+EOF
+}
+
+die() {
+    printf 'sign-release: error: %s\n' "$*" >&2
+    exit 2
+}
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
+
+command_name=
+dry_run=0
+key_id=
+gpg_home=${GNUPGHOME:-}
+cosign_key_ref=${NGINR_COSIGN_KEY_REF:-}
+cosign_pub_ref=${NGINR_COSIGN_PUB_REF:-}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --dry-run)
+            dry_run=1
+            shift
+            ;;
+        --key-id)
+            [ "$#" -ge 2 ] || die "--key-id needs a value"
+            key_id=$2
+            shift 2
+            ;;
+        --gpg-home)
+            [ "$#" -ge 2 ] || die "--gpg-home needs a value"
+            gpg_home=$2
+            shift 2
+            ;;
+        --key-ref)
+            [ "$#" -ge 2 ] || die "--key-ref needs a value"
+            cosign_key_ref=$2
+            shift 2
+            ;;
+        --pub-ref)
+            [ "$#" -ge 2 ] || die "--pub-ref needs a value"
+            cosign_pub_ref=$2
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            die "unknown option: $1 (try --help)"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+[ "$#" -ge 1 ] || { usage >&2; exit 2; }
+command_name=$1
+shift
+[ "$#" -ge 1 ] || die "$command_name needs at least one target"
+
+case "$command_name" in
+    deb|rpm|cosign-image|cosign-blob|verify-image) ;;
+    *) die "unknown command: $command_name (try --help)" ;;
+esac
+
+check_outside_repo() {
+    case "$1" in
+        "$repo_root"|"$repo_root"/*)
+            die "$2 resolves inside the repository ($repo_root); use a path outside the checkout"
+            ;;
+    esac
+}
+
+require_external_key_ref() {
+    _ref=$1
+    _label=$2
+    [ -n "$_ref" ] || die "$_label is required (set the environment variable or pass the option)"
+    case "$_ref" in
+        *://*) return 0 ;; # KMS/Vault reference, not a local file
+    esac
+    [ -f "$_ref" ] || die "$_label '$_ref' is not an existing file"
+    [ -r "$_ref" ] || die "$_label '$_ref' is not readable"
+    _dir=$(CDPATH= cd -- "$(dirname -- "$_ref")" && pwd -P) || die "cannot resolve directory of $_label '$_ref'"
+    check_outside_repo "$_dir/$(basename -- "$_ref")" "$_label"
+}
+
+require_gpg_prereqs() {
+    _format=$1
+    _tool=$2
+    _hint=$3
+
+    [ -n "$gpg_home" ] || die "$_format signing needs GNUPGHOME or --gpg-home DIR pointing to an external GPG home with the secret key"
+    [ -d "$gpg_home" ] || die "GPG home '$gpg_home' is not a directory"
+    [ -r "$gpg_home" ] || die "GPG home '$gpg_home' is not readable"
+    _resolved_gpg_home=$(CDPATH= cd -- "$gpg_home" && pwd -P) || die "cannot resolve GPG home '$gpg_home'"
+    check_outside_repo "$_resolved_gpg_home" "GPG home"
+    gpg_home=$_resolved_gpg_home
+
+    case "$_format" in
+        deb) _key_env=NGINR_DEB_KEY_ID ;;
+        rpm) _key_env=NGINR_RPM_KEY_ID ;;
+        *) _key_env=NGINR_KEY_ID ;;
+    esac
+    [ -n "$key_id" ] || die "$_format signing needs a GPG key id: set $_key_env or pass --key-id"
+    case "$key_id" in
+        *[!0-9A-Fa-f]*) die "GPG key id must be 8-64 hex digits (got '$key_id')" ;;
+    esac
+    if [ "${#key_id}" -lt 8 ] || [ "${#key_id}" -gt 64 ]; then
+        die "GPG key id must be 8-64 hex digits (got '$key_id')"
+    fi
+
+    command -v gpg >/dev/null 2>&1 || die "gpg CLI is not in PATH"
+    command -v "$_tool" >/dev/null 2>&1 || die "$_tool CLI is not in PATH ($_hint)"
+
+    _listing=$(gpg --homedir "$gpg_home" --batch --list-secret-keys --with-colons -- "$key_id" 2>/dev/null) ||
+        die "no secret key '$key_id' found in external GNUPGHOME '$gpg_home'"
+    printf '%s\n' "$_listing" | grep -Eq '^(sec|ssb):' ||
+        die "no secret key '$key_id' found in external GNUPGHOME '$gpg_home'"
+
+    GNUPGHOME=$gpg_home
+    export GNUPGHOME
+}
+
+check_target_file() {
+    _file=$1
+    _suffix=$2
+    case "$_file" in
+        -*) die "target must not start with '-': $_file" ;;
+    esac
+    [ -f "$_file" ] || die "not a regular file: $_file"
+    [ -r "$_file" ] || die "file is not readable: $_file"
+    case "$_file" in
+        *"$_suffix") ;;
+        *) die "expected a $_suffix file, got: $_file" ;;
+    esac
+}
+
+check_digest_ref() {
+    _ref=$1
+    case "$_ref" in
+        *@sha256:*) _digest=${_ref##*@sha256:} ;;
+        *) die "image reference must be digest-pinned (@sha256:<64 hex>): $_ref" ;;
+    esac
+    case "$_digest" in
+        ""|*[!0-9a-f]*) die "image reference digest must be 64 lowercase hex digits: $_ref" ;;
+    esac
+    [ "${#_digest}" -eq 64 ] || die "image reference digest must be 64 lowercase hex digits: $_ref"
+}
+
+run() {
+    if [ "$dry_run" -eq 1 ]; then
+        printf '+'
+        for _arg in "$@"; do
+            printf ' %s' "$_arg"
+        done
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+case "$command_name" in
+    deb)
+        key_id=${key_id:-${NGINR_DEB_KEY_ID:-}}
+        for _target in "$@"; do
+            check_target_file "$_target" .deb
+        done
+        require_gpg_prereqs deb gpg "gpg is part of GnuPG"
+        for _target in "$@"; do
+            run gpg --homedir "$gpg_home" --batch --yes --armor --detach-sign \
+                --local-user "$key_id" --output "$_target.asc" "$_target"
+            run gpg --homedir "$gpg_home" --batch --verify "$_target.asc" "$_target"
+        done
+        ;;
+    rpm)
+        key_id=${key_id:-${NGINR_RPM_KEY_ID:-}}
+        for _target in "$@"; do
+            check_target_file "$_target" .rpm
+        done
+        require_gpg_prereqs rpm rpmsign "Fedora: dnf install rpm-sign; Debian/Ubuntu: rpm + rpmsign"
+        for _target in "$@"; do
+            run rpmsign --addsign --define "_gpg_name $key_id" \
+                --define "_gpg_path $gpg_home" "$_target"
+        done
+        ;;
+    cosign-image)
+        require_external_key_ref "$cosign_key_ref" "cosign key reference (NGINR_COSIGN_KEY_REF or --key-ref)"
+        command -v cosign >/dev/null 2>&1 || die "cosign CLI is not in PATH"
+        for _ref in "$@"; do
+            check_digest_ref "$_ref"
+            run cosign sign --yes --key "$cosign_key_ref" "$_ref"
+        done
+        ;;
+    cosign-blob)
+        require_external_key_ref "$cosign_key_ref" "cosign key reference (NGINR_COSIGN_KEY_REF or --key-ref)"
+        command -v cosign >/dev/null 2>&1 || die "cosign CLI is not in PATH"
+        for _target in "$@"; do
+            check_target_file "$_target" ""
+        done
+        for _target in "$@"; do
+            if [ "$dry_run" -eq 1 ]; then
+                printf '+ cosign sign-blob --yes --key %s --bundle %s %s\n' \
+                    "$cosign_key_ref" "$_target.sigstore.json" "$_target"
+            else
+                _tmp_sig="$_target.sig.tmp.$$"
+                if cosign sign-blob --yes --key "$cosign_key_ref" \
+                    --bundle "$_target.sigstore.json" "$_target" > "$_tmp_sig"; then
+                    # cosign v3 writes only the bundle. cosign v2 also prints
+                    # the signature to stdout; keep it only when non-empty.
+                    if [ -s "$_tmp_sig" ]; then
+                        mv "$_tmp_sig" "$_target.sig"
+                    else
+                        rm -f "$_tmp_sig"
+                    fi
+                else
+                    _status=$?
+                    rm -f "$_tmp_sig"
+                    exit "$_status"
+                fi
+            fi
+        done
+        ;;
+    verify-image)
+        require_external_key_ref "$cosign_pub_ref" "cosign public key (NGINR_COSIGN_PUB_REF or --pub-ref)"
+        command -v cosign >/dev/null 2>&1 || die "cosign CLI is not in PATH"
+        for _ref in "$@"; do
+            check_digest_ref "$_ref"
+            run cosign verify --key "$cosign_pub_ref" "$_ref"
+        done
+        ;;
+esac

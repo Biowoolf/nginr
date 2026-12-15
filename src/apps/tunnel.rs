@@ -61,6 +61,7 @@ fn proxy_addrs(proxy: &Proxy) -> Vec<SocketAddr> {
     match &proxy.target {
         Target::Addr(addr) => vec![*addr],
         Target::Group(group) => group.live_addrs(),
+        Target::Host(host) => host.startup_addrs().to_vec(),
     }
 }
 async fn pipe<R, W>(mut from: R, mut to: W, limit: Duration) -> io::Result<()>

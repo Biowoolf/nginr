@@ -4,6 +4,49 @@ use super::*;
 pub enum Target {
     Addr(SocketAddr),
     Group(Arc<Group>),
+    /// A literal hostname from `proxy_pass`. `static_addrs` holds the
+    /// addresses resolved through the OS at configuration time when there is
+    /// no nginx `resolver`; with a resolver the list is empty and the address
+    /// set is resolved through the async DNS core for every request (the core
+    /// caches it for the DNS TTL).
+    Host(Arc<HostTarget>),
+}
+
+/// Resolved hostname target. `cursor` rotates the first address tried between
+/// requests (round-robin over the addresses returned by the resolver).
+#[derive(Debug)]
+pub struct HostTarget {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) static_addrs: Vec<SocketAddr>,
+    pub(super) cursor: std::sync::atomic::AtomicUsize,
+}
+
+impl HostTarget {
+    pub(crate) fn new(host: String, port: u16, static_addrs: Vec<SocketAddr>) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            port,
+            static_addrs,
+            cursor: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Next starting index for a set of `len` freshly obtained addresses.
+    pub(super) fn next_start(&self, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        self.cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % len
+    }
+
+    /// Addresses resolved at startup (empty when a resolver supplies them
+    /// asynchronously). Used by the CONNECT tunnel path, which is synchronous.
+    pub(crate) fn startup_addrs(&self) -> &[SocketAddr] {
+        &self.static_addrs
+    }
 }
 
 #[derive(Debug, Clone)]

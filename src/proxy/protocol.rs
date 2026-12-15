@@ -386,7 +386,7 @@ pub(super) fn outgoing_headers(client: &HeaderMap, proxy: &Proxy, ctx: &Ctx) -> 
     }
     let pool = match &proxy.target {
         Target::Group(group) => proxy.http_11 && group.pools(),
-        Target::Addr(_) => false,
+        Target::Addr(_) | Target::Host(_) => false,
     };
     if pool {
         if connection_value_is(&headers, "close") {

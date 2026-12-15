@@ -355,6 +355,41 @@ async fn ipv6_false_queries_only_a_with_rd_and_normalized_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv4_false_queries_only_aaaa() {
+    let server = TestServer::start(|query| {
+        assert_eq!(query.qtype, wire::QTYPE_AAAA);
+        Reply::Now(response(
+            query,
+            0,
+            &[aaaa_record(&query.name, "2001:db8::10", 30)],
+            &[],
+        ))
+    })
+    .await;
+    let mut config = ResolverConfig::new(vec![server.addr], Duration::from_secs(1));
+    config.ipv4 = false;
+    let resolver = Resolver::new(config);
+
+    assert_eq!(
+        resolver.resolve("v6only.test").await.unwrap(),
+        vec![ip("2001:db8::10")]
+    );
+    let queries = server.queries();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].qtype, wire::QTYPE_AAAA);
+
+    let mut disabled = ResolverConfig::new(vec![server.addr], Duration::from_secs(1));
+    disabled.ipv4 = false;
+    disabled.ipv6 = false;
+    let resolver = Resolver::new(disabled);
+    assert_eq!(
+        resolver.resolve("nothing.test").await,
+        Err(ResolveError::NoData)
+    );
+    assert_eq!(server.queries().len(), 1, "no query for disabled families");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_ascii_names_are_rejected_before_network_io() {
     let server = TestServer::start(|_query| Reply::None).await;
     let resolver = Resolver::new(v4_config(server.addr, Duration::from_millis(100)));

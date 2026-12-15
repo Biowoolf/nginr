@@ -1,12 +1,20 @@
 # Сборка пакетов и OCI-образа nginr (deb/rpm/OCI)
 
-Статус: **шаблоны и инструменты, не готовый релиз**. Это практический шаг по
-D0/D1 из [docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие
-D1. Публичный релиз по-прежнему заблокирован выбором лицензии владельцем
-(`LICENSE`/`NOTICE`/copyright), подписью и полным Linux smoke с systemd.
+Статус: **шаблоны, инструменты и проверенные локальные прототипы; не готовый
+релиз, D1/D2 не приняты**. Это практический шаг по D0/D1 из
+[docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие D1.
+Публичный релиз по-прежнему заблокирован выбором лицензии владельцем
+(`LICENSE`/`NOTICE`/copyright), отсутствием реальной подписи релизным ключом и
+неполной матрицей дистрибутивов. В проверках 2026-12-15 получены: реальный
+systemd как PID 1 в privileged Docker (Debian 12 и Fedora 45), побайтное
+совпадение двух чистых `cargo build --locked --release`, а также двух сборок
+deb/rpm, SBOM и SHA256SUMS. Подписей релизных артефактов нет: добавлены
+только скрипты `scripts/sign-release.sh`/`.ps1`, требующие внешний ключ и
+проверенные лишь на одноразовых тестовых ключах; шаблон
+`packaging/ci/release.gitlab-ci.yml` не подключён к `.gitlab-ci.yml`.
 Отдельная OCI-часть D2 реализована для `linux/amd64` и проверена smoke-тестами
 (см. [packaging/oci/README.md](oci/README.md)), но D2 не принят: arm64,
-публикация с digest pin, cosign-подпись и CI не подтверждены.
+публикация с digest pin, cosign-подпись образа и CI не подтверждены.
 `.gitlab-ci.yml` в этом изменении не менялся; CI-задания для упаковки и OCI
 ещё не подключены.
 
@@ -27,6 +35,8 @@ D1. Публичный релиз по-прежнему заблокирован
 | `Dockerfile.release` (корень) | Отдельный multi-stage release-образ: `rust:1.100.1-bookworm` → `debian:bookworm-slim`, только runtime-бинарник и CA-сертификаты, UID/GID `10001`, конфиг `/etc/nginr/nginr.conf`, volume `/var/lib/nginr`. |
 | `packaging/oci/*` | Default-конфиг и стартовая страница контейнера, `compose.yaml`, подробный [README OCI](oci/README.md) с командами и результатами проверки. |
 | `scripts/build-oci.ps1`, `scripts/build-oci.sh` | Обёртки `docker buildx build` для Windows PowerShell и POSIX sh: `--load` по умолчанию, multiarch/push/attest по явным флагам. |
+| `scripts/sign-release.sh`, `scripts/sign-release.ps1` | Подпись **только внешним ключом** оператора: `deb` → detached `.deb.asc` (gpg), `rpm` → встроенная GPG-подпись (`rpmsign --addsign`), `cosign-image`/`cosign-blob`/`verify-image` → cosign. `--dry-run`/`-DryRun`, `--help`/`-Help`. Ключи не генерирует и не хранит; без `GNUPGHOME`/key-id/`--key-ref` и с ключом внутри репозитория отказывается работать (exit 2). |
+| `packaging/ci/release.gitlab-ci.yml` | **Только шаблон**, не подключён к активному `.gitlab-ci.yml`. Manual-задания только для тегов `vX.Y.Z`: `release:deb`, `release:rpm`, `release:oci`, `release:sbom`, `release:checksums`. Ничего не публикует и не подписывает; ни одно задание не запускалось в GitLab. |
 
 Устанавливаемые пути согласованы с планом: `/usr/sbin/nginr`,
 `/etc/nginr/nginr.conf`, `/etc/nginr/conf.d/`,
@@ -169,6 +179,47 @@ rpm -qp --requires dist/nginr-*.rpm
 (cd dist && sha256sum -c SHA256SUMS)
 ```
 
+## Воспроизводимость: фактические результаты (2026-12-15)
+
+Снимок: `git archive HEAD` для `bc982acfcf7ea19619548fede9ee984e0598c8d2`
+(незакоммиченный Rust других агентов не использовался), Linux-контейнер
+`rust:1.100.1-bookworm` (rustc 1.100.1 / 20ddd0171, cargo 1.100.1 /
+3acc79c0c, GNU ld 2.40), Docker Engine 29.9.2, `linux/amd64`.
+
+Окружение одинаковое для двух сборок: `NGINR_BUILD_COMMIT=bc982acfcf7ea19619548fede9ee984e0598c8d2`,
+`VERSION=0.1.0`, `SOURCE_DATE_EPOCH=1797346652` (`git log -1 --format=%ct`).
+Две сборки запущены в разных контейнерах, каждая в чистом каталоге `target`
+(общим был только кэш скачанных crates в volume). Результат:
+`sha256(nginr)` = `7607e473d0a313fb418d18a6248d04c5e9550d9c3b4d7ced62d9ebbe1feb53a3`
+в обеих, размер 29 114 008 байт; `nginr --version` →
+`nginr 0.1.0 (commit bc982acfcf7ea19619548fede9ee984e0598c8d2)`.
+Сборка не была офлайн/hermetic: rustup при каждом запуске синхронизировал
+канал 1.100.1 и докачивал компоненты из `rust-toolchain.toml`, crates
+качались из сети (вторая сборка использовала кэш). Это доказывает совпадение
+на этом образе/хосте, а не для любого будущего окружения; для настоящей
+hermetic-сборки нужны фиксация digest базового образа и rustup/cargo-кэша.
+
+`VERSION` и `SOURCE_DATE_EPOCH` в текущем Rust-коде не читаются (`build.rs`
+нет; `env!`/`option_env!` в `src/` использует только `CARGO_PKG_VERSION` и
+`NGINR_BUILD_COMMIT`). Поэтому на бинарник влияет `NGINR_BUILD_COMMIT`, а
+`SOURCE_DATE_EPOCH` важен для упаковки: без него nFPM 2.49.2 дал другие
+SHA-256 пакетов (deb `2078418272…`, rpm `59fdd27f…`), с ним две сборки с
+интервалом 2 с побайтно совпали (`cmp` exit 0):
+
+| Артефакт | SHA-256 (две сборки совпали) | Размер |
+|---|---|---|
+| `nginr_0.1.0-1_amd64.deb` | `c4e8c8696bcf928eb5e664d517601cd31f2ba065c2e65627e6d93daaf1f5127f` | 10 115 660 |
+| `nginr-0.1.0-1.x86_64.rpm` | `08fcb6a51d67d36dd8493b7b46d20b5e6417d550b287f5c5c1fe5468f3e4815a` | 10 393 360 |
+| `sbom.cdx.json` (два запуска) | `475db93e9b4e124fd16d76c085b1cd1ec0c17ad26aaf6863f0bbb326d988539a` | — |
+| `SHA256SUMS` (два запуска) | `5dac8e6333dd2a1a7473c5cb39511aa0dabf714257bb0512dcb2f2474302e9f1` | — |
+
+`sha256sum -c dist/SHA256SUMS` → все 5 строк `OK` (deb, rpm, man ×2, SBOM).
+Это воспроизводимость **одного и того же** окружения сборки; arm64, другие
+хосты/версии nFPM, diffoscope-разбор и cross-host воспроизводимость не
+проверялись. nFPM 2.49.2 скачан во временный каталог; SHA-256 Linux-архива
+`494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15` сверен
+с `checksums.txt` релиза.
+
 ## SBOM и checksums
 
 `scripts/sbom.py` читает `Cargo.lock` версий 3/4 и `Cargo.toml` (никаких
@@ -206,6 +257,75 @@ POSIX-относительному пути и печатает строки `<s
 Пустой каталог даёт пустой файл. Без `--output` (или с `--output -`) вывод
 идёт в stdout.
 
+## Подпись релиза: только скрипты, ключей и подписей нет
+
+Добавлены `scripts/sign-release.sh` и `scripts/sign-release.ps1` (одинаковый
+набор команд). Они ничего не публикуют и не генерируют ключи:
+
+| Команда | Что делает | Обязательный внешний ключ |
+|---|---|---|
+| `deb FILE...` | `gpg --detach-sign --armor` → `FILE.asc`, затем `gpg --verify` | `GNUPGHOME`/`--gpg-home` вне репозитория + `NGINR_DEB_KEY_ID`/`--key-id` |
+| `rpm FILE...` | `rpmsign --addsign --define "_gpg_name …" --define "_gpg_path …"` | `GNUPGHOME`/`--gpg-home` вне репозитория + `NGINR_RPM_KEY_ID`/`--key-id` |
+| `cosign-image REF...` | `cosign sign --yes --key REF REF` (только `@sha256:<64 hex>`) | `NGINR_COSIGN_KEY_REF`/`--key-ref` |
+| `cosign-blob FILE...` | `cosign sign-blob --yes --key REF --bundle FILE.sigstore.json FILE` | `NGINR_COSIGN_KEY_REF`/`--key-ref` |
+| `verify-image REF...` | `cosign verify --key PUB REF` | `NGINR_COSIGN_PUB_REF`/`--pub-ref` |
+
+Проверки: `--dry-run`/`-DryRun` печатает команды, не меняя файлы;
+отсутствие инструмента/ключа/каталога `GNUPGHOME`, ключ или GPG home внутри
+репозитория, неверный тип файла и образ без digest → exit 2 до подписи.
+Ключевой материал не печатается; `COSIGN_PASSWORD` передаётся только
+окружением самому cosign. `deb` — это detached `.asc` рядом с пакетом, а
+**не** подпись apt-репозитория (`InRelease`/`Release.gpg`); `rpm` — встроенная
+GPG-подпись пакета. Подписи репозиториев/`repomd.xml`, attestations cosign и
+публикация не реализованы. Примеры (ключи — только внешние, не из репозитория):
+
+```sh
+# проверить наличие инструмента/ключа и напечатать команды, ничего не меняя
+GNUPGHOME=/secure/gnupg NGINR_RPM_KEY_ID=0123456789ABCDEF \
+    sh scripts/sign-release.sh --dry-run rpm dist/*.rpm
+
+# реальная подпись deb (создаст dist/*.deb.asc) и OCI-образа по digest
+GNUPGHOME=/secure/gnupg NGINR_DEB_KEY_ID=0123456789ABCDEF \
+    sh scripts/sign-release.sh deb dist/*.deb
+NGINR_COSIGN_KEY_REF=/secure/cosign.key \
+    sh scripts/sign-release.sh cosign-image registry.example/nginr@sha256:<digest>
+```
+
+Что реально проверено (2026-12-15) — только на **одноразовых тестовых
+ключах** во временных каталогах вне репозитория; это не релизные подписи и не
+ключи проекта:
+
+- `sh -n scripts/sign-release.sh` OK; 15 CLI-проверок (1 `--help` + 14
+  отказов exit 2: нет GNUPGHOME/key-id/key-ref/инструмента, GNUPGHOME или
+  key-ref внутри репозитория, пустой GNUPGHOME без секретного ключа, неверное
+  расширение, missing key file) — 0 неожиданных кодов.
+- Debian-контейнер: временный RSA-3072 ключ в `/tmp/.../gnupg`;
+  `scripts/sign-release.sh deb` → exit 0, создан `test.deb.asc` (659 байт),
+  `gpg --verify` → Good signature (exit 0); изменение `.deb` на 1 байт →
+  `BAD signature` (exit 1); сам `.deb` SHA-256 не изменился.
+- Fedora 45: временный ключ, `rpm-sign 6.1.0`; `scripts/sign-release.sh rpm`
+  → exit 0, SHA-256 RPM изменился; в заголовке появилась
+  `Header OpenPGP V4 RSA/SHA512 signature, key ID 56804614a0add566`.
+  Отдельный временный rpm-keyring после импорта публичного ключа: `rpm
+  --dbpath … --checksig` → `digests signatures OK` (exit 0).
+- cosign v3.1.6: `scripts/sign-release.sh cosign-blob` с временным ключом →
+  `blob.txt.sigstore.json` (3835 байт, mediaType
+  `application/vnd.dev.sigstore.bundle.v0.3+json`, внутри 1 tlog entry и
+  `timestampVerificationData`), `cosign verify-blob --key … --bundle …` →
+  exit 0, порча блоба → exit 1. cosign v3 пишет только bundle; `.sig`
+  появляется лишь при непустом выводе (cosign v2). Для key-based
+  `sign-blob` v3 в этом тесте обращался к TUF (без сети — ошибка), а bundle
+  содержит tlog/timestamp: подпись не офлайн. `cosign-image` и
+  `verify-image` проверены только `--dry-run`: настоящего registry/образа
+  для реальной подписи нет.
+- PowerShell 5.1: `-Help` exit 0; отсутствие ключа → exit 2; `-DryRun` со
+  stub-инструментами печатает те же команды для deb/rpm/cosign-blob/
+  cosign-image/verify-image; mutable-тег отклоняется (exit 2).
+- Реальных релизных GPG/cosign-ключей, подписанных артефактов, registry push
+  и проверки подписи из registry **нет**. `packaging/ci/release.gitlab-ci.yml`
+  подписей не содержит и не подключён; его YAML разобран локально, но ни
+  одно задание не запускалось (ни в GitLab, ни локально).
+
 ## Проверки инструментов
 
 ```sh
@@ -219,10 +339,15 @@ python3 -c 'import yaml; yaml.safe_load(open("packaging/nfpm.yaml", encoding="ut
 for f in packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm packaging/rpm/*.sh; do
     dash -n "$f"
 done
+sh -n scripts/sign-release.sh
+
+# Только шаблон CI (не подключён к активному .gitlab-ci.yml):
+python3 -c 'import yaml; yaml.safe_load(open("packaging/ci/release.gitlab-ci.yml", encoding="utf-8")); print("release.gitlab-ci.yml: YAML OK")'
 ```
 
-CI в `.gitlab-ci.yml` эти команды пока не запускает — подключение остаётся
-задачей отдельного изменения.
+Активный `.gitlab-ci.yml` эти команды пока не запускает, а
+`packaging/ci/release.gitlab-ci.yml` — отдельный шаблон, не подключённый к
+нему; подключение остаётся задачей отдельного изменения.
 
 ## tar.gz — позже, не реализовано
 
@@ -304,11 +429,87 @@ BuildKit 0.34.0, `linux/amd64`, 2026-12-15; исходники HEAD `1074256...`
 **Ещё pending для D2:** фактическая сборка/запуск `linux/arm64` (в индексах
 базовых образов arm64 есть, но образ не собирался; QEMU/эмуляция не
 тестировались); push в настоящий registry, получение и фиксация registry
-digest в примерах; проверка attestations после публикации; cosign-подпись и
-её проверка (подписей и ключей нет); CI-задания, release notes и
-автоматизация публикации; TLS/8443/HTTP3, rootless Docker/Podman,
-Kubernetes/OpenShift; сканирование уязвимостей и фиксация digest базовых
-образов. **D2 не считать принятым до закрытия этих пунктов.**
+digest в примерах; проверка attestations после публикации; реальная
+cosign-подпись OCI-образа и её проверка (добавлены только скрипты
+`scripts/sign-release.*`; проверен `cosign-blob` на одноразовом ключе и
+dry-run image-команд, подписей и ключей нет); CI-задания (есть шаблон
+`packaging/ci/release.gitlab-ci.yml`, но он не подключён и не запускался),
+release notes и автоматизация публикации; TLS/8443/HTTP3, rootless
+Docker/Podman, Kubernetes/OpenShift; сканирование уязвимостей и фиксация
+digest базовых образов. **D2 не считать принятым до закрытия этих пунктов.**
+
+## Проверено 2026-12-15: systemd как PID 1 (Debian 12, Fedora 45)
+
+Снимок исходников: `git archive HEAD` для `bc982acfcf7ea19619548fede9ee984e0598c8d2`,
+без незакоммиченных изменений `src/`. Docker Engine 29.9.2 (Docker Desktop),
+Linux-контейнеры `linux/amd64`, cgroup v2, ядро 6.18.58.1-microsoft-standard-WSL2.
+
+Образы для теста (временные, не в репозитории): `debian:bookworm-slim` +
+`systemd systemd-sysv dbus util-linux ca-certificates curl iproute2 procps gnupg`
+(systemd 252.39-1~deb12u2) и `fedora:latest` (Fedora 45) + `systemd dbus
+util-linux curl iproute2 procps-ng gnupg2` (systemd 262.2-1.fc45). Оба
+запущены как PID 1 с `--privileged --cgroupns=host --tmpfs /run --tmpfs /tmp
+-v /sys/fs/cgroup:/sys/fs/cgroup:rw`, команда Debian `/sbin/init`, Fedora
+`/usr/lib/systemd/systemd`; `systemctl is-system-running` → `running`.
+
+Для каждого дистрибутива (отдельные контейнеры) выполнено:
+
+- установка: Debian `dpkg -i nginr_0.1.0-1_amd64.deb` → exit 0; Fedora
+  `rpm -ivh --nosignature nginr-0.1.0-1.x86_64.rpm` → exit 0. Сразу после
+  неё сервис **не** включён и **не** запущен: `systemctl is-enabled nginr` →
+  `disabled` (exit 1), `systemctl is-active nginr` → `inactive` (exit 3).
+  Maintainer-скрипты в контейнере пропускают daemon-reload, поэтому
+  `systemctl daemon-reload` выполнен вручную → exit 0.
+- `systemctl enable nginr` → exit 0, симлинк в
+  `/etc/systemd/system/multi-user.target.wants/nginr.service`; `start` →
+  exit 0, через 2 с `is-active` → `active`, `MainPID` 166 (Debian) / 168
+  (Fedora), `ps`: `nginr:nginr`, UID/GID 997 (динамически выделенные).
+  В `/proc/PID/status`: `CapInh/CapPrm/CapEff/CapBnd/CapAmb` =
+  `0000000000000400` (только CAP_NET_BIND_SERVICE), `NoNewPrivs: 1`;
+  `systemctl show`: `AmbientCapabilities=cap_net_bind_service`,
+  `CapabilityBoundingSet=cap_net_bind_service`, `ProtectSystem=strict`,
+  `NoNewPrivileges=yes`, `ReadWritePaths=/var/lib/nginr /var/log/nginr`,
+  `ExecReload` пуст, `CanReload=no`.
+- `ExecStartPre=/usr/sbin/nginr --test ...` → `status=0/SUCCESS`.
+  `GET http://127.0.0.1:8080/` → `200 OK` (в пустой docroot положен тестовый
+  index.html; без него был бы 404).
+- `systemctl reload nginr` → exit 3:
+  `Failed to reload nginr.service: Job type reload is not applicable for unit
+  nginr.service.`; `ExecReload=''`, `CanReload=no`. Reload не обещается.
+- `systemctl restart nginr` → exit 0, MainPID сменился 166→226 (Debian) /
+  168→231 (Fedora), `active`, HTTP 200. `stop` → exit 0, `is-active` exit 3
+  (`inactive`), процесса нет, `curl` exit 7. `start` → exit 0, `active`.
+  `disable` → exit 0, `is-enabled` exit 1 (`disabled`), симлинк wants
+  удалён.
+- `journalctl -u nginr` показывает `Starting nginr.service...`, строку
+  `nginr: конфигурация /etc/nginr/nginr.conf проверена успешно` от
+  `--test`, `Started nginr.service...`; есть записи start/stop/restart.
+- Порт 80 без root: в контейнере по умолчанию
+  `net.ipv4.ip_unprivileged_port_start=0`, поэтому тест был бы
+  недоказателен. Выполнено `sysctl -w net.ipv4.ip_unprivileged_port_start=1024`,
+  `listen` в конфиге заменён на `127.0.0.1:80`, `systemctl restart nginr`
+  → exit 0, `active`, процесс всё ещё UID/GID 997 `nginr`, `CapAmb=0x400`,
+  `GET http://127.0.0.1:80/` → 200, `ss -ltnp` показывает `nginr` на
+  `127.0.0.1:80`. Контроль: после `systemctl stop` запуск
+  `runuser -u nginr -- /usr/sbin/nginr /etc/nginr/nginr.conf` (тот же
+  конфиг, без systemd capabilities) завершился exit 1 с
+  `не удалось слушать 127.0.0.1:80: Permission denied (os error 13)`.
+  После теста конфиг восстановлен, `restart` → HTTP 200 на 8080.
+- `sha256sum /usr/sbin/nginr` в обоих контейнерах =
+  `7607e473…` (совпадает с собранным бинарником); `rpm -V nginr` →
+  exit 0. `dpkg -V nginr` в `debian:bookworm-slim` перечисляет только
+  отсутствующие `/usr/share/doc/*` и `/usr/share/man/*`: это следствие
+  `/etc/dpkg/dpkg.cfg.d/docker` (path-exclude slim-образа), а не пакета;
+  `dpkg-deb -c` показывает эти файлы внутри архива.
+
+**Ограничения этой проверки:** только Docker Desktop/Windows-хост,
+`--privileged` и cgroup v2, ядро WSL2; Debian 12 и Fedora 45 (`amd64`)
+запускались как контейнер с systemd PID 1, а не полноценная VM/железо.
+`systemctl daemon-reload` после установки запускался вручную (скрипты
+пакета в контейнере его намеренно пропускают). Не проверялись Ubuntu
+22.04/24.04, Rocky/Alma/RHEL, openSUSE, SELinux, upgrade vN→vN+1 через
+systemd, firewall и реальная сеть. Все тестовые контейнеры удалены после
+прогона.
 
 ## Что проверено, а что ещё нет
 
@@ -321,9 +522,11 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   `python:3.12-slim` (Linux) и на Windows (там 1 symlink-тест пропущен без
   прав на symlink); `py_compile` — OK; `yaml.safe_load(nfpm.yaml)` — OK.
 - `cargo build --locked --release` в контейнере `rust:1.100.1-bookworm` —
-  OK (собран Linux ELF `target/release/nginr`, ~29 МБ). В этом smoke-бинарнике
-  `NGINR_BUILD_COMMIT` не задавался, поэтому `--version` печатает
-  `nginr 0.1.0` без commit hash; команда сборки выше его задаёт.
+  OK (собран Linux ELF `target/release/nginr`, ~29 МБ); ранее smoke-бинарник
+  собирался без `NGINR_BUILD_COMMIT`, поэтому `--version` печатал
+  `nginr 0.1.0` без commit hash. В проверке 2026-12-15 commit
+  `bc982acfcf7ea19619548fede9ee984e0598c8d2` встроен, `--version` его
+  показывает (см. «Воспроизводимость…» выше).
 - nFPM 2.49.2 (скачан во временный каталог, не в репозиторий) собрал
   `nginr_0.1.0-1_amd64.deb` и `nginr-0.1.0-1.x86_64.rpm` с реальным Linux
   бинарником. `dpkg-deb -c/-e` подтвердили conffile и наличие
@@ -361,26 +564,30 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 
 **Ещё не проверено / не сделано:**
 
-- Реальный запуск unit'а через systemd как PID 1 (start/stop/reload-restart,
-  чтение логов, `AmbientCapabilities=CAP_NET_BIND_SERVICE` при bind на 80/443,
-  `ReadWritePaths`/`ProtectSystem` под systemd) на чистых Debian 12,
-  Ubuntu 22.04/24.04, Fedora, Rocky/Alma. Контейнеры выше работали без
-  systemd и проверяли только пакетные скрипты, бинарник и конфиг.
+- systemd PID 1 проверен только в privileged Docker на Debian 12 и Fedora 45
+  (`amd64`), см. раздел выше. Остаются Ubuntu 22.04/24.04,
+  Rocky/Alma/RHEL, openSUSE, systemd в VM/железе, SELinux-контексты/порты,
+  bind на 443/TLS, firewall, `ReadWritePaths` с пользовательскими файлами и
+  upgrade vN→vN+1 через systemd.
 - Upgrade `vN → vN+1` в чистых дистрибутивах, `apt-get install -f`, purge
   с пользовательскими файлами в `/etc/nginr`, полный `rpm -V` после
   изменения conffile, SELinux-контексты/порты, OpenSUSE.
-- Подпись пакетов (GPG/debsign/rpm --addsign), подпись/аттестация SBOM и
-  checksums, apt/rpm repo metadata (`InRelease`, `Packages`, `repomd.xml`),
-  ключи и их ротация. Ключей в репозитории нет.
+- Реальная подпись релизным ключом: скрипты `scripts/sign-release.*` есть,
+  но проверены только на одноразовых тестовых ключах; `cosign-image`/
+  `verify-image` — только dry-run. Нет подписи OCI-образа, подписи/аттестации
+  SBOM/checksums релизным ключом, apt/rpm repo metadata (`InRelease`,
+  `Packages`, `repomd.xml`), ключей и их ротации. Ключей в репозитории нет.
 - `LICENSE`, `NOTICE`, copyright, выбор лицензии и редистрибутивная
   проверка зависимостей; `maintainer`/`license` в `nfpm.yaml` — заглушки.
 - Фикс glibc baseline: сейчас `Depends` только `ca-certificates`; ограничение
   `libc6 (>= X)`/`glibc >= X` нужно добавить после выбора baseline.
-- `arm64`/`aarch64` сборка и smoke; воспроизводимость байт-в-байт (deb/rpm
-  diffoscope, повторная сборка Cargo с `--remap-path-prefix`), подпись и
-  `SOURCE_DATE_EPOCH` для всех артефактов.
-- tar.gz, OCI `arm64`/публикация/digest pin/cosign-подпись, `.gitlab-ci.yml`
-  и CI-матрица, публикация.
+- `arm64`/`aarch64` сборка и smoke; кросс-хост/герметичная воспроизводимость
+  (фиксация digest базовых образов и rustup/cargo-кэша), diffoscope-разбор
+  deb/rpm, `--remap-path-prefix`; побайтная воспроизводимость выше доказана
+  только для одного окружения `amd64`.
+- tar.gz, OCI `arm64`/публикация/digest pin/cosign-подпись OCI, реальный
+  запуск шаблона `packaging/ci/release.gitlab-ci.yml` в CI и CI-матрица,
+  публикация, release notes.
 
 До закрытия этих пунктов D1 и D2 не считать принятыми; документация и
 шаблоны выше дают воспроизводимую отправную точку, но не заменяют приёмку
