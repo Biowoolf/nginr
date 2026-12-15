@@ -27,6 +27,7 @@ use self::headers::{apply_add_headers, apply_expires};
 use self::rate::Rated;
 
 pub(crate) use self::gzip::{accepts_gzip, add_vary};
+pub(crate) use self::headers::{http_date, parse_http_date};
 pub(crate) use self::ranges::{classify_range, Ranges};
 
 pub(crate) struct OutMeta<'a> {

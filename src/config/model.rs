@@ -173,9 +173,89 @@ pub enum Expires {
     Max,
 }
 
+/// `server_tokens`: состав заголовка `Server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerTokens {
+    /// `nginr/<версия>` — значение по умолчанию.
+    #[default]
+    On,
+    /// Только имя продукта `nginr`, без версии.
+    Off,
+    /// Версия и информация сборки (`nginr/<версия> (build)` или `(commit <hash>)`).
+    Build,
+}
+
+/// `if_modified_since`: сравнение `Last-Modified` с `If-Modified-Since`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IfModifiedSince {
+    /// Игнорировать `If-Modified-Since`.
+    Off,
+    /// 304 только при точном совпадении времени.
+    #[default]
+    Exact,
+    /// 304, если время в заголовке не раньше `Last-Modified`.
+    Before,
+}
+
+/// `disable_symlinks`: запрет обхода символических ссылок в статике.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisableSymlinks {
+    /// Ссылки разрешены (с прежним ограничением выхода за корень).
+    #[default]
+    Off,
+    /// Запретить любую ссылку в проверяемой части пути.
+    On,
+    /// Запретить ссылку, владелец которой отличается от владельца цели (Unix).
+    IfNotOwner,
+}
+
+/// Ядровые HTTP-переключатели (`ngx_http_core_module`). Наследуются
+/// http → server → location; `merge_slashes`, `underscores_in_headers` и
+/// `ignore_invalid_headers` по контекстам nginx допустимы только в http/server
+/// и проверяются на уровне сервера.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpCore {
+    pub server_tokens: ServerTokens,
+    pub etag: bool,
+    pub if_modified_since: IfModifiedSince,
+    pub absolute_redirect: bool,
+    pub port_in_redirect: bool,
+    pub server_name_in_redirect: bool,
+    pub recursive_error_pages: bool,
+    pub disable_symlinks: DisableSymlinks,
+    /// `from=part` для `disable_symlinks`; литеральный путь без переменных.
+    pub disable_symlinks_from: Option<PathBuf>,
+    pub merge_slashes: bool,
+    pub underscores_in_headers: bool,
+    pub ignore_invalid_headers: bool,
+    pub chunked_transfer_encoding: bool,
+}
+
+impl Default for HttpCore {
+    fn default() -> Self {
+        Self {
+            server_tokens: ServerTokens::On,
+            etag: true,
+            if_modified_since: IfModifiedSince::Exact,
+            absolute_redirect: true,
+            port_in_redirect: true,
+            server_name_in_redirect: false,
+            recursive_error_pages: false,
+            disable_symlinks: DisableSymlinks::Off,
+            disable_symlinks_from: None,
+            merge_slashes: true,
+            underscores_in_headers: false,
+            ignore_invalid_headers: true,
+            chunked_transfer_encoding: true,
+        }
+    }
+}
+
 /// Ответ клиенту: сжатие, диапазоны, скорость, свои заголовки, keepalive.
 #[derive(Debug, Clone)]
 pub struct Reply {
+    /// Ядровые переключатели сервера/локации.
+    pub core: HttpCore,
     pub gzip: Gzip,
     pub gzip_static: GzipStatic,
     pub expires: Expires,
@@ -201,6 +281,7 @@ pub struct Reply {
 impl Default for Reply {
     fn default() -> Self {
         Self {
+            core: HttpCore::default(),
             gzip: Gzip::default(),
             gzip_static: GzipStatic::Off,
             expires: Expires::Off,

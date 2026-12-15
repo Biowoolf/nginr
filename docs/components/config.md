@@ -21,6 +21,8 @@ PROXY-04: модель `ProxyBuffers` (в `proxy/buffer.rs`) хранит buffer
 
 Обязательные потолки, если директива задана: соединения до 1 048 576, заголовок от 1 КиБ до 1 МиБ, тело от 1 байта до 1 ГиБ, таймаут от 1 секунды до 10 минут. Нет директивы — берётся значение nginx, если оно внутри потолка.
 
+HTTP-CORE-01: new HttpCore in Reply model with inheritance http→server→location, defaults, validation/duplicate errors: server_tokens on|off|build; etag on|off; if_modified_since off|exact|before; absolute_redirect/port_in_redirect/server_name_in_redirect; recursive_error_pages; disable_symlinks off|on|if_not_owner [from=literal] (Windows if_not_owner rejected); merge_slashes; underscores_in_headers; ignore_invalid_headers; chunked_transfer_encoding.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

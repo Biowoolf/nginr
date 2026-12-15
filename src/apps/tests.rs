@@ -387,7 +387,7 @@ where
 /// разным upstream-блокам).
 fn conf_locations(extra: &str, locations: &str) -> String {
     format!(
-        "events {{ worker_connections 64; }}\nhttp {{\nfastcgi_connect_timeout 2s;\nfastcgi_read_timeout 2s;\nfastcgi_send_timeout 2s;\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\n{extra}\nserver {{\nlisten 127.0.0.1:0;\n{locations}\n}}\n}}\n"
+        "events {{ worker_connections 64; }}\nhttp {{\nabsolute_redirect off;\nfastcgi_connect_timeout 2s;\nfastcgi_read_timeout 2s;\nfastcgi_send_timeout 2s;\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\n{extra}\nserver {{\nlisten 127.0.0.1:0;\n{locations}\n}}\n}}\n"
     )
 }
 

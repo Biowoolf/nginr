@@ -57,6 +57,7 @@ async fn proxy_intercept_errors_serves_matching_error_page_without_upstream_leak
     let running = Running::boot(&format!(
         "events {{ worker_connections 64; }}
          http {{
+           absolute_redirect off;
            proxy_connect_timeout 2s; proxy_read_timeout 2s; proxy_send_timeout 2s;
            server {{
              listen 127.0.0.1:0;

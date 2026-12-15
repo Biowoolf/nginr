@@ -19,6 +19,8 @@
 - `add_header` без `always` ставится на коды успеха и редиректа. После подстановки CR или LF заголовок не уходит второй строкой.
 - `limit_rate` делает паузу между кусками. Медленный клиент обрывается по `send_timeout`.
 
+HTTP-CORE-01: new `HttpCore` in `Reply` inherits http→server→location with defaults/validation/duplicate-errors. `server_tokens on|off|build` default on on every response incl errors/HEAD/304/proxy/H1-H3 (off nginr; build compile-time commit else (build)); `etag` static nginx `<mtime hex>-<size hex>`+Last-Modified, INM strong/weak/list/* →304 without body/CT/CL/encoding, etag off ignores INM even * (IMS still works), static incl gzip_static not proxy/app not_modified; `if_modified_since off|exact|before` default exact; absolute_redirect/port_in_redirect/server_name_in_redirect finalizer; etag/IMS order with HEAD/Range/gzip weak/H1-H2.
+
 ## Зависимости
 
 `flate2` только с `rust_backend`. Типы ответа — из `config`.

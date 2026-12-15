@@ -18,7 +18,7 @@ fn usual_status(status: u16) -> bool {
 
 /// HTTP-date в формате IMF-fixdate, как `ngx_http_time`: отрицательное время
 /// прижимается к epoch, слишком большое — к 31 Dec 9999 23:59:59 GMT.
-pub(super) fn http_date(timestamp: i64) -> String {
+pub(crate) fn http_date(timestamp: i64) -> String {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -40,7 +40,7 @@ pub(super) fn http_date(timestamp: i64) -> String {
 
 /// Разбор Last-Modified для `expires modified`: IMF-fixdate, RFC 850 и
 /// asctime (те же три формата, что принимает `ngx_parse_http_time`).
-pub(super) fn parse_http_date(raw: &str) -> Option<i64> {
+pub(crate) fn parse_http_date(raw: &str) -> Option<i64> {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     match tokens.as_slice() {
         [weekday, day, month, year, clock, zone]

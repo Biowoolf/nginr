@@ -22,6 +22,8 @@
 
 - PHP P1 vars: `$query_string` alias `$args`; `$request_scheme` alias `$scheme`; `$server_protocol` = HTTP/1.0 или HTTP/1.1, H2 HTTP/2.0, H3 HTTP/3.0; `$nginx_version` = CARGO_PKG_VERSION 0.1.0 (documented difference); `$realpath_root` = canonicalize(document_root) если путь существует, иначе textual fallback. Они доступны stock nginx:stable `fastcgi_params` и Debian `fastcgi.conf`/snippet.
 
+HTTP-CORE-01: `$http_*` lookup treats `-` and `_` as equivalent (`$http_x_private` finds `X_Private`); header map controlled by underscores_in_headers/ignore_invalid_headers; merge_slashes collapses decoded URI slash runs for `$uri`/location/note_span/log snapshot while raw `$request_uri`/query stay unchanged.
+
 ## Зависимости
 
 Крейт `regex`. Ключ кэша и заголовки прокси берут шаблон отсюда.

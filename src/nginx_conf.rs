@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
-    AccessLogSink, AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes, ErrorLog,
-    ErrorLogTarget, Expires, Files, GzipStatic, Location, LocationKind, LogFile, LogFormat,
-    LogLevel, Reply, Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES,
-    MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
+    AccessLogSink, AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes,
+    DisableSymlinks, ErrorLog, ErrorLogTarget, Expires, Files, GzipStatic, HttpCore,
+    IfModifiedSince, Location, LocationKind, LogFile, LogFormat, LogLevel, Reply, ServerTokens,
+    Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
+    MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
     self, Access, AuthSet, BasicAuth, ConnLimit, KeyKind, LimitExcept, RealHeader, RealIp,
@@ -1296,6 +1297,9 @@ fn parse_http(
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
                 apply_app(name, args, &placed, &mut inherit.apps, &known)?;
             }
+            Stmt::Dir { name, args, .. } if is_server_core_directive(name) => {
+                apply_server_core(name, args, &placed, &mut inherit.reply)?;
+            }
             Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
                 apply_reply(name, args, &placed, &mut inherit.reply, &known)?;
             }
@@ -2145,6 +2149,9 @@ fn parse_server(
             }
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
                 apply_app(name, args, &placed, &mut apps_draft, known)?;
+            }
+            Stmt::Dir { name, args, .. } if is_server_core_directive(name) => {
+                apply_server_core(name, args, &placed, &mut server.reply)?;
             }
             Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
                 apply_reply(name, args, &placed, &mut server.reply, known)?;
@@ -7268,8 +7275,38 @@ fn body_types(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigErr
     Ok(out)
 }
 
+/// Биты «директива уже задана на этом уровне» для ядровых HTTP-переключателей
+/// (nginx отвергает повтор в одном блоке как duplicate directive).
+const CORE_SERVER_TOKENS: u32 = 1 << 0;
+const CORE_ETAG: u32 = 1 << 1;
+const CORE_IF_MODIFIED_SINCE: u32 = 1 << 2;
+const CORE_ABSOLUTE_REDIRECT: u32 = 1 << 3;
+const CORE_PORT_IN_REDIRECT: u32 = 1 << 4;
+const CORE_SERVER_NAME_IN_REDIRECT: u32 = 1 << 5;
+const CORE_RECURSIVE_ERROR_PAGES: u32 = 1 << 6;
+const CORE_DISABLE_SYMLINKS: u32 = 1 << 7;
+const CORE_MERGE_SLASHES: u32 = 1 << 8;
+const CORE_UNDERSCORES_IN_HEADERS: u32 = 1 << 9;
+const CORE_IGNORE_INVALID_HEADERS: u32 = 1 << 10;
+const CORE_CHUNKED_TRANSFER_ENCODING: u32 = 1 << 11;
+
 #[derive(Clone)]
 struct ReplyDraft {
+    /// Ядровые переключатели этого уровня; `None` наследуется от родителя.
+    server_tokens: Option<ServerTokens>,
+    etag: Option<bool>,
+    if_modified_since: Option<IfModifiedSince>,
+    absolute_redirect: Option<bool>,
+    port_in_redirect: Option<bool>,
+    server_name_in_redirect: Option<bool>,
+    recursive_error_pages: Option<bool>,
+    disable_symlinks: Option<(DisableSymlinks, Option<PathBuf>)>,
+    merge_slashes: Option<bool>,
+    underscores_in_headers: Option<bool>,
+    ignore_invalid_headers: Option<bool>,
+    chunked_transfer_encoding: Option<bool>,
+    /// Биты CORE_* для этого уровня (сбрасываются в child_reply).
+    core_set: u32,
     gzip_on: Option<bool>,
     gzip_level: Option<u32>,
     gzip_min: Option<u64>,
@@ -7306,6 +7343,19 @@ struct ReplyDraft {
 
 fn fresh_reply() -> ReplyDraft {
     ReplyDraft {
+        server_tokens: None,
+        etag: None,
+        if_modified_since: None,
+        absolute_redirect: None,
+        port_in_redirect: None,
+        server_name_in_redirect: None,
+        recursive_error_pages: None,
+        disable_symlinks: None,
+        merge_slashes: None,
+        underscores_in_headers: None,
+        ignore_invalid_headers: None,
+        chunked_transfer_encoding: None,
+        core_set: 0,
         gzip_on: None,
         gzip_level: None,
         gzip_min: None,
@@ -7354,6 +7404,8 @@ fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
     child.access_log_own = false;
     child.gunzip_local = false;
     child.expires_local = false;
+    // Ядровые значения унаследованы, но на новом уровне их можно задать снова.
+    child.core_set = 0;
     child
 }
 
@@ -7365,7 +7417,30 @@ fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
     if !types.iter().any(|item| item == "text/html") {
         types.push("text/html".to_string());
     }
+    let core = HttpCore {
+        server_tokens: draft.server_tokens.unwrap_or(ServerTokens::On),
+        etag: draft.etag.unwrap_or(true),
+        if_modified_since: draft.if_modified_since.unwrap_or(IfModifiedSince::Exact),
+        absolute_redirect: draft.absolute_redirect.unwrap_or(true),
+        port_in_redirect: draft.port_in_redirect.unwrap_or(true),
+        server_name_in_redirect: draft.server_name_in_redirect.unwrap_or(false),
+        recursive_error_pages: draft.recursive_error_pages.unwrap_or(false),
+        disable_symlinks: draft
+            .disable_symlinks
+            .as_ref()
+            .map(|(mode, _)| *mode)
+            .unwrap_or(DisableSymlinks::Off),
+        disable_symlinks_from: draft
+            .disable_symlinks
+            .as_ref()
+            .and_then(|(_, from)| from.clone()),
+        merge_slashes: draft.merge_slashes.unwrap_or(true),
+        underscores_in_headers: draft.underscores_in_headers.unwrap_or(false),
+        ignore_invalid_headers: draft.ignore_invalid_headers.unwrap_or(true),
+        chunked_transfer_encoding: draft.chunked_transfer_encoding.unwrap_or(true),
+    };
     Reply {
+        core,
         gzip: super::Gzip {
             on: draft.gzip_on.unwrap_or(false),
             gunzip: draft.gunzip.unwrap_or(false),
@@ -7427,7 +7502,111 @@ fn is_reply_directive(name: &str) -> bool {
             | "keepalive_timeout"
             | "keepalive_requests"
             | "slice"
+            | "server_tokens"
+            | "etag"
+            | "if_modified_since"
+            | "absolute_redirect"
+            | "port_in_redirect"
+            | "server_name_in_redirect"
+            | "recursive_error_pages"
+            | "disable_symlinks"
+            | "chunked_transfer_encoding"
     )
+}
+
+/// Ядровые директивы, допустимые только в http/server (как в nginx).
+fn is_server_core_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "merge_slashes" | "underscores_in_headers" | "ignore_invalid_headers"
+    )
+}
+
+/// Отметить, что директива задана на этом уровне; повтор — ошибка nginx.
+fn set_core_bit(
+    draft: &mut ReplyDraft,
+    bit: u32,
+    placed: &Placed,
+    name: &str,
+) -> Result<(), ConfigError> {
+    if draft.core_set & bit != 0 {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    draft.core_set |= bit;
+    Ok(())
+}
+
+fn apply_server_core(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ReplyDraft,
+) -> Result<(), ConfigError> {
+    let (bit, slot) = match name {
+        "merge_slashes" => (&CORE_MERGE_SLASHES, 0),
+        "underscores_in_headers" => (&CORE_UNDERSCORES_IN_HEADERS, 1),
+        "ignore_invalid_headers" => (&CORE_IGNORE_INVALID_HEADERS, 2),
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    };
+    let value = on_off(args, placed, name)?;
+    set_core_bit(draft, *bit, placed, name)?;
+    match slot {
+        0 => draft.merge_slashes = Some(value),
+        1 => draft.underscores_in_headers = Some(value),
+        _ => draft.ignore_invalid_headers = Some(value),
+    }
+    Ok(())
+}
+
+fn parse_disable_symlinks(
+    args: &[String],
+    placed: &Placed,
+) -> Result<(DisableSymlinks, Option<PathBuf>), ConfigError> {
+    let Some(first) = args.first() else {
+        return Err(placed.invalid("disable_symlinks: off | on | if_not_owner [from=part]"));
+    };
+    let mode = match first.as_str() {
+        "off" => DisableSymlinks::Off,
+        "on" => DisableSymlinks::On,
+        "if_not_owner" => DisableSymlinks::IfNotOwner,
+        other => {
+            return Err(placed.invalid(format!(
+                "disable_symlinks: off, on или if_not_owner (получено {other:?})"
+            )))
+        }
+    };
+    if mode == DisableSymlinks::Off && args.len() != 1 {
+        return Err(placed.invalid("disable_symlinks: from= несовместим с off"));
+    }
+    let from = match args.get(1) {
+        Some(spec) => {
+            let Some(part) = spec.strip_prefix("from=") else {
+                return Err(placed.invalid("disable_symlinks: второй аргумент только from=part"));
+            };
+            if part.is_empty() {
+                return Err(placed.invalid("disable_symlinks: from= пуст"));
+            }
+            if part.contains('\0') {
+                return Err(placed.invalid("disable_symlinks: NUL в from="));
+            }
+            if part.contains('$') {
+                return Err(placed.invalid(
+                    "disable_symlinks: from= с переменными не поддерживается (нужен литеральный путь)",
+                ));
+            }
+            Some(PathBuf::from(part))
+        }
+        None => None,
+    };
+    if args.len() > 2 {
+        return Err(placed.invalid("disable_symlinks: off | on | if_not_owner [from=part]"));
+    }
+    if mode == DisableSymlinks::IfNotOwner && !cfg!(unix) {
+        return Err(placed.invalid(
+            "disable_symlinks if_not_owner: на Windows владелец символической ссылки недоступен; используйте off или on",
+        ));
+    }
+    Ok((mode, from))
 }
 
 fn apply_reply(
@@ -7438,6 +7617,67 @@ fn apply_reply(
     known: &HashSet<String>,
 ) -> Result<(), ConfigError> {
     match name {
+        "server_tokens" => {
+            let value = one_string(args, placed)?;
+            let parsed = match value.as_str() {
+                "on" => ServerTokens::On,
+                "off" => ServerTokens::Off,
+                "build" => ServerTokens::Build,
+                other => {
+                    return Err(placed.invalid(format!(
+                        "server_tokens: on, off или build (произвольная строка {other:?} не поддерживается)"
+                    )))
+                }
+            };
+            set_core_bit(draft, CORE_SERVER_TOKENS, placed, name)?;
+            draft.server_tokens = Some(parsed);
+        }
+        "etag" => {
+            let value = on_off(args, placed, name)?;
+            set_core_bit(draft, CORE_ETAG, placed, name)?;
+            draft.etag = Some(value);
+        }
+        "if_modified_since" => {
+            let value = one_string(args, placed)?;
+            let parsed = match value.as_str() {
+                "off" => IfModifiedSince::Off,
+                "exact" => IfModifiedSince::Exact,
+                "before" => IfModifiedSince::Before,
+                _ => return Err(placed.invalid("if_modified_since: off, exact или before")),
+            };
+            set_core_bit(draft, CORE_IF_MODIFIED_SINCE, placed, name)?;
+            draft.if_modified_since = Some(parsed);
+        }
+        "absolute_redirect" => {
+            let value = on_off(args, placed, name)?;
+            set_core_bit(draft, CORE_ABSOLUTE_REDIRECT, placed, name)?;
+            draft.absolute_redirect = Some(value);
+        }
+        "port_in_redirect" => {
+            let value = on_off(args, placed, name)?;
+            set_core_bit(draft, CORE_PORT_IN_REDIRECT, placed, name)?;
+            draft.port_in_redirect = Some(value);
+        }
+        "server_name_in_redirect" => {
+            let value = on_off(args, placed, name)?;
+            set_core_bit(draft, CORE_SERVER_NAME_IN_REDIRECT, placed, name)?;
+            draft.server_name_in_redirect = Some(value);
+        }
+        "recursive_error_pages" => {
+            let value = on_off(args, placed, name)?;
+            set_core_bit(draft, CORE_RECURSIVE_ERROR_PAGES, placed, name)?;
+            draft.recursive_error_pages = Some(value);
+        }
+        "disable_symlinks" => {
+            let parsed = parse_disable_symlinks(args, placed)?;
+            set_core_bit(draft, CORE_DISABLE_SYMLINKS, placed, name)?;
+            draft.disable_symlinks = Some(parsed);
+        }
+        "chunked_transfer_encoding" => {
+            let value = on_off(args, placed, name)?;
+            set_core_bit(draft, CORE_CHUNKED_TRANSFER_ENCODING, placed, name)?;
+            draft.chunked_transfer_encoding = Some(value);
+        }
         "gzip" => draft.gzip_on = Some(on_off(args, placed, name)?),
         "gzip_comp_level" => {
             let level = one_u32(args, placed)?;
@@ -9625,6 +9865,7 @@ fn known_directive(name: &str) -> bool {
     ) || is_proxy_directive(name)
         || is_grpc_directive(name)
         || is_app_directive(name)
+        || is_server_core_directive(name)
         || is_reply_directive(name)
         || is_body_directive(name)
         || is_access_directive(name)
@@ -11674,6 +11915,7 @@ mod tests {
                 r#"
                 events {{ worker_connections 32; }}
                 http {{
+                    absolute_redirect off;
                     geo $remote_addr $place {{
                         default out;
                         10.9.8.7 in;
@@ -15551,6 +15793,219 @@ mod tests {
              proxy_socket_keepalive off; } }",
         ] {
             assert!(text_config(text).is_err(), "должен быть duplicate: {text}");
+        }
+    }
+
+    #[test]
+    fn http_core_switches_defaults_inheritance_and_overrides() {
+        let default =
+            text_config("events {} http { server { listen 127.0.0.1:9; root t; location / {} } }")
+                .unwrap();
+        let core = &default.sites[0].locations[0].reply.core;
+        assert_eq!(core.server_tokens, ServerTokens::On);
+        assert!(core.etag);
+        assert_eq!(core.if_modified_since, IfModifiedSince::Exact);
+        assert!(core.absolute_redirect);
+        assert!(core.port_in_redirect);
+        assert!(!core.server_name_in_redirect);
+        assert!(!core.recursive_error_pages);
+        assert_eq!(core.disable_symlinks, DisableSymlinks::Off);
+        assert_eq!(core.disable_symlinks_from, None);
+        assert!(core.merge_slashes);
+        assert!(!core.underscores_in_headers);
+        assert!(core.ignore_invalid_headers);
+        assert!(core.chunked_transfer_encoding);
+
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                server_tokens off;
+                etag off;
+                if_modified_since before;
+                absolute_redirect off;
+                port_in_redirect off;
+                server_name_in_redirect on;
+                recursive_error_pages on;
+                disable_symlinks on from=/var/www;
+                merge_slashes off;
+                underscores_in_headers on;
+                ignore_invalid_headers off;
+                chunked_transfer_encoding off;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    location /inherit { }
+                    location /override {
+                        server_tokens build;
+                        etag on;
+                        if_modified_since exact;
+                        absolute_redirect on;
+                        port_in_redirect on;
+                        server_name_in_redirect off;
+                        recursive_error_pages off;
+                        disable_symlinks off;
+                        chunked_transfer_encoding on;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let site = &config.sites[0];
+        // server.reply inherited all http-уровневые значения.
+        assert_eq!(site.reply.core.server_tokens, ServerTokens::Off);
+        assert!(!site.reply.core.etag);
+        assert_eq!(site.reply.core.if_modified_since, IfModifiedSince::Before);
+        assert!(!site.reply.core.absolute_redirect);
+        assert!(!site.reply.core.port_in_redirect);
+        assert!(site.reply.core.server_name_in_redirect);
+        assert!(site.reply.core.recursive_error_pages);
+        assert_eq!(site.reply.core.disable_symlinks, DisableSymlinks::On);
+        assert_eq!(
+            site.reply.core.disable_symlinks_from.as_deref(),
+            Some(std::path::Path::new("/var/www"))
+        );
+        assert!(!site.reply.core.merge_slashes);
+        assert!(site.reply.core.underscores_in_headers);
+        assert!(!site.reply.core.ignore_invalid_headers);
+        assert!(!site.reply.core.chunked_transfer_encoding);
+        let inherit = site
+            .locations
+            .iter()
+            .find(
+                |loc| matches!(&loc.kind, LocationKind::Prefix { path, .. } if path == "/inherit"),
+            )
+            .unwrap();
+        assert_eq!(inherit.reply.core, site.reply.core);
+        let over = site
+            .locations
+            .iter()
+            .find(
+                |loc| matches!(&loc.kind, LocationKind::Prefix { path, .. } if path == "/override"),
+            )
+            .unwrap();
+        let core = &over.reply.core;
+        assert_eq!(core.server_tokens, ServerTokens::Build);
+        assert!(core.etag);
+        assert_eq!(core.if_modified_since, IfModifiedSince::Exact);
+        assert!(core.absolute_redirect);
+        assert!(core.port_in_redirect);
+        assert!(!core.server_name_in_redirect);
+        assert!(!core.recursive_error_pages);
+        assert_eq!(core.disable_symlinks, DisableSymlinks::Off);
+        assert_eq!(core.disable_symlinks_from, None);
+        assert!(core.chunked_transfer_encoding);
+        // http/server-only директивы наследуются в location, но не задаются там.
+        assert!(!core.merge_slashes);
+        assert!(core.underscores_in_headers);
+        assert!(!core.ignore_invalid_headers);
+    }
+
+    #[test]
+    fn http_core_switches_validate_values_contexts_and_duplicates() {
+        let location = |body: &str| {
+            format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; location / {{ {body} }} }} }}"
+            )
+        };
+        for (body, needle) in [
+            ("server_tokens maybe;", "server_tokens"),
+            ("server_tokens on on;", "один аргумент"),
+            ("server_tokens $host;", "server_tokens"),
+            ("etag maybe;", "etag"),
+            ("if_modified_since always;", "if_modified_since"),
+            ("absolute_redirect yes;", "absolute_redirect"),
+            ("port_in_redirect yes;", "port_in_redirect"),
+            ("server_name_in_redirect yes;", "server_name_in_redirect"),
+            ("recursive_error_pages yes;", "recursive_error_pages"),
+            (
+                "chunked_transfer_encoding yes;",
+                "chunked_transfer_encoding",
+            ),
+            ("disable_symlinks maybe;", "disable_symlinks"),
+            ("disable_symlinks off from=/x;", "from="),
+            ("disable_symlinks on from=;", "from="),
+            ("disable_symlinks on from=$document_root;", "переменными"),
+            ("disable_symlinks on from=/x extra;", "disable_symlinks"),
+        ] {
+            let err = text_config(&location(body)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{body}: {err}");
+        }
+        // merge_slashes/underscores_in_headers/ignore_invalid_headers — только
+        // http/server, в location должны отвергаться как «не в этом блоке».
+        for body in [
+            "merge_slashes off;",
+            "underscores_in_headers on;",
+            "ignore_invalid_headers off;",
+        ] {
+            let err = text_config(&location(body)).unwrap_err().to_string();
+            assert!(err.contains("не в этом блоке"), "{body}: {err}");
+        }
+        for body in [
+            "etag on; etag off;",
+            "server_tokens on; server_tokens off;",
+            "if_modified_since exact; if_modified_since before;",
+            "absolute_redirect on; absolute_redirect off;",
+            "port_in_redirect on; port_in_redirect off;",
+            "server_name_in_redirect on; server_name_in_redirect off;",
+            "recursive_error_pages on; recursive_error_pages off;",
+            "disable_symlinks on; disable_symlinks off;",
+            "chunked_transfer_encoding on; chunked_transfer_encoding off;",
+        ] {
+            let err = text_config(&location(body)).unwrap_err().to_string();
+            assert!(err.contains("повторяется"), "{body}: {err}");
+        }
+        for body in [
+            "merge_slashes on; merge_slashes off;",
+            "underscores_in_headers on; underscores_in_headers off;",
+            "ignore_invalid_headers on; ignore_invalid_headers off;",
+        ] {
+            let text = format!(
+                "events {{}} http {{ {body} server {{ listen 127.0.0.1:9; root t; location / {{}} }} }}"
+            );
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains("повторяется"), "{body}: {err}");
+        }
+        // Одинаковая директива на разных уровнях — наследование, не duplicate.
+        let ok = text_config(
+            "events {} http { etag off; server { listen 127.0.0.1:9; root t; etag on; location / { etag off; } } }",
+        )
+        .unwrap();
+        assert!(!ok.sites[0].locations[0].reply.core.etag);
+        let ok = text_config(
+            "events {} http { server { listen 127.0.0.1:9; root t; location / { server_tokens build; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.sites[0].locations[0].reply.core.server_tokens,
+            ServerTokens::Build
+        );
+
+        // if_not_owner: на Unix принимается вместе с from=, на Windows —
+        // явный reject (владелец symlink недоступен).
+        let text = location("disable_symlinks if_not_owner from=/x;");
+        match text_config(&text) {
+            Ok(config) => {
+                let _ = &config;
+                #[cfg(unix)]
+                {
+                    let core = &config.sites[0].locations[0].reply.core;
+                    assert_eq!(core.disable_symlinks, DisableSymlinks::IfNotOwner);
+                    assert_eq!(
+                        core.disable_symlinks_from.as_deref(),
+                        Some(std::path::Path::new("/x"))
+                    );
+                }
+                #[cfg(not(unix))]
+                panic!("if_not_owner должен отвергаться вне Unix");
+            }
+            Err(err) => {
+                #[cfg(unix)]
+                panic!("неожиданная ошибка на Unix: {err}");
+                #[cfg(not(unix))]
+                assert!(err.to_string().contains("if_not_owner"), "{err}");
+            }
         }
     }
 }

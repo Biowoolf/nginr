@@ -182,6 +182,8 @@ pub(super) fn maybe_gzip(
         .headers
         .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     parts.headers.remove(header::CONTENT_LENGTH);
+    // nginx ослабляет ETag при динамическом сжатии: представление изменилось.
+    weaken_etag(&mut parts.headers);
     if *meta.method == Method::HEAD {
         span.set_bool("gzip.body_wrapped", false);
         span.finish_with("complete");

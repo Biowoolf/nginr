@@ -53,10 +53,31 @@ fn decode_query(input: &str) -> String {
 }
 
 pub(super) fn header_value(headers: &HeaderMap, name: &str) -> String {
-    let wanted = name.replace('_', "-");
+    // nginx: имя заголовка сравнивается с суффиксом переменной после
+    // lower-case и замены '-' → '_' (ngx_http_unknown_header_match). Поэтому
+    // `$http_x_private` находит и `X-Private`, и (при underscores_in_headers)
+    // `X_Private`.
+    let wanted: Vec<u8> = name
+        .bytes()
+        .map(|byte| {
+            if byte == b'-' {
+                b'_'
+            } else {
+                byte.to_ascii_lowercase()
+            }
+        })
+        .collect();
     let mut out = String::new();
     for (key, value) in headers.iter() {
-        if !key.as_str().eq_ignore_ascii_case(&wanted) {
+        let matches = key.as_str().len() == wanted.len()
+            && key.as_str().bytes().zip(wanted.iter()).all(|(byte, want)| {
+                (if byte == b'-' {
+                    b'_'
+                } else {
+                    byte.to_ascii_lowercase()
+                }) == *want
+            });
+        if !matches {
             continue;
         }
         let Ok(text) = value.to_str() else {

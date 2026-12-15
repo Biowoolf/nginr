@@ -33,8 +33,9 @@ pub use logs::{
 #[allow(unused_imports)]
 pub use model::FALLBACK_CONTENT_TYPE;
 pub use model::{
-    AddHeader, BodyEdit, BodyJail, ContentTypes, Endpoint, Expires, FileBase, Files, Gzip,
-    GzipStatic, Http2, Http3, Location, LocationKind, Reply, ReturnTo, Site, TlsSetup, TryItem,
+    AddHeader, BodyEdit, BodyJail, ContentTypes, DisableSymlinks, Endpoint, Expires, FileBase,
+    Files, Gzip, GzipStatic, Http2, Http3, HttpCore, IfModifiedSince, Location, LocationKind,
+    Reply, ReturnTo, ServerTokens, Site, TlsSetup, TryItem,
 };
 
 #[derive(Debug, Clone)]

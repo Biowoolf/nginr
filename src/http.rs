@@ -28,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{self, Satisfy, SlotGuard};
 use crate::config::{
-    AccessLogSink, AddHeader, Config, FileBase, Files, GzipStatic, Http2, Location, LocationKind,
-    Reply, Site, TryItem,
+    AccessLogSink, AddHeader, Config, DisableSymlinks, FileBase, Files, GzipStatic, Http2,
+    HttpCore, IfModifiedSince, Location, LocationKind, Reply, ServerTokens, Site, TryItem,
 };
 use crate::extra;
 use crate::reply::{self, OutMeta, Ranges};
@@ -349,7 +349,7 @@ async fn answer_h3(
 }
 
 async fn answer_h3_inner(
-    request: Request<()>,
+    mut request: Request<()>,
     request_id: u64,
     peer: SocketAddr,
     local: SocketAddr,
@@ -367,6 +367,10 @@ async fn answer_h3_inner(
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| path.clone());
+    let header_core = select_site(sites, host_name(request.headers()).as_deref())
+        .map(|site| site.reply.core.clone())
+        .unwrap_or_default();
+    let invalid_headers = sanitize_headers(request.headers_mut(), &header_core);
     let headers = request.headers().clone();
     let ask = Ask {
         method: method.clone(),
@@ -388,47 +392,56 @@ async fn answer_h3_inner(
         limits.record_error("limit");
     }
     limits.finish();
-    let routed = match limited {
-        Some(status) => Routed {
-            response: text_response(status),
+    let routed = if invalid_headers {
+        Routed {
+            response: text_response(StatusCode::BAD_REQUEST),
             reply: reply_for(&headers, sites, &path),
             proxied: false,
             auth_vars: HashMap::new(),
-        },
-        None => match acme_challenge_lookup(&config.challenges, &method, &path) {
-            Some(body) => Routed {
-                response: challenge_response(&method, body),
+        }
+    } else {
+        match limited {
+            Some(status) => Routed {
+                response: text_response(status),
                 reply: reply_for(&headers, sites, &path),
                 proxied: false,
                 auth_vars: HashMap::new(),
             },
-            None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
-                response: text_response(StatusCode::NOT_FOUND),
-                reply: reply_for(&headers, sites, &path),
-                proxied: false,
-                auth_vars: HashMap::new(),
+            None => match acme_challenge_lookup(&config.challenges, &method, &path) {
+                Some(body) => Routed {
+                    response: challenge_response(&method, body),
+                    reply: reply_for(&headers, sites, &path),
+                    proxied: false,
+                    auth_vars: HashMap::new(),
+                },
+                None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
+                    response: text_response(StatusCode::NOT_FOUND),
+                    reply: reply_for(&headers, sites, &path),
+                    proxied: false,
+                    auth_vars: HashMap::new(),
+                },
+                None => {
+                    route(
+                        &ask,
+                        None,
+                        Scope {
+                            peer,
+                            local,
+                            request_id,
+                            version,
+                            sites,
+                            max_body: config.max_body_bytes,
+                            max_header: config.max_header_bytes as usize,
+                            https: true,
+                            http_vars: &config.http_vars,
+                            files_only: true,
+                            live,
+                        },
+                    )
+                    .await
+                }
             },
-            None => {
-                route(
-                    &ask,
-                    None,
-                    Scope {
-                        peer,
-                        local,
-                        request_id,
-                        version,
-                        sites,
-                        max_body: config.max_body_bytes,
-                        max_header: config.max_header_bytes as usize,
-                        https: true,
-                        http_vars: &config.http_vars,
-                        files_only: true,
-                        live,
-                    },
-                )
-                .await
-            }
-        },
+        }
     };
     let reply = routed.reply;
     let cache_status = routed
@@ -448,6 +461,7 @@ async fn answer_h3_inner(
         config.max_body_bytes,
     )
     .await;
+    finalize_core_response(&mut response, &reply, &headers, true, local, sites);
     let status = response.status().as_u16();
     let static_stream = take_static_stream(&mut response);
     live.response(status);
@@ -981,6 +995,11 @@ fn note_span(note: Noted<'_>) -> Option<extra::SpanNote> {
     let host = host_name(headers);
     let site = select_site(sites, host.as_deref())?;
     let decoded = percent_decode(path).unwrap_or_default();
+    let decoded = if site.reply.core.merge_slashes {
+        collapse_slashes(&decoded)
+    } else {
+        decoded
+    };
     let location = select_location(&site.locations, &decoded)?;
     if !location.extra.trace.on {
         return None;
@@ -1132,7 +1151,7 @@ async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody
 }
 
 async fn handle_inner(
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     call: Call<'_>,
 ) -> (Response<RespBody>, AccessFields) {
     let Call {
@@ -1162,6 +1181,12 @@ async fn handle_inner(
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| path.clone());
+    // `underscores_in_headers`/`ignore_invalid_headers` — http/server-уровень,
+    // поэтому фильтруем заголовки после выбора виртуального сервера по Host.
+    let header_core = select_site(sites, host_name(request.headers()).as_deref())
+        .map(|site| site.reply.core.clone())
+        .unwrap_or_default();
+    let invalid_headers = sanitize_headers(request.headers_mut(), &header_core);
     let headers = request.headers().clone();
     let ask = Ask {
         method: method.clone(),
@@ -1225,6 +1250,14 @@ async fn handle_inner(
             proxied: false,
             auth_vars: HashMap::new(),
         }
+    } else if invalid_headers {
+        drop(request);
+        Routed {
+            response: text_response(StatusCode::BAD_REQUEST),
+            reply: reply_for(&headers, sites, &path),
+            proxied: false,
+            auth_vars: HashMap::new(),
+        }
     } else {
         match acme_challenge_lookup(challenges, &method, &path) {
             Some(body) => Routed {
@@ -1279,10 +1312,14 @@ async fn handle_inner(
         max_body,
     )
     .await;
+    finalize_core_response(&mut response, &reply, &headers, https, local, sites);
     if let Some(value) = alt_svc {
         response
             .headers_mut()
             .insert(header::HeaderName::from_static("alt-svc"), value);
+    }
+    if !reply.core.chunked_transfer_encoding && version == Version::HTTP_11 {
+        response = disable_chunked_framing(response, &method).await;
     }
     apply_connection(&mut response, &headers, version, &reply, request_number);
     let idle_ms = if version == Version::HTTP_2 && h2_idle_ms > 0 {
@@ -1360,6 +1397,11 @@ fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Reply {
     };
     let Ok(decoded) = percent_decode(path) else {
         return site.reply.clone();
+    };
+    let decoded = if site.reply.core.merge_slashes {
+        collapse_slashes(&decoded)
+    } else {
+        decoded
     };
     select_location(&site.locations, &decoded)
         .map(|location| location.reply.clone())
@@ -1475,9 +1517,12 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
     let host_option = host_name(headers);
     let host = host_option.clone().unwrap_or_default();
     let site = select_site(sites, host_option.as_deref());
-    let decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
+    let mut decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
     let (server_name, remote_ip, secure, fastcgi) = match site {
         Some(site) => {
+            if site.reply.core.merge_slashes {
+                decoded = collapse_slashes(&decoded);
+            }
             let server_name = if site.names.iter().any(|name| name == &host) {
                 host.clone()
             } else {
@@ -1541,6 +1586,181 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
             .unwrap_or_default(),
         auth_vars: auth_vars.clone(),
     }
+}
+
+/// `merge_slashes on`: схлопнуть подряд идущие `/` в нормализованном URI.
+/// `$request_uri` строится из исходной цели до этого шага и не меняется.
+fn collapse_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut previous = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if previous {
+                continue;
+            }
+            previous = true;
+        } else {
+            previous = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Применить `underscores_in_headers`/`ignore_invalid_headers` к заголовкам
+/// запроса. Возвращает `true`, если запрос надо отклонить с 400.
+///
+/// Hyper уже отверг синтаксически невалидные имена (пробел, двоеточие,
+/// управляющие символы) на уровне парсера; здесь отсекаются имена, которые
+/// hyper принял как token, но nginx считает невалидными (не буквы/цифры/`-`,
+/// а `_` — только при `underscores_in_headers on`).
+fn sanitize_headers(headers: &mut HeaderMap, core: &HttpCore) -> bool {
+    let mut invalid: Vec<header::HeaderName> = Vec::new();
+    for name in headers.keys() {
+        let text = name.as_str();
+        let underscore = text.bytes().any(|byte| byte == b'_');
+        let bad_char = text
+            .bytes()
+            .any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'));
+        let is_invalid = bad_char || (underscore && !core.underscores_in_headers);
+        if is_invalid && !invalid.contains(name) {
+            invalid.push(name.clone());
+        }
+    }
+    if invalid.is_empty() {
+        return false;
+    }
+    if !core.ignore_invalid_headers {
+        return true;
+    }
+    for name in invalid {
+        headers.remove(name);
+    }
+    false
+}
+
+fn server_header_value(tokens: ServerTokens) -> header::HeaderValue {
+    let version = env!("CARGO_PKG_VERSION");
+    let text = match tokens {
+        ServerTokens::On => format!("nginr/{version}"),
+        ServerTokens::Off => "nginr".to_string(),
+        ServerTokens::Build => match option_env!("NGINR_BUILD_COMMIT") {
+            Some(commit)
+                if (7..=64).contains(&commit.len())
+                    && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                format!("nginr/{version} (commit {})", commit.to_ascii_lowercase())
+            }
+            _ => format!("nginr/{version} (build)"),
+        },
+    };
+    header::HeaderValue::from_str(&text)
+        .unwrap_or_else(|_| header::HeaderValue::from_static("nginr"))
+}
+
+/// Финальные ядровые заголовки: `Server` по `server_tokens` и абсолютизация
+/// относительного `Location` по `absolute_redirect`/`port_in_redirect`/
+/// `server_name_in_redirect`. Как в nginx, абсолютизируется любой `Location`,
+/// начинающийся с `/` (rewrite/return, статика, ответ upstream).
+fn finalize_core_response(
+    response: &mut Response<RespBody>,
+    reply: &Reply,
+    request_headers: &HeaderMap,
+    https: bool,
+    local: SocketAddr,
+    sites: &[Site],
+) {
+    if !response.headers().contains_key(header::SERVER) {
+        response.headers_mut().insert(
+            header::SERVER,
+            server_header_value(reply.core.server_tokens),
+        );
+    }
+    if !reply.core.absolute_redirect {
+        return;
+    }
+    let locations: Vec<header::HeaderValue> = response
+        .headers()
+        .get_all(header::LOCATION)
+        .iter()
+        .cloned()
+        .collect();
+    if !locations
+        .iter()
+        .any(|value| value.as_bytes().first() == Some(&b'/'))
+    {
+        return;
+    }
+    let host = host_name(request_headers);
+    let site = select_site(sites, host.as_deref());
+    let mut authority = if reply.core.server_name_in_redirect {
+        site.and_then(|site| site.names.first().cloned())
+            .filter(|name| !name.is_empty())
+            .or_else(|| host.clone())
+            .unwrap_or_else(|| local.ip().to_string())
+    } else {
+        host.clone().unwrap_or_else(|| local.ip().to_string())
+    };
+    if authority.contains(':') && !authority.starts_with('[') {
+        authority = format!("[{authority}]");
+    }
+    let mut prefix = String::from(if https { "https://" } else { "http://" });
+    prefix.push_str(&authority);
+    let default_port = if https { 443 } else { 80 };
+    if reply.core.port_in_redirect && local.port() != default_port {
+        prefix.push(':');
+        prefix.push_str(&local.port().to_string());
+    }
+    let headers = response.headers_mut();
+    headers.remove(header::LOCATION);
+    for value in locations {
+        if value.as_bytes().first() == Some(&b'/') {
+            if let Ok(text) = value.to_str() {
+                if let Ok(absolute) = header::HeaderValue::from_str(&format!("{prefix}{text}")) {
+                    headers.append(header::LOCATION, absolute);
+                    continue;
+                }
+            }
+        }
+        headers.append(header::LOCATION, value);
+    }
+}
+
+/// `chunked_transfer_encoding off` для HTTP/1.1: hyper не умеет отдавать
+/// ответ HTTP/1.1 без длины тела до EOF, поэтому ответы с неизвестной длиной
+/// буферизуются и получают `Content-Length` (валидная альтернатива nginx,
+/// который закрывает соединение). HTTP/2/3 не затрагиваются.
+async fn disable_chunked_framing(
+    response: Response<RespBody>,
+    method: &Method,
+) -> Response<RespBody> {
+    let status = response.status();
+    if *method == Method::HEAD
+        || status.is_informational()
+        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    // Без chunked trailers недоступны: убираем hop-by-hop заголовки и
+    // буферизуем тело, чтобы hyper выдал Content-Length вместо chunked.
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts.headers.remove(header::TRAILER);
+    if parts.headers.contains_key(header::CONTENT_LENGTH) {
+        return Response::from_parts(parts, body);
+    }
+    if body.size_hint().exact().is_some() {
+        return Response::from_parts(parts, body);
+    }
+    let collected = match body.collect().await {
+        Ok(collected) => collected,
+        Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let bytes = collected.to_bytes();
+    if let Ok(value) = header::HeaderValue::from_str(&bytes.len().to_string()) {
+        parts.headers.insert(header::CONTENT_LENGTH, value);
+    }
+    Response::from_parts(parts, empty_full(bytes))
 }
 
 fn apply_connection(
@@ -1749,6 +1969,14 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             Reply::default(),
             false,
         );
+    };
+    // merge_slashes — http/server-уровень: нормализуем URI выбранного сервера
+    // до location matching, $uri и файлового отображения; $request_uri ниже
+    // остаётся исходным (request_state берёт ask.uri.path()).
+    let decoded = if site.reply.core.merge_slashes {
+        collapse_slashes(&decoded)
+    } else {
+        decoded
     };
     if site_span.is_recording() {
         site_span.set_bool("site.found", true);
@@ -2014,6 +2242,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             precontent(
                 files,
                 &location.kind,
+                &reply.core,
                 location.proxy.is_none() && location.grpc.is_none() && location.app.is_none(),
                 location.extra.random_index,
                 matches!(ask.method, Method::GET | Method::HEAD | Method::POST),
@@ -3726,7 +3955,10 @@ async fn static_answer(
     if matches!(location.kind, LocationKind::Exact(_)) && !path.ends_with('/') {
         if let Ok(base) = cached_root(files.base.path()).await {
             if let Ok(directory) = join_decoded(&base, &relative) {
-                if existing_dir(&base, &directory).await.unwrap_or(false) {
+                if existing_dir_checked(&reply.core, &base, &directory)
+                    .await
+                    .unwrap_or(false)
+                {
                     for name in &files.index {
                         if name.starts_with('/') {
                             continue;
@@ -3740,7 +3972,7 @@ async fn static_answer(
                         let Ok(candidate) = join_decoded(&base, &candidate_rel) else {
                             continue;
                         };
-                        if existing_file(&base, &candidate)
+                        if existing_file_checked(&reply.core, &base, &candidate)
                             .await
                             .unwrap_or(None)
                             .is_some()
@@ -3828,7 +4060,7 @@ async fn open_mapped_inner(
         Ok(path) => path,
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
-    let resolved = match resolve_under(&base, &candidate).await {
+    let resolved = match resolve_under_checked(&reply.core, &base, &candidate).await {
         Ok(Some((path, file_type))) => Some((path, file_type)),
         Ok(None) => None,
         Err(status) => return error_response(files, status, head, reply, headers).await,
@@ -4417,6 +4649,7 @@ fn try_candidate_mapping(
 async fn resolve_try_files(
     files: &Files,
     kind: &LocationKind,
+    core: &HttpCore,
     req: &mut vars::Req<'_>,
 ) -> Result<TryFilesResult, StatusCode> {
     let uri = req.uri.clone();
@@ -4458,9 +4691,11 @@ async fn resolve_try_files(
                 let relative = mapped_path(&files.base, kind, &uri)?;
                 let candidate = join_decoded(base, &relative)?;
                 let found = if matches!(item, TryItem::Uri) {
-                    existing_file(base, &candidate).await?.is_some()
+                    existing_file_checked(core, base, &candidate)
+                        .await?
+                        .is_some()
                 } else {
-                    existing_dir(base, &candidate).await?
+                    existing_dir_checked(core, base, &candidate).await?
                 };
                 if !found {
                     continue;
@@ -4482,9 +4717,11 @@ async fn resolve_try_files(
                 };
                 let candidate = join_decoded(base, &relative)?;
                 let found = if matches!(item, TryItem::File(_)) {
-                    existing_file(base, &candidate).await?.is_some()
+                    existing_file_checked(core, base, &candidate)
+                        .await?
+                        .is_some()
                 } else {
-                    existing_dir(base, &candidate).await?
+                    existing_dir_checked(core, base, &candidate).await?
                 };
                 if !found {
                     continue;
@@ -4506,6 +4743,7 @@ async fn resolve_try_files(
 async fn resolve_index(
     files: &Files,
     kind: &LocationKind,
+    core: &HttpCore,
     uri: &str,
 ) -> Result<Option<String>, StatusCode> {
     let current = if uri.is_empty() { "/" } else { uri };
@@ -4522,7 +4760,7 @@ async fn resolve_index(
         if !dir_checked {
             let relative = mapped_path(&files.base, kind, current)?;
             let directory = join_decoded(base, &relative)?;
-            if !existing_dir(base, &directory).await? {
+            if !existing_dir_checked(core, base, &directory).await? {
                 return Err(StatusCode::NOT_FOUND);
             }
             dir_checked = true;
@@ -4530,7 +4768,10 @@ async fn resolve_index(
         let candidate_uri = format!("{current}{name}");
         let relative = mapped_path(&files.base, kind, &candidate_uri)?;
         let candidate = join_decoded(base, &relative)?;
-        if existing_file(base, &candidate).await?.is_some() {
+        if existing_file_checked(core, base, &candidate)
+            .await?
+            .is_some()
+        {
             return Ok(Some(candidate_uri));
         }
     }
@@ -4540,6 +4781,7 @@ async fn resolve_index(
 async fn directory_exists(
     files: &Files,
     kind: &LocationKind,
+    core: &HttpCore,
     uri: &str,
 ) -> Result<bool, StatusCode> {
     let Ok(base) = cached_root(files.base.path()).await else {
@@ -4547,7 +4789,7 @@ async fn directory_exists(
     };
     let relative = mapped_path(&files.base, kind, uri)?;
     let candidate = join_decoded(&base, &relative)?;
-    existing_dir(&base, &candidate).await
+    existing_dir_checked(core, &base, &candidate).await
 }
 
 /// Precontent-фаза: try_files, затем index. Index-модуль nginx — content-фазовый
@@ -4557,6 +4799,7 @@ async fn directory_exists(
 async fn precontent(
     files: &Files,
     kind: &LocationKind,
+    core: &HttpCore,
     is_static: bool,
     random_index: bool,
     allow_index: bool,
@@ -4566,7 +4809,7 @@ async fn precontent(
     let args = req.args.clone();
     let mut tried_dir = false;
     if !files.try_files.is_empty() {
-        match resolve_try_files(files, kind, req).await? {
+        match resolve_try_files(files, kind, core, req).await? {
             TryFilesResult::Status(code) => return Ok(PreContent::Error(code)),
             TryFilesResult::Redirect { uri, args } => {
                 return Ok(PreContent::Redirect { uri, args });
@@ -4582,7 +4825,7 @@ async fn precontent(
     }
     let trailing = current.is_empty() || current.ends_with('/');
     if is_static && allow_index && !random_index && trailing && !files.index.is_empty() {
-        if let Some(new_uri) = resolve_index(files, kind, &current).await? {
+        if let Some(new_uri) = resolve_index(files, kind, core, &current).await? {
             return Ok(PreContent::Redirect {
                 uri: new_uri,
                 args: args.to_string(),
@@ -4598,7 +4841,7 @@ async fn precontent(
         && !exact
         && !current.is_empty()
         && !current.ends_with('/')
-        && directory_exists(files, kind, &current).await?
+        && directory_exists(files, kind, core, &current).await?
     {
         return Ok(PreContent::Redirect {
             uri: format!("{current}/"),
@@ -4608,6 +4851,8 @@ async fn precontent(
     Ok(PreContent::Proceed { uri: current })
 }
 
+const ERROR_PAGE_MAX_HOPS: u8 = 10;
+
 async fn error_response(
     files: &Files,
     status: StatusCode,
@@ -4615,16 +4860,44 @@ async fn error_response(
     reply: &Reply,
     headers: &HeaderMap,
 ) -> Response<RespBody> {
-    if let Some(page) = files.error_page.get(&status.as_u16()) {
-        if let Ok(base) = cached_root(files.base.path()).await {
-            if let Ok(candidate) = join_decoded(&base, page) {
-                if let Ok(Some(path)) = existing_file(&base, &candidate).await {
-                    return file_response(&base, path, head, status, reply, headers).await;
+    let mut status = status;
+    let mut hops: u8 = 0;
+    let mut recursion = reply.core.recursive_error_pages;
+    loop {
+        if let Some(page) = files.error_page.get(&status.as_u16()) {
+            if let Ok(base) = cached_root(files.base.path()).await {
+                if let Ok(candidate) = join_decoded(&base, page) {
+                    if let Ok(Some(path)) =
+                        existing_file_checked(&reply.core, &base, &candidate).await
+                    {
+                        return file_response(&base, path, head, status, reply, headers).await;
+                    }
                 }
             }
+            if !recursion {
+                // Без recursive_error_pages — прежнее поведение: исходный
+                // статус и стандартное текстовое тело.
+                return text_response(status);
+            }
+            hops = hops.saturating_add(1);
+            if hops > ERROR_PAGE_MAX_HOPS {
+                if status == StatusCode::INTERNAL_SERVER_ERROR {
+                    return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                // Как исчерпание внутренних redirect'ов nginx: последняя
+                // попытка отдать error_page 500, дальше — голый 500.
+                status = StatusCode::INTERNAL_SERVER_ERROR;
+                recursion = false;
+                continue;
+            }
+            // Цель error_page не открылась: nginx получает 404 на внутреннем
+            // redirect'е, и при recursive_error_pages on этот 404 снова идёт
+            // через таблицу error_page.
+            status = StatusCode::NOT_FOUND;
+        } else {
+            return text_response(status);
         }
     }
-    text_response(status)
 }
 
 async fn filtered_file(
@@ -4797,6 +5070,118 @@ fn attach_static_stream(
     response
 }
 
+/// mtime файла в секундах Unix epoch (как `time_t` в nginx).
+fn file_mtime(meta: &std::fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime()
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+}
+
+/// ETag статики в формате nginx: `"<mtime в hex>-<длина в hex>"`.
+fn static_etag(modified: i64, len: u64) -> String {
+    format!("\"{modified:x}-{len:x}\"")
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    for value in headers.get_all(header::IF_NONE_MATCH).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for token in text.split(',') {
+            let token = token.trim();
+            if token == "*" {
+                return true;
+            }
+            let tag = token.strip_prefix("W/").unwrap_or(token);
+            if tag == etag {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Семантика `ngx_http_not_modified_filter_module` для static 200-ответа.
+/// Сначала IMS (если он есть и говорит «изменён» — полный ответ, даже при
+/// совпавшем If-None-Match), затем weak-сравнение If-None-Match с ETag.
+fn is_not_modified(reply: &Reply, request_headers: &HeaderMap, modified: i64, len: u64) -> bool {
+    let ims_present = request_headers.contains_key(header::IF_MODIFIED_SINCE);
+    let inm_present = request_headers.contains_key(header::IF_NONE_MATCH);
+    if !ims_present && !inm_present {
+        return false;
+    }
+    if ims_present {
+        let ims = request_headers
+            .get(header::IF_MODIFIED_SINCE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(reply::parse_http_date);
+        let changed = match (reply.core.if_modified_since, ims) {
+            (IfModifiedSince::Off, _) => true,
+            (IfModifiedSince::Exact, Some(ims)) => ims != modified,
+            (IfModifiedSince::Before, Some(ims)) => ims < modified,
+            (_, None) => true,
+        };
+        if changed {
+            return false;
+        }
+    }
+    if inm_present {
+        if !reply.core.etag {
+            return false;
+        }
+        if !if_none_match_matches(request_headers, &static_etag(modified, len)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn set_static_validators(
+    headers: &mut HeaderMap,
+    reply: &Reply,
+    status: StatusCode,
+    modified: i64,
+    len: u64,
+) {
+    // Как header filter nginx: Last-Modified только у 200/206/304.
+    if matches!(
+        status,
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        if let Ok(value) = header::HeaderValue::from_str(&reply::http_date(modified)) {
+            headers.insert(header::LAST_MODIFIED, value);
+        }
+    }
+    if reply.core.etag {
+        if let Ok(value) = header::HeaderValue::from_str(&static_etag(modified, len)) {
+            headers.insert(header::ETAG, value);
+        }
+    }
+}
+
+fn not_modified_response(reply: &Reply, modified: i64, len: u64) -> Response<RespBody> {
+    let mut response = Response::new(empty_body());
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    set_static_validators(
+        response.headers_mut(),
+        reply,
+        StatusCode::NOT_MODIFIED,
+        modified,
+        len,
+    );
+    response
+}
+
 async fn file_response(
     base: &Path,
     path: PathBuf,
@@ -4812,13 +5197,15 @@ async fn file_response(
             return text_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let len = match file.metadata().await {
-        Ok(meta) => meta.len(),
+    let meta = match file.metadata().await {
+        Ok(meta) => meta,
         Err(err) => {
             tracing::error!(%err, "файл не открыт");
             return text_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
+    let len = meta.len();
+    let modified = file_mtime(&meta);
     let mut stream = trace::start_child("static.stream", trace::SpanKind::Internal);
     if stream.is_recording() {
         stream.set_i64("file.size", i64::try_from(len).unwrap_or(i64::MAX));
@@ -4831,6 +5218,12 @@ async fn file_response(
         {
             return attach_static_stream(stream, response, None, true);
         }
+    }
+    // Условные запросы проверяются до range/gzip-фильтров, как not_modified
+    // header filter nginx; 304 не несёт тело, Content-Type/Length/Encoding.
+    if status == StatusCode::OK && is_not_modified(reply, request_headers, modified, len) {
+        let response = not_modified_response(reply, modified, len);
+        return attach_static_stream(stream, response, None, false);
     }
     match reply::classify_range(range_text, len, reply.max_ranges) {
         Ranges::Unsatisfiable { len } => {
@@ -4845,11 +5238,19 @@ async fn file_response(
             unsatisfiable(len)
         }
         Ranges::One { start, end } => {
-            let response = ranged_file(file, &path, head, start, end, len, reply).await;
+            let mut response = ranged_file(file, &path, head, start, end, len, reply).await;
+            set_static_validators(
+                response.headers_mut(),
+                reply,
+                StatusCode::PARTIAL_CONTENT,
+                modified,
+                len,
+            );
             attach_static_stream(stream, response, Some((start, end)), false)
         }
         Ranges::Absent | Ranges::Ignore => {
-            let response = stream_file(file, &path, head, status, len, reply).await;
+            let mut response = stream_file(file, &path, head, status, len, reply).await;
+            set_static_validators(response.headers_mut(), reply, status, modified, len);
             attach_static_stream(stream, response, None, false)
         }
     }
@@ -4874,17 +5275,31 @@ async fn static_gzip(
     let mut gz_name = path.as_os_str().to_os_string();
     gz_name.push(".gz");
     let gz_path = PathBuf::from(gz_name);
-    let real = existing_file(base, &gz_path).await.ok().flatten()?;
+    let real = existing_file_checked(&reply.core, base, &gz_path)
+        .await
+        .ok()
+        .flatten()?;
     let file = tokio::fs::File::open(&real).await.ok()?;
-    let len = file.metadata().await.ok()?.len();
-    let mut response = stream_file(file, path, head, status, len, reply).await;
-    response.headers_mut().insert(
-        header::CONTENT_ENCODING,
-        header::HeaderValue::from_static("gzip"),
-    );
-    if reply.gzip.vary {
-        reply::add_vary(response.headers_mut());
-    }
+    let meta = file.metadata().await.ok()?;
+    let len = meta.len();
+    let modified = file_mtime(&meta);
+    // gzip_static отдаёт `.gz`, поэтому Last-Modified/ETag — от него (nginx).
+    let mut response =
+        if status == StatusCode::OK && is_not_modified(reply, request_headers, modified, len) {
+            not_modified_response(reply, modified, len)
+        } else {
+            let mut response = stream_file(file, path, head, status, len, reply).await;
+            response.headers_mut().insert(
+                header::CONTENT_ENCODING,
+                header::HeaderValue::from_static("gzip"),
+            );
+            if reply.gzip.vary {
+                reply::add_vary(response.headers_mut());
+            }
+            response
+        };
+    let current_status = response.status();
+    set_static_validators(response.headers_mut(), reply, current_status, modified, len);
     Some(response)
 }
 
@@ -5149,21 +5564,35 @@ fn hex(byte: u8) -> Result<u8, ()> {
     }
 }
 
+#[cfg(test)]
 async fn existing_file(base: &Path, candidate: &Path) -> Result<Option<PathBuf>, StatusCode> {
-    match resolve_under(base, candidate).await? {
+    existing_file_checked(&HttpCore::default(), base, candidate).await
+}
+
+async fn existing_file_checked(
+    core: &HttpCore,
+    base: &Path,
+    candidate: &Path,
+) -> Result<Option<PathBuf>, StatusCode> {
+    match resolve_under_checked(core, base, candidate).await? {
         Some((path, kind)) if kind.is_file() => Ok(Some(path)),
         _ => Ok(None),
     }
 }
 
-async fn existing_dir(base: &Path, candidate: &Path) -> Result<bool, StatusCode> {
-    match resolve_under(base, candidate).await? {
+async fn existing_dir_checked(
+    core: &HttpCore,
+    base: &Path,
+    candidate: &Path,
+) -> Result<bool, StatusCode> {
+    match resolve_under_checked(core, base, candidate).await? {
         Some((_, kind)) if kind.is_dir() => Ok(true),
         _ => Ok(false),
     }
 }
 
-async fn resolve_under(
+async fn resolve_under_checked(
+    core: &HttpCore,
     base: &Path,
     candidate: &Path,
 ) -> Result<Option<(PathBuf, std::fs::FileType)>, StatusCode> {
@@ -5173,6 +5602,21 @@ async fn resolve_under(
     let relative = candidate
         .strip_prefix(base)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    // from= действует, только если путь начинается с этого префикса; иначе
+    // проверяются все компоненты (ngx_http_set_disable_symlinks).
+    let from = match (&core.disable_symlinks_from, core.disable_symlinks) {
+        (Some(from), mode) if mode != DisableSymlinks::Off => {
+            if candidate.starts_with(from) {
+                Some(from.clone())
+            } else {
+                match tokio::fs::canonicalize(from).await {
+                    Ok(real) if candidate.starts_with(&real) => Some(real),
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    };
     let mut current = base.to_path_buf();
     let mut kind = None;
     for comp in relative.components() {
@@ -5181,8 +5625,40 @@ async fn resolve_under(
             std::path::Component::CurDir => continue,
             _ => return Err(StatusCode::BAD_REQUEST),
         }
+        // Компоненты до from= включительно не проверяются.
+        let skip = from
+            .as_ref()
+            .is_some_and(|start| start.starts_with(&current));
+        let check = core.disable_symlinks != DisableSymlinks::Off && !skip;
         match tokio::fs::symlink_metadata(&current).await {
             Ok(meta) if meta.file_type().is_symlink() => {
+                if check {
+                    match core.disable_symlinks {
+                        DisableSymlinks::On => return Err(StatusCode::FORBIDDEN),
+                        DisableSymlinks::IfNotOwner => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::MetadataExt;
+                                let link_uid = meta.uid();
+                                let Ok(real) = tokio::fs::canonicalize(&current).await else {
+                                    return Ok(None);
+                                };
+                                let Ok(target) = tokio::fs::metadata(&real).await else {
+                                    return Ok(None);
+                                };
+                                if link_uid != target.uid() {
+                                    return Err(StatusCode::FORBIDDEN);
+                                }
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = &meta;
+                                return Err(StatusCode::FORBIDDEN);
+                            }
+                        }
+                        DisableSymlinks::Off => {}
+                    }
+                }
                 let real = match tokio::fs::canonicalize(&current).await {
                     Ok(real) => real,
                     Err(_) => return Ok(None),
@@ -10129,6 +10605,7 @@ mod tests {
                 r#"
                 events {{ worker_connections 64; }}
                 http {{
+                    absolute_redirect off;
                     server {{
                         listen 127.0.0.1:0 http2;
                         root "{root_text}";
@@ -11308,5 +11785,1406 @@ mod tests {
         shutdown.cancel();
         serve.await.unwrap();
         mock.abort();
+    }
+
+    // ---------------------------------------------------------------------
+    // HTTP-CORE-01: server_tokens/etag/if_modified_since/redirect-флаги/
+    // recursive_error_pages/disable_symlinks/merge_slashes/заголовки/
+    // chunked_transfer_encoding.
+    // ---------------------------------------------------------------------
+
+    fn h1_host(method: &str, target: &str, host: &str, extra: &str) -> String {
+        format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n")
+    }
+
+    async fn h2_call_headers(
+        addr: SocketAddr,
+        method: Method,
+        uri: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(conn);
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(()).unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        (status, headers, received)
+    }
+
+    async fn h3_call_headers(
+        config: &Config,
+        method: Method,
+        uri: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        use http_body_util::BodyExt as _;
+        let live = extra::Live::new();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(()).unwrap();
+        let (response, _fields) =
+            answer_h3_inner(request, 7, peer, local, config, &config.sites, &live).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    fn gunzip_body(compressed: &[u8]) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(compressed)
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn http_core_server_tokens_on_off_build_h1_h2_h3() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location / {{ return 200 ok; }}
+                        location /off {{ server_tokens off; return 200 ok; }}
+                        location /build {{ server_tokens build; return 200 ok; }}
+                        location /error {{ server_tokens off; return 404; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let h3_config = config.clone();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let version = env!("CARGO_PKG_VERSION");
+        let on = format!("nginr/{version}");
+
+        let (status, headers, _) = h1_parsed(addr, &h1_request("GET", "/", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some(on.as_str())
+        );
+
+        let (_, headers, _) = h1_parsed(addr, &h1_request("GET", "/off", "")).await;
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some("nginr")
+        );
+
+        let (_, headers, _) = h1_parsed(addr, &h1_request("GET", "/build", "")).await;
+        let build = headers
+            .get(header::SERVER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(build.starts_with(&on), "{build}");
+        assert!(
+            build.contains("build") || build.contains("commit"),
+            "{build}"
+        );
+
+        // Заголовок добавляется и к error-ответам (404), и к HEAD.
+        let (status, headers, _) = h1_parsed(addr, &h1_request("GET", "/error", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some("nginr")
+        );
+        let (status, headers, body) = h1_parsed(addr, &h1_request("HEAD", "/off", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some("nginr")
+        );
+
+        // HTTP/2
+        let (status, headers, _) = h2_call_headers(addr, Method::GET, "/off", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some("nginr")
+        );
+        let (_, headers, _) = h2_call_headers(addr, Method::GET, "/", &[]).await;
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some(on.as_str())
+        );
+
+        // HTTP/3
+        let (status, headers, _) = h3_call_headers(&h3_config, Method::GET, "/off", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some("nginr")
+        );
+        let (_, headers, _) = h3_call_headers(&h3_config, Method::GET, "/", &[]).await;
+        assert_eq!(
+            headers.get(header::SERVER).and_then(|v| v.to_str().ok()),
+            Some(on.as_str())
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_core_etag_if_none_match_static_h1_h2_with_gzip_and_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        let hello = b"hello etag world";
+        let gzip_plain = "gzipped body text ".repeat(20);
+        let static_plain = b"static gzip payload ".repeat(30);
+        std::fs::write(root.join("hello.txt"), hello).unwrap();
+        std::fs::write(root.join("gzip.txt"), &gzip_plain).unwrap();
+        std::fs::write(root.join("staticonly.txt"), &static_plain).unwrap();
+        std::fs::write(root.join("staticonly.txt.gz"), gzip_fixture(&static_plain)).unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    gzip on;
+                    gzip_min_length 10;
+                    gzip_types text/plain;
+                    gzip_vary on;
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location / {{ }}
+                        location /noetag/ {{ alias "{root_text}/"; etag off; }}
+                        location /static/ {{ alias "{root_text}/"; gzip_static on; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let hello_meta = std::fs::metadata(root.join("hello.txt")).unwrap();
+        let hello_mtime = file_mtime(&hello_meta);
+        let hello_len = hello_meta.len();
+        let hello_etag = static_etag(hello_mtime, hello_len);
+        let (status, headers, body) = h1_parsed(addr, &h1_request("GET", "/hello.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, hello);
+        assert_eq!(
+            headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(hello_etag.as_str())
+        );
+        let hello_lm = headers
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_eq!(reply::parse_http_date(&hello_lm), Some(hello_mtime));
+
+        // If-None-Match: точное совпадение, weak-форма, список и `*`.
+        for value in [
+            hello_etag.clone(),
+            format!("W/{hello_etag}"),
+            format!("\"other\", {hello_etag}"),
+            "*".to_string(),
+        ] {
+            let extra = format!("If-None-Match: {value}\r\n");
+            let (status, headers, body) =
+                h1_parsed(addr, &h1_request("GET", "/hello.txt", &extra)).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED, "{value}");
+            assert!(body.is_empty(), "{value}");
+            assert_eq!(
+                headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+                Some(hello_etag.as_str()),
+                "{value}"
+            );
+            assert_eq!(
+                headers
+                    .get(header::LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok()),
+                Some(hello_lm.as_str()),
+                "{value}"
+            );
+            assert!(headers.get(header::CONTENT_LENGTH).is_none(), "{value}");
+            assert!(headers.get(header::CONTENT_TYPE).is_none(), "{value}");
+        }
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_request("GET", "/hello.txt", "If-None-Match: \"other\"\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, hello);
+
+        // HEAD и range: условный 304 выигрывает у диапазона.
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_request(
+                "HEAD",
+                "/hello.txt",
+                &format!("If-None-Match: {hello_etag}\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        let (status, headers, body) = h1_parsed(
+            addr,
+            &h1_request("GET", "/hello.txt", "Range: bytes=0-4\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, b"hello");
+        assert_eq!(
+            headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-4/16")
+        );
+        assert_eq!(
+            headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(hello_etag.as_str())
+        );
+        assert!(headers.get(header::LAST_MODIFIED).is_some());
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_request(
+                "GET",
+                "/hello.txt",
+                &format!("Range: bytes=0-4\r\nIf-None-Match: {hello_etag}\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+
+        // If-Modified-Since продолжает работать при etag off, а If-None-Match — нет.
+        let (status, headers, _) = h1_parsed(
+            addr,
+            &h1_request(
+                "GET",
+                "/noetag/hello.txt",
+                &format!("If-None-Match: {hello_etag}\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::ETAG).is_none());
+        assert!(headers.get(header::LAST_MODIFIED).is_some());
+        let (status, headers, body) = h1_parsed(
+            addr,
+            &h1_request(
+                "GET",
+                "/noetag/hello.txt",
+                &format!("If-Modified-Since: {hello_lm}\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert!(headers.get(header::ETAG).is_none());
+        let (_, headers, body) = h1_parsed(addr, &h1_request("GET", "/noetag/hello.txt", "")).await;
+        assert_eq!(body, hello);
+        assert!(headers.get(header::ETAG).is_none());
+
+        // Динамический gzip: ETag ослабляется, 304 по weak-форме без тела.
+        let gzip_meta = std::fs::metadata(root.join("gzip.txt")).unwrap();
+        let gzip_etag = format!("W/{}", static_etag(file_mtime(&gzip_meta), gzip_meta.len()));
+        let accept = "Accept-Encoding: gzip\r\n";
+        let (status, headers, body) =
+            h1_parsed(addr, &h1_request("GET", "/gzip.txt", accept)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(gzip_etag.as_str())
+        );
+        assert!(headers.get(header::CONTENT_LENGTH).is_none());
+        assert_eq!(gunzip_body(&body), gzip_plain.as_bytes());
+        let extra = format!("{accept}If-None-Match: {gzip_etag}\r\n");
+        let (status, headers, body) =
+            h1_parsed(addr, &h1_request("GET", "/gzip.txt", &extra)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert!(headers.get(header::CONTENT_ENCODING).is_none());
+
+        // gzip_static: ETag берётся от .gz-файла (mtime/размер .gz).
+        let gz_meta = std::fs::metadata(root.join("staticonly.txt.gz")).unwrap();
+        let gz_etag = static_etag(file_mtime(&gz_meta), gz_meta.len());
+        let (status, headers, body) =
+            h1_parsed(addr, &h1_request("GET", "/static/staticonly.txt", accept)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(gz_etag.as_str())
+        );
+        assert_eq!(gunzip_body(&body), static_plain.as_slice());
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_request(
+                "GET",
+                "/static/staticonly.txt",
+                &format!("{accept}If-None-Match: {gz_etag}\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+
+        // HTTP/2: те же ETag/304.
+        let (status, headers, body) = h2_call_headers(addr, Method::GET, "/hello.txt", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, hello);
+        assert_eq!(
+            headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(hello_etag.as_str())
+        );
+        let (status, headers, body) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/hello.txt",
+            &[("if-none-match", hello_etag.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(
+            headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(hello_etag.as_str())
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_core_if_modified_since_modes_h1_h2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("plain.txt"), b"ims test").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location / {{ }}
+                        location /before/ {{ alias "{root_text}/"; if_modified_since before; }}
+                        location /off/ {{ alias "{root_text}/"; if_modified_since off; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let (status, headers, _) = h1_parsed(addr, &h1_request("GET", "/plain.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = headers
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        let lm = headers
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        let t = reply::parse_http_date(&lm).unwrap();
+
+        // (путь, режим)
+        for (path, mode) in [
+            ("/plain.txt", "exact"),
+            ("/before/plain.txt", "before"),
+            ("/off/plain.txt", "off"),
+        ] {
+            for ts in [t - 1, t, t + 1] {
+                let extra = format!("If-Modified-Since: {}\r\n", reply::http_date(ts));
+                let (status, _, body) = h1_parsed(addr, &h1_request("GET", path, &extra)).await;
+                let want_304 = match mode {
+                    "exact" => ts == t,
+                    "before" => ts >= t,
+                    _ => false,
+                };
+                assert_eq!(
+                    status == StatusCode::NOT_MODIFIED,
+                    want_304,
+                    "{mode} ts={ts} t={t}"
+                );
+                assert_eq!(body.is_empty(), want_304, "{mode} ts={ts}");
+            }
+            let (status, _, _) = h1_parsed(
+                addr,
+                &h1_request("GET", path, "If-Modified-Since: not a date\r\n"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{mode} invalid IMS");
+        }
+
+        // Взаимодействие IMS и If-None-Match как в nginx: изменившийся по IMS
+        // ответ отдаётся целиком, даже если ETag совпал.
+        let encoded = reply::http_date(t);
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_request(
+                "GET",
+                "/plain.txt",
+                &format!(
+                    "If-Modified-Since: {}\r\nIf-None-Match: {etag}\r\n",
+                    reply::http_date(t - 1)
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ims test");
+        let (status, _, _) = h1_parsed(
+            addr,
+            &h1_request(
+                "GET",
+                "/plain.txt",
+                &format!("If-Modified-Since: {encoded}\r\nIf-None-Match: \"other\"\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_request(
+                "GET",
+                "/plain.txt",
+                &format!("If-Modified-Since: {encoded}\r\nIf-None-Match: {etag}\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+
+        // HTTP/2: before принимает более позднюю дату, exact — нет.
+        let later = reply::http_date(t + 1);
+        let (status, _, _) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/before/plain.txt",
+            &[("if-modified-since", later.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, _, _) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/plain.txt",
+            &[("if-modified-since", later.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/off/plain.txt",
+            &[("if-modified-since", encoded.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[test]
+    fn http_core_redirect_flags_default_ports_ipv6_and_port_toggle() {
+        let base = || {
+            let mut response = Response::new(empty_body());
+            response
+                .headers_mut()
+                .insert(header::LOCATION, header::HeaderValue::from_static("/x?y=1"));
+            response
+        };
+        let request_headers = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::HOST,
+                header::HeaderValue::from_static("Example.test:9999"),
+            );
+            headers
+        };
+        let location = |response: &Response<RespBody>| {
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .to_string()
+        };
+
+        let reply = Reply::default();
+        let mut response = base();
+        finalize_core_response(
+            &mut response,
+            &reply,
+            &request_headers(),
+            false,
+            "127.0.0.1:80".parse().unwrap(),
+            &[],
+        );
+        assert_eq!(location(&response), "http://example.test/x?y=1");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::SERVER)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("nginr/{}", env!("CARGO_PKG_VERSION")).as_str())
+        );
+
+        let mut response = base();
+        finalize_core_response(
+            &mut response,
+            &reply,
+            &request_headers(),
+            true,
+            "127.0.0.1:443".parse().unwrap(),
+            &[],
+        );
+        assert_eq!(location(&response), "https://example.test/x?y=1");
+
+        let mut response = base();
+        finalize_core_response(
+            &mut response,
+            &reply,
+            &request_headers(),
+            true,
+            "127.0.0.1:8443".parse().unwrap(),
+            &[],
+        );
+        assert_eq!(location(&response), "https://example.test:8443/x?y=1");
+
+        let mut no_port = Reply::default();
+        no_port.core.port_in_redirect = false;
+        let mut response = base();
+        finalize_core_response(
+            &mut response,
+            &no_port,
+            &request_headers(),
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+            &[],
+        );
+        assert_eq!(location(&response), "http://example.test/x?y=1");
+
+        let mut relative = Reply::default();
+        relative.core.absolute_redirect = false;
+        let mut response = base();
+        finalize_core_response(
+            &mut response,
+            &relative,
+            &request_headers(),
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+            &[],
+        );
+        assert_eq!(location(&response), "/x?y=1");
+
+        // IPv6-литерал в Host получает скобки; порт берётся из локального
+        // сокета, а не из Host.
+        let mut v6 = HeaderMap::new();
+        v6.insert(header::HOST, header::HeaderValue::from_static("[::1]:9999"));
+        let mut response = base();
+        finalize_core_response(
+            &mut response,
+            &reply,
+            &v6,
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+            &[],
+        );
+        assert_eq!(location(&response), "http://[::1]:8080/x?y=1");
+
+        // Без Host — локальный адрес соединения.
+        let mut response = base();
+        finalize_core_response(
+            &mut response,
+            &reply,
+            &HeaderMap::new(),
+            false,
+            "127.0.0.1:8080".parse().unwrap(),
+            &[],
+        );
+        assert_eq!(location(&response), "http://127.0.0.1:8080/x?y=1");
+    }
+
+    #[tokio::test]
+    async fn http_core_redirect_flags_rewrite_proxy_h1_h2_h3() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /moved?x=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    proxy_connect_timeout 2s;
+                    proxy_read_timeout 2s;
+                    proxy_send_timeout 2s;
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        server_name primary.test;
+                        root t;
+                        location /default {{ return 302 /target?a=1; }}
+                        location /rel {{ absolute_redirect off; return 302 /target?a=1; }}
+                        location /noport {{ port_in_redirect off; return 302 /target?a=1; }}
+                        location /sname {{ server_name_in_redirect on; return 302 /target?a=1; }}
+                        location /permanent {{ rewrite ^/permanent$ /target?q=2 permanent; }}
+                        location /proxy {{ proxy_pass http://{upstream}; }}
+                        location /proxyrel {{ absolute_redirect off; proxy_pass http://{upstream}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let h3_config = config.clone();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let port = addr.port();
+
+        let (status, headers, _) =
+            h1_parsed(addr, &h1_host("GET", "/default", "example.test", "")).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("http://example.test:{port}/target?a=1").as_str())
+        );
+
+        // Порт из Host не используется — только порт локального сокета.
+        let (_, headers, _) =
+            h1_parsed(addr, &h1_host("GET", "/default", "example.test:7777", "")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("http://example.test:{port}/target?a=1").as_str())
+        );
+
+        let (_, headers, _) = h1_parsed(addr, &h1_host("GET", "/rel", "example.test", "")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/target?a=1")
+        );
+
+        let (_, headers, _) = h1_parsed(addr, &h1_host("GET", "/noport", "example.test", "")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("http://example.test/target?a=1")
+        );
+
+        // server_name_in_redirect on: первое server_name вместо Host.
+        let (_, headers, _) = h1_parsed(addr, &h1_host("GET", "/sname", "other.test", "")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("http://primary.test:{port}/target?a=1").as_str())
+        );
+
+        let (status, headers, _) =
+            h1_parsed(addr, &h1_host("GET", "/permanent", "example.test", "")).await;
+        assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("http://example.test:{port}/target?q=2").as_str())
+        );
+
+        // Относительный Location от upstream абсолютизируется тем же фильтром.
+        let (status, headers, _) =
+            h1_parsed(addr, &h1_host("GET", "/proxy", "front.test", "")).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("http://front.test:{port}/moved?x=1").as_str())
+        );
+        let (_, headers, _) = h1_parsed(addr, &h1_host("GET", "/proxyrel", "front.test", "")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/moved?x=1")
+        );
+
+        // HTTP/2 и HTTP/3 (https-схема).
+        let (status, headers, _) =
+            h2_call_headers(addr, Method::GET, "/default", &[("host", "h2.test")]).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some(format!("http://h2.test:{port}/target?a=1").as_str())
+        );
+        let (status, headers, _) =
+            h3_call_headers(&h3_config, Method::GET, "/default", &[("host", "h3.test")]).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("https://h3.test:8080/target?a=1")
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn http_core_disable_symlinks_on_from_and_default_h1_h2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("real.txt"), b"REAL").unwrap();
+        std::fs::write(root.join("dir").join("child.txt"), b"CHILD").unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"SECRET").unwrap();
+        let inside = root.join("inside.txt");
+        let leak = root.join("leak.txt");
+        let from = root.join("from");
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(root.join("real.txt"), &inside).is_ok()
+                    && std::os::unix::fs::symlink(&secret, &leak).is_ok()
+                    && std::os::unix::fs::symlink(root.join("dir"), &from).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(root.join("real.txt"), &inside).is_ok()
+                    && std::os::windows::fs::symlink_file(&secret, &leak).is_ok()
+                    && std::os::windows::fs::symlink_dir(root.join("dir"), &from).is_ok()
+            }
+        };
+        if !linked {
+            // Windows без права symlink (или ОС без поддержки) — тест пропущен.
+            return;
+        }
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location / {{ }}
+                        location /on/ {{ alias "{root_text}/"; disable_symlinks on; }}
+                        location /onfrom/ {{
+                            alias "{root_text}/";
+                            disable_symlinks on from="{root_text}/from";
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // disable_symlinks off (default): ссылка внутри корня работает.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/inside.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"REAL");
+
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/real.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"REAL");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/inside.txt", "")).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "symlink внутри корня запрещён"
+        );
+        assert_ne!(body, b"REAL");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/leak.txt", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.windows(6).any(|w| w == b"SECRET"));
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/on/from/child.txt", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // from= исключает компоненты до указанного префикса из проверки.
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/onfrom/from/child.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"CHILD");
+        // Ссылка вне from-префикса по-прежнему запрещена.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/onfrom/inside.txt", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // HTTP/2: то же решение (403).
+        let (status, _, _) = h2_call_headers(addr, Method::GET, "/on/inside.txt", &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn http_core_disable_symlinks_if_not_owner_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("real.txt"), b"REAL").unwrap();
+        let link = root.join("same.txt");
+        if std::os::unix::fs::symlink(root.join("real.txt"), &link).is_err() {
+            return;
+        }
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location /owner/ {{ alias "{root_text}/"; disable_symlinks if_not_owner; }}
+                        location /on/ {{ alias "{root_text}/"; disable_symlinks on; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        // Владелец ссылки и цели совпадает — if_not_owner пропускает.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/owner/same.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"REAL");
+        // on запрещает любую ссылку.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/on/same.txt", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_core_merge_slashes_on_off_uri_locations_and_raw_request_uri_h1_h2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        std::fs::write(root.join("files").join("a.txt"), b"FILE").unwrap();
+        let root_text = slash_text(&root);
+
+        for (merge_off, cases) in [
+            (
+                false,
+                vec![
+                    (
+                        "//foo///bar?q=//x",
+                        StatusCode::OK,
+                        "exact|/foo/bar|//foo///bar?q=//x|q=//x",
+                    ),
+                    (
+                        "/%2Ffoo///bar?q=//x",
+                        StatusCode::OK,
+                        "exact|/foo/bar|/%2Ffoo///bar?q=//x|q=//x",
+                    ),
+                    ("/re///x", StatusCode::OK, "regex|/re/x|/re///x"),
+                    (
+                        "/foo//bar?q=1",
+                        StatusCode::OK,
+                        "exact|/foo/bar|/foo//bar?q=1|q=1",
+                    ),
+                ],
+            ),
+            (
+                true,
+                vec![
+                    (
+                        "//foo///bar?q=//x",
+                        StatusCode::OK,
+                        "root|//foo///bar|//foo///bar?q=//x",
+                    ),
+                    (
+                        "/%2Ffoo///bar?q=//x",
+                        StatusCode::OK,
+                        "root|//foo///bar|/%2Ffoo///bar?q=//x",
+                    ),
+                    ("/re///x", StatusCode::OK, "root|/re///x|/re///x"),
+                    (
+                        "/foo//bar?q=1",
+                        StatusCode::OK,
+                        "root|/foo//bar|/foo//bar?q=1",
+                    ),
+                ],
+            ),
+        ] {
+            let merge_line = if merge_off { "merge_slashes off;" } else { "" };
+            let conf = dir.path().join(if merge_off {
+                "nginx-off.conf"
+            } else {
+                "nginx-on.conf"
+            });
+            std::fs::write(
+                &conf,
+                format!(
+                    r#"
+                    events {{ worker_connections 64; }}
+                    http {{
+                        {merge_line}
+                        server {{
+                            listen 127.0.0.1:0 http2;
+                            root "{root_text}";
+                            location = /foo/bar {{ return 200 "exact|$uri|$request_uri|$args"; }}
+                            location ~ ^/re/x$ {{ return 200 "regex|$uri|$request_uri"; }}
+                            location /files/ {{ }}
+                            location / {{ return 200 "root|$uri|$request_uri"; }}
+                        }}
+                    }}
+                    "#
+                ),
+            )
+            .unwrap();
+            let config = crate::config::load(&conf).unwrap();
+            let (addr, shutdown, serve) = bind_conf_server(config).await;
+            for (target, want_status, want_body) in cases {
+                let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+                assert_eq!(status, want_status, "{target} merge_off={merge_off}");
+                assert_eq!(
+                    String::from_utf8_lossy(&body),
+                    want_body,
+                    "{target} merge_off={merge_off}"
+                );
+            }
+            // Статика по схлопнутому URI находится в обоих режимах (пустые
+            // компоненты пути не создают файловых сегментов).
+            let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/files//a.txt", "")).await;
+            assert_eq!(status, StatusCode::OK, "merge_off={merge_off}");
+            assert_eq!(body, b"FILE");
+            // Выход из корня через .. запрещён в обоих режимах.
+            for target in ["/files/../a.txt", "/files//../a.txt", "/files/%2e%2e/a.txt"] {
+                let (status, _, _) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{target} merge_off={merge_off}"
+                );
+            }
+            // HTTP/2: тот же URI и тот же результат.
+            let (status, _, body) = h2_call_headers(addr, Method::GET, "/re///x", &[]).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                if merge_off {
+                    "root|/re///x|/re///x"
+                } else {
+                    "regex|/re/x|/re///x"
+                },
+                "merge_off={merge_off}"
+            );
+            shutdown.cancel();
+            serve.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_core_underscores_and_invalid_headers_h1_h2() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            r#"
+            events { worker_connections 64; }
+            http {
+                server {
+                    listen 127.0.0.1:0 http2;
+                    server_name default.test;
+                    root t;
+                    location / { return 200 "default|$http_x_private"; }
+                }
+                server {
+                    listen 127.0.0.1:0 http2;
+                    server_name allow.test;
+                    root t;
+                    underscores_in_headers on;
+                    location / { return 200 "allow|$http_x_private"; }
+                }
+                server {
+                    listen 127.0.0.1:0 http2;
+                    server_name strict.test;
+                    root t;
+                    ignore_invalid_headers off;
+                    location / { return 200 "strict|$http_x_private"; }
+                }
+                server {
+                    listen 127.0.0.1:0 http2;
+                    server_name strictallow.test;
+                    root t;
+                    underscores_in_headers on;
+                    ignore_invalid_headers off;
+                    location / { return 200 "strictallow|$http_x_private"; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // По умолчанию underscore-заголовок отбрасывается (ignore on).
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_host("GET", "/", "default.test", "X_Private: secret\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"default|");
+
+        // underscores_in_headers on — заголовок виден как $http_x_private.
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_host("GET", "/", "allow.test", "X_Private: secret\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"allow|secret");
+
+        // ignore_invalid_headers off + underscores off → 400 на underscore.
+        let (status, _, _) = h1_parsed(
+            addr,
+            &h1_host("GET", "/", "strict.test", "X_Private: secret\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = h1_parsed(addr, &h1_host("GET", "/", "strict.test", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"strict|");
+
+        // underscore разрешён, но другой невалидный символ имени (`.`) — нет.
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_host("GET", "/", "strictallow.test", "X_Private: secret\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"strictallow|secret");
+        let (status, _, _) = h1_parsed(
+            addr,
+            &h1_host("GET", "/", "strictallow.test", "X.Bad: nope\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_host("GET", "/", "default.test", "X.Bad: nope\r\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"default|");
+
+        // HTTP/2: та же политика.
+        let (status, _, body) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/",
+            &[("host", "allow.test"), ("x_private", "secret")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"allow|secret");
+        let (status, _, body) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/",
+            &[("host", "default.test"), ("x_private", "secret")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"default|");
+        let (status, _, _) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/",
+            &[("host", "strict.test"), ("x_private", "secret")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_core_chunked_transfer_encoding_off_buffers_with_content_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        let plain = "chunked transfer body ".repeat(200);
+        std::fs::write(root.join("big.txt"), &plain).unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    gzip on;
+                    gzip_min_length 16;
+                    gzip_types text/plain;
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location / {{ }}
+                        location /off/ {{ alias "{root_text}/"; chunked_transfer_encoding off; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let accept = "Accept-Encoding: gzip\r\n";
+        // on (default): гипер использует chunked для неизвестной длины gzip-тела.
+        let (status, headers, body) = h1_parsed(addr, &h1_request("GET", "/big.txt", accept)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::TRANSFER_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("chunked")
+        );
+        assert!(headers.get(header::CONTENT_LENGTH).is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(gunzip_body(&body), plain.as_bytes());
+
+        // off: нет Transfer-Encoding, тело буферизовано и получает Content-Length.
+        let (status, headers, body) =
+            h1_parsed(addr, &h1_request("GET", "/off/big.txt", accept)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::TRANSFER_ENCODING).is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(gunzip_body(&body), plain.as_bytes());
+
+        // Без gzip (Content-Length известен) поведение не меняется.
+        let (status, headers, body) = h1_parsed(addr, &h1_request("GET", "/off/big.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::TRANSFER_ENCODING).is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(plain.len().to_string().as_str())
+        );
+        assert_eq!(body, plain.as_bytes());
+
+        // HEAD при off: без chunked и без тела.
+        let (status, headers, body) =
+            h1_parsed(addr, &h1_request("HEAD", "/off/big.txt", accept)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::TRANSFER_ENCODING).is_none());
+        assert!(body.is_empty());
+
+        // HTTP/2 не использует chunked в любом случае; off не ломает gzip.
+        let (status, headers, body) = h2_call_headers(
+            addr,
+            Method::GET,
+            "/off/big.txt",
+            &[("accept-encoding", "gzip")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::TRANSFER_ENCODING).is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(gunzip_body(&body), plain.as_bytes());
+        let (status, _, body) = h2_call_headers(addr, Method::GET, "/off/big.txt", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, plain.as_bytes());
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_core_recursive_error_pages_bounded_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(root.join("chain").join("emptydir")).unwrap();
+        std::fs::create_dir_all(root.join("chain-off").join("emptydir")).unwrap();
+        std::fs::write(root.join("e404.html"), b"E404").unwrap();
+        std::fs::write(root.join("e500.html"), b"E500").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        error_page 404 /e404.html;
+                        location /plain {{ }}
+                        location /rec {{
+                            recursive_error_pages on;
+                            error_page 404 /missing.html;
+                            error_page 500 /e500.html;
+                        }}
+                        location /rec-off {{
+                            error_page 404 /missing.html;
+                            error_page 500 /e500.html;
+                        }}
+                        location /chain {{
+                            recursive_error_pages on;
+                            error_page 403 /missing403.html;
+                            error_page 404 /e404.html;
+                            error_page 500 /e500.html;
+                        }}
+                        location /chain-off {{
+                            error_page 403 /missing403.html;
+                            error_page 404 /e404.html;
+                            error_page 500 /e500.html;
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // Существующий файл error_page: прежнее поведение (404 + тело файла).
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/plain/nothere.txt", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, b"E404");
+
+        // Без recursive_error_pages: ошибка цели error_page не рекурсирует.
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/rec-off/nothere.txt", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.windows(4).any(|w| w == b"E500"));
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/chain-off/emptydir/", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.windows(4).any(|w| w == b"E404"));
+
+        // recursive on: 404 → отсутствующая страница (again 404) ... → после
+        // исчерпания переходов — error_page 500.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/rec/nothere.txt", "")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, b"E500");
+
+        // recursive on: 403 → отсутствующая 403-страница → 404 → error_page 404.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/chain/emptydir/", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, b"E404");
+
+        // Тот же рекурсивный переход по HTTP/2.
+        let (status, body) = h2_call(addr, Method::GET, "/chain/emptydir/").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, b"E404");
+
+        shutdown.cancel();
+        serve.await.unwrap();
     }
 }

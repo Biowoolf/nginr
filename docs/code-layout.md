@@ -15,7 +15,7 @@
 | [config/mod.rs](../src/config/mod.rs) | Модель `Config` и директив, значения по умолчанию, проверка/доступ к конфигу; каталог уже разбит на `model`, `logs`, `legacy`, `tests`, подключает парсер nginx; подробности ниже. | ~1,6 тыс. строк в каталоге |
 | [nginx_conf.rs](../src/nginx_conf.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. | ~11,5 тыс. строк, ~419 КБ |
 | [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
-| [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация (ROUTE-03 try_files/index internal redirect в app-location), лимиты, тело ответа, access log и интеграция с трассировкой. | ~8,3 тыс. строк, ~304 КБ |
+| [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация (ROUTE-03 try_files/index internal redirect в app-location), HTTP-CORE-01 (server_tokens/etag/IMS/redirect finalizer/merge_slashes/headers/chunked_disabled/error pages/symlinks), лимиты, тело ответа, access log/трассировка. | ~8,3 тыс. строк, ~304 КБ |
 | [reply/mod.rs](../src/reply/mod.rs) | Постобработка ответа: заголовки/expires, диапазоны, правки тела (sub_filter, SSI, charset, add_before/after_body), gzip/gunzip и ограничение скорости отдачи; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
 | [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси и буферизация запроса/ответа (`buffer.rs`, PROXY-04); каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests` (тесты — фасад `tests.rs` и тематические файлы `tests/`, см. ниже). | ~10,9 тыс. строк в каталоге |
 | [grpc/mod.rs](../src/grpc/mod.rs) | gRPC-апстрим: публичный API/оркестрация, пул HTTP/2-соединений, транспорт/TLS, метаданные, тела/трейлеры, спаны и тесты; каталог уже разбит на подмодули, подробности ниже. | ~4,1 тыс. строк в каталоге |
@@ -232,9 +232,9 @@ TLS-терминации и отдельного TLS-модуля здесь н�
 
 | Файл | Ответственность | Строк |
 |---|---|---|
-| [mod.rs](../src/reply/mod.rs) | Документация, объявления подмодулей, реэкспорты; `OutMeta`, оркестратор `polish` (expires → add_header → gunzip → правки тела → gzip → rate). | 56 |
+| [mod.rs](../src/reply/mod.rs) | Документация, объявления подмодулей, реэкспорты; `HttpCore` (HTTP-CORE-01), `OutMeta`, оркестратор `polish` (expires → add_header → gunzip → правки тела → gzip → rate → central Location finalizer). | 56 |
 | [ranges.rs](../src/reply/ranges.rs) | Разбор `Range`: `Ranges`, `classify_range`, одиночный диапазон/suffix/unsatisfiable/ignored, `One`/`parse_one`. | 86 |
-| [headers.rs](../src/reply/headers.rs) | Заголовочные политики: `Expires` (`apply_expires`, `expires_headers`, `http_date`/`parse_http_date`) и добавление `add_header` (`apply_add_headers`). | 219 |
+| [headers.rs](../src/reply/headers.rs) | Заголовочные политики: `Expires` (`apply_expires`, `expires_headers`, `http_date`/`parse_http_date`), `add_header`, HTTP-CORE-01 server_tokens/etag/if_modified_since/finalizer. | 219 |
 | [body.rs](../src/reply/body.rs) | Правка тела `edit_body`: спаны `http.body_filter`, `charset`, `sub_filter`, вставка `add_before_body`/`add_after_body` и обёртка `Glue`. | 344 |
 | [files.rs](../src/reply/files.rs) | Файловый jail для вставок и SSI: `insert_side`, `read_side`/`read_capped`, `locate_uri`/`locate_ssi_file`, `opened_file`, `map_uri`/`join_inside`, `percent_decode`. | 165 |
 | [ssi.rs](../src/reply/ssi.rs) | Обработка SSI (`#include` с `file`/`virtual`): `ssi_bytes`, `SsiStats`, `ssi_include`, атрибуты директив. | 117 |

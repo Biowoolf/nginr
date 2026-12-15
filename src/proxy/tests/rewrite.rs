@@ -72,7 +72,7 @@ async fn plain_http_host_and_proxy_host_use_logical_group_or_direct_name() {
 
 fn conf_at(location_path: &str, http_extra: &str, location: &str) -> String {
     format!(
-        "events {{ worker_connections 64; }}\nhttp {{\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\n{http_extra}\nserver {{\nlisten 127.0.0.1:0;\nlocation {location_path} {{\n{location}\n}}\n}}\n}}\n"
+        "events {{ worker_connections 64; }}\nhttp {{\nabsolute_redirect off;\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\n{http_extra}\nserver {{\nlisten 127.0.0.1:0;\nlocation {location_path} {{\n{location}\n}}\n}}\n}}\n"
     )
 }
 
@@ -507,7 +507,7 @@ async fn proxy_rewrite_headers_work_for_http2_downstream() {
     })
     .await;
     let text = format!(
-        "events {{ worker_connections 64; }}\nhttp {{\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\nserver {{\nlisten 127.0.0.1:0 http2;\nlocation /one/ {{\nproxy_pass http://{}/two/;\nproxy_cookie_path /two/ /one/;\nproxy_cookie_domain up.test example.test;\n}}\n}}\n}}\n",
+        "events {{ worker_connections 64; }}\nhttp {{\nabsolute_redirect off;\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\nserver {{\nlisten 127.0.0.1:0 http2;\nlocation /one/ {{\nproxy_pass http://{}/two/;\nproxy_cookie_path /two/ /one/;\nproxy_cookie_domain up.test example.test;\n}}\n}}\n}}\n",
         mock.addr
     );
     let running = Running::boot(&text).await;
