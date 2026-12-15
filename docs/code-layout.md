@@ -16,17 +16,17 @@
 | [nginx_conf.rs](../src/nginx_conf.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. | ~11,5 тыс. строк, ~419 КБ |
 | [server.rs](../src/server.rs) | Приём соединений TCP/UDP/QUIC, классификация протокола, TLS/ALPN, запуск обслуживания, фоновые задачи и остановка. | ~3,1 тыс. строк |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация, лимиты, тело ответа, access log и интеграция с трассировкой. | ~8,3 тыс. строк, ~304 КБ |
-| [reply.rs](../src/reply.rs) | Постобработка ответа: диапазоны, gzip/charset/expires, правки тела и потоковая отдача. | ~3,2 тыс. строк |
+| [reply/mod.rs](../src/reply/mod.rs) | Постобработка ответа: заголовки/expires, диапазоны, правки тела (sub_filter, SSI, charset, add_before/after_body), gzip/gunzip и ограничение скорости отдачи; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
 | [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси; каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests`. | ~10,9 тыс. строк в каталоге |
 | [grpc/mod.rs](../src/grpc/mod.rs) | gRPC-апстрим: публичный API/оркестрация, пул HTTP/2-соединений, транспорт/TLS, метаданные, тела/трейлеры, спаны и тесты; каталог уже разбит на подмодули, подробности ниже. | ~4,1 тыс. строк в каталоге |
-| [apps.rs](../src/apps.rs) | Адаптеры FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к прокси. | ~3,2 тыс. строк, ~125 КБ |
+| [apps/mod.rs](../src/apps/mod.rs) | Адаптеры FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к прокси; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
 | [extra.rs](../src/extra.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex, image/XSLT, secure link, медиа и др. | ~4,5 тыс. строк, ~159 КБ |
 | [tls/mod.rs](../src/tls/mod.rs) | Профили rustls: серверный конфиг, сертификаты/SNI, CRL, mTLS, сессии, клиентский TLS и QUIC; каталог уже разбит на подмодули, подробности ниже. | ~2,2 тыс. строк в каталоге |
 | [acme/mod.rs](../src/acme/mod.rs) | ACME-клиент: заказы, проверки владения, получение и продление сертификатов; каталог уже разбит на подмодули, подробности ниже. | ~2,1 тыс. строк в каталоге |
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
 | [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
 | [vars.rs](../src/vars.rs) | Переменные запроса: подстановка в шаблоны, rewrite и access log. | ~1,8 тыс. строк, ~61 КБ |
-| [access.rs](../src/access.rs) | Доступ: адреса, Basic, лимиты соединений/частоты, подмена адреса клиента. | ~1,0 тыс. строк |
+| [access.rs](../src/access.rs) | Доступ: адреса, Basic (`src/access/{bcrypt,blowfish,password}.rs` — хэши и pure-Rust bcrypt), лимиты соединений/частоты, подмена адреса клиента. | ~1,0 тыс. строк |
 | [hist.rs](../src/hist.rs) | Лёгкие атомарные гистограммы длительностей и их снимки. | ~280 строк |
 | [trace/mod.rs](../src/trace/mod.rs) | Трассировка: W3C Context, спаны, OTLP-экспорт; подробности ниже. | 4 439 строк в каталоге |
 | [metrics/mod.rs](../src/metrics/mod.rs) | Снимок счётчиков, Prometheus-рендер и HTTP-эндпоинт; подробности ниже. | 2 923 строки в каталоге |
@@ -152,6 +152,47 @@
 | [preread.rs](../src/stream/preread.rs) | `ssl_preread` без потери байт: чтение ClientHello и разбор SNI (`preread`, `look`, `sni_in`, `host_name`); разбор PROXY v1 (`read_proxy`, `parse_v1`). | 174 |
 | [tests.rs](../src/stream/tests.rs) | Модульные тесты потока (15 тестов, сценарии перенесены без изменений). | 581 |
 
+## Каталог `reply/`
+
+Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::reply::...` сохранены
+реэкспортами в [reply/mod.rs](../src/reply/mod.rs): `OutMeta`, `Ranges`, `polish`,
+`classify_range`, `accepts_gzip`, `add_vary`. `reply::tests` остаётся модулем модульных
+тестов (27 тестов, сценарии и количество перенесены из старого файла).
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/reply/mod.rs) | Документация, объявления подмодулей, реэкспорты; `OutMeta`, оркестратор `polish` (expires → add_header → gunzip → правки тела → gzip → rate). | 56 |
+| [ranges.rs](../src/reply/ranges.rs) | Разбор `Range`: `Ranges`, `classify_range`, одиночный диапазон/suffix/unsatisfiable/ignored, `One`/`parse_one`. | 86 |
+| [headers.rs](../src/reply/headers.rs) | Заголовочные политики: `Expires` (`apply_expires`, `expires_headers`, `http_date`/`parse_http_date`) и добавление `add_header` (`apply_add_headers`). | 219 |
+| [body.rs](../src/reply/body.rs) | Правка тела `edit_body`: спаны `http.body_filter`, `charset`, `sub_filter`, вставка `add_before_body`/`add_after_body` и обёртка `Glue`. | 344 |
+| [files.rs](../src/reply/files.rs) | Файловый jail для вставок и SSI: `insert_side`, `read_side`/`read_capped`, `locate_uri`/`locate_ssi_file`, `opened_file`, `map_uri`/`join_inside`, `percent_decode`. | 165 |
+| [ssi.rs](../src/reply/ssi.rs) | Обработка SSI (`#include` с `file`/`virtual`): `ssi_bytes`, `SsiStats`, `ssi_include`, атрибуты директив. | 117 |
+| [gzip.rs](../src/reply/gzip.rs) | `gzip`/`gunzip`: `maybe_gunzip`, `maybe_gzip`, `gzip_choice`, `accepts_gzip`/`add_vary`, `EncodeGzip` и заголовки/спаны сжатия. | 500 |
+| [rate.rs](../src/reply/rate.rs) | Ограничение скорости потоковой отдачи: `Rated` и `RATE_CHUNK`. | 103 |
+| [util.rs](../src/reply/util.rs) | Общие помощники тела/заголовков: `content_length`, `set_len`, `full_body`, `find_bytes`, `attr_i64`. | 34 |
+| [tests.rs](../src/reply/tests.rs) | Модульные тесты ответа (27 тестов, сценарии перенесены без изменений). | 1 698 |
+
+## Каталог `apps/`
+
+Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::apps::...` сохранены
+определениями/реэкспортами в [apps/mod.rs](../src/apps/mod.rs): `Kind`, `Param`, `App`,
+`Spec`, `open`, `forward`, `connect` и `App::fastcgi_policy`. `apps::tests` остаётся
+модулем модульных тестов (25 тестов, сценарии и количество перенесены из старого файла).
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/apps/mod.rs) | Документация, объявления подмодулей, реэкспорт `connect`; публичные типы `Kind`/`Param`/`App`/`Spec`, `open`, `App::fastcgi_policy` и оркестратор `forward` (лимит и чтение тела, сборка запроса, перебор адресов/повторы). | 201 |
+| [policy.rs](../src/apps/policy.rs) | Политика параметров запроса: `build_outgoing`, `merged_params`, `default_params` (FastCGI/SCGI/uwsgi) и `memcached_key`. | 114 |
+| [observe.rs](../src/apps/observe.rs) | Трассировка приложений: `AppOutcome`, `AttemptTrace`, `ResponseTrace`, `finish_traced`, классификация ошибок/таймаутов и атрибуты спанов. | 231 |
+| [transport.rs](../src/apps/transport.rs) | Транспорт и попытки: `Fail`/`Miss`/`Outgoing`, приём тела (`content_length`, `read_body`), `try_one`, дедлайны чтения/записи, решение о повторе (`may_retry`), `ReadFailure`. | 374 |
+| [fastcgi.rs](../src/apps/fastcgi.rs) | FastCGI: константы записей, кодирование `BEGIN`/`PARAMS`/`STDIN` (`build_fastcgi`, `fcgi_record`), чтение `FCGI_STDOUT` (`read_fcgi`) и разбор ответа (`fastcgi_response`). | 203 |
+| [scgi.rs](../src/apps/scgi.rs) | SCGI: кодирование запроса (`build_scgi`). | 26 |
+| [uwsgi.rs](../src/apps/uwsgi.rs) | uwsgi: бинарное кодирование параметров и запроса (`build_uwsgi`). | 28 |
+| [memcached.rs](../src/apps/memcached.rs) | memcached: чтение ответа `VALUE`/`END` (`read_memcached`), `value_size` и построчный `read_line`. | 88 |
+| [response.rs](../src/apps/response.rs) | Общий разбор ответа FastCGI/SCGI/uwsgi: `find_split`, `parse_response_head`/`push_header`, чтение HTTP-подобного ответа (`read_http`), `bytes_response`/`full_body`. | 183 |
+| [tunnel.rs](../src/apps/tunnel.rs) | Туннель CONNECT к адресу настроенного прокси: `connect`, `proxy_addrs` и двусторонний `pipe` с таймаутами. | 87 |
+| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (25 тестов, сценарии перенесены без изменений). | 1 787 |
+
 ## Куда добавлять код
 
 - **Трассировка:** грамматика/валидация W3C и `RemoteState` — в `propagation.rs`; env и типы
@@ -187,6 +228,17 @@
   открытие upstream — в `stream/tcp.rs`; UDP worker — в `stream/udp.rs`; выбор seat и доступ —
   в `stream/route.rs`; PROXY v1 и `ssl_preread` — в `stream/preread.rs`. Отдельного TLS и
   директивы `return` в stream нет.
+- **Ответ:** публичный API (`OutMeta`, `Ranges`, `polish`, `classify_range`, `accepts_gzip`,
+  `add_vary`) и оркестрация — в `reply/mod.rs`; разбор `Range` — в `reply/ranges.rs`;
+  `expires`/`add_header` — в `reply/headers.rs`; `sub_filter`/`charset`/вставки тела — в
+  `reply/body.rs`; файловый jail вставок и SSI — в `reply/files.rs`, сама SSI — в
+  `reply/ssi.rs`; `gzip`/`gunzip` — в `reply/gzip.rs`; ограничение скорости — в
+  `reply/rate.rs`.
+- **Приложения:** публичный API и `forward` — в `apps/mod.rs`; параметры FastCGI/SCGI/uwsgi и
+  ключ memcached — в `apps/policy.rs`; трассировка попыток/ответов — в `apps/observe.rs`;
+  соединение, дедлайны и ретраи — в `apps/transport.rs`; кодирование/чтение конкретного
+  протокола — в `apps/fastcgi.rs`, `apps/scgi.rs`, `apps/uwsgi.rs`, `apps/memcached.rs`;
+  общий разбор заголовков ответа — в `apps/response.rs`; CONNECT-туннель — в `apps/tunnel.rs`.
 - **Границы:** не смешивать парсер, транспорт, формат и тесты. Парсер/валидатор не ходит в
   сеть; кодировщик OTLP — чистая функция модели; транспорт не знает формат OTLP; HTTP-эндпоинт
   метрик только вызывает снимок/рендер и не дублирует их логику. В gRPC пул не разбирает
@@ -196,7 +248,10 @@
   `tests.rs` соответствующего каталога, а не в соседних производственных файлах. В ACME
   HTTP-клиент не знает про заказ, а account/order не ходят в сеть напрямую; в почте протоколы
   не открывают auth- или backend-соединения сами; в stream `ssl_preread` только возвращает
-  прочитанные байты, а UDP/TCP не смешиваются с выбором seat и доступом.
+  прочитанные байты, а UDP/TCP не смешиваются с выбором seat и доступом. В reply заголовочные
+  политики, правки тела, gzip и ограничение скорости разделены, а файловый jail не ходит в
+  сеть; в apps общие попытки/таймауты и трассировка отделены от кодировщиков протоколов,
+  policy формирует параметры, а CONNECT-туннель живёт отдельно.
 - Новые внутренние детали не делать публичными без необходимости. Если элемент должен быть
   виден как `crate::trace::...`, `crate::metrics::...`, `crate::grpc::...` или
   `crate::tls::...`, добавляйте реэкспорт в `mod.rs`; подмодули оставляйте приватными. При
@@ -213,14 +268,12 @@
 | [nginx_conf.rs](../src/nginx_conf.rs) | ~11,5 тыс. строк, ~419 КБ | Самый крупный файл: парсер и сборка конфига. Естественны `nginx_conf/` с тонким диспетчером `build` и группами по контекстам/семействам директив (http/upstream, mail, stream, reply/static, access/tls/acme/extra). |
 | [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
 | [extra.rs](../src/extra.rs) | ~4,5 тыс. строк, ~159 КБ | Много независимых дополнений; делить по возможностям (autoindex, userid/WebDAV, image/XSLT, media, secure link и т. п.), а не по номерам строк. |
-| [apps.rs](../src/apps.rs) | ~3,2 тыс. строк, ~125 КБ | Отдельные адаптеры FastCGI, SCGI, uwsgi, memcached и CONNECT плюс общий разбор/конвертация запроса-ответа. |
 | [server.rs](../src/server.rs) | ~3,1 тыс. строк, ~123 КБ | Приём и классификация TCP/QUIC, TLS/ALPN, запуск HTTP-обслуживания, фоновые задачи и shutdown. |
-| [reply.rs](../src/reply.rs) | ~3,2 тыс. строк, ~114 КБ | Диапазоны, сжатие/charset/expires, правки тела и потоковая отдача — возможны отдельные подмодули заголовков и тела. |
 | [proxy/tests.rs](../src/proxy/tests.rs) | ~6,1 тыс. строк, ~222 КБ | Продовый proxy уже разбит; крупнейший остаток — тесты. Делить по сценариям (кэш, протокол, транспорт, ретраи/зеркало), не смешивая с кодом. |
 | [vars.rs](../src/vars.rs), [config.rs](../src/config.rs) | ~1,8 и ~1,5 тыс. строк | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
 
-`grpc/`, `tls/`, `acme/`, `mail/` и `stream/` уже разбиты на каталоги (см. выше), поэтому в
-списке оставшихся крупных файлов их больше нет.
+`reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/` и `stream/` уже разбиты на каталоги (см.
+выше), поэтому в списке оставшихся крупных файлов их больше нет.
 
 ## Рекомендации по следующим шагам
 

@@ -223,6 +223,7 @@ impl AccessLogSink {
         req.set_access(access.clone());
         req.set_secure(log.secure.clone());
         req.set_fastcgi(log.fastcgi.clone());
+        req.bind("upstream_cache_status", log.upstream_cache_status.clone());
         let Ok(line) = req.expand_log(&self.format.template, self.format.escape) else {
             return;
         };

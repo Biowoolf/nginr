@@ -1,0 +1,56 @@
+//! Постобработка ответа: заголовки (`expires`, `add_header`), правки тела
+//! (`sub_filter`, SSI, `charset`, `add_before_body`/`add_after_body`), `gzip`/
+//! `gunzip`, диапазоны и ограничение скорости отдачи.
+
+mod body;
+mod files;
+mod gzip;
+mod headers;
+mod ranges;
+mod rate;
+mod ssi;
+mod util;
+
+#[cfg(test)]
+mod tests;
+
+use http_body_util::BodyExt;
+use hyper::header::HeaderMap;
+use hyper::{Method, Response, Version};
+
+use crate::config::Reply;
+use crate::http::RespBody;
+
+use self::body::edit_body;
+use self::gzip::{maybe_gunzip, maybe_gzip};
+use self::headers::{apply_add_headers, apply_expires};
+use self::rate::Rated;
+
+pub(crate) use self::gzip::{accepts_gzip, add_vary};
+pub(crate) use self::ranges::{classify_range, Ranges};
+
+pub(crate) struct OutMeta<'a> {
+    pub method: &'a Method,
+    pub version: Version,
+    pub headers: &'a HeaderMap,
+    pub proxied: bool,
+}
+
+pub(crate) async fn polish(
+    mut response: Response<RespBody>,
+    meta: &OutMeta<'_>,
+    reply: &Reply,
+    max_body: u64,
+) -> Response<RespBody> {
+    response = apply_expires(response, reply.expires);
+    apply_add_headers(&mut response, &reply.headers);
+    response = maybe_gunzip(response, meta, &reply.gzip, max_body).await;
+    response = edit_body(response, meta, &reply.body, max_body).await;
+    response = maybe_gzip(response, meta, &reply.gzip);
+    if reply.limit_rate > 0 {
+        let (parts, body) = response.into_parts();
+        let body = Rated::new(body, reply.limit_rate, reply.limit_rate_after).boxed();
+        response = Response::from_parts(parts, body);
+    }
+    response
+}

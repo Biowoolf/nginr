@@ -10,9 +10,16 @@ use std::time::{Duration, Instant};
 
 use hyper::header::{self, HeaderMap, HeaderValue};
 
+mod bcrypt;
+mod blowfish;
+mod password;
+
+use password::{StoredHash, MAX_PASSWORD_LEN};
+
 const MAX_ZONE_KEYS: usize = 100_000;
 const MAX_USER_FILE: u64 = 1024 * 1024;
 const MAX_BASIC_TOKEN: usize = 16 * 1024;
+const MAX_USER_LINE: usize = 4096;
 const MAX_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +103,17 @@ pub struct Rule {
 #[derive(Clone)]
 pub struct BasicUser {
     pub name: String,
-    pub hash: [u8; 20],
+    pub(crate) credential: StoredHash,
+}
+
+impl BasicUser {
+    /// Пользователь с хешем `{SHA}` — base64 SHA1 от пароля.
+    pub fn sha1(name: impl Into<String>, password: &str) -> Self {
+        Self {
+            name: name.into(),
+            credential: StoredHash::Sha1(sha1(password.as_bytes())),
+        }
+    }
 }
 
 impl std::fmt::Debug for BasicUser {
@@ -650,11 +667,14 @@ pub fn basic_ok(auth: &BasicAuth, headers: &HeaderMap) -> bool {
         let _ = sha1(pair.as_bytes());
         return false;
     };
-    let digest = sha1(password.as_bytes());
+    if password.len() > MAX_PASSWORD_LEN {
+        return false;
+    }
     let Some(found) = auth.users.iter().find(|item| item.name == user) else {
+        let _ = sha1(password.as_bytes());
         return false;
     };
-    same_hash(&digest, &found.hash)
+    found.credential.verify(password)
 }
 
 fn split_basic(text: &str) -> Option<(&str, &str)> {
@@ -694,70 +714,26 @@ fn parse_users(buf: &[u8]) -> Result<Vec<BasicUser>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if line.len() > MAX_USER_LINE {
+            return Err("auth_basic_user_file: слишком длинная строка".into());
+        }
         let Some((name, secret)) = line.split_once(':') else {
             return Err("auth_basic_user_file: строка".into());
         };
         if name.is_empty() || name.contains(':') {
             return Err("auth_basic_user_file: пользователь".into());
         }
-        let hash = password_hash(secret)?;
+        let credential = StoredHash::parse(secret).map_err(str::to_string)?;
         if let Some(existing) = users.iter_mut().find(|user| user.name == name) {
-            existing.hash = hash;
+            existing.credential = credential;
         } else {
             users.push(BasicUser {
                 name: name.to_string(),
-                hash,
+                credential,
             });
         }
     }
     Ok(users)
-}
-
-fn password_hash(secret: &str) -> Result<[u8; 20], String> {
-    if let Some(rest) = secret.strip_prefix("{SHA}") {
-        let bytes = base64_decode(rest).ok_or_else(|| "auth_basic_user_file: {SHA}".to_string())?;
-        let hash: [u8; 20] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| "auth_basic_user_file: {SHA}".to_string())?;
-        return Ok(hash);
-    }
-    if secret.starts_with('{') {
-        let end = secret
-            .find('}')
-            .ok_or_else(|| "схема ещё не принимается".to_string())?;
-        let scheme = &secret[..=end];
-        if scheme.len() > 32
-            || scheme
-                .bytes()
-                .any(|byte| byte.is_ascii_whitespace() || byte == b':')
-        {
-            return Err("схема ещё не принимается".into());
-        }
-        return Err(format!("схема {scheme} ещё не принимается"));
-    }
-    if let Some(rest) = secret.strip_prefix('$') {
-        let name = rest.split('$').next().unwrap_or("");
-        if name.is_empty()
-            || name.len() > 16
-            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        {
-            return Err("схема ещё не принимается".into());
-        }
-        return Err(format!("схема {name} ещё не принимается"));
-    }
-    Err("открытый пароль ещё не принимается".into())
-}
-
-fn same_hash(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (one, other) in left.iter().zip(right.iter()) {
-        diff |= one ^ other;
-    }
-    diff == 0
 }
 
 fn sha1(data: &[u8]) -> [u8; 20] {
@@ -964,7 +940,8 @@ mod tests {
         let line = format!("alice:{{SHA}}{}", base64_encode(&hash));
         let users = parse_users(line.as_bytes()).unwrap();
         assert_eq!(users[0].name, "alice");
-        assert_eq!(users[0].hash, hash);
+        assert!(users[0].credential.verify("password"));
+        assert!(!users[0].credential.verify("passwore"));
         let ssha = parse_users(b"alice:{SSHA}secretvalue\n").unwrap_err();
         assert!(ssha.contains("{SSHA}"), "{ssha}");
         assert!(!ssha.contains("secretvalue"), "{ssha}");
@@ -974,6 +951,82 @@ mod tests {
         assert!(!apr.contains("hash"), "{apr}");
         let plain = parse_users(b"carol:s3cret\n").unwrap_err();
         assert!(!plain.contains("s3cret"), "{plain}");
+    }
+
+    fn basic_headers(user: &str, password: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let token = base64_encode(format!("{user}:{password}").as_bytes());
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {token}")).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn basic_ok_checks_sha_ssha_apr1_and_bcrypt() {
+        let text = concat!(
+            "# comment\n",
+            "\n",
+            "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\r\n",
+            "bob:{SSHA}yI6cZwQadOA1e+/f+T+H3eCQQhRzYWx0\n",
+            "carol:$apr1$salt$Xxd1irWT9ycqoYxGFn4cb.\n",
+            "dave:$2a$04$vxBN3WuUSxRJIlEEBgUH8OwzVLPFPehwntoBQZPVPjCJ15GS2Iez.\n",
+            "erin:$2b$04$bg/u.WLXiP3Ges.APPpSu.3591ppTi4PWp1i9o2Z.es3tjCL/kdK6\n",
+            "frank:$2y$04$bg/u.WLXiP3Ges.APPpSu.3591ppTi4PWp1i9o2Z.es3tjCL/kdK6\n",
+        );
+        let auth = BasicAuth {
+            realm: "site".into(),
+            users: Arc::new(parse_users(text.as_bytes()).unwrap()),
+        };
+        for name in ["alice", "bob", "carol", "dave", "erin", "frank"] {
+            assert!(basic_ok(&auth, &basic_headers(name, "password")), "{name}");
+            assert!(!basic_ok(&auth, &basic_headers(name, "passwore")), "{name}");
+            assert!(!basic_ok(&auth, &HeaderMap::new()), "{name}");
+        }
+        assert!(!basic_ok(&auth, &basic_headers("mallory", "password")));
+        let mut headers = basic_headers("alice", "password");
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        assert!(!basic_ok(&auth, &headers));
+        let mut headers = HeaderMap::new();
+        let token = base64_encode(b"alicepassword");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {token}")).unwrap(),
+        );
+        assert!(!basic_ok(&auth, &headers));
+        assert!(!basic_ok(&auth, &basic_headers("alice", &"x".repeat(1025))));
+    }
+
+    #[test]
+    fn user_file_skips_comments_and_bounds_lines_and_hashes() {
+        let users = parse_users(
+            b"# comment\n\n  alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=  \r\nbob:{SSHA}yI6cZwQadOA1e+/f+T+H3eCQQhRzYWx0\n",
+        )
+        .unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].name, "alice");
+        assert_eq!(users[1].name, "bob");
+        assert!(users[0].credential.verify("password"));
+        assert!(users[1].credential.verify("password"));
+
+        // Повтор имени перекрывает прежний хеш.
+        let users = parse_users(
+            b"alice:{SHA}AAAAAAAAAAAAAAAAAAAAAAAAAAA=\nalice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n",
+        )
+        .unwrap();
+        assert_eq!(users.len(), 1);
+        assert!(users[0].credential.verify("password"));
+
+        assert!(parse_users(b"alice\n").is_err());
+        assert!(parse_users(b":{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n").is_err());
+        let line = format!("alice:{}\n", "A".repeat(MAX_USER_LINE));
+        let err = parse_users(line.as_bytes()).unwrap_err();
+        assert!(err.contains("длинная"), "{err}");
+        let secret = format!("A{}", "s3cret".repeat(100));
+        let err = parse_users(format!("alice:{secret}\n").as_bytes()).unwrap_err();
+        assert!(err.contains("длинный"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
     }
 
     #[test]

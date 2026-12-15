@@ -3381,6 +3381,19 @@ struct ProxyDraft {
     valid_here: bool,
     cache_methods: Option<Vec<String>>,
     methods_here: bool,
+    /// `proxy_cache_bypass`: условия отказа от чтения из кэша. `None` в
+    /// родителе + пустой Vec у ребёнка означают «наследовать»; `*_here`
+    /// отличает отсутствие директив на уровне от явного пустого набора
+    /// (пустой набор директивой получить нельзя).
+    cache_bypass: Vec<vars::Template>,
+    bypass_here: bool,
+    /// `proxy_no_cache`: условия отказа от сохранения ответа в кэш.
+    cache_no_cache: Vec<vars::Template>,
+    no_cache_here: bool,
+    cache_min_uses: Option<u64>,
+    min_uses_here: bool,
+    cache_convert_head: Option<bool>,
+    convert_head_here: bool,
     stale_error: bool,
     stale_timeout: bool,
     stale_here: bool,
@@ -3447,6 +3460,14 @@ fn fresh_draft() -> ProxyDraft {
         valid_here: false,
         cache_methods: None,
         methods_here: false,
+        cache_bypass: Vec::new(),
+        bypass_here: false,
+        cache_no_cache: Vec::new(),
+        no_cache_here: false,
+        cache_min_uses: None,
+        min_uses_here: false,
+        cache_convert_head: None,
+        convert_head_here: false,
         stale_error: false,
         stale_timeout: false,
         stale_here: false,
@@ -3469,6 +3490,10 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.headers_local = false;
     draft.valid_here = false;
     draft.methods_here = false;
+    draft.bypass_here = false;
+    draft.no_cache_here = false;
+    draft.min_uses_here = false;
+    draft.convert_head_here = false;
     draft.stale_here = false;
     draft.redirects_local = false;
     draft.cookie_domains_local = false;
@@ -3501,6 +3526,7 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_cache_background_update"
             | "proxy_cache_revalidate"
             | "proxy_cache_bypass"
+            | "proxy_no_cache"
             | "proxy_cache_min_uses"
             | "proxy_cache_purge"
             | "proxy_cache_convert_head"
@@ -3777,6 +3803,43 @@ fn apply_proxy(
             draft.cache_key = Some(parse_cache_key(&text, known, placed)?);
         }
         "proxy_cache_methods" => parse_cache_methods(args, placed, draft)?,
+        "proxy_cache_bypass" => parse_cache_predicate(
+            name,
+            args,
+            placed,
+            known,
+            &mut draft.cache_bypass,
+            &mut draft.bypass_here,
+        )?,
+        "proxy_no_cache" => parse_cache_predicate(
+            name,
+            args,
+            placed,
+            known,
+            &mut draft.cache_no_cache,
+            &mut draft.no_cache_here,
+        )?,
+        "proxy_cache_min_uses" => {
+            if draft.min_uses_here {
+                return Err(placed.invalid("proxy_cache_min_uses: директива уже задана"));
+            }
+            let text = one_string(args, placed)?;
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(placed.invalid("proxy_cache_min_uses: целое число"));
+            }
+            let value: u64 = text
+                .parse()
+                .map_err(|_| placed.invalid("proxy_cache_min_uses: целое число"))?;
+            draft.cache_min_uses = Some(value);
+            draft.min_uses_here = true;
+        }
+        "proxy_cache_convert_head" => {
+            if draft.convert_head_here {
+                return Err(placed.invalid("proxy_cache_convert_head: директива уже задана"));
+            }
+            draft.cache_convert_head = Some(on_off(args, placed, name)?);
+            draft.convert_head_here = true;
+        }
         "proxy_cache_use_stale" => parse_cache_stale(args, placed, draft)?,
         "mirror" => parse_mirror(args, placed, draft)?,
         "mirror_request_body" => {
@@ -3785,10 +3848,7 @@ fn apply_proxy(
         "proxy_cache_lock"
         | "proxy_cache_background_update"
         | "proxy_cache_revalidate"
-        | "proxy_cache_bypass"
-        | "proxy_cache_min_uses"
         | "proxy_cache_purge"
-        | "proxy_cache_convert_head"
         | "proxy_cache_max_range_offset"
         | "proxy_store"
         | "proxy_store_access" => {
@@ -4151,6 +4211,35 @@ fn parse_cache_methods(
             _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
         }
     }
+    Ok(())
+}
+
+/// Разобрать `proxy_cache_bypass`/`proxy_no_cache`: каждый аргумент — свой
+/// шаблон со переменными. На уровне, где директива задана, массив заменяет
+/// унаследованный целиком; несколько директив одного уровня накапливаются.
+/// Некорректная переменная отвергается уже на этапе загрузки конфига.
+fn parse_cache_predicate(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+    values: &mut Vec<vars::Template>,
+    here: &mut bool,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name}: нужен хотя бы один аргумент")));
+    }
+    let mut known = known.clone();
+    known.insert("proxy_host".to_string());
+    let mut parsed = Vec::with_capacity(args.len());
+    for arg in args {
+        parsed.push(vars::parse_template(arg, false, &known).map_err(|err| placed.invalid(err))?);
+    }
+    if !*here {
+        values.clear();
+        *here = true;
+    }
+    values.extend(parsed);
     Ok(())
 }
 
@@ -4909,6 +4998,10 @@ fn build_proxy(
         cache_valid: draft.cache_valid.clone(),
         cache_valid_explicit: draft.cache_valid_set,
         cache_methods: crate::proxy::cache_methods(&draft.cache_methods),
+        cache_bypass: draft.cache_bypass.clone(),
+        cache_no_cache: draft.cache_no_cache.clone(),
+        cache_min_uses: draft.cache_min_uses.unwrap_or(1),
+        cache_convert_head: draft.cache_convert_head.unwrap_or(true),
         stale_error: draft.stale_error,
         stale_timeout: draft.stale_timeout,
         mirror,
@@ -10414,10 +10507,7 @@ mod tests {
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_lock on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_background_update on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_revalidate on; proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_bypass $cookie; proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_min_uses 2; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_purge on; proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_convert_head off; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_max_range_offset 1; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store_access user:rw; proxy_pass http://127.0.0.1:1; } } }",

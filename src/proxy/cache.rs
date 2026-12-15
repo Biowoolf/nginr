@@ -7,6 +7,29 @@ pub struct CacheTime {
     pub time: Duration,
 }
 
+/// Значение `$upstream_cache_status`. Варианты, которые пока не создаются
+/// (UPDATING, REVALIDATED), появятся вместе с CACHE-02/CACHE-03.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStatus {
+    Miss,
+    Bypass,
+    Expired,
+    Stale,
+    Hit,
+}
+
+impl CacheStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Miss => "MISS",
+            Self::Bypass => "BYPASS",
+            Self::Expired => "EXPIRED",
+            Self::Stale => "STALE",
+            Self::Hit => "HIT",
+        }
+    }
+}
+
 /// Каталог кэша. `declared` (`keys_zone`) — ленивый бюджет PAYLOAD байт
 /// горячего RAM-слоя: заранее память под него не выделяется.
 #[derive(Debug)]
@@ -38,6 +61,17 @@ pub(super) struct CacheState {
     pub(super) hot_evicted: u64,
     pub(super) hot_replaced: u64,
     pub(super) hot_expired: u64,
+    /// Счётчики `proxy_cache_min_uses` по хэшу ключа. Живут в том же
+    /// мьютексе, что и индекс, поэтому инкремент атомарен относительно
+    /// параллельных запросов. Размер ограничен `uses_capacity()`.
+    pub(super) uses: HashMap<String, UseEntry>,
+    pub(super) use_tick: u64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct UseEntry {
+    pub(super) uses: u64,
+    pub(super) last: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +198,50 @@ impl CacheZone {
 
     pub(super) fn hot_entry_limit(&self) -> u64 {
         self.declared.min(CACHE_HOT_MAX_ENTRY)
+    }
+
+    /// Верхняя граница числа per-key счётчиков. Как и таблица ключей nginx
+    /// (~8 тысяч ключей на 1 МиБ `keys_zone`), выводится из `declared`, но
+    /// ограничена снизу и сверху, чтобы «атакующие» уникальные ключи не
+    /// могли занять неограниченную память.
+    fn uses_capacity(&self) -> usize {
+        let derived = usize::try_from(self.declared / 128).unwrap_or(usize::MAX);
+        derived.clamp(64, 65_536)
+    }
+
+    /// Увеличить счётчик использований ключа и вернуть его новое значение.
+    /// При переполнении таблицы вытесняется самая давно использованная
+    /// запись. Вызывается под тем же мьютексом, что и состояние кэша.
+    pub(super) fn note_use(&self, key: &str) -> u64 {
+        let hash = cache_hash(key);
+        let mut state = lock(&self.state);
+        state.use_tick = state.use_tick.wrapping_add(1);
+        let tick = state.use_tick;
+        if !state.uses.contains_key(&hash) && state.uses.len() >= self.uses_capacity() {
+            if let Some(victim) = state
+                .uses
+                .iter()
+                .min_by_key(|(_, entry)| entry.last)
+                .map(|(hash, _)| hash.clone())
+            {
+                state.uses.remove(&victim);
+            }
+        }
+        let entry = state.uses.entry(hash).or_default();
+        entry.uses = entry.uses.saturating_add(1);
+        entry.last = tick;
+        entry.uses
+    }
+
+    /// Сбросить счётчик: запись сохранена (или создана) и min_uses для неё
+    /// больше не применяется, пока запись существует.
+    pub(super) fn forget_uses_hash(&self, hash: &str) {
+        lock(&self.state).uses.remove(hash);
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_len(&self) -> usize {
+        lock(&self.state).uses.len()
     }
 
     pub(crate) fn stats(&self) -> CacheStats {
@@ -324,29 +402,48 @@ impl Body for CacheFileBody {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn lookup_cache(
     proxy: &Proxy,
     ctx: &Ctx,
     method: &Method,
     bypass: bool,
 ) -> Option<Found> {
-    let zone = proxy.cache.as_ref()?;
+    lookup_cache_counted(proxy, ctx, method, bypass).await.0
+}
+
+/// То же чтение кэша, но дополнительно возвращает значение per-key
+/// счётчика `proxy_cache_min_uses` после инкремента этого запроса.
+/// Счётчик растёт на каждом обращении, дошедшем до файлового кэша
+/// (промах, попадание, просроченная запись), но не при bypass/методе вне
+/// `proxy_cache_methods`. Bypass-запросы сохраняют ответ без порога
+/// min_uses — как в nginx, где для них создаётся новая cache-запись.
+pub(super) async fn lookup_cache_counted(
+    proxy: &Proxy,
+    ctx: &Ctx,
+    method: &Method,
+    bypass: bool,
+) -> (Option<Found>, u64) {
+    let Some(zone) = proxy.cache.as_ref() else {
+        return (None, 0);
+    };
     let mut span = trace::start_child("cache.lookup", SpanKind::Internal);
     if span.is_recording() {
         span.set_str("cache_zone", zone.name());
     }
-    if bypass {
+    if bypass || ctx.cache_bypass {
         span.finish_with("bypass");
-        return None;
+        return (None, 0);
     }
     let Some(key) = ctx.cache_key.as_deref() else {
         span.finish_with("bypass");
-        return None;
+        return (None, 0);
     };
     if !proxy.cache_methods.iter().any(|item| item == method) {
         span.finish_with("bypass");
-        return None;
+        return (None, 0);
     }
+    let uses = zone.note_use(key);
     let found = zone.lookup(key, method != Method::HEAD).await;
     let outcome = match &found {
         None => "miss",
@@ -361,7 +458,7 @@ pub(super) async fn lookup_cache(
         );
     }
     span.finish_with(outcome);
-    found
+    (found, uses)
 }
 
 pub(super) fn response_from_cache(found: Found, method: &Method) -> Response<RespBody> {
@@ -413,7 +510,11 @@ pub(super) fn cache_plan(
     method: &Method,
     status: StatusCode,
     headers: &HeaderMap,
+    save: bool,
 ) -> Option<CachePlan> {
+    if !save || ctx.cache_no_cache {
+        return None;
+    }
     if !matches!(method, &Method::GET | &Method::POST) {
         return None;
     }
@@ -793,6 +894,9 @@ pub(super) async fn run_stream_store_inner(
     {
         let mut state = lock(&store.zone.state);
         state.remove_hot(&store.path);
+        if let Some(name) = store.path.file_name().and_then(|name| name.to_str()) {
+            state.uses.remove(name);
+        }
     }
     for victim in cleanup {
         let _ = tokio::fs::remove_file(&victim).await;
@@ -1510,6 +1614,10 @@ impl CacheZone {
             return Err("io");
         }
         let cleanup = ticket.commit(SystemTime::now());
+        // Запись создана: для последующих обращений решает уже наличие entry,
+        // а не накопленный min_uses. Освобождаем счётчик (LRU-таблица и так
+        // ограничена, но не держим лишнее).
+        self.forget_uses_hash(&hash);
         if let Some((status, fresh_until, headers, body_offset)) = hot_seed {
             let body = entry.slice(body_offset..);
             let mut state = lock(&self.state);

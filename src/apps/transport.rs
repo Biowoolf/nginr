@@ -1,0 +1,374 @@
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::{Body, Incoming};
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Response, StatusCode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{timeout, Instant};
+
+use crate::http::{text_response, RespBody};
+
+use super::fastcgi::{fastcgi_response, read_fcgi};
+use super::memcached::read_memcached;
+use super::observe::{
+    finish_traced, outcome_for_failure, outcome_for_io_fail, usize_i64, AppOutcome, AttemptTrace,
+    ResponseTrace,
+};
+use super::response::{bytes_response, parse_response_head, read_http};
+use super::{App, Kind};
+
+pub(super) const MAX_HEADER: usize = 64 * 1024;
+pub(super) const MAX_REPLY: usize = 8 * 1024 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fail {
+    Timeout,
+    Error,
+    Limit,
+}
+
+pub(super) struct Miss {
+    pub(super) fail: Fail,
+    pub(super) sent: bool,
+    pub(super) saw_response: bool,
+}
+
+pub(super) struct Outgoing {
+    pub(super) prelude: Vec<u8>,
+    pub(super) body: Bytes,
+    pub(super) epilogue: Vec<u8>,
+}
+pub(super) fn may_retry(miss: &Miss, app: &App) -> bool {
+    let allowed = match miss.fail {
+        Fail::Timeout => app.next_timeout,
+        Fail::Error => app.next_error,
+        Fail::Limit => false,
+    };
+    if !allowed || miss.saw_response {
+        return false;
+    }
+    if !miss.sent {
+        return true;
+    }
+    app.next_non_idempotent
+}
+
+pub(super) fn status_of(fail: Fail) -> StatusCode {
+    match fail {
+        Fail::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        Fail::Error => StatusCode::BAD_GATEWAY,
+        Fail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+    }
+}
+
+pub(super) fn method_not_allowed() -> Response<RespBody> {
+    let mut response = text_response(StatusCode::METHOD_NOT_ALLOWED);
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+pub(super) fn content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let text = first.to_str().map_err(|_| ())?;
+    if text.is_empty() {
+        return Err(());
+    }
+    text.parse::<u64>().map(Some).map_err(|_| ())
+}
+
+pub(super) async fn read_body(
+    mut incoming: Incoming,
+    max_body: u64,
+    send_timeout: Duration,
+) -> Result<Bytes, Fail> {
+    let mut buf = Vec::new();
+    let deadline = Instant::now() + send_timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Fail::Timeout);
+        }
+        match timeout(left, incoming.frame()).await {
+            Err(_) => return Err(Fail::Timeout),
+            Ok(None) => break,
+            Ok(Some(Ok(frame))) => {
+                let Some(data) = frame.data_ref() else {
+                    continue;
+                };
+                let next = u64::try_from(buf.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+                if next > max_body {
+                    return Err(Fail::Limit);
+                }
+                buf.extend_from_slice(data);
+            }
+            Ok(Some(Err(_))) => return Err(Fail::Error),
+        }
+    }
+    Ok(Bytes::from(buf))
+}
+pub(super) async fn try_one(
+    app: &App,
+    addr: SocketAddr,
+    outgoing: &Outgoing,
+    index: usize,
+    addrs_count: usize,
+) -> Result<Response<RespBody>, Miss> {
+    let request_bytes = outgoing
+        .prelude
+        .len()
+        .saturating_add(outgoing.body.len())
+        .saturating_add(outgoing.epilogue.len());
+    let mut attempt = AttemptTrace::start(app, index, addrs_count, request_bytes);
+
+    let connect = attempt.child("app.connect");
+    let mut stream = match timeout(app.connect_timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => {
+            crate::http::disable_nagle(&stream);
+            finish_traced(connect, AppOutcome::Complete);
+            stream
+        }
+        Ok(Err(_)) => {
+            finish_traced(connect, AppOutcome::Error("connect"));
+            attempt.finish(AppOutcome::Error("connect"));
+            return Err(Miss {
+                fail: Fail::Error,
+                sent: false,
+                saw_response: false,
+            });
+        }
+        Err(_) => {
+            finish_traced(connect, AppOutcome::Timeout("timeout"));
+            attempt.finish(AppOutcome::Timeout("timeout"));
+            return Err(Miss {
+                fail: Fail::Timeout,
+                sent: false,
+                saw_response: false,
+            });
+        }
+    };
+    let mut send = attempt.child("app.send_request");
+    if send.is_recording() {
+        send.set_i64("request.bytes", usize_i64(request_bytes));
+    }
+    let send_deadline = Instant::now() + app.send_timeout;
+    if let Err(fail) = write_deadline(&mut stream, &outgoing.prelude, send_deadline).await {
+        let outcome = outcome_for_io_fail(fail);
+        finish_traced(send, outcome);
+        attempt.finish(outcome);
+        return Err(Miss {
+            fail,
+            sent: false,
+            saw_response: false,
+        });
+    }
+    let mut sent = false;
+    if !outgoing.body.is_empty() {
+        sent = true;
+        if let Err(fail) = write_deadline(&mut stream, &outgoing.body, send_deadline).await {
+            let outcome = outcome_for_io_fail(fail);
+            finish_traced(send, outcome);
+            attempt.finish(outcome);
+            return Err(Miss {
+                fail,
+                sent,
+                saw_response: false,
+            });
+        }
+    }
+    if let Err(fail) = write_deadline(&mut stream, &outgoing.epilogue, send_deadline).await {
+        let outcome = outcome_for_io_fail(fail);
+        finish_traced(send, outcome);
+        attempt.finish(outcome);
+        return Err(Miss {
+            fail,
+            sent,
+            saw_response: false,
+        });
+    }
+    finish_traced(send, AppOutcome::Complete);
+    let mut response_trace = ResponseTrace::start(&attempt);
+    let read_deadline = Instant::now() + app.read_timeout;
+    match app.kind {
+        Kind::Fastcgi => {
+            match read_fcgi(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                Ok(stdout) => {
+                    let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
+                    let status = response.status();
+                    let bytes = response
+                        .body()
+                        .size_hint()
+                        .exact()
+                        .and_then(|len| usize::try_from(len).ok())
+                        .unwrap_or(0);
+                    let outcome = if head_ok {
+                        AppOutcome::Complete
+                    } else {
+                        AppOutcome::Error("protocol")
+                    };
+                    attempt.record_response(status, bytes);
+                    response_trace.finish(outcome, Some(status), Some(bytes));
+                    attempt.finish(outcome);
+                    Ok(response)
+                }
+                Err((error, saw_response)) => {
+                    let outcome = outcome_for_failure(error.fail, error.kind);
+                    response_trace.finish(outcome, None, None);
+                    attempt.finish(outcome);
+                    Err(Miss {
+                        fail: error.fail,
+                        sent,
+                        saw_response,
+                    })
+                }
+            }
+        }
+        Kind::Scgi | Kind::Uwsgi => {
+            match read_http(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                Ok((head, body)) => match parse_response_head(&head, &app.hide) {
+                    Ok((status, headers)) => {
+                        let bytes = body.len();
+                        attempt.record_response(status, bytes);
+                        response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
+                        attempt.finish(AppOutcome::Complete);
+                        Ok(bytes_response(status, headers, Bytes::from(body)))
+                    }
+                    Err(()) => {
+                        let outcome = AppOutcome::Error("protocol");
+                        response_trace.finish(outcome, None, None);
+                        attempt.finish(outcome);
+                        Err(Miss {
+                            fail: Fail::Error,
+                            sent,
+                            saw_response: true,
+                        })
+                    }
+                },
+                Err((error, saw_response)) => {
+                    let outcome = outcome_for_failure(error.fail, error.kind);
+                    response_trace.finish(outcome, None, None);
+                    attempt.finish(outcome);
+                    Err(Miss {
+                        fail: error.fail,
+                        sent,
+                        saw_response,
+                    })
+                }
+            }
+        }
+        Kind::Memcached => {
+            match read_memcached(&mut stream, read_deadline, &mut response_trace).await {
+                Ok(Some(body)) => {
+                    let status = StatusCode::OK;
+                    let bytes = body.len();
+                    attempt.record_response(status, bytes);
+                    response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
+                    attempt.finish(AppOutcome::Complete);
+                    Ok(bytes_response(status, HeaderMap::new(), body))
+                }
+                Ok(None) => {
+                    let status = StatusCode::NOT_FOUND;
+                    attempt.record_response(status, 0);
+                    response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
+                    attempt.finish(AppOutcome::Complete);
+                    Ok(text_response(status))
+                }
+                Err((error, saw_response)) => {
+                    let outcome = outcome_for_failure(error.fail, error.kind);
+                    response_trace.finish(outcome, None, None);
+                    attempt.finish(outcome);
+                    Err(Miss {
+                        fail: error.fail,
+                        sent,
+                        saw_response,
+                    })
+                }
+            }
+        }
+    }
+}
+
+async fn write_deadline(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), Fail> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Fail::Timeout);
+    }
+    match timeout(left, stream.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(io_fail(err)),
+        Err(_) => Err(Fail::Timeout),
+    }
+}
+
+pub(super) async fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), Fail> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Fail::Timeout);
+    }
+    match timeout(left, stream.read_exact(buf)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(io_fail(err)),
+        Err(_) => Err(Fail::Timeout),
+    }
+}
+
+fn io_fail(err: io::Error) -> Fail {
+    if err.kind() == ErrorKind::TimedOut {
+        Fail::Timeout
+    } else {
+        Fail::Error
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReadFailure {
+    pub(super) fail: Fail,
+    pub(super) kind: &'static str,
+}
+
+impl ReadFailure {
+    pub(super) fn protocol() -> Self {
+        Self {
+            fail: Fail::Error,
+            kind: "protocol",
+        }
+    }
+}
+
+pub(super) fn read_failure(fail: Fail) -> ReadFailure {
+    ReadFailure {
+        fail,
+        kind: if fail == Fail::Timeout {
+            "timeout"
+        } else {
+            "io"
+        },
+    }
+}

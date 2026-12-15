@@ -28,8 +28,8 @@
 | [extra.rs](../src/extra.rs) | 3747 | 2324 | 1423 | 113 |
 | [mail.rs](../src/mail/) | 1551 | 1018 | 533 | 44 |
 | [vars.rs](../src/vars.rs) | 1020 | 957 | 63 | 44 |
-| [apps.rs](../src/apps.rs) | 1587 | 948 | 639 | 40 |
-| [reply.rs](../src/reply.rs) | 1299 | 946 | 353 | 44 |
+| [apps.rs](../src/apps/) | 1587 | 948 | 639 | 40 |
+| [reply.rs](../src/reply/) | 1299 | 946 | 353 | 44 |
 | [grpc/](../src/grpc/) | 1735 | 898 | 837 | 40 |
 | [acme.rs](../src/acme/) | 1807 | 857 | 950 | 48 |
 | [config.rs](../src/config.rs) | 987 | 857 | 130 | 28 |
@@ -71,7 +71,7 @@
 **Положительное.**
 
 - [lib.rs](../src/lib.rs) держит почти всё приватным; наружу выставлены только `load`, `Config`, `ConfigError`, `Server`, `ServeError`. Это хорошая основа: внутреннюю структуру можно менять, не ломая внешний API.
-- Доменные типы в основном живут рядом с реализацией: `Proxy` — в [proxy/](../src/proxy/), `Grpc` — в [grpc/](../src/grpc/), `App` — в [apps.rs](../src/apps.rs), `Extra` — в [extra.rs](../src/extra.rs). В [config.rs](../src/config.rs) вынесены общие типы `Config`, `Site`, `Location`, `Reply`.
+- Доменные типы в основном живут рядом с реализацией: `Proxy` — в [proxy/](../src/proxy/), `Grpc` — в [grpc/](../src/grpc/), `App` — в [apps.rs](../src/apps/), `Extra` — в [extra.rs](../src/extra.rs). В [config.rs](../src/config.rs) вынесены общие типы `Config`, `Site`, `Location`, `Reply`.
 - В небольших модулях `access`, `vars`, `reply`, `stream`, `mail`, `apps`, `tls` функции уже короткие; их не нужно дробить ради метрики.
 
 **Что мешает изменениям.**
@@ -114,7 +114,7 @@
 
 **Журналирование есть, но оно в основном событийное.**
 
-- В production найдено 41 обращение к `tracing::info!/warn!/error!/debug!`: `http.rs` — 19, `server.rs` — 10, `main.rs` — 5, остальные единично. В `grpc/`, `apps.rs`, `reply.rs`, `access.rs`, `tls/`, `nginx_conf.rs` обращений нет.
+- В production найдено 41 обращение к `tracing::info!/warn!/error!/debug!`: `http.rs` — 19, `server.rs` — 10, `main.rs` — 5, остальные единично. В `grpc/`, `apps/`, `reply/`, `access.rs`, `tls/`, `nginx_conf.rs` обращений нет.
 - Нет ни одного `info_span!`/`debug_span!` или `#[instrument]`. Между сообщениями разных модулей нет общего идентификатора запроса; сопоставить событие начала, прокси и окончания можно только по адресу клиента и времени, что ненадёжно под нагрузкой.
 - Access log пишется в [http.rs:664](../src/http.rs#L664) через `tracing::info!(target: "access", ...)` с полями `peer`, `method`, `path`, `status`, `bytes`. Он формируется после `reply::polish`, но до фактической передачи тела потокового ответа. `bytes` берётся из заголовка `Content-Length`, а при его отсутствии равен нулю, то есть это не обязательно реально отправленный объём. Длительности запроса, адреса апстрима, статуса апстрима, числа попыток и причины ошибки в access log нет.
 - В production-вызовах журналирования не видно намеренной записи тел, паролей, `Authorization` или ключей. Это нужно сохранить и проверять тестами: observability не должна стать каналом утечки.

@@ -83,10 +83,10 @@ flowchart TD
 | приём | `src/server.rs` | `Config`, сигнал | сокет в HTTP |
 | запрос | `src/http.rs` | сокет | ответ |
 | дополнения | `src/extra.rs` | каталог, Referer, ссылка, кука, счётчики, WebDAV, FLV, MP4, картинка, XSLT, MaxMind, OpenTelemetry | список, файл, запись в каталог, JPEG, XML, текст статуса или один span |
-| ответ | `src/reply.rs` | ответ и `Reply` | gzip, диапазон, скорость |
+| ответ | `src/reply/` | ответ и `Reply` | gzip, диапазон, скорость |
 | прокси | `src/proxy/` | запрос и `Proxy` | ответ апстрима, кэш, зеркало |
 | gRPC | `src/grpc/` | запрос и `Grpc` | ответ HTTP/2 |
-| приложения | `src/apps.rs` | запрос и `App` | FastCGI, SCGI, uwsgi, memcached, CONNECT |
+| приложения | `src/apps/` | запрос и `App` | FastCGI, SCGI, uwsgi, memcached, CONNECT |
 | поток | `src/stream/` | сокет `stream` | байты TCP, одна UDP-ассоциация |
 | почта | `src/mail/` | сокет `mail` | один логин, затем байты TCP |
 | TLS | `src/tls/` | сертификаты | `ServerConfig` и слоты |
@@ -190,6 +190,8 @@ P0-06: `proxy_pass https://...` для direct и `upstream`-группы; лог
 
 PROXY-01: новый `src/proxy/rewrite.rs` переписывает заголовки ответа upstream до кэша (кэш хранит уже переписанное): `proxy_redirect default|off|redirect replacement` для Location/Refresh, `proxy_cookie_domain`/`proxy_cookie_path` для Domain/Path в Set-Cookie и `proxy_cookie_flags` для флагов. Наследование http/server/location с заменой inherited своими правилами; несколько правил — первое совпадение; regex `~`/`~*` без capture-replacement (`$1..$9` ошибка); переменные pattern/replacement — `$host`/`$scheme`/`$server_port`/`$request_uri`. Значения Set-Cookie не логируются, литералы валидируются строго.
 
+CACHE-01: `proxy_cache_bypass`/`proxy_no_cache` — request-time шаблоны, накопление multi-arg на уровне и замена inherited; evaluated после rewrite до proxy; истина — непустое != "0"; работают в mirror. bypass пропускает чтение (BYPASS), но ответ может сохраняться; no_cache запрещает только save. `proxy_cache_min_uses` — per-zone+key SHA256 counter в cache mutex с bounded LRU; increment на дошедших до cache lookups (включая hit/stale/no_cache), save при uses>=N или stale, clear после store; bypass пропускает. `proxy_cache_methods` — GET/HEAD всегда, POST только opt-in; `proxy_cache_convert_head` default on (HEAD→GET, stored as GET, пустой body клиенту; fresh HEAD hit пуст; off HEAD не кэшируется); `$upstream_cache_status` (MISS/HIT/BYPASS/EXPIRED/STALE; пусто без zone/method/key) доступен в access log и deferred add_header после proxy.
+
 ### gRPC
 
 | Функция | Что делает |
@@ -254,7 +256,7 @@ P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_u
 |---|---|
 | `client_ip` | адрес клиента с учётом доверенного соседа |
 | `rules_allow` | первое совпадение `allow` или `deny` |
-| `basic_ok` | пароль `{SHA}` сошёлся |
+| `basic_ok` | пароль `{SHA}`/`{SSHA}`/`$apr1$`/bcrypt (`$2a$`/`$2b$`/`$2y$`) сошёлся; password ≤1024 (bcrypt≤72), cost4…16, constant-time |
 | `load_users` | файл пользователей, не дальше 1 МиБ |
 | `acquire_conn` | слот лимита соединений. Охрана снимает его при сбросе |
 | `charge_req` | пауза или отказ лимита частоты |

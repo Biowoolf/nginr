@@ -6,7 +6,7 @@ mod tests;
 mod transport;
 mod upstream;
 
-pub(crate) use cache::{cache_methods, default_cache_key, CacheStats};
+pub(crate) use cache::{cache_methods, default_cache_key, CacheStats, CacheStatus};
 pub use cache::{CacheTime, CacheZone};
 pub use rewrite::{
     CookieFlagsRule, CookieName, ProxyRedirect, RewriteRule, COOKIE_HTTPONLY_OFF,
@@ -84,6 +84,16 @@ pub struct Proxy {
     pub cache_valid: Vec<CacheTime>,
     pub cache_valid_explicit: bool,
     pub cache_methods: Vec<Method>,
+    /// `proxy_cache_bypass`: запрос не читает ответ из кэша, но ответ при
+    /// этом всё равно может быть сохранён (если не сработал `proxy_no_cache`).
+    pub cache_bypass: Vec<Template>,
+    /// `proxy_no_cache`: ответ с таким запросом не сохраняется в кэш.
+    pub cache_no_cache: Vec<Template>,
+    /// `proxy_cache_min_uses` (по умолчанию 1).
+    pub cache_min_uses: u64,
+    /// `proxy_cache_convert_head` (по умолчанию on): HEAD для похода в
+    /// upstream и сохранения ответа трактуется как GET.
+    pub cache_convert_head: bool,
     pub stale_error: bool,
     pub stale_timeout: bool,
     pub mirror: Option<MirrorTo>,
@@ -109,6 +119,8 @@ pub struct MirrorDest {
     pub proxy: Proxy,
     pub slice: u64,
     pub cache_key: Option<String>,
+    pub cache_bypass: bool,
+    pub cache_no_cache: bool,
     pub raw: String,
     pub path: String,
 }
@@ -214,6 +226,11 @@ pub struct Ctx {
     pub cache_key: Option<String>,
     pub mirror_hop: bool,
     pub slice: u64,
+    /// Условие `proxy_cache_bypass` уже вычислено по request-time
+    /// переменным этого запроса.
+    pub cache_bypass: bool,
+    /// Условие `proxy_no_cache` уже вычислено по request-time переменным.
+    pub cache_no_cache: bool,
     /// Схема исходного клиентского запроса (`$scheme`, `$https`).
     pub https: bool,
     /// `$server_name` выбранного виртуального сервера.
@@ -394,12 +411,32 @@ struct Drive {
 }
 
 async fn drive(
+    input: Drive,
+    kind: &LocationKind,
+    proxy: &Proxy,
+    mirror: Option<MirrorDest>,
+    ctx: Ctx,
+    decoded: &str,
+) -> Response<RespBody> {
+    let mut cache_status = None;
+    let response = drive_inner(input, kind, proxy, mirror, ctx, decoded, &mut cache_status).await;
+    if let Some(status) = cache_status {
+        let mut response = response;
+        response.extensions_mut().insert(status);
+        response
+    } else {
+        response
+    }
+}
+
+async fn drive_inner(
     mut input: Drive,
     kind: &LocationKind,
     proxy: &Proxy,
     mirror: Option<MirrorDest>,
     ctx: Ctx,
     decoded: &str,
+    cache_status: &mut Option<CacheStatus>,
 ) -> Response<RespBody> {
     if !ctx.mirror_hop {
         ProxyStats::add(&proxy.stats.requests_total, 1);
@@ -453,13 +490,52 @@ async fn drive(
     } else {
         &input.headers
     };
-    let mut stale = None;
-    if let Some(found) = lookup_cache(proxy, &ctx, &input.method, slice_on).await {
-        if found.fresh {
-            return response_from_cache(found, &input.method);
-        }
-        stale = Some(found);
+    // `$upstream_cache_status` непуст только тогда, когда кэш реально
+    // выбран для этого запроса (зона задана, метод разрешён). Как и в nginx,
+    // проверка метода идёт до вычисления bypass-условия.
+    let cache_applicable = !slice_on
+        && proxy.cache.is_some()
+        && ctx.cache_key.is_some()
+        && proxy.cache_methods.contains(&input.method);
+    if cache_applicable {
+        *cache_status = Some(if ctx.cache_bypass {
+            CacheStatus::Bypass
+        } else {
+            CacheStatus::Miss
+        });
     }
+    // Bypass и срез не читают кэш. Как и в nginx, bypass-запрос, который
+    // сохраняет ответ, не проходит порог min_uses (создаваемая запись сразу
+    // становится пригодной); обычный запрос должен набрать min_uses.
+    let mut cache_save_ok = slice_on || ctx.cache_bypass;
+    let mut stale = None;
+    if cache_applicable {
+        let (found, uses) = lookup_cache_counted(proxy, &ctx, &input.method, false).await;
+        if let Some(found) = found {
+            if found.fresh {
+                *cache_status = Some(CacheStatus::Hit);
+                return response_from_cache(found, &input.method);
+            }
+            // Просроченная запись уже существует: её обновление не обязано
+            // снова набирать min_uses.
+            cache_save_ok = true;
+            *cache_status = Some(CacheStatus::Expired);
+            stale = Some(found);
+        } else {
+            cache_save_ok |= uses >= proxy.cache_min_uses;
+        }
+    }
+    // proxy_cache_convert_head on: HEAD уходит в upstream как GET и его
+    // ответ сохраняется как GET-ответ; клиенту тело всё равно не отдаётся.
+    let convert_head = proxy.cache.is_some()
+        && input.method == Method::HEAD
+        && proxy.cache_convert_head
+        && proxy.cache_methods.contains(&Method::HEAD);
+    let upstream_method = if convert_head {
+        Method::GET
+    } else {
+        input.method.clone()
+    };
     let allows = allows_retry(proxy, &input.method);
     let mut tried = Vec::new();
     let mut single_used = false;
@@ -514,7 +590,7 @@ async fn drive(
         attempt_seq = attempt_seq.saturating_add(1);
         match send_once(
             Once {
-                method: &input.method,
+                method: &upstream_method,
                 headers: upstream_headers,
                 path: &path,
                 choice: &choice,
@@ -586,28 +662,40 @@ async fn drive(
                     )
                     .await;
                 }
-                return finish_response(
+                let response = finish_response(
                     delivered,
                     proxy,
                     input.client_up.take(),
-                    &input.method,
+                    &upstream_method,
+                    cache_save_ok,
                     &ctx,
                     rewrite_vars.as_ref(),
                 )
                 .await;
+                return if convert_head {
+                    head_converted_response(response)
+                } else {
+                    response
+                };
             }
         }
     }
     if let Some(delivered) = last_status {
-        return finish_response(
+        let response = finish_response(
             delivered,
             proxy,
             input.client_up.take(),
-            &input.method,
+            &upstream_method,
+            cache_save_ok,
             &ctx,
             rewrite_vars.as_ref(),
         )
         .await;
+        return if convert_head {
+            head_converted_response(response)
+        } else {
+            response
+        };
     }
     if let Some(found) = stale {
         let serve = if last_timeout {
@@ -616,6 +704,7 @@ async fn drive(
             proxy.stale_error
         };
         if serve {
+            *cache_status = Some(CacheStatus::Stale);
             return response_from_cache(found, &input.method);
         }
     }
@@ -624,6 +713,23 @@ async fn drive(
     } else {
         StatusCode::BAD_GATEWAY
     })
+}
+
+/// HEAD, преобразованный в GET для кэша: upstream вернул полное тело.
+/// Дочитываем его в фоне (это завершает запись в кэш и возвращает соединение
+/// в пул), но клиенту отдаём пустое тело — ответ на HEAD без тела.
+fn head_converted_response(response: Response<RespBody>) -> Response<RespBody> {
+    let (parts, mut body) = response.into_parts();
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            while let Some(frame) = body.frame().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    Response::from_parts(parts, empty_body())
 }
 
 struct Held {
@@ -829,6 +935,8 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         max_body: ctx.max_body,
         max_header: ctx.max_header,
         cache_key: dest.cache_key.clone(),
+        cache_bypass: dest.cache_bypass,
+        cache_no_cache: dest.cache_no_cache,
         mirror_hop: true,
         slice: dest.slice,
         https: ctx.https,

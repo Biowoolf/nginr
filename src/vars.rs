@@ -438,6 +438,8 @@ pub struct LogSnapshot {
     pub http_vars: Arc<HttpVars>,
     pub secure: Option<SecureLink>,
     pub fastcgi: Option<FastcgiPolicy>,
+    /// `$upstream_cache_status` прокси-запроса, иначе пустая строка.
+    pub upstream_cache_status: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1117,6 +1119,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "secure_link_expires"
             | "fastcgi_script_name"
             | "fastcgi_path_info"
+            | "upstream_cache_status"
     ) || name.starts_with("arg_")
         || name.starts_with("http_")
         || name.starts_with("cookie_")

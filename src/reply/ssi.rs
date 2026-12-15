@@ -1,0 +1,117 @@
+use crate::config::BodyEdit;
+
+use super::files::{locate_ssi_file, locate_uri, read_capped};
+use super::util::find_bytes;
+
+#[derive(Default)]
+pub(super) struct SsiStats {
+    pub(super) directives: usize,
+    pub(super) includes: usize,
+    pub(super) misses: usize,
+}
+
+enum SsiInclude {
+    NotInclude,
+    Miss,
+    Hit(Vec<u8>),
+}
+
+pub(super) async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> (Vec<u8>, SsiStats) {
+    let mut stats = SsiStats::default();
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(pos) = find_bytes(rest, b"<!--#") {
+        out.extend_from_slice(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        let Some(end) = find_bytes(after, b"-->") else {
+            out.extend_from_slice(&rest[pos..]);
+            return (out, stats);
+        };
+        stats.directives += 1;
+        match ssi_include(&after[..end], edit, max_body).await {
+            SsiInclude::Hit(bytes) => {
+                stats.includes += 1;
+                out.extend_from_slice(&bytes);
+            }
+            SsiInclude::Miss => stats.misses += 1,
+            SsiInclude::NotInclude => {}
+        };
+        rest = &after[end + 3..];
+    }
+    out.extend_from_slice(rest);
+    (out, stats)
+}
+
+async fn ssi_include(inner: &[u8], edit: &BodyEdit, max_body: u64) -> SsiInclude {
+    let Some(text) = std::str::from_utf8(inner).ok().map(str::trim) else {
+        return SsiInclude::NotInclude;
+    };
+    let Some(cmd) = text.split_whitespace().next() else {
+        return SsiInclude::NotInclude;
+    };
+    if cmd != "include" {
+        return SsiInclude::NotInclude;
+    }
+    let rest = text[cmd.len()..].trim();
+    let Some((spec, virtual_path)) = (if let Some(value) = ssi_attr(rest, "file") {
+        Some((value, false))
+    } else {
+        ssi_attr(rest, "virtual").map(|value| (value, true))
+    }) else {
+        return SsiInclude::Miss;
+    };
+    let Some(jail) = edit.jail.as_ref() else {
+        return SsiInclude::Miss;
+    };
+    let path = if virtual_path {
+        if !spec.starts_with('/') {
+            return SsiInclude::Miss;
+        }
+        match locate_uri(jail, &spec).await {
+            Some(path) => path,
+            None => return SsiInclude::Miss,
+        }
+    } else {
+        match locate_ssi_file(jail, &edit.doc_uri, &spec).await {
+            Some(path) => path,
+            None => return SsiInclude::Miss,
+        }
+    };
+    match read_capped(&path, max_body).await {
+        Some(bytes) => SsiInclude::Hit(bytes),
+        None => SsiInclude::Miss,
+    }
+}
+
+fn ssi_attr(rest: &str, name: &str) -> Option<String> {
+    let key = name.as_bytes();
+    let bytes = rest.as_bytes();
+    let mut index = 0;
+    while index + key.len() < bytes.len() {
+        let boundary = index == 0 || bytes[index - 1].is_ascii_whitespace();
+        if boundary
+            && rest[index..].starts_with(name)
+            && bytes.get(index + key.len()) == Some(&b'=')
+        {
+            return attr_value(&rest[index + key.len() + 1..]);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn attr_value(rest: &str) -> Option<String> {
+    let rest = rest.trim_start();
+    let quote = rest.as_bytes().first().copied()?;
+    if quote == b'"' || quote == b'\'' {
+        let body = &rest[1..];
+        let end = body.find(quote as char)?;
+        return Some(body[..end].to_string());
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    if end == 0 {
+        None
+    } else {
+        Some(rest[..end].to_string())
+    }
+}

@@ -132,6 +132,7 @@ pub(super) async fn finish_response(
     proxy: &Proxy,
     client_up: Option<hyper::upgrade::OnUpgrade>,
     method: &Method,
+    cache_save: bool,
     ctx: &Ctx,
     vars: Option<&RewriteVars>,
 ) -> Response<RespBody> {
@@ -207,7 +208,7 @@ pub(super) async fn finish_response(
         closer,
         trace,
     };
-    let body = match cache_plan(proxy, ctx, method, status, &headers) {
+    let body = match cache_plan(proxy, ctx, method, status, &headers, cache_save) {
         Some(plan) => StoreBody::new(body, plan).boxed(),
         None => body.boxed(),
     };
@@ -732,14 +733,14 @@ pub(super) async fn finish_slice(
     vars: Option<&RewriteVars>,
 ) -> Response<RespBody> {
     if delivered.response.status() != StatusCode::PARTIAL_CONTENT {
-        return finish_response(delivered, proxy, None, &Method::GET, ctx, vars).await;
+        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars).await;
     }
     let span = content_span(delivered.response.headers());
     let Some((start, end, total)) = span else {
-        return finish_response(delivered, proxy, None, &Method::GET, ctx, vars).await;
+        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars).await;
     };
     if start != 0 {
-        return finish_response(delivered, proxy, None, &Method::GET, ctx, vars).await;
+        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars).await;
     }
     let addr = delivered.addr;
     let mut headers = strip_response(delivered.response.headers(), &proxy.hide, false);

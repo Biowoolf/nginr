@@ -1,11 +1,11 @@
 # Приложения
 
 **План:** [этап 12](../../plan.md)
-**Тесты:** `src/apps.rs`, `cargo test`
+**Тесты:** `src/apps/`, `cargo test`
 
 ## Назначение
 
-`fastcgi_pass`, `scgi_pass`, `uwsgi_pass` и `memcached_pass` ведут location на апстрим. `CONNECT` в location с `proxy_pass` открывает байтовый туннель к этому же апстриму.
+`fastcgi_pass`, `scgi_pass`, `uwsgi_pass` и `memcached_pass` ведут location на апстрим. `CONNECT` в location с `proxy_pass` открывает байтовый туннель к этому же апстриму. Каталог разбит на `mod`/`policy`/`observe`/`transport`/`fastcgi`/`scgi`/`uwsgi`/`memcached`/`response`/`tunnel`/`tests`; прежний API сохранён.
 
 Кэш, store, bind, буферизация и временные файлы этих протоколов не делаются.
 
@@ -18,7 +18,8 @@
 - Апстрим принял соединение и сразу оборвал его — 502. Таймаут соединения или чтения — 504.
 - Сокет к апстриму с `TCP_NODELAY`.
 - `*_next_upstream` по умолчанию `error timeout`. Ещё принимаются `non_idempotent` и `off`. Другой токен — «ещё не принимается». Следующий сервер берётся, пока нет ответа и тело ещё не ушло. После начала ответа повтора нет. После отправки тела повтор только если назван `non_idempotent`. Клиент видит тело одного ответа.
-- FastCGI шлёт `FCGI_BEGIN_REQUEST`, `FCGI_PARAMS` и `FCGI_STDIN`, читает `FCGI_STDOUT`, `FCGI_STDERR` и `FCGI_END_REQUEST`. В параметрах есть `REQUEST_METHOD`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, `QUERY_STRING`, `CONTENT_LENGTH`. `fastcgi_param` подставляет уже известные переменные. Неизвестная `$` — ошибка запуска, не пустая строка. STDOUT делится на строку статуса, заголовки и тело. Нет статуса — 200. Чужой тип записи — 502.
+- FastCGI шлёт `FCGI_BEGIN_REQUEST`, `FCGI_PARAMS` и `FCGI_STDIN`, читает `FCGI_STDOUT`, `FCGI_STDERR` и `FCGI_END_REQUEST`. В параметрах есть `REQUEST_METHOD`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_INFO`, `REQUEST_URI`, `DOCUMENT_ROOT`, `QUERY_STRING`, `CONTENT_LENGTH`; `fastcgi_param` подставляет уже известные переменные и переопределяет defaults. Неизвестная `$` — ошибка запуска, не пустая строка. STDOUT делится на строку статуса, заголовки и тело. Нет статуса — 200. Чужой тип записи — 502.
+- `fastcgi_index`/`fastcgi_split_path_info` и builtins `$fastcgi_script_name`/`$fastcgi_path_info` реализованы: regex ровно 2 группы, no match оставляет script=URI и path пустым, index дописывается после match при script, оканчивающемся `/`. `root` разрешён вместе с `fastcgi_pass`; `alias`/`index`/`try_files`/`error_page` с app ещё отвергаются. Подробности — [user.md](../user.md).
 - SCGI — один netstring заголовков, запятая после посчитанных байт, затем тело. В заголовках есть `CONTENT_LENGTH`, `SCGI` со значением `1`, `REQUEST_METHOD` и `REQUEST_URI`. Ответ — строка статуса HTTP, заголовки и тело с `Content-Length`.
 - uwsgi — пакет с модификатором 0 и переменными little-endian, затем тело. Ответ — строка статуса HTTP и заголовки. Другие модификаторы не читаются.
 - `fastcgi_hide_header`, `scgi_hide_header` и `uwsgi_hide_header` снимают этот заголовок ответа.

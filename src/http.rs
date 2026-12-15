@@ -427,6 +427,11 @@ async fn answer_h3_inner(
         },
     };
     let reply = routed.reply;
+    let cache_status = routed
+        .response
+        .extensions()
+        .get::<crate::proxy::CacheStatus>()
+        .copied();
     let mut response = reply::polish(
         routed.response,
         &OutMeta {
@@ -457,6 +462,7 @@ async fn answer_h3_inner(
             sent_headers: response.headers(),
             sites,
             http_vars: &config.http_vars,
+            cache_status,
         })
     });
     let span = note_span(Noted {
@@ -1247,6 +1253,11 @@ async fn handle_inner(
         }
     };
     let reply = routed.reply;
+    let cache_status = routed
+        .response
+        .extensions()
+        .get::<crate::proxy::CacheStatus>()
+        .copied();
     let mut response = reply::polish(
         routed.response,
         &OutMeta {
@@ -1290,6 +1301,7 @@ async fn handle_inner(
             sent_headers: response.headers(),
             sites,
             http_vars,
+            cache_status,
         })
     });
     let span = note_span(Noted {
@@ -1424,6 +1436,7 @@ struct LogContext<'a> {
     sent_headers: &'a HeaderMap,
     sites: &'a [Site],
     http_vars: &'a Arc<HttpVars>,
+    cache_status: Option<crate::proxy::CacheStatus>,
 }
 
 /// Собрать снимок для access_log: request-часть известна с заголовков,
@@ -1443,6 +1456,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         sent_headers,
         sites,
         http_vars,
+        cache_status,
     } = ctx;
     let host_option = host_name(headers);
     let host = host_option.clone().unwrap_or_default();
@@ -1508,6 +1522,9 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         http_vars: Arc::clone(http_vars),
         secure,
         fastcgi,
+        upstream_cache_status: cache_status
+            .map(|status| status.as_str().to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -1922,8 +1939,14 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         }
     }
     let location = &site.locations[index];
-    let reply = bake_reply(&location.reply, &mut req);
     let target_uri = req.uri.clone();
+    // Для proxy add_header со $upstream_cache_status вычисляется после
+    // получения ответа upstream (request-time переменные уже раскрыты).
+    let (mut reply, deferred_headers) = if location.proxy.is_some() {
+        bake_reply_with(&location.reply, &mut req, true)
+    } else {
+        (bake_reply(&location.reply, &mut req), Vec::new())
+    };
     if let Some(proxy) = &location.proxy {
         if files_only {
             return finish(
@@ -1955,7 +1978,19 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         } else {
             proxy_cache_key(proxy, &mut req)
         };
+        let (cache_bypass, cache_no_cache) = if authorized || proxy.cache.is_none() {
+            (false, false)
+        } else {
+            req.bind("proxy_host", proxy.host_label.clone());
+            (
+                cache_predicate(proxy, &proxy.cache_bypass, &mut req),
+                cache_predicate(proxy, &proxy.cache_no_cache, &mut req),
+            )
+        };
         let mirror = mirror_dest(proxy, &site.locations, &mut req, authorized);
+        // mirror_dest перебиндивает proxy_host на цель зеркала; вернём
+        // основной, чтобы отложенные add_header видели правильную переменную.
+        req.bind("proxy_host", proxy.host_label.clone());
         let response = crate::proxy::forward(
             request,
             &location.kind,
@@ -1968,6 +2003,8 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 cache_key,
                 mirror_hop: false,
                 slice: location.reply.slice,
+                cache_bypass,
+                cache_no_cache,
                 https,
                 server_name: req.server_name.clone(),
                 server_addr: local.ip().to_string(),
@@ -1977,6 +2014,15 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             &target_uri,
         )
         .await;
+        if !deferred_headers.is_empty() {
+            let status = response
+                .extensions()
+                .get::<crate::proxy::CacheStatus>()
+                .map(|status| status.as_str())
+                .unwrap_or("");
+            req.bind("upstream_cache_status", status.to_string());
+            finish_deferred_headers(&mut reply, &deferred_headers, &mut req);
+        }
         return finish(response, reply, true, guard);
     }
     if let Some(grpc) = &location.grpc {
@@ -2631,6 +2677,8 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
                 cache_key: None,
                 mirror_hop: true,
                 slice: location.reply.slice,
+                cache_bypass: false,
+                cache_no_cache: false,
                 https: gate.https,
                 server_name: String::new(),
                 server_addr: String::new(),
@@ -2841,20 +2889,50 @@ fn literal_response(status: u16, body: &str) -> Response<RespBody> {
     response
 }
 
+/// Заголовок `add_header`, значение которого зависит от
+/// `$upstream_cache_status`: его нельзя вычислить до похода в proxy.
+struct DeferredHeader {
+    index: usize,
+    name: String,
+    value: vars::Template,
+    always: bool,
+}
+
 fn bake_reply(reply: &Reply, req: &mut vars::Req<'_>) -> Reply {
+    bake_reply_with(reply, req, false).0
+}
+
+fn bake_reply_with(
+    reply: &Reply,
+    req: &mut vars::Req<'_>,
+    defer_cache_status: bool,
+) -> (Reply, Vec<DeferredHeader>) {
     let mut out = reply.clone();
     let mut headers = Vec::new();
+    let mut deferred = Vec::new();
     let owned: Vec<AddHeader> = reply.headers.clone();
     let extra = req.extra.clone();
     for item in &owned {
-        if let Some(header) = bake_header(&item.name, &item.value, item.always, req) {
-            headers.push(header);
-        }
+        bake_or_defer(
+            &item.name,
+            &item.value,
+            item.always,
+            req,
+            defer_cache_status,
+            &mut headers,
+            &mut deferred,
+        );
     }
     for item in &extra {
-        if let Some(header) = bake_header(&item.name, &item.value, item.always, req) {
-            headers.push(header);
-        }
+        bake_or_defer(
+            &item.name,
+            &item.value,
+            item.always,
+            req,
+            defer_cache_status,
+            &mut headers,
+            &mut deferred,
+        );
     }
     out.headers = headers;
     out.body.doc_uri = req.uri.clone();
@@ -2863,7 +2941,57 @@ fn bake_reply(reply: &Reply, req: &mut vars::Req<'_>) -> Reply {
             out.body.sub_replacement = vars::Template::literal(text);
         }
     }
-    out
+    (out, deferred)
+}
+
+fn bake_or_defer(
+    name: &str,
+    value: &vars::Template,
+    always: bool,
+    req: &mut vars::Req<'_>,
+    defer_cache_status: bool,
+    headers: &mut Vec<AddHeader>,
+    deferred: &mut Vec<DeferredHeader>,
+) {
+    if defer_cache_status && value.mentions("upstream_cache_status") {
+        deferred.push(DeferredHeader {
+            index: headers.len(),
+            name: name.to_string(),
+            value: value.clone(),
+            always,
+        });
+        // Пока оставляем шаблон; до вызова polish он будет заменён
+        // вычисленным литералом (apply_add_headers не умеет шаблоны).
+        headers.push(AddHeader {
+            name: name.to_string(),
+            value: value.clone(),
+            always,
+        });
+        return;
+    }
+    if let Some(header) = bake_header(name, value, always, req) {
+        headers.push(header);
+    }
+}
+
+/// Подставить `$upstream_cache_status` в отложенные add_header после
+/// получения ответа proxy. Ошибка раскрытия/проверки значения — заголовок
+/// опускается (как и для обычного bake_header).
+fn finish_deferred_headers(
+    reply: &mut Reply,
+    deferred: &[DeferredHeader],
+    req: &mut vars::Req<'_>,
+) {
+    for item in deferred {
+        let Some(slot) = reply.headers.get_mut(item.index) else {
+            continue;
+        };
+        match bake_header(&item.name, &item.value, item.always, req) {
+            Some(header) => *slot = header,
+            // apply_add_headers пропускает значения с NUL.
+            None => slot.value = vars::Template::literal("\0"),
+        }
+    }
 }
 
 fn bake_header(
@@ -2934,6 +3062,22 @@ fn proxy_cache_key(proxy: &crate::proxy::Proxy, req: &mut vars::Req<'_>) -> Opti
     req.expand(&proxy.cache_key).ok()
 }
 
+/// Условие `proxy_cache_bypass`/`proxy_no_cache`: истинно, если хотя бы один
+/// аргумент после раскрытия request-time переменных непуст и не равен "0".
+/// Вычисляется один раз перед походом в upstream (снимок на запрос).
+fn cache_predicate(
+    proxy: &crate::proxy::Proxy,
+    conditions: &[vars::Template],
+    req: &mut vars::Req<'_>,
+) -> bool {
+    if proxy.cache.is_none() {
+        return false;
+    }
+    conditions.iter().any(
+        |condition| matches!(req.expand(condition), Ok(value) if !value.is_empty() && value != "0"),
+    )
+}
+
 fn mirror_dest(
     proxy: &crate::proxy::Proxy,
     locations: &[Location],
@@ -2961,6 +3105,16 @@ fn mirror_dest(
         req.bind("proxy_host", target.host_label.clone());
         req.expand(&target.cache_key).ok()
     };
+    let cache_bypass = if authorized || target.cache.is_none() {
+        false
+    } else {
+        cache_predicate(&target, &target.cache_bypass, req)
+    };
+    let cache_no_cache = if authorized || target.cache.is_none() {
+        false
+    } else {
+        cache_predicate(&target, &target.cache_no_cache, req)
+    };
     req.uri = saved_uri;
     req.request_uri = saved_request;
     Some(crate::proxy::MirrorDest {
@@ -2968,6 +3122,8 @@ fn mirror_dest(
         proxy: target,
         slice: location.reply.slice,
         cache_key,
+        cache_bypass,
+        cache_no_cache,
         raw,
         path,
     })
@@ -6526,16 +6682,9 @@ mod tests {
     }
 
     fn basic_auth_fixture(realm: &str, user: &str, password: &str) -> crate::access::BasicAuth {
-        let digest =
-            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
-        let mut hash = [0u8; 20];
-        hash.copy_from_slice(digest.as_ref());
         crate::access::BasicAuth {
             realm: realm.to_string(),
-            users: Arc::new(vec![crate::access::BasicUser {
-                name: user.to_string(),
-                hash,
-            }]),
+            users: Arc::new(vec![crate::access::BasicUser::sha1(user, password)]),
         }
     }
 
@@ -7664,6 +7813,7 @@ mod tests {
             http_vars: Arc::new(HttpVars::default()),
             secure: None,
             fastcgi: None,
+            upstream_cache_status: String::new(),
         }
     }
 
