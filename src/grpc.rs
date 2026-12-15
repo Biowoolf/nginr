@@ -1738,6 +1738,20 @@ mod tests {
             .join("\n---\n")
     }
 
+    /// Дождаться, пока hyper-клиент обработает GOAWAY/FIN тестового пира.
+    /// Без этого второй запрос мог попасть в гонку с доставкой кадра GOAWAY:
+    /// пул ещё считал соединение готовым, а сервер уже отвергал новый поток.
+    async fn wait_mock_closed(mock: &Door) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mock.closed.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "апстрим не закрыл соединение");
+            sleep(Duration::from_millis(10)).await;
+        }
+        // closed выставляется серверным connection task после отправки FIN;
+        // даём клиентскому connection task обработать его и закрыть sender.
+        sleep(Duration::from_millis(50)).await;
+    }
+
     #[tokio::test]
     async fn grpc_pass_sends_one_http2_request_and_returns_the_body() {
         let mock = h2_peer(Job::Reply(Bytes::from_static(b"pong-body"))).await;
@@ -1882,13 +1896,17 @@ mod tests {
             &format!("grpc_pass grpc://{};", mock.addr),
         ))
         .await;
-        for call in 1..=2 {
-            let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
-            assert!(
-                response.contains("200") && response.contains("before-goaway"),
-                "вызов {call}: {response}"
-            );
-        }
+        let first = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+        assert!(
+            first.contains("200") && first.contains("before-goaway"),
+            "вызов 1: {first}"
+        );
+        wait_mock_closed(&mock).await;
+        let second = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+        assert!(
+            second.contains("200") && second.contains("before-goaway"),
+            "вызов 2: {second}"
+        );
         assert_eq!(
             mock.accepts.load(Ordering::SeqCst),
             2,
@@ -2133,6 +2151,7 @@ mod tests {
         assert_eq!(after_first.opens, 1, "{after_first:?}");
         assert_eq!(after_first.evictions, 0, "{after_first:?}");
 
+        wait_mock_closed(&mock).await;
         let second = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
         assert!(
             second.contains("200") && second.contains("goaway-counted"),

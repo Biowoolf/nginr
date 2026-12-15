@@ -8071,13 +8071,28 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_phase_stats_record_connect_timeout() {
-        // Заполняем единственный слот backlog'а и не принимаем соединения:
-        // следующий TCP connect к этому адресу висит до proxy_connect_timeout.
+        // Заполняем backlog и не принимаем соединения: следующий TCP connect
+        // к этому адресу висит до proxy_connect_timeout. Ёмкость backlog'а
+        // платформозависима (Linux при listen(1) обычно принимает на один
+        // установленный connect больше, чем Windows), поэтому заполняем его
+        // адаптивно до первого connect, который не завершился за 250 мс.
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener = socket.listen(1).unwrap();
         let addr = listener.local_addr().unwrap();
-        let _filler = TcpStream::connect(addr).await.unwrap();
+        let mut fillers = Vec::new();
+        let mut saturated = false;
+        for _ in 0..32 {
+            match tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => fillers.push(stream),
+                Ok(Err(error)) => panic!("заполнение backlog: {error}"),
+                Err(_) => {
+                    saturated = true;
+                    break;
+                }
+            }
+        }
+        assert!(saturated, "backlog не заполнился за 32 соединения");
         let (running, proxy, _config) = Running::boot_watched(&conf_timeouts(
             "1s",
             "2s",
@@ -8104,6 +8119,6 @@ mod tests {
         assert_eq!(stats.headers_count, 0, "{stats:?}");
         running.stop().await;
         drop(listener);
-        drop(_filler);
+        drop(fillers);
     }
 }
