@@ -1607,13 +1607,16 @@ impl AttemptTrace {
         self.reused = Some(reused);
     }
 
-    fn traceparent(&self) -> Option<String> {
+    /// W3C-контекст попытки для исходящих заголовков (`traceparent`,
+    /// `tracestate`, `baggage`). `None` для выключенной трассировки или
+    /// не-записываемого спана — тогда исходящие заголовки не трогаем.
+    fn propagation_context(&self) -> Option<TraceContext> {
         let span = self.span.as_ref()?;
         if !span.is_recording() {
             return None;
         }
-        let traceparent = span.context().traceparent();
-        (!traceparent.is_empty()).then_some(traceparent)
+        let context = span.context();
+        context.is_valid().then_some(context)
     }
 
     fn begin_body(&mut self) {
@@ -1917,11 +1920,18 @@ async fn dispatch(
         }
     };
     *outgoing.headers_mut() = outgoing_headers(headers, proxy, ctx, addr);
-    if let Some(traceparent) = attempt.traceparent() {
-        if let Ok(value) = HeaderValue::from_str(&traceparent) {
-            outgoing
-                .headers_mut()
-                .insert(HeaderName::from_static("traceparent"), value);
+    if let Some(trace_ctx) = attempt.propagation_context() {
+        let outgoing_headers = outgoing.headers_mut();
+        for (name, value) in [
+            ("traceparent", Some(trace_ctx.traceparent())),
+            ("tracestate", trace_ctx.tracestate.clone()),
+            ("baggage", trace_ctx.baggage.clone()),
+        ] {
+            if let Some(value) = value {
+                if let Ok(value) = HeaderValue::from_str(&value) {
+                    outgoing_headers.insert(HeaderName::from_static(name), value);
+                }
+            }
         }
     }
     let response = sender.send_request(outgoing);
@@ -9475,6 +9485,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trace_upstream_propagates_tracestate_and_baggage() {
+        let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true).await;
+        let (proxy, kind) = direct_proxy(&conf(
+            &format!("upstream u {{ server {}; keepalive 2; }}", mock.addr),
+            "proxy_http_version 1.1;\nproxy_pass http://u;",
+        ));
+        let state =
+            trace::RemoteState::new(Some("rojo=1, congo=2"), Some("userId=alice%20smith;prop=1"));
+        let (root, _capture) =
+            trace::build_test_root_remote("http.request", 301, None, state, true, 1_000, 64);
+        let root_ctx = root.context();
+        trace::in_context(root_ctx, async {
+            let mut headers = direct_headers(None);
+            headers.insert(
+                hyper::header::HeaderName::from_static("traceparent"),
+                hyper::header::HeaderValue::from_static(
+                    "00-11111111111111111111111111111111-2222222222222222-01",
+                ),
+            );
+            headers.insert(
+                hyper::header::HeaderName::from_static("tracestate"),
+                hyper::header::HeaderValue::from_static("vendor=old"),
+            );
+            headers.insert(
+                hyper::header::HeaderName::from_static("baggage"),
+                hyper::header::HeaderValue::from_static("user=old%20value"),
+            );
+            let response = forward_empty(
+                Method::GET,
+                "/state",
+                headers,
+                &kind,
+                &proxy,
+                direct_ctx(None),
+                "/state",
+            )
+            .await;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"ok");
+        })
+        .await;
+        root.finish();
+        let head = {
+            let hits = lock(&mock.hits);
+            hits[0].to_ascii_lowercase()
+        };
+        assert_eq!(head.matches("traceparent:").count(), 1, "{head}");
+        assert!(!head.contains("11111111111111111111111111111111"), "{head}");
+        assert_eq!(head.matches("tracestate:").count(), 1, "{head}");
+        assert!(head.contains("tracestate: rojo=1,congo=2"), "{head}");
+        assert!(!head.contains("vendor=old"), "{head}");
+        assert_eq!(head.matches("baggage:").count(), 1, "{head}");
+        assert!(
+            head.contains("baggage: userid=alice%20smith;prop=1"),
+            "{head}"
+        );
+        assert!(!head.contains("user=old%20value"), "{head}");
+
+        // Без входящего состояния пользовательские tracestate/baggage не
+        // перезаписываются: при None ничего не инжектируем.
+        let (root, _capture) = trace::build_test_root("http.request", 302, None, true, 1_000, 64);
+        let root_ctx = root.context();
+        trace::in_context(root_ctx, async {
+            let mut headers = direct_headers(None);
+            headers.insert(
+                hyper::header::HeaderName::from_static("tracestate"),
+                hyper::header::HeaderValue::from_static("vendor=custom"),
+            );
+            headers.insert(
+                hyper::header::HeaderName::from_static("baggage"),
+                hyper::header::HeaderValue::from_static("user=custom"),
+            );
+            let response = forward_empty(
+                Method::GET,
+                "/nostate",
+                headers,
+                &kind,
+                &proxy,
+                direct_ctx(None),
+                "/nostate",
+            )
+            .await;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"ok");
+        })
+        .await;
+        root.finish();
+        let head = {
+            let hits = lock(&mock.hits);
+            hits[1].to_ascii_lowercase()
+        };
+        assert_eq!(head.matches("tracestate:").count(), 1, "{head}");
+        assert!(head.contains("tracestate: vendor=custom"), "{head}");
+        assert_eq!(head.matches("baggage:").count(), 1, "{head}");
+        assert!(head.contains("baggage: user=custom"), "{head}");
+        mock.stop().await;
+    }
+
+    #[tokio::test]
     async fn trace_disabled_does_not_inject_traceparent() {
         let mock = Mock::serve(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -9483,10 +9592,19 @@ mod tests {
         .await;
         let (proxy, kind) = direct_proxy(&conf("", &format!("proxy_pass http://{};", mock.addr)));
         let old = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+        let mut headers = direct_headers(Some(old));
+        headers.insert(
+            hyper::header::HeaderName::from_static("tracestate"),
+            hyper::header::HeaderValue::from_static("vendor=old"),
+        );
+        headers.insert(
+            hyper::header::HeaderName::from_static("baggage"),
+            hyper::header::HeaderValue::from_static("user=old%20value"),
+        );
         let response = forward_empty(
             Method::GET,
             "/disabled",
-            direct_headers(Some(old)),
+            headers,
             &kind,
             &proxy,
             direct_ctx(None),
@@ -9501,6 +9619,10 @@ mod tests {
         };
         assert_eq!(head.matches("traceparent:").count(), 1, "{head}");
         assert!(head.contains(&format!("traceparent: {old}")), "{head}");
+        assert_eq!(head.matches("tracestate:").count(), 1, "{head}");
+        assert!(head.contains("tracestate: vendor=old"), "{head}");
+        assert_eq!(head.matches("baggage:").count(), 1, "{head}");
+        assert!(head.contains("baggage: user=old%20value"), "{head}");
         mock.stop().await;
     }
 

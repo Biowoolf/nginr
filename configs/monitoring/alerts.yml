@@ -1,0 +1,87 @@
+# Пример правил алертов Prometheus для метрик nginr.
+# Проверка (если установлен promtool): promtool check rules configs/monitoring/alerts.yml
+# Порог 5xx/хорошей пропускной способности и p95 — отправные точки, а не SLA.
+groups:
+  - name: nginr
+    rules:
+      - alert: NginrTraceDroppedTraces
+        expr: increase(nginr_trace_dropped_traces[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginr: отбрасываются трассы"
+          description: >-
+            За последние 5 минут отброшено батчей трасс: {{ $value }}.
+            Проверьте очередь экспортёра трассировки, NGINR_TRACE_* и collector.
+
+      - alert: NginrTraceFailedExports
+        expr: increase(nginr_trace_failed_exports[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginr: ошибки экспорта трасс"
+          description: >-
+            За последние 5 минут было неудачных экспортов трасс: {{ $value }}.
+            Проверьте доступность OTLP-коллектора, таймауты и ответы не-2xx.
+
+      - alert: NginrHttp5xxRatioHigh
+        expr: >-
+          (
+            sum(increase(nginr_http_responses_total{class="5xx"}[5m]))
+            /
+            clamp_min(sum(increase(nginr_http_responses_total[5m])), 1)
+          ) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginr: высокая доля ответов 5xx"
+          description: >-
+            Доля ответов 5xx за последние 5 минут выше 5% и держится 10 минут
+            (текущее значение: {{ $value | humanizePercentage }}).
+
+      - alert: NginrHttpP95High
+        expr: >-
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(nginr_http_request_duration_ms_bucket[5m]))
+          ) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginr: p95 длительности HTTP-запросов выше 500 мс"
+          description: >-
+            p95 длительности HTTP-запросов (от начала обработки до завершения
+            тела ответа) выше 500 мс и держится 10 минут; текущее значение:
+            {{ $value }} мс. Смотрите proxy_*_duration_ms и grpc_*_duration_ms.
+
+      - alert: NginrHttpGoodputLow
+        expr: >-
+          (
+            sum(rate(nginr_http_responses_total{class=~"2xx|3xx"}[5m]))
+            /
+            sum(rate(nginr_http_responses_total[5m]))
+          ) < 0.95
+          and
+          sum(rate(nginr_http_responses_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginr: низкая доля успешных ответов"
+          description: >-
+            Доля ответов классов 2xx/3xx среди всех финальных HTTP-ответов ниже
+            95% (при наличии трафика) и держится 10 минут; текущее значение:
+            {{ $value | humanizePercentage }}.
+
+      - alert: NginrMetricsTargetDown
+        expr: up{job="nginr"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginr: Prometheus не может собрать метрики"
+          description: >-
+            Scrape-цель job="nginr" недоступна 5 минут. Проверьте nginr,
+            NGINR_METRICS_LISTEN, токен и сетевую доступность эндпоинта.

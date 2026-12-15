@@ -276,6 +276,93 @@ impl Drop for AttemptTrace {
     }
 }
 
+/// Спан `app.response` и его фазовые дети `app.response_headers` /
+/// `app.response_body`.
+///
+/// Заголовочная фаза начинается сразу после отправки запроса. Фаза тела
+/// открывается только после получения заголовков (для FastCGI — CGI-заголовка
+/// в потоке `FCGI_STDOUT`), поэтому при ошибке/таймауте до заголовков
+/// `app.response_body` не создаётся. `finish` классифицирует исход для той
+/// фазы, которая ещё открыта, и для общего `app.response`.
+struct ResponseTrace {
+    response: Span,
+    headers: Option<Span>,
+    body: Option<Span>,
+}
+
+impl ResponseTrace {
+    fn start(attempt: &AttemptTrace) -> Self {
+        let response = attempt.child("app.response");
+        let headers = response.start_child("app.response_headers", SpanKind::Client);
+        Self {
+            response,
+            headers: Some(headers),
+            body: None,
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.response.is_recording()
+    }
+
+    fn headers_ready(&mut self, status: Option<StatusCode>, bytes_read: usize) {
+        if let Some(mut headers) = self.headers.take() {
+            if headers.is_recording() {
+                if let Some(status) = status {
+                    headers.set_i64("response.status_code", i64::from(status.as_u16()));
+                }
+                headers.set_i64("bytes_read", usize_i64(bytes_read));
+            }
+            finish_traced(headers, AppOutcome::Complete);
+        }
+        if self.body.is_none() {
+            self.body = Some(
+                self.response
+                    .start_child("app.response_body", SpanKind::Client),
+            );
+        }
+    }
+
+    fn body_ready(&mut self, payload_bytes: usize) {
+        if let Some(mut body) = self.body.take() {
+            if body.is_recording() {
+                body.set_i64("response.bytes", usize_i64(payload_bytes));
+            }
+            finish_traced(body, AppOutcome::Complete);
+        }
+    }
+
+    fn finish(
+        mut self,
+        outcome: AppOutcome,
+        status: Option<StatusCode>,
+        payload_bytes: Option<usize>,
+    ) {
+        if let Some(mut headers) = self.headers.take() {
+            apply_outcome(&mut headers, outcome);
+            headers.finish();
+        }
+        if let Some(mut body) = self.body.take() {
+            if let (true, Some(bytes)) = (body.is_recording(), payload_bytes) {
+                body.set_i64("response.bytes", usize_i64(bytes));
+            }
+            apply_outcome(&mut body, outcome);
+            body.finish();
+        }
+        if self.response.is_recording() {
+            if let Some(status) = status {
+                self.response
+                    .set_i64("response.status_code", i64::from(status.as_u16()));
+            }
+            if let Some(bytes) = payload_bytes {
+                self.response.set_i64("response.bytes", usize_i64(bytes));
+            }
+        }
+        apply_outcome(&mut self.response, outcome);
+        self.response.finish();
+    }
+}
+
 pub(crate) async fn forward(
     request: Request<Incoming>,
     app: &App,
@@ -757,102 +844,104 @@ async fn try_one(
         });
     }
     finish_traced(send, AppOutcome::Complete);
-    let mut response_span = attempt.child("app.response");
+    let mut response_trace = ResponseTrace::start(&attempt);
     let read_deadline = Instant::now() + app.read_timeout;
     match app.kind {
-        Kind::Fastcgi => match read_fcgi(&mut stream, read_deadline).await {
-            Ok(stdout) => {
-                let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
-                let status = response.status();
-                let bytes = response
-                    .body()
-                    .size_hint()
-                    .exact()
-                    .and_then(|len| usize::try_from(len).ok())
-                    .unwrap_or(0);
-                annotate_response(&mut response_span, status, bytes);
-                attempt.record_response(status, bytes);
-                let outcome = if head_ok {
-                    AppOutcome::Complete
-                } else {
-                    AppOutcome::Error("protocol")
-                };
-                finish_traced(response_span, outcome);
-                attempt.finish(outcome);
-                Ok(response)
-            }
-            Err((error, saw_response)) => {
-                let outcome = outcome_for_failure(error.fail, error.kind);
-                finish_traced(response_span, outcome);
-                attempt.finish(outcome);
-                Err(Miss {
-                    fail: error.fail,
-                    sent,
-                    saw_response,
-                })
-            }
-        },
-        Kind::Scgi | Kind::Uwsgi => match read_http(&mut stream, read_deadline).await {
-            Ok((head, body)) => match parse_response_head(&head, &app.hide) {
-                Ok((status, headers)) => {
-                    let bytes = body.len();
-                    annotate_response(&mut response_span, status, bytes);
+        Kind::Fastcgi => {
+            match read_fcgi(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                Ok(stdout) => {
+                    let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
+                    let status = response.status();
+                    let bytes = response
+                        .body()
+                        .size_hint()
+                        .exact()
+                        .and_then(|len| usize::try_from(len).ok())
+                        .unwrap_or(0);
+                    let outcome = if head_ok {
+                        AppOutcome::Complete
+                    } else {
+                        AppOutcome::Error("protocol")
+                    };
                     attempt.record_response(status, bytes);
-                    finish_traced(response_span, AppOutcome::Complete);
-                    attempt.finish(AppOutcome::Complete);
-                    Ok(bytes_response(status, headers, Bytes::from(body)))
+                    response_trace.finish(outcome, Some(status), Some(bytes));
+                    attempt.finish(outcome);
+                    Ok(response)
                 }
-                Err(()) => {
-                    let outcome = AppOutcome::Error("protocol");
-                    finish_traced(response_span, outcome);
+                Err((error, saw_response)) => {
+                    let outcome = outcome_for_failure(error.fail, error.kind);
+                    response_trace.finish(outcome, None, None);
                     attempt.finish(outcome);
                     Err(Miss {
-                        fail: Fail::Error,
+                        fail: error.fail,
                         sent,
-                        saw_response: true,
+                        saw_response,
                     })
                 }
-            },
-            Err((error, saw_response)) => {
-                let outcome = outcome_for_failure(error.fail, error.kind);
-                finish_traced(response_span, outcome);
-                attempt.finish(outcome);
-                Err(Miss {
-                    fail: error.fail,
-                    sent,
-                    saw_response,
-                })
             }
-        },
-        Kind::Memcached => match read_memcached(&mut stream, read_deadline).await {
-            Ok(Some(body)) => {
-                let status = StatusCode::OK;
-                let bytes = body.len();
-                annotate_response(&mut response_span, status, bytes);
-                attempt.record_response(status, bytes);
-                finish_traced(response_span, AppOutcome::Complete);
-                attempt.finish(AppOutcome::Complete);
-                Ok(bytes_response(status, HeaderMap::new(), body))
+        }
+        Kind::Scgi | Kind::Uwsgi => {
+            match read_http(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                Ok((head, body)) => match parse_response_head(&head, &app.hide) {
+                    Ok((status, headers)) => {
+                        let bytes = body.len();
+                        attempt.record_response(status, bytes);
+                        response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
+                        attempt.finish(AppOutcome::Complete);
+                        Ok(bytes_response(status, headers, Bytes::from(body)))
+                    }
+                    Err(()) => {
+                        let outcome = AppOutcome::Error("protocol");
+                        response_trace.finish(outcome, None, None);
+                        attempt.finish(outcome);
+                        Err(Miss {
+                            fail: Fail::Error,
+                            sent,
+                            saw_response: true,
+                        })
+                    }
+                },
+                Err((error, saw_response)) => {
+                    let outcome = outcome_for_failure(error.fail, error.kind);
+                    response_trace.finish(outcome, None, None);
+                    attempt.finish(outcome);
+                    Err(Miss {
+                        fail: error.fail,
+                        sent,
+                        saw_response,
+                    })
+                }
             }
-            Ok(None) => {
-                let status = StatusCode::NOT_FOUND;
-                annotate_response(&mut response_span, status, 0);
-                attempt.record_response(status, 0);
-                finish_traced(response_span, AppOutcome::Complete);
-                attempt.finish(AppOutcome::Complete);
-                Ok(text_response(status))
+        }
+        Kind::Memcached => {
+            match read_memcached(&mut stream, read_deadline, &mut response_trace).await {
+                Ok(Some(body)) => {
+                    let status = StatusCode::OK;
+                    let bytes = body.len();
+                    attempt.record_response(status, bytes);
+                    response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
+                    attempt.finish(AppOutcome::Complete);
+                    Ok(bytes_response(status, HeaderMap::new(), body))
+                }
+                Ok(None) => {
+                    let status = StatusCode::NOT_FOUND;
+                    attempt.record_response(status, 0);
+                    response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
+                    attempt.finish(AppOutcome::Complete);
+                    Ok(text_response(status))
+                }
+                Err((error, saw_response)) => {
+                    let outcome = outcome_for_failure(error.fail, error.kind);
+                    response_trace.finish(outcome, None, None);
+                    attempt.finish(outcome);
+                    Err(Miss {
+                        fail: error.fail,
+                        sent,
+                        saw_response,
+                    })
+                }
             }
-            Err((error, saw_response)) => {
-                let outcome = outcome_for_failure(error.fail, error.kind);
-                finish_traced(response_span, outcome);
-                attempt.finish(outcome);
-                Err(Miss {
-                    fail: error.fail,
-                    sent,
-                    saw_response,
-                })
-            }
-        },
+        }
     }
 }
 
@@ -931,9 +1020,12 @@ fn read_failure(fail: Fail) -> ReadFailure {
 async fn read_fcgi(
     stream: &mut TcpStream,
     deadline: Instant,
+    hide: &[String],
+    trace: &mut ResponseTrace,
 ) -> Result<Vec<u8>, (ReadFailure, bool)> {
     let mut stdout = Vec::new();
     let mut saw = false;
+    let mut body_start: Option<usize> = None;
     loop {
         let mut header = [0u8; 8];
         if let Err(fail) = read_exact_deadline(stream, &mut header, deadline).await {
@@ -977,9 +1069,31 @@ async fn read_fcgi(
                     return Err((ReadFailure::protocol(), true));
                 }
                 stdout.extend_from_slice(&content);
+                if body_start.is_none() && trace.is_recording() {
+                    if let Some((head_end, body_at)) = find_split(&stdout) {
+                        let status = parse_response_head(&stdout[..head_end], hide)
+                            .ok()
+                            .map(|(status, _)| status);
+                        trace.headers_ready(status, body_at);
+                        body_start = Some(body_at);
+                    }
+                }
             }
             FCGI_STDERR => {}
-            FCGI_END => return Ok(stdout),
+            FCGI_END => {
+                match body_start {
+                    Some(body_at) => trace.body_ready(stdout.len().saturating_sub(body_at)),
+                    None => {
+                        // CGI-заголовка нет: весь stdout — тело ответа (как в
+                        // fastcgi_response). Сеть читалась до FCGI_END, поэтому
+                        // заголовочная фаза покрывает это чтение, а телесная —
+                        // только финальную выдачу уже собранного payload.
+                        trace.headers_ready(Some(StatusCode::OK), stdout.len());
+                        trace.body_ready(stdout.len());
+                    }
+                }
+                return Ok(stdout);
+            }
             _ => return Err((ReadFailure::protocol(), true)),
         }
     }
@@ -1008,6 +1122,8 @@ fn fastcgi_response(stdout: &[u8], hide: &[String]) -> (Response<RespBody>, bool
 async fn read_http(
     stream: &mut TcpStream,
     deadline: Instant,
+    hide: &[String],
+    trace: &mut ResponseTrace,
 ) -> Result<(Vec<u8>, Vec<u8>), (ReadFailure, bool)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -1039,6 +1155,14 @@ async fn read_http(
     if need > MAX_REPLY {
         return Err((ReadFailure::protocol(), true));
     }
+    let status = if trace.is_recording() {
+        parse_response_head(&head, hide)
+            .ok()
+            .map(|(status, _)| status)
+    } else {
+        None
+    };
+    trace.headers_ready(status, body_at);
     while body.len() < need {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -1052,6 +1176,7 @@ async fn read_http(
         }
     }
     body.truncate(need);
+    trace.body_ready(body.len());
     Ok((head, body))
 }
 
@@ -1064,12 +1189,15 @@ fn content_length_header(head: &[u8]) -> Option<usize> {
 async fn read_memcached(
     stream: &mut TcpStream,
     deadline: Instant,
+    trace: &mut ResponseTrace,
 ) -> Result<Option<Bytes>, (ReadFailure, bool)> {
-    let line = match read_line(stream, deadline).await {
+    let (line, line_bytes) = match read_line(stream, deadline).await {
         Ok(line) => line,
         Err(error) => return Err((error, false)),
     };
     if line == "END" {
+        trace.headers_ready(Some(StatusCode::NOT_FOUND), line_bytes);
+        trace.body_ready(0);
         return Ok(None);
     }
     let Some(size) = value_size(&line) else {
@@ -1078,6 +1206,7 @@ async fn read_memcached(
     if size > MAX_REPLY {
         return Err((ReadFailure::protocol(), true));
     }
+    trace.headers_ready(Some(StatusCode::OK), line_bytes);
     let mut data = vec![0u8; size];
     if let Err(fail) = read_exact_deadline(stream, &mut data, deadline).await {
         return Err((read_failure(fail), true));
@@ -1089,13 +1218,14 @@ async fn read_memcached(
     if &crlf != b"\r\n" {
         return Err((ReadFailure::protocol(), true));
     }
-    let end = match read_line(stream, deadline).await {
+    let (end, _end_bytes) = match read_line(stream, deadline).await {
         Ok(line) => line,
         Err(error) => return Err((error, true)),
     };
     if end != "END" {
         return Err((ReadFailure::protocol(), true));
     }
+    trace.body_ready(data.len());
     Ok(Some(Bytes::from(data)))
 }
 
@@ -1109,9 +1239,13 @@ fn value_size(line: &str) -> Option<usize> {
     parts.next()?.parse().ok()
 }
 
-async fn read_line(stream: &mut TcpStream, deadline: Instant) -> Result<String, ReadFailure> {
+async fn read_line(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(String, usize), ReadFailure> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
+    let mut read = 0usize;
     loop {
         if buf.len() > MAX_HEADER {
             return Err(ReadFailure::protocol());
@@ -1119,6 +1253,7 @@ async fn read_line(stream: &mut TcpStream, deadline: Instant) -> Result<String, 
         if let Err(fail) = read_exact_deadline(stream, &mut byte, deadline).await {
             return Err(read_failure(fail));
         }
+        read += 1;
         if byte[0] == b'\n' {
             break;
         }
@@ -1127,7 +1262,9 @@ async fn read_line(stream: &mut TcpStream, deadline: Instant) -> Result<String, 
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    String::from_utf8(buf).map_err(|_| ReadFailure::protocol())
+    String::from_utf8(buf)
+        .map(|text| (text, read))
+        .map_err(|_| ReadFailure::protocol())
 }
 
 fn find_split(buf: &[u8]) -> Option<(usize, usize)> {
@@ -2052,6 +2189,9 @@ mod tests {
 
     #[tokio::test]
     async fn trace_fastcgi_attempt_phases_and_bytes() {
+        let page =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nfast-body";
+        let page_body_at = page.find("\r\n\r\n").unwrap() + 4;
         let wire = Arc::new(Mutex::new(Vec::new()));
         let seen_wire = Arc::clone(&wire);
         let door = accept_loop(move |mut socket: TcpStream| {
@@ -2059,7 +2199,6 @@ mod tests {
             tokio::spawn(async move {
                 let raw = read_some(&mut socket, Duration::from_millis(100)).await;
                 *seen_wire.lock().unwrap_or_else(|err| err.into_inner()) = raw;
-                let page = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nfast-body";
                 let _ = socket.write_all(&fcgi_stdout(page)).await;
             });
         })
@@ -2113,6 +2252,30 @@ mod tests {
         let response_span = named(&spans, "app.response")[0];
         assert_eq!(attr_i64(response_span, "response.bytes"), Some(9));
         assert_eq!(attr_i64(response_span, "response.status_code"), Some(200));
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        let headers_phase = headers_phase[0];
+        assert_eq!(headers_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase.kind, SpanKind::Client);
+        assert_eq!(headers_phase.outcome, "complete");
+        assert_eq!(attr_i64(headers_phase, "response.status_code"), Some(200));
+        assert_eq!(
+            attr_i64(headers_phase, "bytes_read"),
+            Some(page_body_at as i64)
+        );
+        let body_phase = named(&spans, "app.response_body");
+        assert_eq!(body_phase.len(), 1, "{spans:?}");
+        let body_phase = body_phase[0];
+        assert_eq!(body_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(body_phase.kind, SpanKind::Client);
+        assert_eq!(body_phase.outcome, "complete");
+        assert_eq!(attr_i64(body_phase, "response.bytes"), Some(9));
+        assert_eq!(
+            attr_i64(headers_phase, "bytes_read").unwrap()
+                + attr_i64(body_phase, "response.bytes").unwrap(),
+            page.len() as i64,
+            "сумма фаз должна покрывать весь CGI stdout"
+        );
         let release = named(&spans, "app.release_connection")[0];
         assert_eq!(attr_str(release, "error.kind"), None);
         assert_eq!(attr_bool(release, "error"), None);
@@ -2184,13 +2347,16 @@ mod tests {
     #[tokio::test]
     async fn trace_scgi_attempt_records_status_and_payload_bytes() {
         let body = "scgi-body";
+        let page = format!(
+            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let page_body_at = page.find("\r\n\r\n").unwrap() + 4;
+        let page_len = page.len();
         let door = accept_loop(move |mut socket: TcpStream| {
+            let page = page.clone();
             tokio::spawn(async move {
                 let _ = read_some(&mut socket, Duration::from_millis(100)).await;
-                let page = format!(
-                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
                 let _ = socket.write_all(page.as_bytes()).await;
             });
         })
@@ -2228,6 +2394,31 @@ mod tests {
             assert_eq!(children.len(), 1, "{name}: {spans:?}");
             assert_eq!(children[0].parent_span_id, Some(attempt.span_id), "{name}");
         }
+        let response_span = named(&spans, "app.response")[0];
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        let headers_phase = headers_phase[0];
+        assert_eq!(headers_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase.outcome, "complete");
+        assert_eq!(attr_i64(headers_phase, "response.status_code"), Some(201));
+        assert_eq!(
+            attr_i64(headers_phase, "bytes_read"),
+            Some(page_body_at as i64)
+        );
+        let body_phase = named(&spans, "app.response_body");
+        assert_eq!(body_phase.len(), 1, "{spans:?}");
+        let body_phase = body_phase[0];
+        assert_eq!(body_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(body_phase.outcome, "complete");
+        assert_eq!(
+            attr_i64(body_phase, "response.bytes"),
+            Some(body.len() as i64)
+        );
+        assert_eq!(
+            attr_i64(headers_phase, "bytes_read").unwrap()
+                + attr_i64(body_phase, "response.bytes").unwrap(),
+            page_len as i64
+        );
         assert_no_canary(
             &spans,
             &[
@@ -2243,13 +2434,16 @@ mod tests {
     #[tokio::test]
     async fn trace_uwsgi_attempt_records_status_and_payload_bytes() {
         let body = "uwsgi-body";
+        let page = format!(
+            "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let page_body_at = page.find("\r\n\r\n").unwrap() + 4;
+        let page_len = page.len();
         let door = accept_loop(move |mut socket: TcpStream| {
+            let page = page.clone();
             tokio::spawn(async move {
                 let _ = read_some(&mut socket, Duration::from_millis(100)).await;
-                let page = format!(
-                    "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
                 let _ = socket.write_all(page.as_bytes()).await;
             });
         })
@@ -2277,6 +2471,31 @@ mod tests {
         assert_eq!(attr_i64(attempt, "response.status_code"), Some(202));
         assert_eq!(attr_i64(attempt, "response.bytes"), Some(body.len() as i64));
         assert_eq!(attempt.outcome, "complete");
+        let response_span = named(&spans, "app.response")[0];
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        let headers_phase = headers_phase[0];
+        assert_eq!(headers_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase.outcome, "complete");
+        assert_eq!(attr_i64(headers_phase, "response.status_code"), Some(202));
+        assert_eq!(
+            attr_i64(headers_phase, "bytes_read"),
+            Some(page_body_at as i64)
+        );
+        let body_phase = named(&spans, "app.response_body");
+        assert_eq!(body_phase.len(), 1, "{spans:?}");
+        let body_phase = body_phase[0];
+        assert_eq!(body_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(body_phase.outcome, "complete");
+        assert_eq!(
+            attr_i64(body_phase, "response.bytes"),
+            Some(body.len() as i64)
+        );
+        assert_eq!(
+            attr_i64(headers_phase, "bytes_read").unwrap()
+                + attr_i64(body_phase, "response.bytes").unwrap(),
+            page_len as i64
+        );
         assert_no_canary(
             &spans,
             &[
@@ -2292,6 +2511,7 @@ mod tests {
     #[tokio::test]
     async fn trace_memcached_attempt_is_private_and_reports_size_and_404() {
         let value = "memcached-value-canary";
+        let value_header_len = format!("VALUE MEMCACHED-KEY-CANARY 0 {}\r\n", value.len()).len();
         let door = accept_loop(move |mut socket: TcpStream| {
             tokio::spawn(async move {
                 let mut line = Vec::new();
@@ -2341,6 +2561,26 @@ mod tests {
             Some("get MEMCACHED-KEY-CANARY\r\n".len() as i64)
         );
         assert_eq!(attempt.outcome, "complete");
+        let response_span = named(&spans, "app.response")[0];
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        let headers_phase = headers_phase[0];
+        assert_eq!(headers_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase.outcome, "complete");
+        assert_eq!(attr_i64(headers_phase, "response.status_code"), Some(200));
+        assert_eq!(
+            attr_i64(headers_phase, "bytes_read"),
+            Some(value_header_len as i64)
+        );
+        let body_phase = named(&spans, "app.response_body");
+        assert_eq!(body_phase.len(), 1, "{spans:?}");
+        let body_phase = body_phase[0];
+        assert_eq!(body_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(body_phase.outcome, "complete");
+        assert_eq!(
+            attr_i64(body_phase, "response.bytes"),
+            Some(value.len() as i64)
+        );
         assert_no_canary(&spans, &["MEMCACHED-KEY-CANARY", "memcached-value-canary"]);
         for name in [
             "app.connect",
@@ -2364,6 +2604,20 @@ mod tests {
         assert_eq!(attr_i64(attempts[0], "response.bytes"), Some(0));
         assert_eq!(attempts[0].outcome, "complete");
         assert_no_canary(&spans, &["MEMCACHED-MISSING-KEY"]);
+        let response_span = named(&spans, "app.response")[0];
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        let headers_phase = headers_phase[0];
+        assert_eq!(headers_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase.outcome, "complete");
+        assert_eq!(attr_i64(headers_phase, "response.status_code"), Some(404));
+        assert_eq!(attr_i64(headers_phase, "bytes_read"), Some(5));
+        let body_phase = named(&spans, "app.response_body");
+        assert_eq!(body_phase.len(), 1, "{spans:?}");
+        let body_phase = body_phase[0];
+        assert_eq!(body_phase.parent_span_id, Some(response_span.span_id));
+        assert_eq!(body_phase.outcome, "complete");
+        assert_eq!(attr_i64(body_phase, "response.bytes"), Some(0));
         door.stop().await;
     }
 
@@ -2456,6 +2710,15 @@ mod tests {
         assert_eq!(response_span.parent_span_id, Some(attempt.span_id));
         assert_eq!(response_span.outcome, "timeout");
         assert_eq!(attr_str(response_span, "error.kind"), Some("timeout"));
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        assert_eq!(headers_phase[0].parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase[0].outcome, "timeout");
+        assert_eq!(attr_str(headers_phase[0], "error.kind"), Some("timeout"));
+        assert!(
+            named(&spans, "app.response_body").is_empty(),
+            "тело не начиналось до получения заголовков: {spans:?}"
+        );
         let release = named(&spans, "app.release_connection");
         assert_eq!(release.len(), 1, "{spans:?}");
         assert_eq!(release[0].parent_span_id, Some(attempt.span_id));
@@ -2483,6 +2746,15 @@ mod tests {
         let response_span = named(&spans, "app.response")[0];
         assert_eq!(response_span.outcome, "error");
         assert_eq!(attr_str(response_span, "error.kind"), Some("protocol"));
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        assert_eq!(headers_phase[0].parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase[0].outcome, "error");
+        assert_eq!(attr_str(headers_phase[0], "error.kind"), Some("protocol"));
+        assert!(
+            named(&spans, "app.response_body").is_empty(),
+            "битый record до заголовков не открывает тело: {spans:?}"
+        );
         let release = named(&spans, "app.release_connection");
         assert_eq!(release.len(), 1, "{spans:?}");
         assert_eq!(release[0].outcome, "closed");
@@ -2553,11 +2825,115 @@ mod tests {
         let response_span = named(&spans, "app.response");
         assert_eq!(response_span.len(), 1, "{spans:?}");
         assert_eq!(response_span[0].outcome, "aborted");
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        assert_eq!(
+            headers_phase[0].parent_span_id,
+            Some(response_span[0].span_id)
+        );
+        assert_eq!(headers_phase[0].outcome, "aborted");
+        assert!(
+            named(&spans, "app.response_body").is_empty(),
+            "отмена до заголовков не открывает тело: {spans:?}"
+        );
         let release = named(&spans, "app.release_connection");
         assert_eq!(release.len(), 1, "{spans:?}");
         assert_eq!(release[0].parent_span_id, Some(attempt.span_id));
         assert_eq!(release[0].outcome, "closed");
         quiet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_fastcgi_body_timeout_classifies_in_body_phase() {
+        let header = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let header_len = header.len();
+        let door = accept_loop(move |mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let _ = read_some(&mut socket, Duration::from_millis(100)).await;
+                let record = fcgi_record(FCGI_STDOUT, header.as_bytes()).unwrap();
+                let _ = socket.write_all(&record).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(socket);
+            });
+        })
+        .await;
+        let mut app = test_app(Kind::Fastcgi, vec![door.addr]);
+        // Мок сначала дочитывает запрос (idle 100 мс), затем шлёт заголовок;
+        // 300 мс хватает на заголовок, но не на тело.
+        app.read_timeout = Duration::from_millis(300);
+        let (response, spans) = ask_forward(app, &get("/app")).await;
+        assert!(response.contains("504"), "{response}");
+        let attempts = named(&spans, "app.fastcgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.outcome, "timeout");
+        assert_eq!(attr_str(attempt, "error.kind"), Some("timeout"));
+        let response_span = named(&spans, "app.response")[0];
+        assert_eq!(response_span.outcome, "timeout");
+        assert_eq!(attr_str(response_span, "error.kind"), Some("timeout"));
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        assert_eq!(headers_phase[0].parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase[0].outcome, "complete");
+        assert_eq!(
+            attr_i64(headers_phase[0], "response.status_code"),
+            Some(200)
+        );
+        assert_eq!(
+            attr_i64(headers_phase[0], "bytes_read"),
+            Some(header_len as i64)
+        );
+        let body_phase = named(&spans, "app.response_body");
+        assert_eq!(body_phase.len(), 1, "{spans:?}");
+        assert_eq!(body_phase[0].parent_span_id, Some(response_span.span_id));
+        assert_eq!(body_phase[0].outcome, "timeout");
+        assert_eq!(attr_str(body_phase[0], "error.kind"), Some("timeout"));
+        door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_scgi_body_eof_classifies_io_error_in_body_phase() {
+        let header = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let header_len = header.len();
+        let door = accept_loop(move |mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let _ = read_some(&mut socket, Duration::from_millis(100)).await;
+                let mut response = header.to_vec();
+                response.extend_from_slice(b"ab");
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            });
+        })
+        .await;
+        let app = test_app(Kind::Scgi, vec![door.addr]);
+        let (response, spans) = ask_forward(app, &get("/app")).await;
+        assert!(response.contains("502"), "{response}");
+        let attempts = named(&spans, "app.scgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.outcome, "error");
+        assert_eq!(attr_str(attempt, "error.kind"), Some("io"));
+        let response_span = named(&spans, "app.response")[0];
+        assert_eq!(response_span.outcome, "error");
+        assert_eq!(attr_str(response_span, "error.kind"), Some("io"));
+        let headers_phase = named(&spans, "app.response_headers");
+        assert_eq!(headers_phase.len(), 1, "{spans:?}");
+        assert_eq!(headers_phase[0].parent_span_id, Some(response_span.span_id));
+        assert_eq!(headers_phase[0].outcome, "complete");
+        assert_eq!(
+            attr_i64(headers_phase[0], "response.status_code"),
+            Some(200)
+        );
+        assert_eq!(
+            attr_i64(headers_phase[0], "bytes_read"),
+            Some(header_len as i64)
+        );
+        let body_phase = named(&spans, "app.response_body");
+        assert_eq!(body_phase.len(), 1, "{spans:?}");
+        assert_eq!(body_phase[0].parent_span_id, Some(response_span.span_id));
+        assert_eq!(body_phase[0].outcome, "error");
+        assert_eq!(attr_str(body_phase[0], "error.kind"), Some("io"));
+        door.stop().await;
     }
 
     #[tokio::test]

@@ -8,9 +8,11 @@
 //! Дополнительно можно поднять отдельный HTTP-эндпоинт: `NGINR_METRICS_LISTEN`
 //! (адрес вида `127.0.0.1:9100`) и необязательный bearer-токен
 //! `NGINR_METRICS_TOKEN`. Без токена эндпоинт разрешён только на loopback.
-//! Он отдаёт тот же JSON по `GET /metrics` и `GET /healthz`.
+//! Он отдаёт тот же JSON по `GET /metrics`, текст Prometheus 0.0.4 по
+//! `GET /metrics/prometheus` и `GET /healthz`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -378,6 +380,610 @@ fn snapshot(live: &Live, config: &Config) -> Snapshot {
 pub(crate) fn snapshot_json(live: &Live, config: &Config) -> String {
     serde_json::to_string(&snapshot(live, config))
         .expect("сериализация снимка метрик не может завершиться ошибкой")
+}
+
+/// Content-Type текстовой экспозиции Prometheus 0.0.4.
+pub(crate) const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// HELP-описания гистограмм; индекс совпадает с `HISTOGRAM_NAMES`.
+const HISTOGRAM_HELP: [&str; HistogramKind::COUNT] = [
+    "HTTP request duration in milliseconds until response body completion or abort.",
+    "HTTP request duration in milliseconds for responses with status class 1xx.",
+    "HTTP request duration in milliseconds for responses with status class 2xx.",
+    "HTTP request duration in milliseconds for responses with status class 3xx.",
+    "HTTP request duration in milliseconds for responses with status class 4xx.",
+    "HTTP request duration in milliseconds for responses with status class 5xx.",
+    "HTTP request duration in milliseconds for responses with other status class.",
+    "Proxy new upstream TCP connect duration in milliseconds.",
+    "Proxy duration in milliseconds from dispatch start to response headers.",
+    "Proxy response body phase duration in milliseconds from headers to body end, error or abort.",
+    "gRPC new upstream connection (connect and handshake) duration in milliseconds.",
+    "gRPC duration in milliseconds from send_request to response headers.",
+    "gRPC response body phase duration in milliseconds from headers to body end, error or abort.",
+    "Cache lookup duration in milliseconds (all outcomes, bypass excluded).",
+    "Cache store duration in milliseconds (buffered write or streaming store task).",
+];
+
+/// Текстовая экспозиция Prometheus 0.0.4 по текущему снимку счётчиков.
+///
+/// Значения те же, что в `snapshot_json`; текст заканчивается переводом строки.
+/// Перцентильные gauge-серии приближённые (верхняя граница корзины), при
+/// отсутствии наблюдений имеют значение NaN.
+pub(crate) fn prometheus_text(live: &Live, config: &Config) -> String {
+    let snapshot = snapshot(live, config);
+    let mut out = String::with_capacity(32 * 1024);
+    write_prometheus(&mut out, &snapshot);
+    out
+}
+
+/// Экранирование значения label по текстовому формату Prometheus:
+/// обратный слэш, двойная кавычка и перевод строки.
+fn escape_label_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn write_family_header(out: &mut String, name: &str, help: &str, kind: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+}
+
+/// Строка сэмпла: `name{label="escaped",...} value\n`.
+fn write_metric(
+    out: &mut String,
+    name: &str,
+    labels: &[(&str, &str)],
+    value: impl std::fmt::Display,
+) {
+    let _ = out.write_str(name);
+    if !labels.is_empty() {
+        let _ = out.write_char('{');
+        for (index, (label, label_value)) in labels.iter().enumerate() {
+            if index > 0 {
+                let _ = out.write_char(',');
+            }
+            let _ = out.write_str(label);
+            let _ = out.write_str("=\"");
+            let _ = out.write_str(&escape_label_value(label_value));
+            let _ = out.write_char('"');
+        }
+        let _ = out.write_char('}');
+    }
+    let _ = writeln!(out, " {value}");
+}
+
+fn write_cache_family(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    caches: &[CacheMetrics],
+    value: impl Fn(&CacheStats) -> u64,
+) {
+    write_family_header(out, name, help, kind);
+    for cache in caches {
+        write_metric(
+            out,
+            name,
+            &[("cache_zone", cache.name.as_str())],
+            value(&cache.stats),
+        );
+    }
+}
+
+fn write_indexed_family<T>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    label: &str,
+    items: &[T],
+    value: impl Fn(&T) -> u64,
+) {
+    write_family_header(out, name, help, kind);
+    for (index, item) in items.iter().enumerate() {
+        let index = index.to_string();
+        write_metric(out, name, &[(label, index.as_str())], value(item));
+    }
+}
+
+fn write_prometheus(out: &mut String, snapshot: &Snapshot) {
+    // --- HTTP ---
+    let http = &snapshot.http;
+    write_family_header(
+        out,
+        "nginr_http_requests_total",
+        "HTTP requests accepted for handling.",
+        "counter",
+    );
+    write_metric(out, "nginr_http_requests_total", &[], http.requests);
+    write_family_header(
+        out,
+        "nginr_http_accepts_total",
+        "Client connections accepted by the server.",
+        "counter",
+    );
+    write_metric(out, "nginr_http_accepts_total", &[], http.accepts);
+    write_family_header(
+        out,
+        "nginr_http_handled_total",
+        "Accepted connections taken into handling.",
+        "counter",
+    );
+    write_metric(out, "nginr_http_handled_total", &[], http.handled);
+    write_family_header(
+        out,
+        "nginr_http_active",
+        "HTTP connections currently active.",
+        "gauge",
+    );
+    write_metric(out, "nginr_http_active", &[], http.active);
+    write_family_header(
+        out,
+        "nginr_http_responses_total",
+        "Final HTTP responses by status class.",
+        "counter",
+    );
+    for (class, value) in [
+        ("1xx", http.responses.c1xx),
+        ("2xx", http.responses.c2xx),
+        ("3xx", http.responses.c3xx),
+        ("4xx", http.responses.c4xx),
+        ("5xx", http.responses.c5xx),
+        ("other", http.responses.other),
+    ] {
+        write_metric(
+            out,
+            "nginr_http_responses_total",
+            &[("class", class)],
+            value,
+        );
+    }
+
+    // --- Кэш: одна серия на уникальную CacheZone, label cache_zone. ---
+    let caches = &snapshot.caches;
+    write_cache_family(
+        out,
+        "nginr_cache_hot_hits_total",
+        "Hot cache tier hits.",
+        "counter",
+        caches,
+        |stats| stats.hot_hits,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_disk_hits_total",
+        "Disk cache hits.",
+        "counter",
+        caches,
+        |stats| stats.disk_hits,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_inserted_total",
+        "Entries inserted into the hot cache tier.",
+        "counter",
+        caches,
+        |stats| stats.hot_inserted,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_evicted_total",
+        "Hot cache tier entries evicted.",
+        "counter",
+        caches,
+        |stats| stats.hot_evicted,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_replaced_total",
+        "Hot cache tier entries replaced.",
+        "counter",
+        caches,
+        |stats| stats.hot_replaced,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_expired_total",
+        "Hot cache tier entries expired.",
+        "counter",
+        caches,
+        |stats| stats.hot_expired,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_bytes",
+        "Bytes currently stored in the hot cache tier.",
+        "gauge",
+        caches,
+        |stats| stats.hot_bytes,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_entries",
+        "Entries currently stored in the hot cache tier.",
+        "gauge",
+        caches,
+        |stats| stats.hot_entries,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_budget",
+        "Configured hot cache tier budget in bytes.",
+        "gauge",
+        caches,
+        |stats| stats.hot_budget,
+    );
+    write_cache_family(
+        out,
+        "nginr_cache_hot_max_entry",
+        "Maximum cached body size in bytes for the hot tier.",
+        "gauge",
+        caches,
+        |stats| stats.hot_max_entry,
+    );
+
+    // --- gRPC-пулы: label pool = индекс в снимке, без адресов. ---
+    let pools = &snapshot.grpc_pools;
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_opens_total",
+        "Successful new gRPC pool connections.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.opens,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_reuses_total",
+        "gRPC pool connections reused from idle.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.reuses,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_evictions_total",
+        "gRPC pool entries evicted.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.evictions,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_evicted_stale_total",
+        "gRPC pool stale evictions for an unknown generation.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.evicted_stale,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_idle_expired_total",
+        "gRPC pool idle connections evicted by TTL.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.idle_expired,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_idle_closed_total",
+        "gRPC pool idle connections evicted because they were closed or not ready.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.idle_closed,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_attempts_total",
+        "gRPC upstream attempts, including retries by address.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.attempts_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_retries_total",
+        "gRPC retries to the next address.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.retries_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_connect_failures_total",
+        "gRPC new connection failures.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.connect_failures,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_connect_timeouts_total",
+        "gRPC new connection timeouts.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.connect_timeouts,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_send_failures_total",
+        "gRPC send_request failures before response headers.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.send_failures,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_send_timeouts_total",
+        "gRPC send_request timeouts before response headers.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.send_timeouts,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_responses_total",
+        "gRPC responses whose headers were received.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.responses_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_connect_micros_total",
+        "Total gRPC new connection time in microseconds.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.connect_micros_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_connect_count_total",
+        "Number of measured gRPC new connection attempts.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.connect_count,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_headers_micros_total",
+        "Total gRPC time from send_request to response headers in microseconds.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.headers_micros_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_headers_count_total",
+        "Number of gRPC responses with measured response headers.",
+        "counter",
+        "pool",
+        pools,
+        |pool| pool.snapshot.headers_count,
+    );
+    write_indexed_family(
+        out,
+        "nginr_grpc_pool_addrs",
+        "Configured upstream addresses for the gRPC pool.",
+        "gauge",
+        "pool",
+        pools,
+        |pool| pool.addrs as u64,
+    );
+
+    // --- Proxy-локации: label proxy = индекс в снимке, без адресов. ---
+    let proxies = &snapshot.proxy_upstreams;
+    write_indexed_family(
+        out,
+        "nginr_proxy_requests_total",
+        "Proxy drive calls for ordinary client requests (cache hits included).",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.requests_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_attempts_total",
+        "Proxy send_once calls, including retries and mirror hops.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.attempts_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_retries_total",
+        "Proxy attempts retried after a failure.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.retries_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_connect_failures_total",
+        "Proxy new upstream connection failures.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.connect_failures,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_connect_timeouts_total",
+        "Proxy new upstream connection timeouts.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.connect_timeouts,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_send_failures_total",
+        "Proxy failures sending the request or receiving response headers.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.send_failures,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_send_timeouts_total",
+        "Proxy timeouts before response headers.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.send_timeouts,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_responses_total",
+        "Proxy upstream response headers received.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.responses_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_connect_micros_total",
+        "Total proxy new upstream connection time in microseconds.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.connect_micros_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_connect_count_total",
+        "Number of measured proxy new upstream connection attempts.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.connect_count,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_headers_micros_total",
+        "Total proxy time from dispatch start to response headers in microseconds.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.headers_micros_total,
+    );
+    write_indexed_family(
+        out,
+        "nginr_proxy_headers_count_total",
+        "Number of proxy responses with measured response headers.",
+        "counter",
+        "proxy",
+        proxies,
+        |proxy| proxy.headers_count,
+    );
+
+    // --- Трассировка ---
+    let trace = &snapshot.trace;
+    write_family_header(
+        out,
+        "nginr_trace_enabled",
+        "Whether tracing is enabled (0 or 1).",
+        "gauge",
+    );
+    write_metric(out, "nginr_trace_enabled", &[], u64::from(trace.enabled));
+    for (name, help, value) in [
+        (
+            "nginr_trace_enqueued_traces",
+            "Trace batches accepted into the exporter queue.",
+            trace.enqueued_traces,
+        ),
+        (
+            "nginr_trace_exported_traces",
+            "Trace batches successfully exported or buffered.",
+            trace.exported_traces,
+        ),
+        (
+            "nginr_trace_dropped_traces",
+            "Trace batches dropped because the queue overflowed or closed.",
+            trace.dropped_traces,
+        ),
+        (
+            "nginr_trace_failed_exports",
+            "Failed trace export attempts (network, timeout or non-2xx).",
+            trace.failed_exports,
+        ),
+        (
+            "nginr_trace_dropped_spans",
+            "Spans dropped because of the per-trace span limit.",
+            trace.dropped_spans,
+        ),
+        (
+            "nginr_trace_exported_spans",
+            "Spans included in successfully exported trace batches.",
+            trace.exported_spans,
+        ),
+    ] {
+        write_family_header(out, name, help, "counter");
+        write_metric(out, name, &[], value);
+    }
+
+    // --- Гистограммы: все 15 семейств, имена с префиксом nginr_. ---
+    for (index, name) in HISTOGRAM_NAMES.iter().enumerate() {
+        let full = format!("nginr_{name}");
+        let Some(histogram) = snapshot.histograms.get(name) else {
+            continue;
+        };
+        write_family_header(out, &full, HISTOGRAM_HELP[index], "histogram");
+        let bucket_name = format!("{full}_bucket");
+        for bucket in &histogram.buckets {
+            let le = match bucket.le {
+                Some(bound) => bound.to_string(),
+                None => "+Inf".to_string(),
+            };
+            write_metric(out, &bucket_name, &[("le", le.as_str())], bucket.count);
+        }
+        write_metric(out, &format!("{full}_sum"), &[], histogram.sum_ms);
+        write_metric(out, &format!("{full}_count"), &[], histogram.count);
+        for (suffix, percentile) in [
+            ("p50", histogram.p50_ms),
+            ("p95", histogram.p95_ms),
+            ("p99", histogram.p99_ms),
+        ] {
+            let gauge = format!("{full}_{suffix}");
+            let help =
+                format!("Approximate {suffix} upper bound in milliseconds (NaN when count is 0).");
+            write_family_header(out, &gauge, &help, "gauge");
+            match percentile {
+                Some(bound) => write_metric(out, &gauge, &[], bound),
+                None => write_metric(out, &gauge, &[], "NaN"),
+            }
+        }
+    }
 }
 
 fn emit(live: &Live, config: &Config) {
@@ -838,7 +1444,7 @@ async fn serve_endpoint_connection(
                 head_only,
                 &[],
             ),
-            "/metrics" => {
+            "/metrics" | "/metrics/prometheus" => {
                 if !token_allows(&parsed, state.token.as_deref()) {
                     http_response(
                         401,
@@ -849,15 +1455,18 @@ async fn serve_endpoint_connection(
                         &[("WWW-Authenticate", "Bearer")],
                     )
                 } else {
-                    let body = snapshot_json(&state.live, &state.config);
-                    http_response(
-                        200,
-                        "OK",
-                        "application/json",
-                        body.as_bytes(),
-                        head_only,
-                        &[],
-                    )
+                    let (content_type, body) = if parsed.path == "/metrics" {
+                        (
+                            "application/json",
+                            snapshot_json(&state.live, &state.config),
+                        )
+                    } else {
+                        (
+                            PROMETHEUS_CONTENT_TYPE,
+                            prometheus_text(&state.live, &state.config),
+                        )
+                    };
+                    http_response(200, "OK", content_type, body.as_bytes(), head_only, &[])
                 }
             }
             _ => http_response(
@@ -1715,5 +2324,544 @@ mod tests {
             after["histograms"][class_name]["count"].as_u64().unwrap() > before_class,
             "{after}"
         );
+    }
+
+    fn prometheus_value<'a>(text: &'a str, metric: &str, labels: &str) -> Option<&'a str> {
+        let prefix = format!("{metric}{labels} ");
+        text.lines()
+            .find(|line| line.starts_with(&prefix))
+            .map(|line| line[prefix.len()..].trim())
+    }
+
+    fn prometheus_u64(text: &str, metric: &str, labels: &str) -> u64 {
+        let value = prometheus_value(text, metric, labels)
+            .unwrap_or_else(|| panic!("нет сэмпла {metric}{labels}"));
+        value
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{metric}{labels}: ожидалось число, получено {value:?}"))
+    }
+
+    #[test]
+    fn prometheus_text_has_help_types_all_histograms_and_valid_names() {
+        let config = metrics_config();
+        let live = Live::new();
+        let text = prometheus_text(&live, &config);
+        assert!(
+            text.ends_with('\n'),
+            "текст должен заканчиваться переводом строки"
+        );
+        assert!(!text.contains('\r'));
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let name = line.split(['{', ' ']).next().unwrap();
+            assert!(
+                !name.is_empty()
+                    && name.bytes().all(|byte| byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'_'),
+                "недопустимое имя метрики: {line}"
+            );
+            assert!(name.starts_with("nginr_"), "{line}");
+        }
+        for (name, kind) in [
+            ("nginr_http_requests_total", "counter"),
+            ("nginr_http_accepts_total", "counter"),
+            ("nginr_http_handled_total", "counter"),
+            ("nginr_http_active", "gauge"),
+            ("nginr_http_responses_total", "counter"),
+            ("nginr_cache_hot_hits_total", "counter"),
+            ("nginr_cache_hot_bytes", "gauge"),
+            ("nginr_grpc_pool_opens_total", "counter"),
+            ("nginr_grpc_pool_addrs", "gauge"),
+            ("nginr_proxy_requests_total", "counter"),
+            ("nginr_trace_enabled", "gauge"),
+            ("nginr_trace_dropped_traces", "counter"),
+            ("nginr_trace_failed_exports", "counter"),
+        ] {
+            assert!(text.contains(&format!("# HELP {name} ")), "нет HELP {name}");
+            assert!(
+                text.contains(&format!("# TYPE {name} {kind}\n")),
+                "нет TYPE {name} {kind}"
+            );
+        }
+        for name in HISTOGRAM_NAMES {
+            let full = format!("nginr_{name}");
+            assert!(text.contains(&format!("# HELP {full} ")), "нет HELP {full}");
+            assert!(
+                text.contains(&format!("# TYPE {full} histogram\n")),
+                "нет TYPE {full}"
+            );
+            for bound in crate::hist::BUCKET_BOUNDS_MS {
+                let prefix = format!("{full}_bucket{{le=\"{bound}\"}} ");
+                assert!(
+                    text.lines().any(|line| line.starts_with(&prefix)),
+                    "нет {prefix}"
+                );
+            }
+            assert!(
+                text.contains(&format!("{full}_bucket{{le=\"+Inf\"}} ")),
+                "нет +Inf у {full}"
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with(&format!("{full}_sum "))),
+                "нет sum у {full}"
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with(&format!("{full}_count "))),
+                "нет count у {full}"
+            );
+            for suffix in ["p50", "p95", "p99"] {
+                let gauge = format!("{full}_{suffix}");
+                assert!(
+                    text.contains(&format!("# TYPE {gauge} gauge\n")),
+                    "нет TYPE {gauge} gauge"
+                );
+                assert!(
+                    text.lines()
+                        .any(|line| line.starts_with(&format!("{gauge} "))),
+                    "нет {gauge}"
+                );
+            }
+        }
+        // Адреса апстримов, цели proxy_pass и пути кэша не попадают в экспозицию.
+        assert!(!text.contains("127.0.0.1"), "{text}");
+        assert!(!text.contains("15051"), "{text}");
+    }
+
+    #[test]
+    fn prometheus_values_match_json_snapshot() {
+        let config = metrics_config();
+        let live = Live::new();
+        live.active.store(7, Ordering::Relaxed);
+        live.accepted();
+        live.accepted();
+        live.request();
+        live.request();
+        live.request();
+        for status in [101u16, 200, 204, 301, 404, 503, 999] {
+            live.response(status);
+        }
+        let json: serde_json::Value = serde_json::from_str(&snapshot_json(&live, &config)).unwrap();
+        let text = prometheus_text(&live, &config);
+
+        // JSON /metrics не изменился: прежние ключи плюс histograms и trace.
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "caches",
+                "grpc_pools",
+                "histograms",
+                "http",
+                "proxy_upstreams",
+                "trace"
+            ]
+        );
+
+        let http = &json["http"];
+        for (metric, field) in [
+            ("nginr_http_requests_total", "requests"),
+            ("nginr_http_accepts_total", "accepts"),
+            ("nginr_http_handled_total", "handled"),
+            ("nginr_http_active", "active"),
+        ] {
+            assert_eq!(
+                prometheus_u64(&text, metric, ""),
+                http[field].as_u64().unwrap(),
+                "{metric}"
+            );
+        }
+        for class in ["1xx", "2xx", "3xx", "4xx", "5xx", "other"] {
+            let labels = format!("{{class=\"{class}\"}}");
+            assert_eq!(
+                prometheus_u64(&text, "nginr_http_responses_total", &labels),
+                http["responses"][class].as_u64().unwrap(),
+                "{class}"
+            );
+        }
+
+        let caches = json["caches"].as_array().unwrap();
+        assert_eq!(caches.len(), 2);
+        for cache in caches {
+            let name = cache["name"].as_str().unwrap();
+            let labels = format!("{{cache_zone=\"{name}\"}}");
+            let stats = &cache["stats"];
+            for (metric, field) in [
+                ("nginr_cache_hot_hits_total", "hot_hits"),
+                ("nginr_cache_disk_hits_total", "disk_hits"),
+                ("nginr_cache_hot_inserted_total", "hot_inserted"),
+                ("nginr_cache_hot_evicted_total", "hot_evicted"),
+                ("nginr_cache_hot_replaced_total", "hot_replaced"),
+                ("nginr_cache_hot_expired_total", "hot_expired"),
+                ("nginr_cache_hot_bytes", "hot_bytes"),
+                ("nginr_cache_hot_entries", "hot_entries"),
+                ("nginr_cache_hot_budget", "hot_budget"),
+                ("nginr_cache_hot_max_entry", "hot_max_entry"),
+            ] {
+                assert_eq!(
+                    prometheus_u64(&text, metric, &labels),
+                    stats[field].as_u64().unwrap(),
+                    "{metric}{labels}"
+                );
+            }
+        }
+
+        let pools = json["grpc_pools"].as_array().unwrap();
+        assert_eq!(pools.len(), 2);
+        for (index, pool) in pools.iter().enumerate() {
+            let labels = format!("{{pool=\"{index}\"}}");
+            for (metric, field) in [
+                ("nginr_grpc_pool_opens_total", "opens"),
+                ("nginr_grpc_pool_reuses_total", "reuses"),
+                ("nginr_grpc_pool_evictions_total", "evictions"),
+                ("nginr_grpc_pool_evicted_stale_total", "evicted_stale"),
+                ("nginr_grpc_pool_idle_expired_total", "idle_expired"),
+                ("nginr_grpc_pool_idle_closed_total", "idle_closed"),
+                ("nginr_grpc_pool_attempts_total", "attempts_total"),
+                ("nginr_grpc_pool_retries_total", "retries_total"),
+                ("nginr_grpc_pool_connect_failures_total", "connect_failures"),
+                ("nginr_grpc_pool_connect_timeouts_total", "connect_timeouts"),
+                ("nginr_grpc_pool_send_failures_total", "send_failures"),
+                ("nginr_grpc_pool_send_timeouts_total", "send_timeouts"),
+                ("nginr_grpc_pool_responses_total", "responses_total"),
+                (
+                    "nginr_grpc_pool_connect_micros_total",
+                    "connect_micros_total",
+                ),
+                ("nginr_grpc_pool_connect_count_total", "connect_count"),
+                (
+                    "nginr_grpc_pool_headers_micros_total",
+                    "headers_micros_total",
+                ),
+                ("nginr_grpc_pool_headers_count_total", "headers_count"),
+            ] {
+                assert_eq!(
+                    prometheus_u64(&text, metric, &labels),
+                    pool[field].as_u64().unwrap(),
+                    "{metric}{labels}"
+                );
+            }
+            assert_eq!(
+                prometheus_u64(&text, "nginr_grpc_pool_addrs", &labels),
+                pool["addrs"].as_u64().unwrap(),
+                "nginr_grpc_pool_addrs{labels}"
+            );
+        }
+
+        let proxies = json["proxy_upstreams"].as_array().unwrap();
+        assert_eq!(proxies.len(), 3);
+        for (index, proxy) in proxies.iter().enumerate() {
+            let labels = format!("{{proxy=\"{index}\"}}");
+            for (metric, field) in [
+                ("nginr_proxy_requests_total", "requests_total"),
+                ("nginr_proxy_attempts_total", "attempts_total"),
+                ("nginr_proxy_retries_total", "retries_total"),
+                ("nginr_proxy_connect_failures_total", "connect_failures"),
+                ("nginr_proxy_connect_timeouts_total", "connect_timeouts"),
+                ("nginr_proxy_send_failures_total", "send_failures"),
+                ("nginr_proxy_send_timeouts_total", "send_timeouts"),
+                ("nginr_proxy_responses_total", "responses_total"),
+                ("nginr_proxy_connect_micros_total", "connect_micros_total"),
+                ("nginr_proxy_connect_count_total", "connect_count"),
+                ("nginr_proxy_headers_micros_total", "headers_micros_total"),
+                ("nginr_proxy_headers_count_total", "headers_count"),
+            ] {
+                assert_eq!(
+                    prometheus_u64(&text, metric, &labels),
+                    proxy[field].as_u64().unwrap(),
+                    "{metric}{labels}"
+                );
+            }
+        }
+
+        // Гистограммы читают те же глобальные атомики; между снимками другие
+        // тесты могли добавить наблюдения, поэтому проверяем монотонность >=.
+        for name in HISTOGRAM_NAMES {
+            let full = format!("nginr_{name}");
+            let histogram = &json["histograms"][name];
+            let json_count = histogram["count"].as_u64().unwrap();
+            let json_sum = histogram["sum_ms"].as_u64().unwrap();
+            let head = format!("{full}_bucket");
+            let prom_count = prometheus_u64(&text, &format!("{full}_count"), "");
+            assert!(prom_count >= json_count, "{full}_count");
+            assert!(
+                prometheus_u64(&text, &format!("{full}_sum"), "") >= json_sum,
+                "{full}_sum"
+            );
+            for bucket in histogram["buckets"].as_array().unwrap() {
+                let le = bucket["le"]
+                    .as_u64()
+                    .map(|bound| bound.to_string())
+                    .unwrap_or_else(|| "+Inf".to_string());
+                let labels = format!("{{le=\"{le}\"}}");
+                assert!(
+                    prometheus_u64(&text, &head, &labels) >= bucket["count"].as_u64().unwrap(),
+                    "{full} le={le}"
+                );
+            }
+            for suffix in ["p50", "p95", "p99"] {
+                let gauge = format!("{full}_{suffix}");
+                let value = prometheus_value(&text, &gauge, "").unwrap();
+                if prom_count == 0 {
+                    assert_eq!(value, "NaN", "{gauge}");
+                } else {
+                    assert!(value.parse::<u64>().is_ok(), "{gauge}: {value:?}");
+                }
+            }
+        }
+
+        let trace = &json["trace"];
+        assert!(prometheus_u64(&text, "nginr_trace_enabled", "") <= 1);
+        for field in [
+            "enqueued_traces",
+            "exported_traces",
+            "dropped_traces",
+            "failed_exports",
+            "dropped_spans",
+            "exported_spans",
+        ] {
+            let metric = format!("nginr_trace_{field}");
+            assert!(
+                prometheus_u64(&text, &metric, "") >= trace[field].as_u64().unwrap(),
+                "{metric}"
+            );
+        }
+    }
+
+    #[test]
+    fn prometheus_escapes_cache_zone_label_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let mut config = config_from(&format!(
+            "events {{ worker_connections 8; }}\nhttp {{\nproxy_cache_path {} keys_zone=safe:1m;\nserver {{\nlisten 127.0.0.1:0;\nlocation / {{ proxy_cache safe; proxy_pass http://127.0.0.1:1; }}\n}}\n}}\n",
+            root.display()
+        ));
+        let weird = "quo\"te\\back\nline";
+        let zone = crate::proxy::CacheZone::open(
+            weird.to_string(),
+            1024,
+            dir.path().join("weird"),
+            None,
+            None,
+            Vec::new(),
+        );
+        config.sites[0].locations[0].proxy.as_mut().unwrap().cache = Some(zone);
+        let live = Live::new();
+        let text = prometheus_text(&live, &config);
+        let expected = "nginr_cache_hot_hits_total{cache_zone=\"quo\\\"te\\\\back\\nline\"} 0";
+        assert!(
+            text.lines().any(|line| line == expected),
+            "нет экранированной серии {expected}:\n{text}"
+        );
+        assert!(
+            !text.contains("cache_zone=\"quo\"te"),
+            "кавычки в label не экранированы:\n{text}"
+        );
+        assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_serves_prometheus_with_auth_and_content_type() {
+        let live = Live::new();
+        live.accepted();
+        live.request();
+        live.response(503);
+        let config = metrics_config();
+        let (addr, stop, task) =
+            start_endpoint(Arc::clone(&live), config, Some("prom-token")).await;
+
+        let unauthorized = http_exchange(
+            addr,
+            b"GET /metrics/prometheus HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (head, body) = split_response(&unauthorized);
+        assert!(
+            head.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{unauthorized}"
+        );
+        assert_eq!(header_value(head, "www-authenticate"), Some("Bearer"));
+        assert!(
+            !body.contains("nginr_http_requests_total"),
+            "{unauthorized}"
+        );
+
+        let wrong = http_exchange(
+            addr,
+            b"GET /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+
+        let ok = http_exchange(
+            addr,
+            b"GET /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer prom-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (head, body) = split_response(&ok);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert_eq!(
+            header_value(head, "content-type"),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        assert_eq!(
+            header_value(head, "content-type"),
+            Some(PROMETHEUS_CONTENT_TYPE)
+        );
+        assert_eq!(header_value(head, "cache-control"), Some("no-store"));
+        assert_eq!(header_value(head, "connection"), Some("close"));
+        assert!(body.ends_with('\n'), "текст должен заканчиваться \\n");
+        assert!(
+            body.starts_with("# HELP nginr_http_requests_total "),
+            "{}",
+            &body[..body.len().min(160)]
+        );
+        assert_eq!(
+            prometheus_u64(body, "nginr_http_requests_total", ""),
+            1,
+            "{body}"
+        );
+        assert_eq!(
+            prometheus_u64(body, "nginr_http_accepts_total", ""),
+            1,
+            "{body}"
+        );
+        assert_eq!(
+            prometheus_u64(body, "nginr_http_responses_total", "{class=\"5xx\"}"),
+            1,
+            "{body}"
+        );
+        for name in HISTOGRAM_NAMES {
+            assert!(
+                body.contains(&format!("# TYPE nginr_{name} histogram\n")),
+                "нет TYPE nginr_{name}"
+            );
+        }
+        assert!(
+            !body.contains("prom-token"),
+            "токен не должен попадать в ответ"
+        );
+        let get_length = header_value(head, "content-length")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert_eq!(get_length, body.len());
+
+        // HEAD /metrics/prometheus: те же заголовки, пустое тело.
+        let head_response = http_exchange(
+            addr,
+            b"HEAD /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer prom-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (head_only, head_body) = split_response(&head_response);
+        assert!(head_only.starts_with("HTTP/1.1 200 OK"), "{head_response}");
+        assert_eq!(
+            header_value(head_only, "content-type"),
+            Some(PROMETHEUS_CONTENT_TYPE)
+        );
+        assert_eq!(header_value(head_only, "cache-control"), Some("no-store"));
+        assert!(
+            header_value(head_only, "content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|length| length > 0),
+            "{head_response}"
+        );
+        assert!(head_body.is_empty(), "HEAD не должен присылать тело");
+
+        // JSON /metrics с тем же токеном не изменился.
+        let json_response = http_exchange(
+            addr,
+            b"GET /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer prom-token\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (head_json, body_json) = split_response(&json_response);
+        assert_eq!(
+            header_value(head_json, "content-type"),
+            Some("application/json")
+        );
+        let value: serde_json::Value = serde_json::from_str(body_json).unwrap();
+        assert_eq!(value["http"]["accepts"], 1, "{body_json}");
+        assert!(value["histograms"].is_object(), "{body_json}");
+        assert!(value["trace"].is_object(), "{body_json}");
+
+        stop_endpoint(stop, task).await;
+    }
+
+    #[test]
+    fn monitoring_examples_reference_exposed_metrics_and_endpoint() {
+        let config = metrics_config();
+        let live = Live::new();
+        let text = prometheus_text(&live, &config);
+        let alerts = include_str!("../configs/monitoring/alerts.yml");
+        let prometheus = include_str!("../configs/monitoring/prometheus.yml");
+        let readme = include_str!("../configs/monitoring/README.md");
+
+        // Все идентификаторы nginr_* из правил алертов должны существовать в экспозиции.
+        let mut names = std::collections::BTreeSet::new();
+        let mut current = String::new();
+        for ch in alerts.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                current.push(ch);
+            } else {
+                if current.starts_with("nginr_") {
+                    names.insert(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+        }
+        if current.starts_with("nginr_") {
+            names.insert(current);
+        }
+        for required in [
+            "nginr_trace_dropped_traces",
+            "nginr_trace_failed_exports",
+            "nginr_http_responses_total",
+            "nginr_http_request_duration_ms_bucket",
+        ] {
+            assert!(
+                names.contains(required),
+                "нет {required} в alerts.yml: {names:?}"
+            );
+        }
+        for name in &names {
+            let family = name.strip_suffix("_bucket").unwrap_or(name);
+            assert!(
+                text.contains(&format!("# HELP {family} ")),
+                "алерт ссылается на неизвестную метрику {name}"
+            );
+        }
+        for alert in [
+            "NginrTraceDroppedTraces",
+            "NginrTraceFailedExports",
+            "NginrHttp5xxRatioHigh",
+            "NginrHttpP95High",
+            "NginrHttpGoodputLow",
+        ] {
+            assert!(
+                alerts.contains(&format!("alert: {alert}")),
+                "нет алерта {alert}"
+            );
+        }
+        assert!(alerts.contains("severity: warning"));
+        assert!(alerts.contains("increase(nginr_trace_dropped_traces[5m]) > 0"));
+        assert!(alerts.contains("increase(nginr_trace_failed_exports[5m]) > 0"));
+        assert!(alerts.contains("histogram_quantile("));
+        assert!(prometheus.contains("metrics_path: /metrics/prometheus"));
+        assert!(prometheus.contains("bearer_token"));
+        assert!(prometheus.contains("rule_files:"));
+        assert!(readme.contains("NGINR_METRICS_LISTEN"));
+        assert!(readme.contains("NGINR_METRICS_TOKEN"));
+        assert!(readme.contains("/metrics/prometheus"));
     }
 }

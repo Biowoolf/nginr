@@ -546,6 +546,38 @@ fn parse_incoming_parent(headers: &HeaderMap) -> Option<trace::TraceContext> {
     trace::TraceContext::from_remote(trace_id, parent_span_id, flags)
 }
 
+/// Собрать несколько одноимённых заголовков (списочное поле) через запятую,
+/// не копируя больше `limit` байт. Не-ASCII/невалидный заголовок => `None`.
+fn combined_text_header(headers: &HeaderMap, name: &str, limit: usize) -> Option<String> {
+    let mut out = String::new();
+    for value in headers.get_all(name) {
+        if value.len() > limit {
+            return None;
+        }
+        let text = value.to_str().ok()?;
+        let extra = text.len() + usize::from(!out.is_empty());
+        if out.len() + extra > limit {
+            return None;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(text);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Входящие W3C `tracestate`/`baggage`. Читаются только вместе с валидным
+/// `traceparent` при включённой трассировке; заголовки ограничиваются по
+/// длине до валидации/копирования. Невалидный заголовок игнорируется целиком.
+fn incoming_state(headers: &HeaderMap) -> trace::RemoteState {
+    const MAX_TRACESTATE_HEADER: usize = 512;
+    const MAX_BAGGAGE_HEADER: usize = 4096;
+    let tracestate = combined_text_header(headers, "tracestate", MAX_TRACESTATE_HEADER);
+    let baggage = combined_text_header(headers, "baggage", MAX_BAGGAGE_HEADER);
+    trace::RemoteState::new(tracestate.as_deref(), baggage.as_deref())
+}
+
 fn protocol_version(version: Version) -> &'static str {
     match version {
         Version::HTTP_09 => "0.9",
@@ -578,7 +610,14 @@ fn start_http_root<B>(
     protocol: &'static str,
 ) -> trace::Span {
     let parent = incoming_parent(request.headers());
-    let mut root = trace::start_root_with_parent("http.request", request_id, parent);
+    // tracestate/baggage разбираем только при валидном traceparent и только
+    // при включённой трассировке (incoming_parent уже проверил enabled()).
+    let remote = if parent.is_some() {
+        incoming_state(request.headers())
+    } else {
+        trace::RemoteState::default()
+    };
+    let mut root = trace::start_root_with_remote("http.request", request_id, parent, remote);
     if !root.is_recording() {
         return root;
     }
@@ -720,11 +759,9 @@ impl AccessBody {
         let (trace_id, span_id) = fields
             .trace_root
             .as_ref()
-            .filter(|root| root.is_recording())
-            .map(|root| {
-                let context = root.context();
-                (context.trace_id_hex(), context.span_id_hex())
-            })
+            .map(|root| root.context())
+            .filter(|context| context.is_valid())
+            .map(|context| (context.trace_id_hex(), context.span_id_hex()))
             .unwrap_or_default();
         tracing::info!(
             target: "access",
@@ -1925,6 +1962,13 @@ async fn screen_scoped(
                     "limit.declared",
                     i64::try_from(only.zone.declared()).unwrap_or(i64::MAX),
                 );
+                // Снимок после acquire_conn: allow включает слот этого запроса,
+                // deny — сколько слотов уже занято. Ключ/IP не пишутся.
+                span.set_i64(
+                    "limit.active",
+                    i64::try_from(only.zone.active(client)).unwrap_or(i64::MAX),
+                );
+                span.set_str("limit.key_kind", only.zone.key_kind());
             }
             span.set_bool("limit.dry_run", access.conn_dry_run);
             if acquired.is_err() {
@@ -1966,6 +2010,8 @@ async fn screen_scoped(
                     "limit.declared",
                     i64::try_from(only.zone.declared()).unwrap_or(i64::MAX),
                 );
+                span.set_i64("limit.rate", only.zone.rate());
+                span.set_str("limit.key_kind", only.zone.key_kind());
             }
         }
     }
@@ -5860,6 +5906,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn access_log_prints_trace_ids_for_valid_non_recording_root() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (root, trace_capture) = trace::build_test_root_tail(
+            "http.request",
+            7,
+            None,
+            false,
+            1_000,
+            8,
+            trace::TraceTail::Off,
+        );
+        assert!(!root.is_recording(), "tail=off unsampled root не пишется");
+        let context = root.context();
+        assert!(context.is_valid());
+        let mut fields = test_access_fields(Method::GET, StatusCode::OK);
+        fields.trace_root = Some(root);
+        drop(access_logged(Response::new(empty_body()), fields));
+        let event = capture.one();
+        assert_eq!(field(&event, "trace_id"), context.trace_id_hex());
+        assert_eq!(field(&event, "span_id"), context.span_id_hex());
+        assert!(
+            trace_capture.lock().unwrap().is_empty(),
+            "не-recording root не должен экспортироваться"
+        );
+    }
+
+    #[test]
+    fn incoming_trace_state_parser_keeps_valid_and_drops_invalid() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "tracestate",
+            header::HeaderValue::from_static("rojo=1, congo=2"),
+        );
+        headers.insert(
+            "baggage",
+            header::HeaderValue::from_static("userId=alice%20smith;prop=1, serverNode=DF%2028"),
+        );
+        let state = incoming_state(&headers);
+        assert_eq!(state.tracestate(), Some("rojo=1,congo=2"));
+        assert_eq!(
+            state.baggage(),
+            Some("userId=alice%20smith;prop=1,serverNode=DF%2028")
+        );
+
+        // Повторяющиеся заголовки-списки объединяются через запятую.
+        let mut headers = HeaderMap::new();
+        headers.append("tracestate", header::HeaderValue::from_static("rojo=1"));
+        headers.append("tracestate", header::HeaderValue::from_static("congo=2"));
+        headers.append("baggage", header::HeaderValue::from_static("a=b"));
+        headers.append("baggage", header::HeaderValue::from_static("c=d%20e"));
+        let state = incoming_state(&headers);
+        assert_eq!(state.tracestate(), Some("rojo=1,congo=2"));
+        assert_eq!(state.baggage(), Some("a=b,c=d%20e"));
+
+        // Невалидный заголовок игнорируется целиком, второй остаётся.
+        let mut headers = HeaderMap::new();
+        headers.insert("tracestate", header::HeaderValue::from_static("Bad=1"));
+        headers.insert(
+            "baggage",
+            header::HeaderValue::from_static("userId=alice%20smith"),
+        );
+        let state = incoming_state(&headers);
+        assert_eq!(state.tracestate(), None);
+        assert_eq!(state.baggage(), Some("userId=alice%20smith"));
+        let mut headers = HeaderMap::new();
+        headers.insert("tracestate", header::HeaderValue::from_static("rojo=1"));
+        headers.insert("baggage", header::HeaderValue::from_static("userId=%ZZ"));
+        let state = incoming_state(&headers);
+        assert_eq!(state.tracestate(), Some("rojo=1"));
+        assert_eq!(state.baggage(), None);
+
+        // Слишком длинные заголовки отбрасываются до валидации/копирования.
+        let mut headers = HeaderMap::new();
+        let long_state = format!("a={}", "b".repeat(512));
+        assert!(long_state.len() > 512);
+        headers.insert(
+            "tracestate",
+            header::HeaderValue::from_str(&long_state).unwrap(),
+        );
+        let long_baggage = format!("a={}", "b".repeat(4096));
+        assert!(long_baggage.len() > 4096);
+        headers.insert(
+            "baggage",
+            header::HeaderValue::from_str(&long_baggage).unwrap(),
+        );
+        assert!(incoming_state(&headers).is_empty());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("tracestate", header::HeaderValue::from_static(""));
+        headers.insert("baggage", header::HeaderValue::from_static(""));
+        assert!(incoming_state(&headers).is_empty());
+    }
+
     #[tokio::test]
     async fn in_context_parents_http_children_under_the_root() {
         let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
@@ -6275,11 +6416,16 @@ mod tests {
         );
         let zone = zones.conn("conn_zone").unwrap();
         let access = crate::access::Access {
-            conn: vec![crate::access::ConnLimit { zone, limit: 1 }],
+            conn: vec![crate::access::ConnLimit {
+                zone: zone.clone(),
+                limit: 1,
+            }],
             ..crate::access::Access::default()
         };
+        assert_eq!(zone.active(peer.ip()), 0);
         let held = crate::access::acquire_conn(&access, peer.ip()).unwrap();
         assert!(!held.is_empty());
+        assert_eq!(zone.active(peer.ip()), 1);
 
         let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
         let (status, realm) = stop.expect("лимит соединений должен остановить");
@@ -6300,6 +6446,8 @@ mod tests {
         assert_eq!(trace_i64(limit, "wait_ms"), Some(0));
         assert_eq!(trace_i64(limit, "limit.zones"), Some(1));
         assert_eq!(trace_i64(limit, "limit.max"), Some(1));
+        assert_eq!(trace_i64(limit, "limit.active"), Some(1));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
         assert_eq!(limit.outcome, "error");
         assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
         assert_eq!(trace_i64(limit, "http.response.status_code"), Some(503));
@@ -6308,6 +6456,7 @@ mod tests {
         assert!(!span_text_contains(&spans, "conn_zone"));
 
         drop(held);
+        assert_eq!(zone.active(peer.ip()), 0);
         let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
         assert!(
             stop.is_none(),
@@ -6320,8 +6469,65 @@ mod tests {
         assert_eq!(trace_flag(check, "error"), None);
         let limit = span_by_name(&spans, "access.limit_conn").unwrap();
         assert_eq!(trace_flag(limit, "acquired"), Some(true));
+        assert_eq!(trace_i64(limit, "limit.active"), Some(1));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
         assert_eq!(limit.outcome, "complete");
         assert_eq!(trace_text(limit, "error.kind"), None);
+        assert_eq!(
+            zone.active(peer.ip()),
+            0,
+            "trace_screen отпускает SlotGuard после проверки"
+        );
+    }
+
+    #[tokio::test]
+    async fn access_check_conn_limit_active_counts_concurrent_slots() {
+        let peer: SocketAddr = "192.0.2.11:1234".parse().unwrap();
+        let headers = HeaderMap::new();
+        let mut zones = crate::access::Zones::default();
+        zones.insert_conn(
+            "conn_text_zone".to_string(),
+            crate::access::KeyKind::Text,
+            1024,
+        );
+        let zone = zones.conn("conn_text_zone").unwrap();
+        let access = crate::access::Access {
+            conn: vec![crate::access::ConnLimit {
+                zone: zone.clone(),
+                limit: 2,
+            }],
+            ..crate::access::Access::default()
+        };
+        let first = crate::access::acquire_conn(&access, peer.ip()).unwrap();
+        assert_eq!(zone.active(peer.ip()), 1);
+        let second = crate::access::acquire_conn(&access, peer.ip()).unwrap();
+        assert_eq!(zone.active(peer.ip()), 2);
+
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_some(), "оба слота заняты — отказ");
+        let limit = span_by_name(&spans, "access.limit_conn").unwrap();
+        assert_eq!(trace_flag(limit, "acquired"), Some(false));
+        assert_eq!(trace_i64(limit, "limit.active"), Some(2));
+        assert_eq!(trace_i64(limit, "limit.max"), Some(2));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
+        assert_eq!(limit.outcome, "error");
+        assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
+        assert_eq!(zone.active(peer.ip()), 2, "отказ не меняет счётчик");
+
+        drop(second);
+        assert_eq!(zone.active(peer.ip()), 1);
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_none(), "один слот свободен");
+        let limit = span_by_name(&spans, "access.limit_conn").unwrap();
+        assert_eq!(trace_flag(limit, "acquired"), Some(true));
+        assert_eq!(trace_i64(limit, "limit.active"), Some(2));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
+        assert_eq!(zone.active(peer.ip()), 1, "guard отпущен после проверки");
+
+        drop(first);
+        assert_eq!(zone.active(peer.ip()), 0);
+        assert!(!span_text_contains(&spans, "192.0.2.11"));
+        assert!(!span_text_contains(&spans, "conn_text_zone"));
     }
 
     #[tokio::test]
@@ -6346,6 +6552,8 @@ mod tests {
         assert_eq!(limit.outcome, "complete");
         assert_eq!(trace_i64(limit, "limit.burst"), Some(1));
         assert_eq!(trace_i64(limit, "limit.zones"), Some(1));
+        assert_eq!(trace_i64(limit, "limit.rate"), Some(10_000));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
 
         // charge_req планирует паузу; screen обязан дождаться её и только потом allow.
         let access = req_limit_access(10_000, 1, false, 429);
@@ -6362,6 +6570,8 @@ mod tests {
         assert_eq!(trace_flag(limit, "delayed"), Some(true));
         assert_eq!(trace_flag(limit, "excess"), Some(false));
         assert_eq!(trace_i64(limit, "wait_ms"), Some(waited));
+        assert_eq!(trace_i64(limit, "limit.rate"), Some(10_000));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
         assert_eq!(limit.outcome, "complete");
         assert!(limit.duration_ms >= u64::try_from(waited).unwrap());
 
@@ -6388,6 +6598,8 @@ mod tests {
         assert_eq!(limit.outcome, "error");
         assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
         assert_eq!(trace_i64(limit, "http.response.status_code"), Some(429));
+        assert_eq!(trace_i64(limit, "limit.rate"), Some(1_000));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
         assert!(span_by_name(&spans, "access.limit_conn").is_none());
         assert!(!span_text_contains(&spans, "192.0.2.20"));
     }

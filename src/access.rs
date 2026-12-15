@@ -26,6 +26,16 @@ pub enum KeyKind {
     Text,
 }
 
+impl KeyKind {
+    /// Безопасное статическое имя вида ключа для атрибутов трассировки.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::Text => "text",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RealHeader {
     XRealIp,
@@ -230,6 +240,17 @@ impl ConnZone {
         self.declared
     }
 
+    pub(crate) fn key_kind(&self) -> &'static str {
+        self.kind.name()
+    }
+
+    /// Сколько слотов сейчас занято для этого клиента. Сам ключ/IP не
+    /// возвращается и не логируется.
+    pub(crate) fn active(&self, ip: IpAddr) -> u64 {
+        let key = self.key(ip);
+        lock(&self.slots).get(&key).copied().unwrap_or(0)
+    }
+
     fn key(&self, ip: IpAddr) -> String {
         address_key(self.kind, ip)
     }
@@ -269,6 +290,14 @@ impl ReqZone {
 
     pub fn declared(&self) -> u64 {
         self.declared
+    }
+
+    pub(crate) fn key_kind(&self) -> &'static str {
+        self.kind.name()
+    }
+
+    pub(crate) fn rate(&self) -> i64 {
+        self.rate
     }
 }
 
@@ -841,11 +870,24 @@ mod tests {
             ..Access::default()
         };
         let client = ip("1.2.3.4");
+        assert_eq!(zone.key_kind(), "binary");
+        assert_eq!(zone.active(client), 0);
         let held = acquire_conn(&access, client).unwrap();
+        assert_eq!(zone.active(client), 1);
         assert!(acquire_conn(&access, client).is_err());
-        assert!(acquire_conn(&access, ip("5.6.7.8")).is_ok());
+        assert_eq!(zone.active(client), 1);
+        let other = ip("5.6.7.8");
+        let other_guard = acquire_conn(&access, other).unwrap();
+        assert_eq!(zone.active(other), 1);
+        assert_eq!(zone.active(client), 1);
+        drop(other_guard);
+        assert_eq!(zone.active(other), 0);
         drop(held);
-        assert!(acquire_conn(&access, client).is_ok());
+        assert_eq!(zone.active(client), 0);
+        let held = acquire_conn(&access, client).unwrap();
+        assert_eq!(zone.active(client), 1);
+        drop(held);
+        assert_eq!(zone.active(client), 0);
     }
 
     #[test]
@@ -861,11 +903,15 @@ mod tests {
         };
         let a = ip("1.2.3.4");
         let b = ip("5.6.7.8");
+        assert_eq!(zone.key_kind(), "binary");
+        assert_eq!(zone.rate(), 1000);
         assert!(charge_req(&access, a).is_ok());
         assert!(charge_req(&access, a).is_err());
         assert!(charge_req(&access, b).is_ok());
 
         let slow = Arc::new(ReqZone::new(KeyKind::Text, 1024, 16));
+        assert_eq!(slow.key_kind(), "text");
+        assert_eq!(slow.rate(), 16);
         let delayed = Access {
             req: vec![ReqLimit {
                 zone: slow,

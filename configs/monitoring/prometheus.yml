@@ -1,0 +1,35 @@
+# Пример scrape-конфигурации Prometheus для nginr.
+#
+# Запуск nginr с защищённым эндпоинтом:
+#   NGINR_METRICS_LISTEN=127.0.0.1:9100 \
+#   NGINR_METRICS_TOKEN='<секрет>' \
+#   ./nginr config.example.conf
+#
+# В scrape-конфигурации ниже замените REPLACE_WITH_NGINR_METRICS_TOKEN на тот же
+# секрет. Реальные токены не коммитить: лучше использовать bearer_token_file
+# (см. закомментированный вариант) с файлом вне репозитория.
+#
+# Без NGINR_METRICS_TOKEN эндпоинт разрешён только на loopback-адресах.
+# Проверка: promtool check config configs/monitoring/prometheus.yml
+# (путь в rule_files указан относительно этого файла; при запуске Prometheus
+# из другого каталога поправьте его на абсолютный).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: nginr
+    metrics_path: /metrics/prometheus
+    scheme: http
+    # Вариант A: токен прямо в конфиге (не коммитить реальное значение).
+    bearer_token: REPLACE_WITH_NGINR_METRICS_TOKEN
+    # Вариант B (предпочтительно): удалите строку bearer_token выше и
+    # раскомментируйте файл с токеном:
+    # bearer_token_file: /etc/prometheus/nginr_metrics_token
+    static_configs:
+      - targets:
+          - 127.0.0.1:9100

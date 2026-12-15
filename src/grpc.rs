@@ -771,9 +771,19 @@ async fn try_one(
     let mut headers = outgoing(ask.headers, grpc, ctx, addr);
     if let Some(trace_ctx) = attempt_ctx.as_ref() {
         if trace_ctx.is_recording() {
-            let traceparent = trace_ctx.traceparent();
-            if let Ok(value) = HeaderValue::from_str(&traceparent) {
-                headers.insert(HeaderName::from_static("traceparent"), value);
+            // W3C-заголовки: traceparent текущей попытки + унаследованные
+            // tracestate/baggage (если были во входящем контексте). При
+            // выключенной трассировке/не-recording не вмешиваемся в headers.
+            for (name, value) in [
+                ("traceparent", Some(trace_ctx.traceparent())),
+                ("tracestate", trace_ctx.tracestate.clone()),
+                ("baggage", trace_ctx.baggage.clone()),
+            ] {
+                if let Some(value) = value {
+                    if let Ok(value) = HeaderValue::from_str(&value) {
+                        headers.insert(HeaderName::from_static(name), value);
+                    }
+                }
             }
         }
     }
@@ -3369,6 +3379,16 @@ mod tests {
     ) -> (String, Vec<crate::trace::SpanData>) {
         let (root, captured) =
             crate::trace::build_test_root("http.request", 1, None, true, 1_000, 64);
+        ask_forward_with_root(grpc, max_body, request, root, captured).await
+    }
+
+    async fn ask_forward_with_root(
+        grpc: Grpc,
+        max_body: u64,
+        request: &str,
+        root: crate::trace::Span,
+        captured: crate::trace::Capture,
+    ) -> (String, Vec<crate::trace::SpanData>) {
         let root_ctx = root.context();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3542,6 +3562,109 @@ mod tests {
             seen(&mock).contains(&expected_traceparent),
             "{}",
             seen(&mock)
+        );
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_injects_tracestate_and_baggage_only_when_recording() {
+        let mock = h2_peer(Job::Reply(Bytes::from_static(b"pong-body"))).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        // Recording root с входящим состоянием: заголовки уходят апстриму.
+        let state = crate::trace::RemoteState::new(
+            Some("rojo=1, congo=2"),
+            Some("userId=alice%20smith;prop=1"),
+        );
+        let (root, captured) =
+            crate::trace::build_test_root_remote("http.request", 1, None, state, true, 1_000, 64);
+        let context = root.context();
+        assert_eq!(context.tracestate.as_deref(), Some("rojo=1,congo=2"));
+        let (response, spans) = ask_forward_with_root(
+            grpc,
+            1_048_576,
+            &post("/demo.Svc/Call", "ping"),
+            root,
+            captured,
+        )
+        .await;
+        assert!(
+            response.contains("200") && response.contains("pong-body"),
+            "{response}"
+        );
+        let attempt = named(&spans, "upstream.grpc.attempt")[0];
+        let trace_hex: String = attempt
+            .trace_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let span_hex: String = attempt
+            .span_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let seen_text = seen(&mock);
+        assert!(
+            seen_text.contains(&format!(
+                "traceparent: 00-{trace_hex}-{span_hex}-{:02x}",
+                attempt.trace_flags
+            )),
+            "{seen_text}"
+        );
+        assert!(
+            seen_text.contains("tracestate: rojo=1,congo=2"),
+            "{seen_text}"
+        );
+        assert!(
+            seen_text.contains("baggage: userId=alice%20smith;prop=1"),
+            "{seen_text}"
+        );
+        assert_eq!(seen_text.matches("tracestate:").count(), 1, "{seen_text}");
+        assert_eq!(seen_text.matches("baggage:").count(), 1, "{seen_text}");
+        mock.stop().await;
+
+        // Нерегистрирующий root (tail=off, head не sampled) с тем же состоянием:
+        // исходящие заголовки не получают ни traceparent, ни state.
+        let mock = h2_peer(Job::Reply(Bytes::from_static(b"pong-body"))).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        let state = crate::trace::RemoteState::new(Some("rojo=1"), Some("userId=alice%20smith"));
+        let (root, captured) = crate::trace::build_test_root_full(
+            "http.request",
+            1,
+            None,
+            state,
+            false,
+            0,
+            64,
+            crate::trace::TraceTail::Off,
+        );
+        assert!(!root.is_recording());
+        let (response, spans) = ask_forward_with_root(
+            grpc,
+            1_048_576,
+            &post("/demo.Svc/Call", "ping"),
+            root,
+            captured,
+        )
+        .await;
+        assert!(
+            response.contains("200") && response.contains("pong-body"),
+            "{response}"
+        );
+        let seen_text = seen(&mock).to_ascii_lowercase();
+        assert!(!seen_text.contains("traceparent:"), "{seen_text}");
+        assert!(!seen_text.contains("tracestate:"), "{seen_text}");
+        assert!(!seen_text.contains("baggage:"), "{seen_text}");
+        assert!(
+            named(&spans, "upstream.grpc.attempt").is_empty(),
+            "{spans:?}"
         );
         mock.stop().await;
     }

@@ -1,5 +1,5 @@
 //! Встроенная трассировка TRACE-001: W3C Trace Context и экспорт OTLP/HTTP
-//! (JSON или бинарный protobuf).
+//! (JSON или бинарный protobuf) либо OTLP/gRPC поверх HTTP/2.
 //!
 //! Трассировка выключена по умолчанию и не стоит ничего в горячем пути, пока
 //! [`init`] не вызван с `NGINR_TRACE_SAMPLE_PERCENT > 0`: `start_root` в этом
@@ -26,9 +26,10 @@
 //! | `NGINR_TRACE_MAX_SPANS_PER_TRACE` | `64` | лимит спанов трейса включая root, 2..=4096 |
 //! | `NGINR_TRACE_QUEUE_CAPACITY` | `1024` | ёмкость очереди батчей, 16..=65536 |
 //! | `NGINR_TRACE_TIMEOUT_MS` | `2000` | таймаут одного POST, 1..=600000 |
-//! | `NGINR_TRACE_ENDPOINT` | нет | полный URL OTLP/HTTP, например `http://127.0.0.1:4318/v1/traces`; без пути используется `/v1/traces` |
+//! | `NGINR_TRACE_ENDPOINT` | нет | полный URL OTLP/HTTP, например `http://127.0.0.1:4318/v1/traces` (без пути — `/v1/traces`); для `grpc` — `http://127.0.0.1:4317` или `https://...` (путь игнорируется) |
 //! | `NGINR_TRACE_SERVICE_NAME` | `nginr` | `service.name` в resource-атрибутах |
-//! | `NGINR_TRACE_PROTOCOL` | `json` | формат тела запроса: `json` (`application/json`) или `protobuf` (`application/x-protobuf`) |
+//! | `NGINR_TRACE_PROTOCOL` | `json` | `json` (OTLP/HTTP JSON), `protobuf` (OTLP/HTTP protobuf) или `grpc` (OTLP/gRPC поверх HTTP/2) |
+//! | `NGINR_TRACE_TAIL` | `errors` | `errors` — tail-сохранение ошибок/медленных/5xx даже без head-sampling; `off` — head-only: не выбранные head-сэмплированием root-спаны не создают Recorder и не пишут дочерние спаны (контекст/ID остаются для access log) |
 //!
 //! Некорректное значение любой переменной пишет ERROR в target `trace` и
 //! оставляет трассировку выключенной. Без `NGINR_TRACE_ENDPOINT` worker не
@@ -65,13 +66,15 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::{header, Method, Request};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 const DEFAULT_SLOW_MS: u64 = 1_000;
@@ -156,6 +159,258 @@ pub fn parse_traceparent(value: &str) -> Option<([u8; 16], [u8; 8], u8)> {
     Some((trace_id, span_id, flags))
 }
 
+/// Границы W3C tracestate, принятые этой реализацией.
+const MAX_TRACESTATE_BYTES: usize = 512;
+const MAX_TRACESTATE_MEMBERS: usize = 32;
+const MAX_TRACESTATE_KEY_BYTES: usize = 256;
+const MAX_TRACESTATE_VALUE_BYTES: usize = 256;
+/// Границы baggage (W3C допускает большие значения; здесь — осознанно
+/// ограниченный, но достаточный для практики предел).
+const MAX_BAGGAGE_BYTES: usize = 4096;
+const MAX_BAGGAGE_MEMBERS: usize = 180;
+const MAX_BAGGAGE_KEY_BYTES: usize = 256;
+
+fn tracestate_key_char(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'*' | b'/')
+}
+
+fn valid_tracestate_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_TRACESTATE_KEY_BYTES {
+        return false;
+    }
+    match bytes.iter().position(|&byte| byte == b'@') {
+        Some(at) => {
+            let tenant = &bytes[..at];
+            let system = &bytes[at + 1..];
+            !tenant.is_empty()
+                && tenant.len() <= 241
+                && (tenant[0].is_ascii_lowercase() || tenant[0].is_ascii_digit())
+                && tenant.iter().all(|&byte| tracestate_key_char(byte))
+                && !system.is_empty()
+                && system.len() <= 14
+                && system[0].is_ascii_lowercase()
+                && system.iter().all(|&byte| tracestate_key_char(byte))
+        }
+        None => {
+            bytes[0].is_ascii_lowercase() && bytes.iter().all(|&byte| tracestate_key_char(byte))
+        }
+    }
+}
+
+fn valid_tracestate_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_TRACESTATE_VALUE_BYTES {
+        return false;
+    }
+    if bytes.last() == Some(&b' ') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&byte| (0x20..=0x7e).contains(&byte) && byte != b',' && byte != b'=')
+}
+
+/// Провалидировать и нормализовать входящий W3C `tracestate`.
+///
+/// Принимается список `key=value` через запятую: не более 32 членов и 512
+/// байт, ключи по правилам W3C (simple-key или tenant@system), значения —
+/// printable ASCII 0x20..=0x7e без `,` и `=` и без пробела в конце. CR/LF,
+/// прочие управляющие и не-ASCII символы отклоняются. OWS вокруг членов и
+/// запятых удаляется; при ошибке возвращается `None` (заголовок игнорируется
+/// целиком, неразобранные значения не передаются дальше).
+pub fn validate_tracestate(value: &str) -> Option<String> {
+    let raw = value.trim_matches([' ', '\t']);
+    if raw.is_empty() || raw.len() > MAX_TRACESTATE_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut keys: Vec<&str> = Vec::new();
+    for (index, raw_member) in raw.split(',').enumerate() {
+        if index >= MAX_TRACESTATE_MEMBERS {
+            return None;
+        }
+        let member = raw_member.trim_matches([' ', '\t']);
+        if member.is_empty() {
+            return None;
+        }
+        let (key, val) = member.split_once('=')?;
+        if !valid_tracestate_key(key) || !valid_tracestate_value(val) || keys.contains(&key) {
+            return None;
+        }
+        keys.push(key);
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(val);
+    }
+    if out.is_empty() || out.len() > MAX_TRACESTATE_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
+fn baggage_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn valid_baggage_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_BAGGAGE_KEY_BYTES && key.bytes().all(baggage_tchar)
+}
+
+/// Значение baggage: baggage-octet (printable ASCII без пробела, `,`, `;`,
+/// `=`) либо корректный percent-encoding `%HH`. Пустое значение допустимо.
+fn valid_baggage_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+            continue;
+        }
+        if !(0x21..=0x7e).contains(&byte) || matches!(byte, b',' | b';' | b'=') {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Провалидировать и нормализовать входящий W3C `baggage` (упрощённая
+/// грамматика: `key=value[;property...]` через запятую).
+///
+/// Значения — только safe baggage-octet или корректный `%HH`; голый `%`,
+/// CR/LF, управляющие и не-ASCII символы, пробелы внутри значения
+/// отклоняются. Допускаются properties (`;k=v` / `;flag`), OWS вокруг
+/// разделителей. Лимиты: 4096 байт, 180 членов, ключ до 256 байт. При ошибке
+/// возвращается `None` — заголовок игнорируется целиком.
+pub fn validate_baggage(value: &str) -> Option<String> {
+    let raw = value.trim_matches([' ', '\t']);
+    if raw.is_empty() || raw.len() > MAX_BAGGAGE_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for (index, raw_member) in raw.split(',').enumerate() {
+        if index >= MAX_BAGGAGE_MEMBERS {
+            return None;
+        }
+        let member = raw_member.trim_matches([' ', '\t']);
+        if member.is_empty() {
+            return None;
+        }
+        let mut segments = member.split(';');
+        let main = segments.next().unwrap_or("").trim_matches([' ', '\t']);
+        let (key, val) = main.split_once('=')?;
+        let key = key.trim_matches([' ', '\t']);
+        let val = val.trim_matches([' ', '\t']);
+        if !valid_baggage_key(key) || !valid_baggage_value(val) {
+            return None;
+        }
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(val);
+        for raw_property in segments {
+            let property = raw_property.trim_matches([' ', '\t']);
+            if property.is_empty() {
+                return None;
+            }
+            out.push(';');
+            if let Some((property_key, property_value)) = property.split_once('=') {
+                let property_key = property_key.trim_matches([' ', '\t']);
+                let property_value = property_value.trim_matches([' ', '\t']);
+                if !valid_baggage_key(property_key) || !valid_baggage_value(property_value) {
+                    return None;
+                }
+                out.push_str(property_key);
+                out.push('=');
+                out.push_str(property_value);
+            } else {
+                if !valid_baggage_key(property) {
+                    return None;
+                }
+                out.push_str(property);
+            }
+        }
+    }
+    if out.is_empty() || out.len() > MAX_BAGGAGE_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
+/// Необязательное W3C-состояние входящего запроса: `tracestate` и `baggage`.
+///
+/// Конструктор [`RemoteState::new`] валидирует и нормализует оба заголовка;
+/// невалидный заголовок превращается в `None` (игнорируется целиком).
+/// Значения baggage/tracestate не попадают в атрибуты и логи — они только
+/// сохраняются в [`TraceContext`] для передачи доверенным апстримам.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteState {
+    tracestate: Option<String>,
+    baggage: Option<String>,
+}
+
+impl RemoteState {
+    /// Создать состояние из сырых значений заголовков (каждое — опционально).
+    pub fn new(tracestate: Option<&str>, baggage: Option<&str>) -> Self {
+        Self {
+            tracestate: tracestate.and_then(validate_tracestate),
+            baggage: baggage.and_then(validate_baggage),
+        }
+    }
+
+    fn from_validated(tracestate: Option<String>, baggage: Option<String>) -> Self {
+        Self {
+            tracestate,
+            baggage,
+        }
+    }
+
+    /// Нормализованный tracestate, если он был валиден.
+    pub fn tracestate(&self) -> Option<&str> {
+        self.tracestate.as_deref()
+    }
+
+    /// Нормализованный baggage, если он был валиден.
+    pub fn baggage(&self) -> Option<&str> {
+        self.baggage.as_deref()
+    }
+
+    /// Оба заголовка отсутствуют или были невалидны.
+    pub fn is_empty(&self) -> bool {
+        self.tracestate.is_none() && self.baggage.is_none()
+    }
+}
+
 /// Контекст спана: W3C-идентификаторы и ссылка на recorder трейса.
 ///
 /// `span_id` — идентификатор ЭТОГО спана, `parent_span_id` — идентификатор
@@ -174,6 +429,12 @@ pub struct TraceContext {
     pub parent_span_id: Option<[u8; 8]>,
     pub flags: u8,
     pub sampled: bool,
+    /// Нормализованный W3C tracestate (если был во входящем запросе или
+    /// унаследован от родителя). В атрибуты и логи не попадает.
+    pub tracestate: Option<String>,
+    /// Нормализованный W3C baggage (передаётся дочерним спанам и апстримам;
+    /// в атрибуты и логи не попадает).
+    pub baggage: Option<String>,
     recorder: Option<Arc<Recorder>>,
 }
 
@@ -185,6 +446,8 @@ impl TraceContext {
             parent_span_id: None,
             flags: 0,
             sampled: false,
+            tracestate: None,
+            baggage: None,
             recorder: None,
         }
     }
@@ -247,8 +510,25 @@ impl TraceContext {
             parent_span_id: None,
             flags,
             sampled: flags & 0x01 != 0,
+            tracestate: None,
+            baggage: None,
             recorder: None,
         })
+    }
+
+    /// Контекст удалённого родителя вместе с необязательным W3C-состоянием
+    /// (`tracestate`/`baggage`). Удобно, когда заголовки уже собраны в
+    /// [`RemoteState`]; результат можно передать в [`start_root_with_parent`].
+    pub fn from_remote_with_state(
+        trace_id: [u8; 16],
+        parent_span_id: [u8; 8],
+        flags: u8,
+        remote: RemoteState,
+    ) -> Option<TraceContext> {
+        let mut context = Self::from_remote(trace_id, parent_span_id, flags)?;
+        context.tracestate = remote.tracestate;
+        context.baggage = remote.baggage;
+        Some(context)
     }
 }
 
@@ -525,11 +805,20 @@ impl Recorder {
     }
 }
 
+#[derive(Debug)]
+struct Propagation {
+    tracestate: Option<String>,
+    baggage: Option<String>,
+}
+
 struct SpanInner {
     data: SpanData,
     started: Instant,
     recorder: Option<Arc<Recorder>>,
     is_root: bool,
+    /// W3C tracestate/baggage, унаследованные от входящего root-контекста.
+    /// Разделяются между root и его дочерними спанами; в атрибуты не попадают.
+    propagation: Option<Arc<Propagation>>,
 }
 
 impl SpanInner {
@@ -582,12 +871,18 @@ impl Span {
             return TraceContext::disabled();
         };
         let data = &inner.data;
+        let (tracestate, baggage) = match &inner.propagation {
+            Some(propagation) => (propagation.tracestate.clone(), propagation.baggage.clone()),
+            None => (None, None),
+        };
         TraceContext {
             trace_id: data.trace_id,
             span_id: data.span_id,
             parent_span_id: data.parent_span_id,
             flags: data.trace_flags,
             sampled: data.trace_flags & 0x01 != 0,
+            tracestate,
+            baggage,
             recorder: inner.recorder.clone(),
         }
     }
@@ -713,12 +1008,37 @@ pub fn start_root(name: &'static str, request_id: u64) -> Span {
 /// Начать корневой спан. Если `parent` валиден (обычно результат
 /// `TraceContext::from_remote`), `trace_id` и `parent_span_id` берутся из него,
 /// `sampled` наследуется (`sampled=1` родителя включает экспорт), а `span_id`
-/// всегда новый. Иначе создаётся новый `trace_id`. Root всегда получает новый
-/// recorder; атрибут `request_id` добавляется автоматически.
+/// всегда новый. Иначе создаётся новый `trace_id`. `tracestate`/`baggage`
+/// родителя (если есть) наследуются. При `NGINR_TRACE_TAIL=off` и
+/// не-выбранном head-сэмплировании root не получает recorder (ID и контекст
+/// остаются валидными, дочерние спаны — no-op).
 pub fn start_root_with_parent(
     name: &'static str,
     request_id: u64,
     parent: Option<TraceContext>,
+) -> Span {
+    let remote = remote_from_parent(&parent);
+    start_root_with_remote(name, request_id, parent, remote)
+}
+
+fn remote_from_parent(parent: &Option<TraceContext>) -> RemoteState {
+    match parent {
+        Some(parent) => {
+            RemoteState::from_validated(parent.tracestate.clone(), parent.baggage.clone())
+        }
+        None => RemoteState::default(),
+    }
+}
+
+/// Начать корневой спан с явным входящим W3C-состоянием (`tracestate` и
+/// `baggage`), уже провалидированным [`RemoteState::new`]. `parent` отвечает за
+/// `trace_id`/`parent_span_id`/`sampled`; состояние сохраняется в контексте
+/// root и наследуется всеми дочерними спанами для исходящей передачи.
+pub fn start_root_with_remote(
+    name: &'static str,
+    request_id: u64,
+    parent: Option<TraceContext>,
+    remote: RemoteState,
 ) -> Span {
     if !enabled() {
         return Span::disabled();
@@ -736,9 +1056,11 @@ pub fn start_root_with_parent(
         name,
         request_id,
         parent,
+        remote,
         local_head_sampled,
         config.slow_ms,
         config.max_spans_per_trace,
+        config.tail,
         Emit::Global,
     )
 }
@@ -748,9 +1070,11 @@ fn root_span(
     name: &'static str,
     request_id: u64,
     parent: Option<TraceContext>,
+    remote: RemoteState,
     local_head_sampled: bool,
     slow_ms: u64,
     max_spans: usize,
+    tail: TraceTail,
     emit: Emit,
 ) -> Span {
     let started = Instant::now();
@@ -768,8 +1092,32 @@ fn root_span(
     let sampled = local_head_sampled || parent_sampled;
     let flags = parent_flags | u8::from(sampled);
     let span_id = random_bytes::<8>();
-    let recorder = Recorder::new(sampled, slow_ms, max_spans, emit);
+    // `NGINR_TRACE_TAIL=off`: не выбранный head-сэмплированием root не
+    // записывает ни себя, ни детей (recorder отсутствует), но его контекст
+    // с валидными ID остаётся доступен для access log и исходящих заголовков.
+    let recording = sampled || tail == TraceTail::Errors;
+    let recorder = if recording {
+        Some(Recorder::new(sampled, slow_ms, max_spans, emit))
+    } else {
+        None
+    };
+    let propagation = if remote.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Propagation {
+            tracestate: remote.tracestate,
+            baggage: remote.baggage,
+        }))
+    };
     let request_id = i64::try_from(request_id).unwrap_or(i64::MAX);
+    let attributes = if recording {
+        vec![Attribute {
+            key: "request_id",
+            value: AttributeValue::Int(request_id),
+        }]
+    } else {
+        Vec::new()
+    };
     let data = SpanData {
         trace_id,
         span_id,
@@ -781,17 +1129,15 @@ fn root_span(
         end_unix_nanos: 0,
         duration_ms: 0,
         outcome: "",
-        attributes: vec![Attribute {
-            key: "request_id",
-            value: AttributeValue::Int(request_id),
-        }],
+        attributes,
     };
     Span {
         inner: Some(SpanInner {
             data,
             started,
-            recorder: Some(recorder),
+            recorder,
             is_root: true,
+            propagation,
         }),
     }
 }
@@ -815,6 +1161,14 @@ pub fn start_child_with(parent: &TraceContext, name: &'static str, kind: SpanKin
     let Some(recorder) = parent.recorder.clone() else {
         return Span::disabled();
     };
+    let propagation = if parent.tracestate.is_some() || parent.baggage.is_some() {
+        Some(Arc::new(Propagation {
+            tracestate: parent.tracestate.clone(),
+            baggage: parent.baggage.clone(),
+        }))
+    } else {
+        None
+    };
     let started = Instant::now();
     let data = SpanData {
         trace_id: parent.trace_id,
@@ -835,6 +1189,7 @@ pub fn start_child_with(parent: &TraceContext, name: &'static str, kind: SpanKin
             started,
             recorder: Some(recorder),
             is_root: false,
+            propagation,
         }),
     }
 }
@@ -960,6 +1315,38 @@ impl TraceEndpoint {
     }
 }
 
+/// Режим tail-сэмплирования (`NGINR_TRACE_TAIL`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TraceTail {
+    /// Сохранять не-head-sampled трейсы при ошибке/обрыве/медленности/5xx
+    /// (поведение по умолчанию).
+    #[default]
+    Errors,
+    /// Head-only: не выбранные head-сэмплированием root-спаны не получают
+    /// Recorder, их дочерние спаны — no-op; ID трейса/спана при этом остаются
+    /// валидными в контексте root-спана.
+    Off,
+}
+
+impl TraceTail {
+    /// Строгое значение переменной окружения: `errors` или `off` (нижний регистр).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "errors" => Some(TraceTail::Errors),
+            "off" => Some(TraceTail::Off),
+            _ => None,
+        }
+    }
+
+    /// Каноническое имя для логов и документации.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TraceTail::Errors => "errors",
+            TraceTail::Off => "off",
+        }
+    }
+}
+
 /// Формат тела OTLP/HTTP-запроса (`NGINR_TRACE_PROTOCOL`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TraceProtocol {
@@ -968,23 +1355,29 @@ pub enum TraceProtocol {
     Json,
     /// Бинарный OTLP/HTTP protobuf (`application/x-protobuf`), ручной wire encoder.
     Protobuf,
+    /// OTLP/gRPC поверх HTTP/2 (`application/grpc`), путь
+    /// `/opentelemetry.proto.collector.trace.v1.TraceService/Export`.
+    Grpc,
 }
 
 impl TraceProtocol {
-    /// Строгое значение переменной окружения: `json` или `protobuf` (нижний регистр).
+    /// Строгое значение переменной окружения: `json`, `protobuf` или `grpc`
+    /// (нижний регистр).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "json" => Some(TraceProtocol::Json),
             "protobuf" => Some(TraceProtocol::Protobuf),
+            "grpc" => Some(TraceProtocol::Grpc),
             _ => None,
         }
     }
 
-    /// Значение HTTP-заголовка `Content-Type` для OTLP/HTTP.
+    /// Значение HTTP-заголовка `Content-Type` (`application/grpc` для gRPC).
     pub fn content_type(self) -> &'static str {
         match self {
             TraceProtocol::Json => "application/json",
             TraceProtocol::Protobuf => "application/x-protobuf",
+            TraceProtocol::Grpc => "application/grpc",
         }
     }
 
@@ -993,6 +1386,7 @@ impl TraceProtocol {
         match self {
             TraceProtocol::Json => "json",
             TraceProtocol::Protobuf => "protobuf",
+            TraceProtocol::Grpc => "grpc",
         }
     }
 }
@@ -1008,6 +1402,7 @@ pub struct TraceConfig {
     pub endpoint: Option<TraceEndpoint>,
     pub service_name: String,
     pub protocol: TraceProtocol,
+    pub tail: TraceTail,
 }
 
 impl Default for TraceConfig {
@@ -1021,6 +1416,7 @@ impl Default for TraceConfig {
             endpoint: None,
             service_name: DEFAULT_SERVICE_NAME.to_string(),
             protocol: TraceProtocol::Json,
+            tail: TraceTail::Errors,
         }
     }
 }
@@ -1068,11 +1464,20 @@ impl TraceConfig {
         let protocol = match get("NGINR_TRACE_PROTOCOL")? {
             Some(raw) => TraceProtocol::parse(&raw).ok_or_else(|| {
                 format!(
-                    "NGINR_TRACE_PROTOCOL={:?}: допустимо json или protobuf",
+                    "NGINR_TRACE_PROTOCOL={:?}: допустимо json, protobuf или grpc",
                     raw.trim()
                 )
             })?,
             None => TraceProtocol::Json,
+        };
+        let tail = match get("NGINR_TRACE_TAIL")? {
+            Some(raw) => TraceTail::parse(&raw).ok_or_else(|| {
+                format!(
+                    "NGINR_TRACE_TAIL={:?}: допустимо errors или off",
+                    raw.trim()
+                )
+            })?,
+            None => TraceTail::Errors,
         };
         let endpoint = match get("NGINR_TRACE_ENDPOINT")? {
             Some(raw) if !raw.trim().is_empty() => Some(TraceEndpoint::parse(&raw)?),
@@ -1102,6 +1507,7 @@ impl TraceConfig {
             endpoint,
             service_name,
             protocol,
+            tail,
         })
     }
 }
@@ -1246,6 +1652,7 @@ fn init_once() {
                 max_spans_per_trace = config.max_spans_per_trace,
                 queue_capacity = config.queue_capacity,
                 protocol = config.protocol.as_str(),
+                tail = config.tail.as_str(),
                 export = config.endpoint.is_some(),
                 "трассировка включена"
             );
@@ -1419,17 +1826,24 @@ async fn flush_pending(pending: &mut Vec<TraceBatch>, cfg: &WorkerConfig) {
             .fetch_add(spans, Ordering::Relaxed);
         return;
     };
-    let (content_type, body) = match cfg.protocol {
-        TraceProtocol::Json => (
-            TraceProtocol::Json.content_type(),
-            otlp_json(&batches, &cfg.service_name),
-        ),
-        TraceProtocol::Protobuf => (
-            TraceProtocol::Protobuf.content_type(),
-            otlp_protobuf(&batches, &cfg.service_name),
-        ),
+    // Общий внешний таймаут вокруг всего RPC/HTTP-запроса.
+    let result = match cfg.protocol {
+        TraceProtocol::Json => {
+            let body = otlp_json(&batches, &cfg.service_name);
+            let content_type = TraceProtocol::Json.content_type();
+            tokio::time::timeout(cfg.timeout, post_otlp(endpoint, content_type, body)).await
+        }
+        TraceProtocol::Protobuf => {
+            let body = otlp_protobuf(&batches, &cfg.service_name);
+            let content_type = TraceProtocol::Protobuf.content_type();
+            tokio::time::timeout(cfg.timeout, post_otlp(endpoint, content_type, body)).await
+        }
+        TraceProtocol::Grpc => {
+            let message = otlp_protobuf(&batches, &cfg.service_name);
+            tokio::time::timeout(cfg.timeout, post_grpc(endpoint, message)).await
+        }
     };
-    match tokio::time::timeout(cfg.timeout, post_otlp(endpoint, content_type, body)).await {
+    match result {
         Ok(Ok(())) => {
             cfg.counters
                 .exported_traces
@@ -1671,29 +2085,35 @@ pub fn otlp_protobuf(batches: &[TraceBatch], service_name: &str) -> Vec<u8> {
 }
 
 #[allow(deprecated)] // ring без post-quantum: как в crate::tls
-fn otlp_tls_client() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let versions: &[&SupportedProtocolVersion] =
-            &[&rustls::version::TLS12, &rustls::version::TLS13];
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(versions)
-            .expect("ring поддерживает TLS 1.2 и TLS 1.3")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Arc::new(config)
-    }))
+fn tls_client_config(alpn: &[&[u8]]) -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let versions: &[&SupportedProtocolVersion] =
+        &[&rustls::version::TLS12, &rustls::version::TLS13];
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .expect("ring поддерживает TLS 1.2 и TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Arc::new(config)
 }
 
-/// Один OTLP POST; ошибки санитизированы (без тел ответов и URL-путей).
-async fn post_otlp(
-    endpoint: &TraceEndpoint,
-    content_type: &'static str,
-    body: Vec<u8>,
-) -> Result<(), String> {
+/// TLS-конфиг для OTLP/HTTP: без ALPN, чтобы не форсировать h2 для HTTP/1.1.
+fn otlp_tls_client() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| tls_client_config(&[])))
+}
+
+/// TLS-конфиг для OTLP/gRPC: ALPN только h2 (gRPC требует HTTP/2).
+fn grpc_tls_client() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| tls_client_config(&[b"h2"])))
+}
+
+/// TCP-соединение с коллектором (DNS + перебор адресов).
+async fn otlp_tcp(endpoint: &TraceEndpoint) -> Result<TcpStream, String> {
     let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
         .await
         .map_err(|_| "DNS: не удалось разрешить хост коллектора".to_string())?
@@ -1703,20 +2123,37 @@ async fn post_otlp(
     }
     let mut stream = None;
     for address in addresses {
-        if let Ok(tcp) = tokio::net::TcpStream::connect(address).await {
+        if let Ok(tcp) = TcpStream::connect(address).await {
             let _ = tcp.set_nodelay(true);
             stream = Some(tcp);
             break;
         }
     }
-    let tcp = stream.ok_or_else(|| "TCP: соединение с коллектором не установлено".to_string())?;
+    stream.ok_or_else(|| "TCP: соединение с коллектором не установлено".to_string())
+}
+
+async fn otlp_tls(
+    endpoint: &TraceEndpoint,
+    tcp: TcpStream,
+    config: Arc<ClientConfig>,
+) -> Result<TlsStream<TcpStream>, String> {
+    let name = ServerName::try_from(endpoint.host.clone())
+        .map_err(|_| "TLS: некорректное имя сервера".to_string())?;
+    TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+        .map_err(|_| "TLS: рукопожатие с коллектором не удалось".to_string())
+}
+
+/// Один OTLP POST; ошибки санитизированы (без тел ответов и URL-путей).
+async fn post_otlp(
+    endpoint: &TraceEndpoint,
+    content_type: &'static str,
+    body: Vec<u8>,
+) -> Result<(), String> {
+    let tcp = otlp_tcp(endpoint).await?;
     if endpoint.https {
-        let name = ServerName::try_from(endpoint.host.clone())
-            .map_err(|_| "TLS: некорректное имя сервера".to_string())?;
-        let tls = TlsConnector::from(otlp_tls_client())
-            .connect(name, tcp)
-            .await
-            .map_err(|_| "TLS: рукопожатие с коллектором не удалось".to_string())?;
+        let tls = otlp_tls(endpoint, tcp, otlp_tls_client()).await?;
         post_http(TokioIo::new(tls), endpoint, content_type, body).await
     } else {
         post_http(TokioIo::new(tcp), endpoint, content_type, body).await
@@ -1764,6 +2201,98 @@ where
     result
 }
 
+const GRPC_TRACE_EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+
+/// OTLP/gRPC `TraceService/Export` поверх HTTP/2. `message` — уже
+/// сериализованный protobuf `ExportTraceServiceRequest`; на провод уходит
+/// gRPC-фрейм `[compressed=0][u32 BE length][message]`. Одно соединение на
+/// POST. Успех — только HTTP 200 и `grpc-status: 0` (trailers или
+/// trailers-only initial headers). Ошибки/статусы санитизированы, тело ответа
+/// и payload не логируются.
+async fn post_grpc(endpoint: &TraceEndpoint, message: Vec<u8>) -> Result<(), String> {
+    let tcp = otlp_tcp(endpoint).await?;
+    if endpoint.https {
+        let tls = otlp_tls(endpoint, tcp, grpc_tls_client()).await?;
+        grpc_rpc(TokioIo::new(tls), endpoint, message).await
+    } else {
+        grpc_rpc(TokioIo::new(tcp), endpoint, message).await
+    }
+}
+
+async fn grpc_rpc<IO>(
+    io: TokioIo<IO>,
+    endpoint: &TraceEndpoint,
+    message: Vec<u8>,
+) -> Result<(), String>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let len =
+        u32::try_from(message.len()).map_err(|_| "gRPC: сообщение слишком велико".to_string())?;
+    let mut framed = Vec::with_capacity(5 + message.len());
+    framed.push(0); // gRPC compressed flag: identity (без сжатия)
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&message);
+
+    let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    builder.timer(TokioTimer::new());
+    let (mut sender, connection) = builder
+        .handshake(io)
+        .await
+        .map_err(|_| "gRPC: HTTP/2 рукопожатие с коллектором не удалось".to_string())?;
+    let connection_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let scheme = if endpoint.https { "https" } else { "http" };
+    // Путь gRPC-сервиса фиксирован; endpoint.path для gRPC игнорируется.
+    let uri = format!(
+        "{scheme}://{}{GRPC_TRACE_EXPORT_PATH}",
+        endpoint.host_header()
+    );
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .header("te", "trailers")
+        .header("grpc-encoding", "identity")
+        .header(
+            header::USER_AGENT,
+            concat!("nginr/", env!("CARGO_PKG_VERSION")),
+        )
+        .body(Full::new(Bytes::from(framed)))
+        .map_err(|_| "gRPC: некорректный запрос к коллектору".to_string())?;
+    let result = match sender.send_request(request).await {
+        Ok(response) => {
+            let status = response.status();
+            let (parts, body) = response.into_parts();
+            match body.collect().await {
+                Err(_) => Err("gRPC: обрыв ответа коллектора".to_string()),
+                Ok(_) if status != hyper::StatusCode::OK => {
+                    Err(format!("gRPC: коллектор ответил HTTP {status}"))
+                }
+                Ok(collected) => {
+                    // grpc-status приходит в trailers обычного ответа или в
+                    // initial headers trailers-only ответа.
+                    let code = collected
+                        .trailers()
+                        .and_then(|trailers| trailers.get("grpc-status"))
+                        .or_else(|| parts.headers.get("grpc-status"))
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|text| text.trim().parse::<u32>().ok());
+                    match code {
+                        Some(0) => Ok(()),
+                        Some(code) => Err(format!("gRPC: коллектор вернул grpc-status {code}")),
+                        None => Err("gRPC: ответ коллектора без grpc-status".to_string()),
+                    }
+                }
+            }
+        }
+        Err(_) => Err("gRPC: запрос к коллектору не выполнен".to_string()),
+    };
+    connection_task.abort();
+    result
+}
+
 #[cfg(test)]
 pub(crate) type Capture = Arc<Mutex<Vec<TraceBatch>>>;
 
@@ -1779,14 +2308,87 @@ pub(crate) fn build_test_root(
     slow_ms: u64,
     max_spans: usize,
 ) -> (Span, Capture) {
+    build_test_root_full(
+        name,
+        request_id,
+        parent,
+        RemoteState::default(),
+        local_head_sampled,
+        slow_ms,
+        max_spans,
+        TraceTail::Errors,
+    )
+}
+
+/// Тестовый root с входящим W3C-состоянием (tracestate/baggage), tail=errors.
+#[cfg(test)]
+pub(crate) fn build_test_root_remote(
+    name: &'static str,
+    request_id: u64,
+    parent: Option<TraceContext>,
+    remote: RemoteState,
+    local_head_sampled: bool,
+    slow_ms: u64,
+    max_spans: usize,
+) -> (Span, Capture) {
+    build_test_root_full(
+        name,
+        request_id,
+        parent,
+        remote,
+        local_head_sampled,
+        slow_ms,
+        max_spans,
+        TraceTail::Errors,
+    )
+}
+
+/// Тестовый root с выбранным режимом tail-сэмплирования.
+#[cfg(test)]
+pub(crate) fn build_test_root_tail(
+    name: &'static str,
+    request_id: u64,
+    parent: Option<TraceContext>,
+    local_head_sampled: bool,
+    slow_ms: u64,
+    max_spans: usize,
+    tail: TraceTail,
+) -> (Span, Capture) {
+    build_test_root_full(
+        name,
+        request_id,
+        parent,
+        RemoteState::default(),
+        local_head_sampled,
+        slow_ms,
+        max_spans,
+        tail,
+    )
+}
+
+/// Полный тестовый конструктор root-спана (в обход глобального enabled/env).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_test_root_full(
+    name: &'static str,
+    request_id: u64,
+    parent: Option<TraceContext>,
+    remote: RemoteState,
+    local_head_sampled: bool,
+    slow_ms: u64,
+    max_spans: usize,
+    tail: TraceTail,
+) -> (Span, Capture) {
     let sink: Capture = Arc::new(Mutex::new(Vec::new()));
     let span = root_span(
         name,
         request_id,
         parent,
+        remote,
         local_head_sampled,
         slow_ms,
         max_spans,
+        tail,
         Emit::Capture(Arc::clone(&sink)),
     );
     (span, sink)
@@ -1844,6 +2446,301 @@ mod tests {
         let remote = TraceContext::from_remote(trace, span, 1).unwrap();
         assert_eq!(remote.span_id, span);
         assert_eq!(remote.traceparent(), TRACEPARENT);
+    }
+
+    #[test]
+    fn tracestate_validates_normalizes_and_bounds() {
+        assert_eq!(
+            validate_tracestate("rojo=1, congo=t61rcWkgMzE").as_deref(),
+            Some("rojo=1,congo=t61rcWkgMzE")
+        );
+        assert_eq!(
+            validate_tracestate("  a=1\t,\tb=2  ").as_deref(),
+            Some("a=1,b=2")
+        );
+        assert_eq!(
+            validate_tracestate("tenant@system=v_1-2/3").as_deref(),
+            Some("tenant@system=v_1-2/3")
+        );
+        assert_eq!(
+            validate_tracestate("rojo=hello world").as_deref(),
+            Some("rojo=hello world")
+        );
+        assert_eq!(
+            validate_tracestate("a/b*c-d_e=1").as_deref(),
+            Some("a/b*c-d_e=1")
+        );
+        for bad in [
+            "",
+            "   ",
+            "a",
+            "=1",
+            "a=",
+            "a=1,",
+            ",a=1",
+            "a=1,,b=2",
+            "A=1",
+            "1a=1",
+            "a=1,b=2,a=3",
+            "a=1=2",
+            "a=x,y",
+            "a=tab\tvalue",
+            "a=1\nb=2",
+            "a=1\rb=2",
+            "a=\u{00e9}",
+            "a=b=c",
+            "tenant@=1",
+            "@system=1",
+            "Tenant@sys=1",
+            "a=1;b=2",
+        ] {
+            assert!(
+                validate_tracestate(bad).is_none(),
+                "tracestate должен быть отклонён: {bad:?}"
+            );
+        }
+        // Значение >256 байт и заголовок >512 байт отклоняются.
+        let long_value = format!("a={}", "b".repeat(257));
+        assert!(validate_tracestate(&long_value).is_none());
+        let thirty_two = (0..32)
+            .map(|index| format!("k{index}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            validate_tracestate(&thirty_two).as_deref(),
+            Some(thirty_two.as_str())
+        );
+        let thirty_three = format!("{thirty_two},k32=v");
+        assert!(validate_tracestate(&thirty_three).is_none());
+        let too_long = (0..32)
+            .map(|index| format!("k{index:02}=abcdefghijkl"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(too_long.len() > 512);
+        assert!(validate_tracestate(&too_long).is_none());
+    }
+
+    #[test]
+    fn baggage_validates_normalizes_and_bounds() {
+        assert_eq!(
+            validate_baggage("userId=alice%20smith, serverNode=DF%2028;prop=1").as_deref(),
+            Some("userId=alice%20smith,serverNode=DF%2028;prop=1")
+        );
+        assert_eq!(validate_baggage("key=value").as_deref(), Some("key=value"));
+        assert_eq!(validate_baggage("key=").as_deref(), Some("key="));
+        assert_eq!(validate_baggage("a=b;flag").as_deref(), Some("a=b;flag"));
+        assert_eq!(
+            validate_baggage("a = b ; prop = x%2Fy ").as_deref(),
+            Some("a=b;prop=x%2Fy")
+        );
+        assert_eq!(
+            validate_baggage("a=hello%20world").as_deref(),
+            Some("a=hello%20world")
+        );
+        for bad in [
+            "",
+            "   ",
+            "a",
+            "=b",
+            "a=b,",
+            ",a=b",
+            "a=b,,c=d",
+            "a=hello world",
+            "a=%",
+            "a=%2",
+            "a=%ZZ",
+            "a=b;",
+            "a=b;;c=d",
+            "a b=c",
+            "a=b\nc=d",
+            "a=b\rc=d",
+            "a=\u{00e9}",
+            "a=b;prop=%GG",
+        ] {
+            assert!(
+                validate_baggage(bad).is_none(),
+                "baggage должен быть отклонён: {bad:?}"
+            );
+        }
+        let long = format!("a={}", "b".repeat(4096));
+        assert!(long.len() > 4096);
+        assert!(validate_baggage(&long).is_none());
+        let too_many = (0..181)
+            .map(|index| format!("k{index}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(too_many.len() < 4096);
+        assert!(validate_baggage(&too_many).is_none());
+        let max_members = (0..180)
+            .map(|index| format!("k{index}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            validate_baggage(&max_members).as_deref(),
+            Some(max_members.as_str())
+        );
+        // RemoteState: валидный tracestate сохраняется, невалидный baggage отбрасывается.
+        let state = RemoteState::new(Some("rojo=1"), Some("a=%ZZ"));
+        assert_eq!(state.tracestate(), Some("rojo=1"));
+        assert_eq!(state.baggage(), None);
+        assert!(!state.is_empty());
+        assert!(RemoteState::new(Some("A=1"), Some("bad value")).is_empty());
+        assert_eq!(RemoteState::default(), RemoteState::new(None, None));
+    }
+
+    #[tokio::test]
+    async fn trace_state_and_baggage_are_preserved_and_inherited() {
+        let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+        let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+        let state = RemoteState::new(Some("rojo=1, congo=2"), Some("userId=alice%20smith;prop=1"));
+        assert_eq!(state.tracestate(), Some("rojo=1,congo=2"));
+        assert_eq!(state.baggage(), Some("userId=alice%20smith;prop=1"));
+        let with_state =
+            TraceContext::from_remote_with_state(trace_id, remote_span, flags, state.clone())
+                .unwrap();
+        assert_eq!(with_state.tracestate.as_deref(), Some("rojo=1,congo=2"));
+        assert_eq!(
+            with_state.baggage.as_deref(),
+            Some("userId=alice%20smith;prop=1")
+        );
+        // start_root_with_parent наследует состояние из parent-контекста.
+        assert_eq!(remote_from_parent(&Some(with_state.clone())), state);
+        assert_eq!(remote_from_parent(&None), RemoteState::default());
+
+        let (root, captured) = build_test_root_remote(
+            "http.request",
+            7,
+            Some(remote),
+            state.clone(),
+            true,
+            1_000,
+            8,
+        );
+        let root_ctx = root.context();
+        assert_eq!(root_ctx.tracestate.as_deref(), Some("rojo=1,congo=2"));
+        assert_eq!(
+            root_ctx.baggage.as_deref(),
+            Some("userId=alice%20smith;prop=1")
+        );
+        let scope_ctx = root_ctx.clone();
+        let grandchild_ctx = in_context(scope_ctx, async move {
+            let mut child = start_child("upstream.proxy.attempt", SpanKind::Client);
+            let child_ctx = child.context();
+            assert_eq!(child_ctx.tracestate, root_ctx.tracestate);
+            assert_eq!(child_ctx.baggage, root_ctx.baggage);
+            let grandchild = start_child_with(&child_ctx, "upstream.connect", SpanKind::Client);
+            let grandchild_ctx = grandchild.context();
+            assert_eq!(grandchild_ctx.tracestate.as_deref(), Some("rojo=1,congo=2"));
+            assert_eq!(
+                grandchild_ctx.baggage.as_deref(),
+                Some("userId=alice%20smith;prop=1")
+            );
+            grandchild.finish();
+            child.set_str("upstream.peer", "127.0.0.1:9");
+            child.finish();
+            grandchild_ctx
+        })
+        .await;
+        root.finish();
+        let batches = exported(&captured);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].spans.len(), 3);
+        assert_eq!(grandchild_ctx.tracestate.as_deref(), Some("rojo=1,congo=2"));
+        // tracestate/baggage не попадают в OTLP-атрибуты.
+        for span in &batches[0].spans {
+            assert!(span.attributes.iter().all(|attribute| {
+                !matches!(&attribute.value, AttributeValue::Str(text)
+                    if text.contains("alice") || text.contains("rojo"))
+            }));
+        }
+        // Без входящего состояния поля остаются None.
+        let (root, _captured) = build_test_root("http.request", 9, None, true, 1_000, 8);
+        let context = root.context();
+        assert!(context.tracestate.is_none());
+        assert!(context.baggage.is_none());
+        drop(root);
+    }
+
+    #[tokio::test]
+    async fn tail_off_is_head_only_but_keeps_context_ids() {
+        let (mut root, captured) =
+            build_test_root_tail("http.request", 10, None, false, 0, 8, TraceTail::Off);
+        let context = root.context();
+        assert!(context.is_valid());
+        assert_ne!(context.trace_id, [0; 16]);
+        assert_ne!(context.span_id, [0; 8]);
+        assert!(!context.sampled);
+        assert_eq!(context.flags, 0);
+        assert!(!root.is_recording());
+        assert!(!context.is_recording());
+        assert!(parse_traceparent(&context.traceparent()).is_some());
+        root.set_i64("http.response.status_code", 500);
+        let scope_ctx = context.clone();
+        let context_for_scope = context.clone();
+        let returned_ctx = in_context(scope_ctx, async move {
+            // in_context с контекстом без recorder прозрачен: CURRENT не появляется.
+            assert!(current().is_none());
+            let mut child = start_child("ignored.child", SpanKind::Internal);
+            assert!(!child.is_recording());
+            child.record_error("timeout");
+            child.finish_with("error");
+            let explicit =
+                start_child_with(&context_for_scope, "ignored.explicit", SpanKind::Internal);
+            assert!(!explicit.is_recording());
+            explicit.finish();
+            context_for_scope
+        })
+        .await;
+        assert_eq!(returned_ctx.span_id, context.span_id);
+        let ignored = root.start_child("ignored.in_hand", SpanKind::Client);
+        assert!(!ignored.is_recording());
+        ignored.finish();
+        root.set_outcome("error");
+        root.finish();
+        assert!(
+            exported(&captured).is_empty(),
+            "tail=off не экспортирует не-sampled трейсы даже при ошибке"
+        );
+
+        // Head-sampled root в tail=off записывает детей и экспортируется.
+        let (root, captured) =
+            build_test_root_tail("http.request", 11, None, true, 1_000, 8, TraceTail::Off);
+        assert!(root.is_recording());
+        let scope_ctx = root.context();
+        in_context(scope_ctx, async {
+            let child = start_child("recorded.child", SpanKind::Internal);
+            assert!(child.is_recording());
+            child.finish();
+        })
+        .await;
+        root.finish();
+        let batches = exported(&captured);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].spans.len(), 2);
+
+        // sampled=1 удалённого родителя включает запись даже при local=false.
+        let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+        let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+        let (root, captured) = build_test_root_tail(
+            "http.request",
+            12,
+            Some(remote),
+            false,
+            1_000,
+            8,
+            TraceTail::Off,
+        );
+        assert!(root.is_recording());
+        root.finish();
+        assert_eq!(exported(&captured).len(), 1);
+
+        // Дефолтный tail=errors по-прежнему сохраняет не-sampled ошибки.
+        let (mut root, captured) =
+            build_test_root_tail("http.request", 13, None, false, 1_000, 8, TraceTail::Errors);
+        assert!(root.is_recording());
+        root.set_outcome("error");
+        root.finish();
+        assert_eq!(exported(&captured).len(), 1);
     }
 
     #[tokio::test]
@@ -2759,8 +3656,10 @@ mod tests {
         assert_eq!(cfg.endpoint, None);
         assert_eq!(cfg.service_name, "nginr");
         assert_eq!(cfg.protocol, TraceProtocol::Json);
+        assert_eq!(cfg.tail, TraceTail::Errors);
         assert_eq!(TraceConfig::default().endpoint, None);
         assert_eq!(TraceConfig::default().protocol, TraceProtocol::Json);
+        assert_eq!(TraceConfig::default().tail, TraceTail::Errors);
 
         let cfg = TraceConfig::parse(lookup(&[
             ("NGINR_TRACE_SAMPLE_PERCENT", "25"),
@@ -2771,6 +3670,7 @@ mod tests {
             ("NGINR_TRACE_ENDPOINT", "http://127.0.0.1:4318"),
             ("NGINR_TRACE_SERVICE_NAME", " api "),
             ("NGINR_TRACE_PROTOCOL", "protobuf"),
+            ("NGINR_TRACE_TAIL", "off"),
         ]))
         .unwrap();
         assert_eq!(cfg.sample_percent, 25);
@@ -2781,6 +3681,7 @@ mod tests {
         assert_eq!(cfg.timeout, Duration::from_millis(1));
         assert_eq!(cfg.service_name, "api");
         assert_eq!(cfg.protocol, TraceProtocol::Protobuf);
+        assert_eq!(cfg.tail, TraceTail::Off);
         let endpoint = cfg.endpoint.unwrap();
         assert_eq!(
             endpoint,
@@ -2842,6 +3743,26 @@ mod tests {
             "application/x-protobuf"
         );
         assert_eq!(TraceProtocol::Protobuf.as_str(), "protobuf");
+        assert_eq!(
+            TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "grpc")]))
+                .unwrap()
+                .protocol,
+            TraceProtocol::Grpc
+        );
+        assert_eq!(TraceProtocol::parse(" grpc "), Some(TraceProtocol::Grpc));
+        assert_eq!(TraceProtocol::Grpc.content_type(), "application/grpc");
+        assert_eq!(TraceProtocol::Grpc.as_str(), "grpc");
+        assert_eq!(TraceTail::parse("off"), Some(TraceTail::Off));
+        assert_eq!(TraceTail::parse(" errors "), Some(TraceTail::Errors));
+        assert_eq!(TraceTail::parse("OFF"), None);
+        assert_eq!(TraceTail::Errors.as_str(), "errors");
+        assert_eq!(TraceTail::Off.as_str(), "off");
+        assert_eq!(
+            TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "errors")]))
+                .unwrap()
+                .tail,
+            TraceTail::Errors
+        );
 
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "101")])).is_err());
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "abc")])).is_err());
@@ -2852,11 +3773,15 @@ mod tests {
             TraceConfig::parse(lookup(&[("NGINR_TRACE_ENDPOINT", "ftp://example/x")])).is_err()
         );
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SERVICE_NAME", "  ")])).is_err());
-        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "grpc")])).is_err());
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "grpcs")])).is_err());
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "GRPC")])).is_err());
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "JSON")])).is_err());
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "")])).is_err());
         assert_eq!(TraceProtocol::parse("JSON"), None);
         assert_eq!(TraceProtocol::parse("protobuf2"), None);
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "on")])).is_err());
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "OFF")])).is_err());
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "")])).is_err());
         assert!(TraceEndpoint::parse("http://user:pass@example/v1/traces").is_err());
         assert!(TraceEndpoint::parse("http://example:99999/v1/traces").is_err());
         assert!(TraceEndpoint::parse("http://").is_err());
@@ -3167,5 +4092,279 @@ mod tests {
         assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
         assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
         assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    }
+
+    #[derive(Clone, Copy)]
+    enum GrpcMock {
+        /// 200 + trailers `grpc-status: 0`.
+        Ok,
+        /// 200 + trailers с заданным (не нулевым) grpc-status.
+        Status(&'static str),
+        /// 200 + `grpc-status` в initial headers (trailers-only ответ).
+        TrailersOnly,
+        /// HTTP-статус без gRPC-успеха.
+        HttpResponse(u16),
+        /// 200 + END_STREAM без grpc-status.
+        MissingStatus,
+        /// Принять запрос и не отвечать (для проверки таймаута).
+        Hang,
+    }
+
+    struct GrpcCapture {
+        method: String,
+        path: String,
+        content_type: Option<String>,
+        te: Option<String>,
+        grpc_encoding: Option<String>,
+        body: Vec<u8>,
+    }
+
+    /// Локальный h2-мок OTLP/gRPC коллектора: принимает один поток, читает
+    /// тело (gRPC-фрейм) и отвечает согласно режиму. Соединение драйвится
+    /// циклом `accept`, поэтому тело читается в отдельной задаче.
+    async fn spawn_grpc_collector(mode: GrpcMock) -> (SocketAddr, JoinHandle<GrpcCapture>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let (capture_tx, capture_rx) = tokio::sync::oneshot::channel();
+            let mut capture_tx = Some(capture_tx);
+            let mut first = true;
+            while let Some(next) = connection.accept().await {
+                let Ok((request, mut respond)) = next else {
+                    break;
+                };
+                if !first {
+                    respond.send_reset(h2::Reason::CANCEL);
+                    continue;
+                }
+                first = false;
+                let capture_tx = capture_tx.take().expect("один запрос в моке");
+                tokio::spawn(async move {
+                    let (parts, mut body) = request.into_parts();
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let Ok(chunk) = chunk else { break };
+                        bytes.extend_from_slice(&chunk);
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                    }
+                    let capture = GrpcCapture {
+                        method: parts.method.to_string(),
+                        path: parts.uri.path().to_string(),
+                        content_type: parts
+                            .headers
+                            .get("content-type")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string),
+                        te: parts
+                            .headers
+                            .get("te")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string),
+                        grpc_encoding: parts
+                            .headers
+                            .get("grpc-encoding")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string),
+                        body: bytes,
+                    };
+                    if let GrpcMock::Hang = mode {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    }
+                    match mode {
+                        GrpcMock::Ok | GrpcMock::Status(_) => {
+                            let response = hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let mut send = respond.send_response(response, false).unwrap();
+                            let code = match mode {
+                                GrpcMock::Ok => "0",
+                                GrpcMock::Status(code) => code,
+                                _ => unreachable!(),
+                            };
+                            let mut trailers = hyper::HeaderMap::new();
+                            trailers.insert("grpc-status", code.parse().unwrap());
+                            send.send_trailers(trailers).unwrap();
+                        }
+                        GrpcMock::TrailersOnly => {
+                            let response = hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "0")
+                                .body(())
+                                .unwrap();
+                            respond.send_response(response, true).unwrap();
+                        }
+                        GrpcMock::MissingStatus => {
+                            let response = hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            respond.send_response(response, true).unwrap();
+                        }
+                        GrpcMock::HttpResponse(status) => {
+                            let response =
+                                hyper::Response::builder().status(status).body(()).unwrap();
+                            respond.send_response(response, true).unwrap();
+                        }
+                        GrpcMock::Hang => unreachable!(),
+                    }
+                    let _ = capture_tx.send(capture);
+                });
+            }
+            capture_rx
+                .await
+                .unwrap_or_else(|_| panic!("gRPC-мок не получил запрос"))
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn worker_grpc_exports_protobuf_over_h2() {
+        let (address, server) = spawn_grpc_collector(GrpcMock::Ok).await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+        assert!(offer(&tx, counters, single_sample_batch()));
+        drop(tx);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_worker(
+                rx,
+                worker_config_with(address, counters, TraceProtocol::Grpc),
+            ),
+        )
+        .await
+        .expect("worker не завершился по таймауту");
+        let capture = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("gRPC-сервер не ответил")
+            .unwrap();
+        assert_eq!(capture.method, "POST");
+        assert_eq!(
+            capture.path,
+            "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+        );
+        assert_eq!(capture.content_type.as_deref(), Some("application/grpc"));
+        assert_eq!(capture.te.as_deref(), Some("trailers"));
+        assert_eq!(capture.grpc_encoding.as_deref(), Some("identity"));
+        // gRPC framing: compressed=0, big-endian u32 length, protobuf payload.
+        assert_eq!(capture.body[0], 0);
+        let len = u32::from_be_bytes(capture.body[1..5].try_into().unwrap()) as usize;
+        assert_eq!(len, capture.body.len() - 5);
+        let request = pb_fields(&capture.body[5..]);
+        assert_eq!(request.len(), 1);
+        let resource_spans = pb_bytes(&request, 1);
+        assert_eq!(resource_spans.len(), 1);
+        let rs = pb_fields(resource_spans[0]);
+        let resource = pb_fields(pb_first_bytes(&rs, 1));
+        assert_eq!(
+            pb_attrs(&resource, 1),
+            vec![(
+                "service.name".to_string(),
+                PBValue::Str("svc-test".to_string())
+            )]
+        );
+        let scope_spans = pb_fields(pb_first_bytes(&rs, 2));
+        let spans = pb_bytes(&scope_spans, 2);
+        assert_eq!(spans.len(), 1);
+        let span = pb_fields(spans[0]);
+        assert_eq!(pb_str(&span, 5), "http.request");
+        assert_eq!(pb_varint(&span, 6), Some(2));
+        let status = pb_fields(pb_first_bytes(&span, 15));
+        assert_eq!(pb_varint(&status, 3), Some(1));
+        assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_grpc_accepts_trailers_only_grpc_status() {
+        let (address, server) = spawn_grpc_collector(GrpcMock::TrailersOnly).await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+        assert!(offer(&tx, counters, single_sample_batch()));
+        drop(tx);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_worker(
+                rx,
+                worker_config_with(address, counters, TraceProtocol::Grpc),
+            ),
+        )
+        .await
+        .expect("worker не завершился по таймауту");
+        let capture = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("gRPC-сервер не ответил")
+            .unwrap();
+        assert_eq!(capture.content_type.as_deref(), Some("application/grpc"));
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_grpc_failures_count_failed_exports() {
+        for mode in [
+            GrpcMock::Status("13"),
+            GrpcMock::HttpResponse(500),
+            GrpcMock::HttpResponse(204),
+            GrpcMock::MissingStatus,
+        ] {
+            let (address, server) = spawn_grpc_collector(mode).await;
+            let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+            let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+            assert!(offer(&tx, counters, single_sample_batch()));
+            drop(tx);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_worker(
+                    rx,
+                    worker_config_with(address, counters, TraceProtocol::Grpc),
+                ),
+            )
+            .await
+            .expect("worker не завершился по таймауту");
+            let capture = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("gRPC-сервер не ответил")
+                .unwrap();
+            assert!(!capture.body.is_empty());
+            assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_grpc_timeout_counts_failed_export() {
+        let (address, server) = spawn_grpc_collector(GrpcMock::Hang).await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+        assert!(offer(&tx, counters, single_sample_batch()));
+        drop(tx);
+        let mut config = worker_config_with(address, counters, TraceProtocol::Grpc);
+        config.timeout = Duration::from_millis(120);
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), run_worker(rx, config))
+            .await
+            .expect("worker не завершился по таймауту");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "таймаут RPC не сработал"
+        );
+        assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+        server.abort();
     }
 }
