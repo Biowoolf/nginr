@@ -180,6 +180,40 @@ impl Server {
                 );
             }
         }
+        match crate::metrics::endpoint_from_env() {
+            Ok(Some(endpoint)) => match crate::metrics::bind_endpoint(&endpoint).await {
+                Ok(listener) => {
+                    let addr = listener
+                        .local_addr()
+                        .unwrap_or_else(|_| endpoint.listen_addr());
+                    tracing::info!(
+                        target: "metrics",
+                        addr = %addr,
+                        auth = endpoint.has_token(),
+                        "HTTP-эндпоинт метрик запущен"
+                    );
+                    let live = Arc::clone(&self.live);
+                    let config = self.config.clone();
+                    let stop = shutdown.clone();
+                    tasks.spawn(async move {
+                        crate::metrics::run_endpoint(listener, endpoint, live, config, stop).await;
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        target: "metrics",
+                        "{err}; HTTP-эндпоинт метрик отключён"
+                    );
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(
+                    target: "metrics",
+                    "{err}; HTTP-эндпоинт метрик отключён"
+                );
+            }
+        }
         for job in &self.config.acme {
             let job = job.clone();
             let board = self.config.challenges.clone();

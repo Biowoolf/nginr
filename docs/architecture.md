@@ -2,7 +2,7 @@
 
 Пользовательский запуск и список возможностей: [user.md](user.md). Поведение каждого модуля: [components/_index.md](components/_index.md). Имена, куда добавлять директиву: [wiring.md](wiring.md).
 
-Актуальное состояние, итоги оптимизаций и ограничения — в [optimization-log.md](optimization-log.md); текущая очередь — в [plan.md](../plan.md). Ниже — общая схема; оптимизации итераций 1–8 (пул gRPC, горячий RAM-кэш, `FileChunks`, периодические метрики) и трассировка TRACE-001 (`src/trace.rs`) добавляют детали, не меняя маршрут запроса.
+Актуальное состояние, итоги оптимизаций и ограничения — в [optimization-log.md](optimization-log.md); текущая очередь — в [plan.md](../plan.md). Ниже — общая схема; оптимизации итераций 1–8 (пул gRPC, горячий RAM-кэш, `FileChunks`, периодические метрики), трассировка TRACE-001 (`src/trace.rs`), гистограммы (`src/hist.rs`) и HTTP-эндпоинт метрик добавляют детали, не меняя маршрут запроса.
 
 Своего разбора кадров HTTP, HTTP/2, HPACK и QUIC нет. HTTP/1 и HTTP/2 берёт hyper, HTTP/3 — h3 поверх quinn. TLS берёт rustls. Своими остаются конфиг, приём соединений, маршрут, лимиты и протоколы апстрима.
 
@@ -49,7 +49,7 @@ flowchart TD
   polish --> client["байты клиенту"]
 ```
 
-Проверка ACME отвечает до редиректа сервера. Дальше у location заполнен один из вариантов: файлы, `proxy`, `grpc`, `app`. В ветке файла до чтения проверяются Referer и подписанная ссылка. Канонический корень запоминается с первого запроса (`cached_root`). Обычный файл внутри него проверяется по компонентам (`resolve_under`), без полного `canonicalize`. Симлинк раскрывается, и цель вне корня не читается. Файл не длиннее 64 КиБ уходит одним куском вместе с заголовками. Длиннее остаётся потоком. Каталог может отдать список или один случайный файл. `stub_status` отдаёт счётчики и файл не читает. `userid on` дописывает куку к ответу файла. `CONNECT` обрабатывается только в ветке прокси и только к его апстриму. Ответ 101 в прокси склеивается через `copy_bidirectional`. Принятый TCP и TCP к апстриму получают `TCP_NODELAY` (`disable_nagle`).
+Проверка ACME отвечает до редиректа сервера. Дальше у location заполнен один из вариантов: файлы, `proxy`, `grpc`, `app`. В ветке файла до чтения проверяются Referer и подписанная ссылка. Канонический корень запоминается с первого запроса (`cached_root`). Обычный файл внутри него проверяется по компонентам (`resolve_under`), без полного `canonicalize`. Симлинк раскрывается, и цель вне корня не читается. Файл не длиннее 64 КиБ уходит одним куском вместе с заголовками. Длиннее остаётся потоком. Каталог может отдать список или один случайный файл. `stub_status` отдаёт счётчики и файл не читает. `userid on` дописывает куку к ответу файла. `CONNECT` обрабатывается только в ветке прокси и только к его апстриму. Ответ 101 в прокси склеивается через `copy_bidirectional`. Принятый TCP и TCP к апстриму получают `TCP_NODELAY` (`disable_nagle`). Сокет HTTP/1 обёрнут в `LimitedIo`: лимит заголовков, inactivity-дедлайны чтения/записи и vectored write. `poll_write_vectored`/`is_write_vectored` позволяют hyper HTTP/1 использовать Queue/writev (plain TCP и rustls) без промежуточной копии каждого 64-КиБ чанка; `Sleep` для таймеров создаётся лениво только при реальном ожидании, а не на каждом poll. HTTP/2 и HTTP/3 не затронуты, семантика inactivity-таймаутов сохранена.
 
 Блок `stream` в эту схему не входит. Его сервер слушает отдельно и гонит байты в `stream::drive` или `stream::run_udp`. HTTP там не разбирается.
 
@@ -90,7 +90,8 @@ flowchart TD
 | ACME | `src/acme.rs` | заказ | сертификат в слотах, токен на время заказа |
 | доступ | `src/access.rs` | адрес и заголовки | пуск или отказ |
 | переменные | `src/vars.rs` | шаблон и запрос | строка данных или эффект rewrite |
-| метрики | `src/metrics.rs` | `Config`, `Live` и счётчики зон и пулов | периодическая JSON-строка в target `metrics` |
+| метрики | `src/metrics.rs` | `Config`, `Live`, счётчики зон и пулов, `hist`, `trace` | JSON-снимок в target `metrics` или HTTP `/metrics`; `/healthz` |
+| гистограммы | `src/hist.rs` | длительности в мс | снимок корзин и приближённых перцентилей |
 | трассировка | `src/trace.rs` | env `NGINR_TRACE_*`, входящий `traceparent`, события фаз | иерархия спанов, `trace_id`/`span_id` в access log, OTLP/HTTP JSON или protobuf |
 
 Ниже функции, которые вызывает соседний модуль. Разбор каждой директивы остаётся рядом с ней в `nginx_conf.rs` и в этот список не копируется.
@@ -129,6 +130,7 @@ flowchart TD
 | `select_location` | точное имя, самый длинный префикс, затем регулярное выражение |
 | `text_response` | короткий ответ с кодом |
 | `read_response` | чтение ответа в тесте до конца |
+| `LimitedIo` | обёртка сокета HTTP/1: лимит заголовков, inactivity-таймауты чтения/записи, vectored write |
 
 Маршрут внутри файла выбирает ветку файлов, прокси, gRPC или приложений и затем отдаёт ответ в `polish`. Ветка файла зовёт `static_answer`.
 
@@ -263,4 +265,12 @@ flowchart TD
 | `otlp_protobuf` | кодирует батчи в бинарный OTLP/HTTP protobuf (`ExportTraceServiceRequest`) |
 | `stats`, `buffered_batches` | счётчики экспортёра и внутренний буфер без endpoint |
 
-Корневые спаны создаются для HTTP (`http.request`), входящего TLS, ACME, потока и почты; дочерние — в HTTP (включая фильтры тела и проверки доступа), proxy, кэше, gRPC (включая исходящий `tls.handshake` под `grpc.connect`), приложениях, TLS/ACME, stream и mail. В access log добавляются `trace_id`/`span_id`. Трассировка выключена по умолчанию (`NGINR_TRACE_SAMPLE_PERCENT=0`): `start_root` возвращает no-op без генерации ID и чтения часов. Экспорт асинхронный: ограниченная очередь `mpsc`, батчи до 64 спанов или раз в 100 мс, POST на `NGINR_TRACE_ENDPOINT`; `NGINR_TRACE_PROTOCOL` выбирает тело — JSON (`application/json`, по умолчанию) или protobuf (`application/x-protobuf`), не OTLP/gRPC. Без endpoint сеть не используется, последние 64 батча остаются во внутреннем буфере. Фактические env, спаны и ограничения — в [tracing-task.md](tracing-task.md).
+Корневые спаны создаются для HTTP (`http.request`), входящего TLS, ACME, потока и почты; дочерние — в HTTP (включая фильтры тела и проверки доступа), proxy, кэше, gRPC (включая исходящий `tls.handshake` под `grpc.connect`), приложениях, TLS/ACME, stream и mail. В access log добавляются `trace_id`/`span_id`. Трассировка выключена по умолчанию (`NGINR_TRACE_SAMPLE_PERCENT=0`): `start_root` возвращает no-op без генерации ID и чтения часов. Экспорт асинхронный: ограниченная очередь `mpsc`, батчи до 64 спанов или раз в 100 мс, POST на `NGINR_TRACE_ENDPOINT`; `NGINR_TRACE_PROTOCOL` выбирает тело — JSON (`application/json`, по умолчанию) или protobuf (`application/x-protobuf`), не OTLP/gRPC. Без endpoint сеть не используется, последние 64 батча остаются во внутреннем буфере. `trace::stats()` (`enabled`, `enqueued_traces`, `exported_traces`, `dropped_traces`, `failed_exports`, `dropped_spans`, `exported_spans`) выводится в снимке метрик как top-level `trace`. Фактические env, спаны и ограничения — в [tracing-task.md](tracing-task.md).
+
+### Метрики и HTTP-эндпоинт
+
+Снимок `src/metrics.rs` — один JSON с top-level полями `http`, `caches`, `grpc_pools`, `proxy_upstreams`, `histograms`, `trace`. Его можно получить периодически в лог (`target: metrics`) по `NGINR_METRICS_INTERVAL_MS` (1000…600000 мс, по умолчанию выключено; первый снимок сразу, финальный при остановке) или по HTTP. HTTP-эндпоинт включается отдельно: `NGINR_METRICS_LISTEN` (SocketAddr, default off) и необязательный `NGINR_METRICS_TOKEN` (Bearer, 1…4096 видимых ASCII). Без токена разрешён только loopback; non-loopback без токена, невалидный адрес/токен или ошибка bind пишут ERROR и отключают эндпоинт, основной сервер продолжает работу.
+
+Маршруты: `GET /healthz` — публичный 200 `ok`; `GET /metrics` — 200 `application/json`, `Cache-Control: no-store`, полный снимок только при корректном `Authorization: Bearer`, иначе 401 + `WWW-Authenticate: Bearer`. `HEAD` отдаёт те же заголовки без тела; неизвестный путь — 404; не GET/HEAD — 405 с `Allow: GET, HEAD`. Лимит заголовков — 8 КиБ (431), таймаут чтения/записи — 5 с (408), семафор на 64 соединения, одно соединение = один запрос, `Connection: close`; plain HTTP/1.1 без TLS и keep-alive.
+
+`histograms` — 15 глобальных гистограмм без меток: `http_request_duration_ms` и `_1xx`/`_2xx`/`_3xx`/`_4xx`/`_5xx`/`_other`; `proxy_connect_duration_ms`, `proxy_headers_duration_ms`, `proxy_body_duration_ms`; `grpc_connect_duration_ms`, `grpc_headers_duration_ms`, `grpc_body_duration_ms`; `cache_lookup_duration_ms`, `cache_store_duration_ms`. `src/hist.rs` хранит фиксированные корзины мс (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000 и +Inf) на атомиках без блокировок и аллокаций. Элемент: `{count, sum_ms, buckets: [{le, count}], p50_ms, p95_ms, p99_ms}`; корзины кумулятивные, последняя `le: null`; перцентили приближённые — верхняя граница корзины (для +Inf — наблюдённый максимум, при `count: 0` — `null`). Снимок Relaxed/неатомарный; гистограммы всегда включены. Фазы тела proxy/gRPC могут включать обратное давление потребителя/кэша; `cache.lookup` не наблюдает bypass до `CacheZone`, ошибки кодирования до `cache.store` не входят.

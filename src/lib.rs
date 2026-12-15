@@ -6,6 +6,7 @@ mod apps;
 mod config;
 mod extra;
 mod grpc;
+mod hist;
 mod http;
 mod mail;
 mod metrics;

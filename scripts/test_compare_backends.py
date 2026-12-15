@@ -5,16 +5,25 @@ Docker, nginx, nginr и Locust не нужны. Запуск из корня п�
     python -m unittest scripts.test_compare_backends -v
 """
 
+import asyncio
+import contextlib
 import http.client
 import json
+import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from argparse import Namespace
 from pathlib import Path
+
+import h2.config
+import h2.connection
+import h2.events
 
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
@@ -903,53 +912,341 @@ class ScenarioConfigTests(unittest.TestCase):
         self.assertTrue((cb.COMPARE / f"{stem}.nginr.conf").is_file())
 
 
-class ProxyServerTests(unittest.TestCase):
-    def test_proxy_server_hardening_settings(self):
-        self.assertEqual(cb.ProxyServer.request_queue_size, 1024)
-        self.assertTrue(cb.ProxyServer.daemon_threads)
-        self.assertTrue(cb.ProxyServer.allow_reuse_address)
-        self.assertIn(b"Content-Length: 7\r\n", cb.ProxyHandler.PROXY_RESPONSE)
-        self.assertTrue(cb.ProxyHandler.PROXY_RESPONSE.endswith(b"\r\n\r\nproxied"))
+class BackendFixture:
+    """Все четыре asyncio-апстрима на 127.0.0.1:0 в фоновом event loop."""
 
-    def test_proxy_server_http11_keepalive_and_client_disconnect(self):
-        server = cb.ProxyServer(("127.0.0.1", 0), cb.ProxyHandler)
-        thread = threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
-        )
-        thread.start()
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.ready = threading.Event()
+        self.error = None
+        self.servers = None
+        self.ports = {}
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
         try:
-            port = server.server_address[1]
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            try:
-                for _ in range(3):
-                    conn.request("GET", "/", headers={"Host": "127.0.0.1"})
-                    response = conn.getresponse()
-                    self.assertEqual(response.status, 200)
-                    self.assertEqual(response.read(), b"proxied")
-            finally:
-                conn.close()
+            self.servers = self.loop.run_until_complete(
+                cb.start_backend_servers("127.0.0.1", (0, 0, 0, 0))
+            )
+            for name, server in zip(
+                ("http", "grpc", "scgi", "echo"), self.servers
+            ):
+                self.ports[name] = server.sockets[0].getsockname()[1]
+        except BaseException as exc:  # noqa: BLE001 - пробрасываем в тест
+            self.error = exc
+        finally:
+            self.ready.set()
+        if self.servers is not None:
+            self.loop.run_forever()
 
-            # Клиент оборвал соединение сразу после запроса: сервер не должен
-            # упасть и обязан обслужить следующий запрос.
-            raw = socket.create_connection(("127.0.0.1", port), timeout=3)
-            try:
-                raw.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            finally:
-                raw.close()
+    def __enter__(self):
+        self.thread.start()
+        if not self.ready.wait(10):
+            raise RuntimeError("asyncio backends не стартовали")
+        if self.error is not None:
+            raise self.error
+        return self
 
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    def __exit__(self, exc_type, exc, tb):
+        if self.servers is not None:
+
+            async def shutdown():
+                for server in self.servers:
+                    server.close()
+                for server in self.servers:
+                    await server.wait_closed()
+
             try:
+                asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(5)
+            except Exception:
+                pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+        self.loop.close()
+        return False
+
+
+async def _greeting_handler(reader, writer):
+    try:
+        writer.write(b"220 compare.local ESMTP ready\r\n")
+        await writer.drain()
+        while await reader.read(1024):
+            pass
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError, ConnectionError):
+            await writer.wait_closed()
+
+
+class GreetingFixture:
+    """Мини-SMTP-сервер, отвечающий greeting и ждущий закрытия клиента."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.ready = threading.Event()
+        self.error = None
+        self.server = None
+        self.port = None
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.server = self.loop.run_until_complete(
+                asyncio.start_server(
+                    _greeting_handler, "127.0.0.1", 0, backlog=4096
+                )
+            )
+            self.port = self.server.sockets[0].getsockname()[1]
+        except BaseException as exc:  # noqa: BLE001
+            self.error = exc
+        finally:
+            self.ready.set()
+        if self.server is not None:
+            self.loop.run_forever()
+
+    def __enter__(self):
+        self.thread.start()
+        if not self.ready.wait(10):
+            raise RuntimeError("greeting server не стартовал")
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.server is not None:
+
+            async def shutdown():
+                self.server.close()
+                await self.server.wait_closed()
+
+            try:
+                asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(5)
+            except Exception:
+                pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+        self.loop.close()
+        return False
+
+
+class AsyncBackendTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture_cm = BackendFixture()
+        cls.fixture = cls.fixture_cm.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixture_cm.__exit__(None, None, None)
+
+    def test_backend_constants_and_http_head_parser(self):
+        self.assertGreaterEqual(cb.BACKEND_BACKLOG, 4096)
+        self.assertIn(b"Content-Length: 7\r\n", cb.PROXY_RESPONSE)
+        self.assertTrue(cb.PROXY_RESPONSE.endswith(b"\r\n\r\nproxied"))
+        self.assertIn(b"Content-Length: 4\r\n", cb.SCGI_RESPONSE)
+        self.assertTrue(cb.SCGI_RESPONSE.endswith(b"\r\n\r\npong"))
+        method, target, version, headers = cb.parse_http_head(
+            b"POST /svc HTTP/1.1\r\nContent-Length: 5\r\n"
+            b"Connection: Keep-Alive\r\n\r\n"
+        )
+        self.assertEqual((method, target, version), (b"POST", b"/svc", b"HTTP/1.1"))
+        self.assertEqual(headers[b"content-length"], b"5")
+        self.assertEqual(headers[b"connection"], b"keep-alive")
+        with self.assertRaises(ValueError):
+            cb.parse_http_head(b"bad\r\n\r\n")
+
+    def test_http_async_keepalive_and_parallel_connections(self):
+        port = self.fixture.ports["http"]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            for _ in range(3):
                 conn.request("GET", "/", headers={"Host": "127.0.0.1"})
                 response = conn.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), b"proxied")
-            finally:
-                conn.close()
         finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(5)
-            self.assertFalse(thread.is_alive())
+            conn.close()
+
+        results = []
+
+        def fetch():
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                client.request("GET", "/", headers={"Host": "127.0.0.1"})
+                response = client.getresponse()
+                results.append((response.status, response.read()))
+            except Exception as exc:  # noqa: BLE001
+                results.append(("error", repr(exc)))
+            finally:
+                client.close()
+
+        threads = [threading.Thread(target=fetch) for _ in range(32)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(len(results), 32)
+        self.assertEqual(results, [(200, b"proxied")] * 32)
+
+        # Резкий обрыв клиента не должен ронять event loop.
+        raw = socket.create_connection(("127.0.0.1", port), timeout=3)
+        try:
+            raw.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        finally:
+            raw.close()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request("GET", "/", headers={"Host": "127.0.0.1"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b"proxied")
+        finally:
+            conn.close()
+
+    def test_scgi_async_returns_pong(self):
+        port = self.fixture.ports["scgi"]
+        headers = (
+            b"CONTENT_LENGTH\x000\x00SCGI\x001\x00REQUEST_METHOD\x00GET\x00"
+            b"REQUEST_URI\x00/\x00"
+        )
+        request = f"{len(headers)}:".encode() + headers + b","
+        sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+        try:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        response = b"".join(chunks)
+        self.assertTrue(response.startswith(b"HTTP/1.1 200 OK"))
+        self.assertIn(b"Content-Length: 4\r\n", response)
+        self.assertTrue(response.endswith(b"\r\n\r\npong"))
+
+    def test_grpc_async_two_concurrent_streams_on_one_connection(self):
+        port = self.fixture.ports["grpc"]
+        config = h2.config.H2Configuration(
+            client_side=True, header_encoding="utf-8"
+        )
+        client = h2.connection.H2Connection(config=config)
+        client.initiate_connection()
+        sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+        sock.settimeout(3)
+        bodies = {1: b"", 3: b""}
+        ended = set()
+        response_headers = {}
+        deadline = time.time() + 5
+        try:
+            sock.sendall(client.data_to_send())
+            for stream_id in (1, 3):
+                client.send_headers(
+                    stream_id,
+                    [
+                        (":method", "POST"),
+                        (":scheme", "http"),
+                        (":authority", f"127.0.0.1:{port}"),
+                        (":path", "/svc"),
+                        ("content-type", "application/grpc"),
+                    ],
+                )
+                client.send_data(
+                    stream_id, b"\x00\x00\x00\x00\x00", end_stream=True
+                )
+            sock.sendall(client.data_to_send())
+            while len(ended) < 2 and time.time() < deadline:
+                try:
+                    data = sock.recv(65535)
+                except socket.timeout:
+                    break
+                if not data:
+                    break
+                for event in client.receive_data(data):
+                    if isinstance(event, h2.events.ResponseReceived):
+                        response_headers[event.stream_id] = dict(event.headers)
+                    elif isinstance(event, h2.events.DataReceived):
+                        bodies[event.stream_id] += event.data
+                        client.acknowledge_received_data(
+                            event.flow_controlled_length, event.stream_id
+                        )
+                    elif isinstance(event, h2.events.StreamEnded):
+                        ended.add(event.stream_id)
+                outbound = client.data_to_send()
+                if outbound:
+                    sock.sendall(outbound)
+        finally:
+            sock.close()
+        self.assertEqual(ended, {1, 3})
+        self.assertEqual(bodies, {1: b"grpc-ok", 3: b"grpc-ok"})
+        for stream_id in (1, 3):
+            headers = response_headers[stream_id]
+            self.assertEqual(headers[":status"], "200")
+            self.assertEqual(headers["content-type"], "application/grpc")
+            self.assertEqual(headers["grpc-status"], "0")
+
+    def test_echo_persistent_connection_and_async_stream_load(self):
+        port = self.fixture.ports["echo"]
+        sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+        sock.settimeout(3)
+        try:
+            for _ in range(3):
+                sock.sendall(b"Z")
+                self.assertEqual(cb.recv_exact(sock, 1), b"Z")
+        finally:
+            sock.close()
+        result = cb.load_tcp("stream", port, 0.25, 5)
+        self.assertEqual(result["errors"], 0)
+        self.assertGreater(result["total"], 0)
+        self.assertEqual(result["statuses"], {"байт": result["total"]})
+        self.assertGreater(result["rps"], 0)
+        self.assertGreaterEqual(result["p95_ms"], 0)
+
+
+class SmtpClientTests(unittest.TestCase):
+    def test_abortive_close_sets_zero_linger(self):
+        class FakeSocket:
+            def __init__(self):
+                self.options = []
+                self.closed = False
+
+            def setsockopt(self, level, opt, value):
+                self.options.append((level, opt, value))
+
+            def close(self):
+                self.closed = True
+
+        fake = FakeSocket()
+        cb.abortive_close(fake)
+        self.assertTrue(fake.closed)
+        expected = (
+            struct.pack("hh", 1, 0)
+            if os.name == "nt"
+            else struct.pack("ii", 1, 0)
+        )
+        self.assertEqual(
+            fake.options, [(socket.SOL_SOCKET, socket.SO_LINGER, expected)]
+        )
+
+    def test_mail_load_tcp_uses_new_connections_with_rst_close(self):
+        with GreetingFixture() as fixture:
+            result = cb.load_tcp("mail", fixture.port, 0.3, 10)
+        self.assertEqual(result["errors"], 0)
+        self.assertGreater(result["total"], 0)
+        self.assertEqual(result["statuses"], {"220": result["total"]})
+        self.assertEqual(len(result["statuses"]), 1)
+
+    def test_load_tcp_accepts_hostname_for_in_docker_client(self):
+        with GreetingFixture() as fixture:
+            result = cb.load_tcp("mail", fixture.port, 0.15, 5, host="localhost")
+        self.assertEqual(result["errors"], 0)
+        self.assertGreater(result["total"], 0)
+        self.assertEqual(result["statuses"], {"220": result["total"]})
 
 
 if __name__ == "__main__":

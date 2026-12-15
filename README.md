@@ -9,9 +9,9 @@
 - Конфиг nginx: блоки `events`, `http`, `server`, `location`, `upstream`, `stream`, `mail`, `include`; неизвестная директива останавливает запуск.
 - HTTP, TLS и ACME (HTTP-01): статика, gzip и диапазоны, доступ и лимиты, переменные и rewrite, правка тела, WebDAV, FLV/MP4, image filter, XSLT, GeoIP, OpenTelemetry.
 - Прокси: HTTP/1.1, gRPC по HTTP/2 с пулом соединений, FastCGI, SCGI, uwsgi, memcached; кэш с горячим RAM-слоем и диском; stream TCP/UDP и почта.
-- Наблюдаемость: access log по завершении тела для H1/H2/H3, OTel-спаны с длительностью до конца тела, opt-in JSON-метрики (`NGINR_METRICS_INTERVAL_MS`), счётчики фаз upstream, встроенная трассировка TRACE-001 (иерархические спаны, W3C `traceparent`, OTLP/HTTP JSON или protobuf).
+- Наблюдаемость: access log по завершении тела для H1/H2/H3, OTel-спаны с длительностью до конца тела, встроенная трассировка TRACE-001 (иерархические спаны, W3C `traceparent`, OTLP/HTTP JSON или protobuf), opt-in метрики — периодический JSON в журнал (`NGINR_METRICS_INTERVAL_MS`) или HTTP `/metrics` (`NGINR_METRICS_LISTEN`), 15 гистограмм длительностей и счётчики трассировки.
 
-Последний прогон на Windows: **345 библиотечных тестов и 3 CLI-теста**, Python-тестов стенда — **73**, fmt и clippy чистые. Финальный release-образ — `nginr-bench:iter10`. Ключевые результаты: gRPC — 90 981 запрос без ошибок, pooled proxy — около 99–100% nginx, длинная статика — plain HTTP/1.1 около 94%, TLS около 88,5%, HTTP/2 около 101,5% nginx. Условия и ограничения — в [журнале оптимизаций](docs/optimization-log.md), проверки зависимостей и кода — в [отчёте о безопасности](docs/security-report.md).
+Последний прогон на Windows: **371 библиотечный тест и 3 CLI-теста**, Python-тестов стенда — **79**, fmt и clippy чистые. Финальный release-образ — `nginr-bench:iter13`. Ключевые результаты: gRPC — 90 981 запрос без ошибок на раннем пуле и 1686,9 rps/0 ошибок в повторной приёмке iter13; pooled proxy — около 99–100% nginx; длинная статика после vectored write — plain HTTP/1.1 около 94%, TLS HTTP/1.1 около 96%, HTTP/2 около 106% исторического nginx; повторная приёмка исправленного стенда — все ранее проблемные proxy/apps/stream/mail/http/reply/grpc/extra валидны. Условия и ограничения — в [журнале оптимизаций](docs/optimization-log.md), проверки зависимостей и кода — в [отчёте о безопасности](docs/security-report.md).
 
 Ссылки: [руководство](docs/user.md), [архитектура](docs/architecture.md), [текущее состояние и правила](docs/context.md), [план](plan.md), [участие в разработке](CONTRIBUTING.md), [безопасность](SECURITY.md).
 
@@ -28,6 +28,14 @@ $env:NGINR_TRACE_SERVICE_NAME = "nginr"
 # $env:NGINR_TRACE_PROTOCOL = "protobuf"   # по умолчанию json
 cargo run --release -- config.example.conf
 ```
+
+### Метрики
+
+Периодический снимок в журнал (`target: metrics`) включается `NGINR_METRICS_INTERVAL_MS` (1000…600000 мс; по умолчанию выключен). Независимо от него можно поднять HTTP-эндпоинт метрик: `NGINR_METRICS_LISTEN` (адрес `SocketAddr`, по умолчанию отсутствует — выключен) и опциональный bearer `NGINR_METRICS_TOKEN` (1…4096 видимых ASCII без пробелов). Без токена эндпоинт разрешён только на loopback; не-loopback без токена, невалидный адрес/токен или ошибка bind пишут ERROR и отключают эндпоинт, основной сервер продолжает работать.
+
+`GET /healthz` — публичный 200 `ok`; `GET /metrics` — 200 `application/json`, `Cache-Control: no-store` и полный снимок при корректном `Authorization: Bearer`. Без или с неверным Bearer — 401 и `WWW-Authenticate: Bearer`; HEAD отдаёт те же заголовки без тела; прочие пути — 404, методы кроме GET/HEAD — 405 с `Allow: GET, HEAD`. Эндпоинт — plain HTTP/1.1 без TLS и keep-alive, одно соединение = один запрос (`Connection: close`), лимит заголовков 8 КиБ (431), таймаут чтения/записи 5 с (408), не более 64 одновременных соединений. Для не-loopback bearer и метрики идут открытым HTTP — используйте доверенный контур или TLS-прокси.
+
+Снимок содержит `http`, `caches`, `grpc_pools`, `proxy_upstreams`, `histograms` и `trace` (счётчики трассировки: `enabled`, `enqueued_traces`, `exported_traces`, `dropped_traces`, `failed_exports`, `dropped_spans`, `exported_spans`). Гистограммы всегда включены: 15 глобальных гистограмм с фиксированными корзинами 1…60000 мс и +Inf — HTTP (общая и по классам), proxy/gRPC connect/headers/body, cache lookup/store; формат, средние и приближённые перцентили — в [руководстве](docs/user.md#эксплуатационные-метрики).
 
 ## Каталог директив
 

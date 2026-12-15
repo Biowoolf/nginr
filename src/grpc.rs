@@ -208,6 +208,7 @@ impl GrpcPool {
         Self::add(&self.responses_total, 1);
         Self::add(&self.headers_micros_total, micros);
         Self::add(&self.headers_count, 1);
+        crate::metrics::observe_micros(crate::metrics::HistogramKind::GrpcHeaders, micros);
     }
 
     /// Неуспех send_request до заголовков. Клиентский лимит тела (Fail::Limit)
@@ -304,11 +305,11 @@ impl GrpcPool {
         let connect_ctx = connect_span.as_ref().map(Span::context);
         let connect_started = Instant::now();
         let connected = connect(grpc, addr, connect_ctx.as_ref()).await;
-        Self::add(
-            &self.connect_micros_total,
-            u64::try_from(connect_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        );
+        let connect_micros =
+            u64::try_from(connect_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Self::add(&self.connect_micros_total, connect_micros);
         Self::add(&self.connect_count, 1);
+        crate::metrics::observe_micros(crate::metrics::HistogramKind::GrpcConnect, connect_micros);
         let sender = match connected {
             Ok(sender) => {
                 finish_span(connect_span.take(), TraceOutcome::Complete);
@@ -1137,6 +1138,7 @@ fn to_client(
         trailers: http2,
         hide: grpc.hide.clone(),
         trace,
+        body_timer: crate::metrics::PhaseTimer::start(crate::metrics::HistogramKind::GrpcBody),
     }
     .boxed();
     let mut out = Response::new(body);
@@ -1377,6 +1379,8 @@ struct UpBody {
     trailers: bool,
     hide: Vec<String>,
     trace: Option<GrpcBodyTrace>,
+    /// Гистограмма `grpc_body_duration_ms`; стартует на заголовках ответа.
+    body_timer: crate::metrics::PhaseTimer,
 }
 
 struct GrpcBodyTrace {
@@ -1438,6 +1442,7 @@ impl Body for UpBody {
                     if let Some(trace) = this.trace.as_mut() {
                         trace.finish(TraceOutcome::Timeout("read_timeout"));
                     }
+                    this.body_timer.finish();
                     return Poll::Ready(Some(Err(io::Error::new(ErrorKind::TimedOut, "таймаут"))));
                 }
             }
@@ -1447,6 +1452,7 @@ impl Body for UpBody {
                     if let Some(trace) = this.trace.as_mut() {
                         trace.complete(None);
                     }
+                    this.body_timer.finish();
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Some(Err(err))) => {
@@ -1454,6 +1460,7 @@ impl Body for UpBody {
                     if let Some(trace) = this.trace.as_mut() {
                         trace.finish(TraceOutcome::Error(kind));
                     }
+                    this.body_timer.finish();
                     return Poll::Ready(Some(Err(io::Error::new(
                         ErrorKind::ConnectionReset,
                         "обрыв",
@@ -1475,6 +1482,7 @@ impl Body for UpBody {
                                 if let Some(trace) = this.trace.as_mut() {
                                     trace.complete(None);
                                 }
+                                this.body_timer.finish();
                                 return Poll::Ready(None);
                             }
                         };
@@ -1488,6 +1496,7 @@ impl Body for UpBody {
                             if let Some(trace) = this.trace.as_mut() {
                                 trace.complete(None);
                             }
+                            this.body_timer.finish();
                             return Poll::Ready(None);
                         }
                         let clean = strip(&trailers, &this.hide);
@@ -1495,11 +1504,13 @@ impl Body for UpBody {
                             if let Some(trace) = this.trace.as_mut() {
                                 trace.complete(None);
                             }
+                            this.body_timer.finish();
                             return Poll::Ready(None);
                         }
                         if let Some(trace) = this.trace.as_mut() {
                             trace.complete(None);
                         }
+                        this.body_timer.finish();
                         return Poll::Ready(Some(Ok(Frame::trailers(clean))));
                     }
                 }
@@ -2464,6 +2475,11 @@ mod tests {
             &format!("grpc_pass grpc://{};", mock.addr),
         ))
         .await;
+        let before: serde_json::Value = serde_json::from_str(&crate::metrics::snapshot_json(
+            &crate::extra::Live::new(),
+            &config,
+        ))
+        .unwrap();
         let first = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
         assert!(
             first.contains("200") && first.contains("counted-body"),
@@ -2537,6 +2553,20 @@ mod tests {
             ("headers_micros_total", stats.headers_micros_total),
         ] {
             assert_eq!(pools[0][field].as_u64(), Some(expected), "{field}: {json}");
+        }
+
+        // Гистограммы фаз gRPC наполняются теми же реальными запросами.
+        for (name, minimum) in [
+            ("grpc_connect_duration_ms", 1),
+            ("grpc_headers_duration_ms", 2),
+            ("grpc_body_duration_ms", 2),
+        ] {
+            let before_count = before["histograms"][name]["count"].as_u64().unwrap();
+            let after_count = json["histograms"][name]["count"].as_u64().unwrap();
+            assert!(
+                after_count >= before_count + minimum,
+                "{name}: before={before}, after={json}"
+            );
         }
 
         running.stop().await;

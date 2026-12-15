@@ -691,9 +691,167 @@ Nginr сохранил ~98,2 % goodput nginx, показал чуть выше �
 - Overhead дополнительных enabled-спанов не перезамерялся в этой итерации: выключенная трассировка остаётся no-op без Instant/alloc; при включённой добавляются дочерние спаны (ограничены max spans на trace), поэтому прежние −2,1% RPS/1% относятся к итерации17 и новый полный набор фильтров/доступа/apps может стоить несколько больше. Нужен отдельный нагрузочный замер с реальным коллектором.
 - Остаются: `tracestate`/baggage, OTLP/gRPC (есть HTTP JSON+protobuf), TLS connection→HTTP requests один trace, per-UDP-client разбивка, точные app read_header/body, access active count/key kind, прочие reply/image/XSLT overhead метрики; документация обновлена в этой же итерации.
 
+## Итерация 19 — 2026-12-15: нагрузочная проверка TRACE-001 с реальным OTLP-коллектором
+
+Проверен release `nginr-bench:iter12` (полный набор спанов итерации18). Коллектор — локальный Python OTLP/HTTP JSON на14318, доступный контейнеру через Docker host gateway; он принимал POST, парсил JSON и считал spans/bytes. Locust100 пользователей,30с,`RUST_LOG=warn`, Docker-сценарии `proxy_pooled`, `grpc`, `cache_hot` (прогрет один ключ, диск удалён, все запросы из RAM). Каждый sampling-режим запускал свежий контейнер; ошибок запросов во всех12 прогонах0. Это одиночные последовательные серии без повторов, возможен шум/GC; цифры — не SLA.
+
+### `proxy_pooled`, один HTTP-прокси с keepalive
+
+| sampling | запросов | rps | Δrps | p50 / p95 / p99, мс | collector spans |
+|---:|---:|---:|---:|---|---:|
+| 0 (off) | 50 795 | 1718,92 | — | 38 / 45 / 57 | 0 |
+| 1 % | 49 695 | 1674,46 | −2,59 % | 40 / 48 / 59 | 5 390 |
+| 5 % | 50 594 | 1707,25 | −0,68 % | 39 / 45 / 55 | 27 237 |
+| 100 % | 48 925 | 1650,14 | −4,00 % | 40 / 53 / 68 | 74 839 |
+
+На1–5% throughput в пределах3%; p95 абсолютно +3мс на1% (≈+6,7%) и0мс на5% относительно baseline45. Стоит учитывать шум: 5% серия оказалась быстрее1% по rps. На100% exporter не успевает: при ~10,8 spans/trace ожидалось≈527k spans, доставлено74,8k (~14%); bounded queue дропает, запросы при этом не ошибаются и rps −4%, p95 +8мс.
+
+### `grpc`, один апстрим, пул h2
+
+| sampling | запросов | rps | Δrps | p50 / p95 / p99, мс | collector spans |
+|---:|---:|---:|---:|---|---:|
+| 0 (off) | 46 495 | 1567,30 | — | 44 / 53 / 68 | 0 |
+| 1 % | 45 097 | 1521,50 | −2,92 % | 45 / 57 / 70 | 4 120 |
+| 5 % | 43 195 | 1457,58 | −7,00 % | 48 / 60 / 77 | 21 210 |
+| 100 % | 44 886 | 1514,60 | −3,36 % | 45 / 57 / 70 | 158 741 |
+
+Коллектор получил≈9,82 spans/trace; на5% доставка полная (≈21,2k), на100% из ожидаемых≈441k дошло158,7k (~36%) — очередь/exporter перегружены, потерь запросов нет. Разброс: 5% неожиданно медленнее100% по rps/p95, поэтому одну серию нельзя трактовать как точную функцию sampling. В среднем gRPC instrumentation заметно дороже static: при1% rps −2,9%, p95 +4мс; цель≤3% по throughput выполнена на границе, по относительному p95 (+7,5%) — нет. Нужен повтор/профилирование или снижение объёма обязательных tail-спанов; это честный выявленный остаток, не скрываем.
+
+### `cache_hot`, попадания в RAM без диска
+
+| sampling | запросов | rps | Δrps | p50 / p95 / p99, мс | collector spans |
+|---:|---:|---:|---:|---|---:|
+| 0 (off) | 51 186 | 1731,36 | — | 37 / 47 / 62 | 0 |
+| 1 % | 50 295 | 1695,89 | −2,05 % | 38 / 51 / 71 | 3 626 |
+| 100 % | 49 589 | 1675,34 | −3,24 % | 37 / 56 / 64 | 91 336 |
+
+≈7,2 spans/trace; при1% доставка полная (503 trace×7,2≈3,6k). Throughput −2,05% в пределах3%, но p95 +4мс (≈+8,5%), p99 +9мс. На100% доставлено91,3k из ожидаемых≈357k (~26%); запросы без ошибок.
+
+### Выводы по перегрузке exporter/очереди
+
+- При1–5% head-sampling штатный OTLP/HTTP JSON-коллектор успевает (полные наборы на proxy1/5, gRPC5, cache1; gRPC1 недобор около7% может быть выборочным шумом/хвостом, требуется повтор). При100% на высоком RPS queue переполняется: span'ы теряются, но запросы не блокируются и ошибок нет — bounded queue работает как задумано. Для прода рекомендуемый sampling ≤1–5%; 100% использовать только на низком RPS/короткой диагностике или увеличивать мощности коллектора/очереди.
+- Целевой бюджет≤3% по throughput на1% выполнен во всех трёх сценариях на границе (proxy−2,6%, gRPC−2,9%, cache−2,05%). По p95 цель не подтверждена: абсолютный рост3–4мс при базовых45–53мс даёт6–8%; это важный остаток. Вероятная причина — обязательные tail-спаны пишутся для всех запросов, даже не попавших в head-sampling (чтобы сохранить ошибки/медленные). Варианты: профилировать аллокации/время Recorder, уменьшить max spans/число instrumentation точек на горячем пути, ввести отдельный режим «только head» без tail для сверхнизкой задержки, либо считать бюджет в абсолютных мс. Нужны повторные A/B-замеры.
+- Graceful shutdown/недоступный/медленный коллектор и 30-минутный soak ещё не завершены в этой серии; они выполняются после появления метрик `trace::stats` в HTTP-снимке (следующая итерация), чтобы видеть dropped/failed/enqueued количественно. Ранее core harness подтверждал flush/shutdown на малом объёме.
+
+## Итерация 20 — 2026-12-15: пункт4 — гистограммы/перцентили, trace health и защищённый HTTP-эндпоинт метрик
+
+- Новый [src/hist.rs](../src/hist.rs): `Histogram` — фиксированные корзины `[AtomicU64;16]` + count/sum_ms/max_ms, saturating RMW, без блокировок/аллокаций/форматирования на горячем пути. Границы мс:1,2,5,10,25,50,100,250,500,1000,2500,5000,10000,30000,60000,+Inf. В [src/metrics.rs](../src/metrics.rs) статический реестр15 гистограмм:
+  - `http_request_duration_ms` + по классам `_1xx,_2xx,_3xx,_4xx,_5xx,_other`;
+  - `proxy_connect_duration_ms`, `proxy_headers_duration_ms`, `proxy_body_duration_ms`;
+  - `grpc_connect_duration_ms`, `grpc_headers_duration_ms`, `grpc_body_duration_ms`;
+  - `cache_lookup_duration_ms`, `cache_store_duration_ms`.
+- JSON-снимок (периодический target `metrics` и HTTP) получил top-level `histograms`: имя → `{count,sum_ms,buckets:[{le,count}],p50_ms,p95_ms,p99_ms}`. Корзины кумулятивные, последняя `+Inf` кодируется `le:null`; перцентили приближённые — верхняя граница корзины (для +Inf — наблюдённый max), при count0 — null. Снимок Relaxed/неатомарный. Поля `http/caches/grpc_pools/proxy_upstreams` сохранены.
+- Добавлен top-level `trace`: enabled, enqueued_traces, exported_traces, dropped_traces, failed_exports, dropped_spans, exported_spans напрямую из `trace::stats()` — теперь потери/ошибки экспортёра видны эксплуатации. Гистограммы всегда включены (несколько атомарных операций на наблюдение), per-label разбивки нет — низкая кардинальность.
+- Инструментирование реальных длительностей: HTTP root в `AccessBody::finish` (H1/H2/H3, все исходы, уже существующий duration_ms); proxy connect (существующий Instant), headers, body до конца/error/drop, cache lookup фактический и store buffered/stream writer; gRPC connect/headers/body (PhaseTimer в UpBody, ровно один finish/Drop). Существующие счётчики/суммы не тронуты. Body-фазы proxy/gRPC могут включать обратное давление потребителя/кэша; lookup не наблюдает bypass до вызова CacheZone; encode-ошибки до store не входят.
+- **HTTP-эндпоинт метрик**, [src/server.rs](../src/server.rs) + metrics.rs: env **`NGINR_METRICS_LISTEN`** (SocketAddr, default отсутствует = выключен; независим от `NGINR_METRICS_INTERVAL_MS`) и **`NGINR_METRICS_TOKEN`** (опциональный bearer, 1..4096 видимых ASCII без пробелов). Без токена разрешён только loopback 127.0.0.0/8 или ::1; не-loopback без токена → ERROR, эндпоинт не стартует, основной сервер жив. Невалидный адрес/токен/bind error → ERROR и продолжение основной работы; токен не логируется и редактируется в Debug.
+- Маршруты: `GET /healthz` →200 `ok\n` (публичный); `GET /metrics` →200 `application/json`, `Cache-Control: no-store` с полным текущим JSON-снимком; без/неверный Authorization →401 + `WWW-Authenticate: Bearer` (два Authorization →401; Bearer case-insensitive, сравнение длина+XOR без раннего выхода). HEAD возвращает те же заголовки без тела; другие пути404; не GET/HEAD405 с Allow. Одно соединение = один запрос, `Connection: close`, лимит заголовков8КиБ/431, timeout чтения/записи5с/408, до64 одновременных через semaphore. TLS на самом эндпоинте нет: для не-loopback bearer и метрики идут открытым HTTP в доверенном контуре/через TLS-прокси — только loopback по умолчанию.
+- Тесты: `hist::tests`5 + metrics13 = +18, всего **363 lib +3 CLI, 0 failed**; проверены границы/кумулятивность/перцентили/saturating, форма JSON с histograms+trace, все7 полей TraceStats, реальные приросты proxy/gRPC/cache гистограмм от запросов, парсер env/loopback/no-leak/Debug-redaction, endpoint auth/401/no-store/404/health/HEAD/405/400 и реальный HTTP-запрос → рост гистограмм. `cargo clippy --offline --locked --all-targets -- -D warnings` exit0, rustfmt чистый. Smoke реальным процессом подтвердил `/metrics` с токеном/без, bind error, non-loopback отказ, отсутствие токена в логах. Overhead гистограмм отдельно не замерялся (несколько атомиков; ожидается доли процента, проверить в следующем A/B).
+- Ограничения: перцентили приближённые по корзинам; нет per-zone/per-upstream labels; HTTP endpoint plain HTTP/1.1 без keep-alive/TLS; гистограммы общепроцессные; снимок неатомарный; periodic-метрики и HTTP endpoint включаются независимо.
+
+## Итерация 21 — 2026-12-15: пункт5 — исправление нагрузочного стенда и повторная приёмка
+
+### Что было не так и что исправлено
+
+- [scripts/compare_backends.py](../scripts/compare_backends.py): четыре стендовых апстрима (HTTP/1.1 proxy с keep-alive, gRPC h2 с несколькими stream на соединение, SCGI/apps, TCP echo) переписаны на один **asyncio event loop** с backlog4096. Удалены per-connection Python-потоки/ThreadingHTTPServer и GIL-конкуренция. gRPC-сервер реализован h2 state machine, поддерживает несколько stream. SCGI больше не читает побайтно медленным thread-per-connection. Это устранило 3–5% таймаутов/502 у nginx и повысило пропускную способность апстримов.
+- Stream load-клиент теперь persistent TCP echo: одно соединение на пользователя, много обменов до EOF, а не новый connect/FIN на каждый байт. Это устранило исчерпание ephemeral-портов/TIME_WAIT bench-хоста (ранее после~26.8k успехов шла лавина ошибок).
+- Mail load-клиент: новый сокет на greeting (как требует сценарий), но после проверки приветствия закрывается с `SO_LINGER(1,0)` → RST, без TIME_WAIT; `read_line` читает чанками, не по байту. Главное — при `-Upstream container` load-клиент запускается **внутри Docker-сети** (`nginr-load-mail`), поэтому не упирается в лимит ~26.8k published-port соединений Docker Desktop. Хост в сеть через проброс порта не ходит.
+- [scripts/compare.ps1](../scripts/compare.ps1): новый параметр **`-Upstream container|host`** (default container). При container создаётся сеть `nginr-compare-net`, поднимается отдельный `nginr-upstream` из того же release-образа (python3+h2/hpack/hyperframe), IP контейнера подставляется в конфиги, nginx/nginr подключаются к сети. Обоим серверам одинаково заданы `net.ipv4.tcp_tw_reuse=1` и расширенный `ip_local_port_range` контейнера, чтобы холодный proxy/apps не упирался в ephemeral-порты. `-Upstream host` оставлен fallback. Новый **`-WarmupSeconds`** (default10): перед каждым Locust-измерением выполняется одинаковый warm-up для обоих серверов с теми же пользователями; warm-up CSV/status отдельные и в отчёт не входят. Timeout клиента не повышался.
+- [scripts/test_compare_backends.py](../scripts/test_compare_backends.py): старые73 + новые тесты async backend (HTTP keep-alive/32 parallel, SCGI, gRPC 2 stream, echo persistent)+parse/load; **79 Python-тестов OK**, py_compile/PowerShell Parser чисто.
+
+### Повторная приёмка iter12/iter13 (100 пользователей×60с,warn)
+
+| Сценарий | Было iter9 | Стало | Вердикт |
+|---|---|---|---|
+| proxy cold | nginx495.7/5.08%, nginr188.3/9.65% invalid | nginx1808.7/0, nginr1772.0/0 | **nginx**, валидно; nginr≈98.0% nginx |
+| apps | nginx164.8/11.21%, nginr226.1/7.83% invalid | nginx1774.5/0, nginr1828.2/0 | **nginr**, валидно |
+| stream | nginx3868/98.1%, nginr135/13.28% invalid | nginx12687.9/0, nginr12206.5/0 | **nginx**, валидно |
+| http | nginx0.11% invalid, nginr0 | nginx856.2/0.0078%(4/51043), nginr1446.2/0 | **nginr**, валидно после warmup |
+| reply | nginx0.05% valid, nginr0 | nginx834.4/0.0080%(4/49749), nginr1501.3/0 | **nginr**, валидно |
+| grpc | nginx3.11% invalid, nginr0 | nginx1539.1/0(91808), nginr1686.9/0(100686) | **nginr**, валидно |
+| extra | nginx0.04% valid, nginr0 | nginx865.4/0.0039%(2/51624), nginr1569.1/0 | **nginr**, валидно |
+| mail | nginx67.99%, nginr67.38% invalid | nginx2658.6/0(159567), nginr2631.1/0(157918) | **nginx** ~1%, валидно |
+
+- Proxy/apps/stream сняты на iter12; http/reply/grpc/extra/mail — на iter13. В этом проходе повторялись только затронутые сценарии; tls/access/vars/acme/proxy_pooled остаются по валидной части iter9. Все8 проблемных строк теперь валидны с нулём ошибок nginr; у nginx в http/reply/extra остались единичные стартовые таймауты (4/4/2), но доля ниже0.1%. nginx выиграл proxy/stream/mail, nginr — apps/http/reply/grpc/extra. `docs/locust-report.md` дополнен разделом повторной приёмки, `docs/locust-fixes.md` — «открытых строк нет». Полные артефакты сохранены в tmp на время проверки и затем удалены.
+- Остаточная оговорка: warmup10с резко снизил стартовые ошибки nginx, но 4 единичных на~50k всё ещё есть; это валидно по порогу0.1%, но не «идеально ноль». На коротком окне20с без warmup nginx ошибки были выше порога. Тестовый mail/stream использует Python-клиент; для сравнения достаточной точности это подходит, но нативный генератор всё ещё был бы строже.
+
+## Итерация 22 — 2026-12-15: пункт6 — vectored write/ленивые таймеры, multi-client и hot-tier
+
+### Реализованная низкорисковая оптимизация HTTP/1
+
+- В [src/http.rs](../src/http.rs) `LimitedIo` теперь реализует `poll_write_vectored`/`is_write_vectored`, делегирует capability внутреннего TcpStream/tokio-rustls TlsStream и сохраняет ту же семантику лимитера/таймаута/частичной записи. Раньше capability маскировалась: hyper H1 выбирал `WriteStrategy::Flatten` и копировал каждый 64КиБ body-чанк в Vec заголовков. Теперь используется `Queue`/writev без этого memcpy и лишнего растущего буфера на соединение. H2/H3 не затронуты (свой h2 codec).
+- Таймеры `LimitedIo` переведены с eager `Box::pin(sleep(timeout))` на каждый poll_write/flush/read к ленивому deadline: Sleep создаётся/поллится только при `Pending`. На быстром пути нет heap-аллокации и timer-wheel churn; inactivity-semantics сохранена (между успешными операциями простой не расходует timeout; deadline сбрасывается на успешной операции/ошибке как раньше).
+- Новые тесты(+4, http::tests53): vectored partial writes через mock-writer с ненулевым продвижением IoSlicesCursor, fallback не-векторного writer, timeout заблокированной vectored-записи, inactivity-based timeout после паузы > timeout. Существующие send_timeout/idle/header-timeout тесты зелёные.
+
+### A/B эффект на длинной статике32МиБ, один клиент (release iter12→iter13,7 серий)
+
+| Транспорт | iter12 медиана | iter13 медиана | Изменение |
+|---|---:|---:|---:|
+| plain HTTP/1.1 | 91,14 МБ/с / 0,368с | **99,14 МБ/с / 0,338с** | **+8,8% скорости**,−8,2% времени |
+| TLS HTTP/1.1 | 73,23 МБ/с / 0,458с | **77,16 МБ/с / 0,435с** | **+5,4%**,−5,0% времени |
+| TLS HTTP/2 | 99,54 МБ/с / 0,342с | **108,16 МБ/с / 0,317с** | **+8,7%**,−7,3% времени |
+
+Все ответы200 и ровно32МиБ. Улучшение затронуло и plain, и TLS H1 (векторная запись TlsStream), H2 также показал прирост в этой серии (возможно, часть — шум/меньшее CPU-давление; H2 кодек не менялся). Относительно исторических медиан nginx (plain~105, TLS H1~80.5, H2~101.8 МБ/с, снятых в других прогонах) iter13: plain≈94,4%, TLS H1≈95,9%, H2≈106,2% — межпрогонное сравнение с nginx приблизительное, надёжен парный iter12→iter13.
+
+### Multi-client статика (iter13,32МиБ; отдельные клиенты)
+
+- Четыре независимых Python-процесса (у каждого warm-up + один измеренный GET): plain сумма скоростей **300,0 МБ/с** против103,6 single (~2,9×); TLS H1 **246,4** против103,0 (~2,4×); TLS H2 **248,2** против107,3 (~2,3×). Это показывает отсутствие грубого глобального lock/сериализации статики: пропускная способность растёт с независимыми соединениями. Клиенты стартуют не строго по барьеру (Python startup/ warm-up), поэтому сумма скоростей — оценка, а не точный aggregate wall; отдельный p99/TTFB/CPU profiling не снимался.
+- Важное наблюдение: тот же тест четырьмя **потоками одного Python-процесса** дал plain223,1 МБ/с (~2,15×), TLS H1 205,6 (~2×), но TLS H2 всего100,4 МБ/с против107,3 single — артефакт GIL/конкуренции клиентских h2-потоков; отдельные процессы H2 дали248,2. Значит thread-based H2 результат нельзя трактовать как серверный bottleneck; для строгого multi-client H2 нужен нативный многопроцессный генератор и client CPU метрики.
+
+### Hot-tier 64КиБ…1МиБ — добавленные тесты(+4 proxy::tests81)
+
+- Точные границы: тела64КиБ,64КиБ+1,1МиБ успешно в hot и читаются из RAM;1МиБ+1 не кладётся, остаётся Disk/streaming. Заголовок X-Padding32КиБ не увеличивает hot_bytes: учитывается только payload, что подтверждает семантику бюджета и одновременно напоминает, что RSS>budget на overhead заголовков.
+- budget1МиБ: A=1МиБ,B=1МиБ → после B A вытеснена (hot_bytes=1МиБ, evictions1), B Hot, A Disk-hit и прогрев; при2МиБ и обращении к A затем store C вытесняется именно B (LRU защита accessed). hot_bytes==sum(body_len)≤budget.
+- inactive: hot_expired++, если диск тоже устарел — удаление без disk-hit; если disk mtime свежий — disk-hit и повторный прогрев; после удаления диска hot ещё жив до inactive.
+- Конкурентное давление: budget256КиБ,4 ключа×128КиБ=512КиБ=2×budget,4 reader×8 раундов +2 writer×2 ключа×6 раундов одновременно (timeout10с). Нет deadlock/битого тела; возможен временный None при overwrite rename, финально hot_bytes=budget, entries2,pending0. После тестов proxy81/всего371 lib — см. финальный прогон.
+
+### Вывод по остальным оптимизациям
+
+- `sendfile`: не внедрялся — plain уже поднялся до~94–99% исторического nginx, writev убрал конкретный лишний memcpy; сложный платформенный обход hyper Body остаётся низким приоритетом.
+- Async access log: не внедрялся — прежние A/B ~−3.7% nginr против~−4.6% nginx показали пропорциональную цену; новых подтверждений критического штрафа нет. Для длинных тел запись одна после конца тела.
+- TLS конкретных других hotspot не выявлено: Nagle выключен, ALPN/ring корректны, rustls sendable limit/буферы можно пробовать только по сисколлам/CPU profile; увеличение STREAM_FILE_CHUNK64→128КиБ и max_buf_size не менялись без доказательства пользы. Это possible future A/B, не обязательная правка.
+
+## Итерация 23 — 2026-12-15: пункт3 завершён — отказ коллектора, медленный экспорт, graceful flush и 30-минутный soak
+
+Все проверки на финальном `nginr-bench:iter13` с включённым защищённым `/metrics` (Bearer token),100 пользователей, статика http или proxy_pooled, `RUST_LOG=warn`.
+
+### Коллектор недоступен
+
+30с static http. Endpoint `127.0.0.1:14318` из контейнера не слушался (connection refused).
+
+| Режим | запросов | ошибок | rps | p50 / p95 / p99, мс | trace metrics |
+|---|---:|---:|---:|---|---|
+| disabled | 46 324 | 0 | 1561,24 | 43 / 54 / 65 | enabled=false, все0 |
+| 1 % sample, collector down | 45 495 | **0** | 1533,48 (−1,78%) | 44 / 53 / 60 | enqueued436, exported0, dropped_traces0, failed_exports221, dropped_spans0, exported_spans0 |
+
+Запросы не ошибаются и p95 не растёт; экспортёр считает неуспешные POST в failed_exports. Отсутствие коллектора не ломает основной сервер.
+
+### Медленный коллектор (каждый POST спит1000мс), trace timeout100мс, sampling100%
+
+15с static http: **21 921 запрос,0 ошибок**, rps1496,96; p50/p95/p99=46/57/74мс (disabled baseline выше43/54/65, throughput−4,1% при аварийном100% sampling). Trace metrics: enqueued2168, exported0, **dropped_traces19 753**, **failed_exports165**, dropped_spans0, exported_spans0. Коллектор в итоге обработал167 POST/10 688 spans/6,6МБ,errors0 — exporter уже истёк по100мс, но запросы не блокировались. Queue заполнилась и новые батчи дропались, как задумано bounded-политикой. Вывод: при проблемном коллекторе теряется телеметрия, не пользовательские запросы; алертить на failed_exports/dropped_traces обязательно.
+
+### Graceful shutdown
+
+Release iter13, sampling100%, нормальный коллектор. GET `/hello.txt`→200, сразу `docker stop -t5`: контейнер остановился с кодом0 за~405мс, коллектор получил1 POST/8 spans/4957байт. Вместе с прежним isolated-harness flush это подтверждает, что `trace::shutdown` дожидается очереди/батча, а не теряет его при штатной остановке.
+
+### 30-минутный soak: proxy_pooled, head-sampling5%, реальный коллектор, `/metrics`
+
+`nginr-bench:iter13`,100 пользователей, длительность1800с (фактически процесс/сбор ~1838с с остановкой), `NGINR_TRACE_SAMPLE_PERCENT=5`, endpoint локальный Python OTLP/HTTP JSON, `RUST_LOG=warn`. Полный собранный трафик: **3 058 883 запроса,0 ошибок**, rps**1699,72**, p50/p95/p99=**40/49/61мс**. За всё окно ни одного failed request, процесс не падал.
+
+- Trace metrics на момент замера после окна: enabled=true, enqueued149 145, exported147 593, **dropped_traces3 695**, **failed_exports321**, dropped_spans0, exported_spans1 623 524. Ожидаемо head-sampled ≈5%×3,06M≈152 944 trace; exported+failed+dropped≈151 609 близко к этому. Итог: доставлено≈96,7% выбранных trace, потеряно из-за переполнения очереди≈2,4%, ошибок POST≈0,2%; среднее≈11 spans/доставленный trace.
+- Коллектор: POST33 845, spans1 623 524 (совпадает с exported_spans), bytes876 112 355≈876МБ OTLP/JSON за30мин (~29МБ/мин), errors0. Это показывает цену JSON-экспорта на3000+ spans/s; для прода снижать sampling/использовать protobuf и масштабировать коллектор.
+- RSS контейнера: старт6,50МиБ → через1мин32,06 →2мин37,92 →10мин~52 →20мин~61 →29мин70,91 → последние замеры67,35/68,36/70,59/70,91/70,43МиБ (последние~4мин плато около68–71МиБ). Потоки постоянно33, CPU≈41–43% Docker stats. Роста без предела за30мин не видно, последние минуты стабилизировались, но память выросла примерно на64МиБ относительно старта. Вероятно высокий watermark очереди/бюджет аллокатора при 5% sampling (очередь до1024 батчей по64 spans), а не доказанная утечка; для строгого вывода нужен более длинный soak/heap profiling. Практический вывод: на высоком RPS 5% sampling с JSON и queue1024 может стоить десятки МиБ RSS; для прода начинать с1% и следить за trace::dropped_traces/RSS.
+- Во время soak collector errors0, но failed_exports321/dropped3695 подтверждают, что даже при работающем локальном коллекторе bursts не всегда успевают; запросы p95 49мс остались стабильны и не деградировали. Требуется алерт на trace::dropped_traces/failed_exports и, при необходимости, уменьшение default queue capacity/батча или protobuf.
+
+### Итог пунктов3–6
+
+- Пункт3 закрыт измерениями: collector-down, slow/timeout, graceful flush, 30-минутный soak. Выявлены/задокументированы остатки: gRPC1–5% overhead по p95 местами выше цели3%, 100% sampling теряет спаны при высоком RPS, soak RSS/дропы требуют тюнинга. Запросы при всех этих сценариях оставались без ошибок.
+- Пункт4 закрыт:15 гистограмм+percentiles, trace health в JSON, защищённый HTTP `/metrics`.
+- Пункт5 закрыт: proxy/apps/stream/http/reply/grpc/extra/mail повторно валидны, fixes пуст.
+- Пункт6: реализованы vectored write/ленивые таймеры с A/B +5,4–8,8% статики; hot-tier границы/давление покрыты тестами; multi-client scaling проверен, sendfile/async access log осознанно не внедрялись.
+- Финальные проверки после всех правок: **cargo test --offline --locked -- --test-threads=1 →371 библиотечный +3 CLI,0 failed** (~57с); clippy `-D warnings` exit0; `cargo fmt --all -- --check` exit0; Python **79 тестов OK**. Финальный образ **`nginr-bench:iter13`** собран из состояния до добавления только тестов hot-tier (runtime-код после сборки не менялся). Документация/README/context/plan/user/locust-report/fixes обновлены на371/79,iter13, env/метрики/trace/итоги приёмки. Коммит и push — в конце итерации.
+
 ## Следующие действия
 
-1. Нагрузочно проверить TRACE-001 после расширения: proxy_pooled/grpc/cache/apps/фильтры с реальным OTLP-коллектором, sampling1/5/100%, недоступный/медленный collector и 30-минутный soak; при необходимости поднять default max spans/sampling policy.
-2. Наблюдаемость второго уровня: гистограммы/перцентили upstream-фаз и HTTP-запросов, защищённый HTTP-эндпоинт метрик, алерты на trace::dropped_traces/failed_exports.
-3. Опционально: `tracestate`/baggage, OTLP/gRPC exporter, единый trace TLS-соединение→HTTP-запросы; SonarQube с токенами; расширенные soak-тесты chunked miss/hot-tier/H2.
-4. Новые оптимизации — только по профилю прод-сценария; текущие цели по статике/кэшу/gRPC/метрикам/трассировке/безопасности выполнены.
+1. По результатам soak: подобрать default `NGINR_TRACE_QUEUE_CAPACITY`/batch и protobuf для снижения RSS/дропов; повторить35–60-минутный soak с heap profiling, если рост RSS возобновится. Ввести алерты на trace::dropped_traces/failed_exports.
+2. При необходимости снизить gRPC tracing overhead: профиль Recorder/tail-спанов; рассмотреть режим «только head» без tail для latency-sensitive или увеличить default slow threshold.
+3. Опционально: `tracestate`/baggage, OTLP/gRPC, единый trace TLS-соединение→HTTP; нативный многопроцессный генератор для строгой multi-client матрицы и TLS CPU-профиля; native/musl/valgrind heap check.

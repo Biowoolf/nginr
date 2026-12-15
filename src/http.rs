@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, IoSlice};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -21,7 +21,7 @@ use hyper::{header, HeaderMap, Method, Request, Response, StatusCode, Uri, Versi
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, Sleep};
+use tokio::time::{sleep_until, Sleep};
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
@@ -716,6 +716,7 @@ impl AccessBody {
             return;
         };
         let duration_ms = u64::try_from(fields.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        crate::metrics::observe_http_response(fields.status, duration_ms);
         let (trace_id, span_id) = fields
             .trace_root
             .as_ref()
@@ -3882,7 +3883,9 @@ struct LimitedIo<S> {
     headers_done: bool,
     tail: [u8; 3],
     tail_len: usize,
+    read_deadline: Option<tokio::time::Instant>,
     read_sleep: Option<Pin<Box<Sleep>>>,
+    write_deadline: Option<tokio::time::Instant>,
     write_sleep: Option<Pin<Box<Sleep>>>,
     pace: Arc<Pace>,
     seen_epoch: u64,
@@ -3908,7 +3911,9 @@ impl<S> LimitedIo<S> {
             headers_done: false,
             tail: [0; 3],
             tail_len: 0,
+            read_deadline: None,
             read_sleep: None,
+            write_deadline: None,
             write_sleep: None,
             pace,
             seen_epoch: 0,
@@ -3924,27 +3929,59 @@ impl<S> LimitedIo<S> {
             self.headers_done = false;
             self.headers_seen = 0;
             self.tail_len = 0;
+            self.read_deadline = None;
             self.read_sleep = None;
             self.idle_phase = true;
         }
     }
 
-    fn arm_read(&mut self) {
-        if self.read_sleep.is_none() {
+    fn begin_read(&mut self) {
+        if self.read_deadline.is_none() {
             let pause = if self.idle_phase {
                 let ms = self.pace.idle_ms.load(Ordering::Relaxed);
                 Duration::from_millis(ms.max(1))
             } else {
                 self.read_timeout
             };
-            self.read_sleep = Some(Box::pin(sleep(pause)));
+            self.read_deadline = Some(tokio::time::Instant::now() + pause);
         }
     }
 
-    fn arm_write(&mut self) {
-        if self.write_sleep.is_none() {
-            self.write_sleep = Some(Box::pin(sleep(self.write_timeout)));
+    fn begin_write(&mut self) {
+        if self.write_deadline.is_none() {
+            self.write_deadline = Some(tokio::time::Instant::now() + self.write_timeout);
         }
+    }
+
+    /// Таймер создаётся только при реальном ожидании: успешные записи и чтения
+    /// не трогают timer wheel и не выделяют Sleep на каждый chunk.
+    fn poll_read_timer(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let deadline = self.read_deadline.expect("дедлайн чтения установлен");
+        if self.read_sleep.is_none() {
+            self.read_sleep = Some(Box::pin(sleep_until(deadline)));
+        }
+        self.read_sleep
+            .as_mut()
+            .expect("Sleep создан выше")
+            .as_mut()
+            .poll(cx)
+    }
+
+    fn poll_write_timer(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let deadline = self.write_deadline.expect("дедлайн записи установлен");
+        if self.write_sleep.is_none() {
+            self.write_sleep = Some(Box::pin(sleep_until(deadline)));
+        }
+        self.write_sleep
+            .as_mut()
+            .expect("Sleep создан выше")
+            .as_mut()
+            .poll(cx)
+    }
+
+    fn finish_write(&mut self) {
+        self.write_deadline = None;
+        self.write_sleep = None;
     }
 
     fn observe_headers(&mut self, new_bytes: &[u8]) -> bool {
@@ -3977,20 +4014,26 @@ where
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.sync_epoch();
-        this.arm_read();
-        if let Some(sleep) = this.read_sleep.as_mut() {
-            if sleep.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут чтения")));
-            }
+        this.begin_read();
+        let deadline = this.read_deadline.expect("дедлайн чтения установлен");
+        if tokio::time::Instant::now() >= deadline {
+            return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут чтения")));
         }
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if this.poll_read_timer(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут чтения")));
+                }
+                Poll::Pending
+            }
             Poll::Ready(Err(err)) => {
+                this.read_deadline = None;
                 this.read_sleep = None;
                 Poll::Ready(Err(err))
             }
             Poll::Ready(Ok(())) => {
+                this.read_deadline = None;
                 this.read_sleep = None;
                 if this.idle_phase && buf.filled().len() > before {
                     this.idle_phase = false;
@@ -4021,32 +4064,72 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.arm_write();
-        if let Some(sleep) = this.write_sleep.as_mut() {
-            if sleep.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
-            }
+        this.begin_write();
+        if tokio::time::Instant::now() >= this.write_deadline.expect("дедлайн записи установлен")
+        {
+            return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
         }
         match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                if this.poll_write_timer(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+                }
+                Poll::Pending
+            }
             Poll::Ready(Ok(n)) if n > 0 => {
-                this.write_sleep = None;
+                this.finish_write();
                 Poll::Ready(Ok(n))
             }
             other => other,
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.begin_write();
+        if tokio::time::Instant::now() >= this.write_deadline.expect("дедлайн записи установлен")
+        {
+            return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+        }
+        match Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+            Poll::Pending => {
+                if this.poll_write_timer(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+                }
+                Poll::Pending
+            }
+            Poll::Ready(Ok(n)) if n > 0 => {
+                this.finish_write();
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.arm_write();
-        if let Some(sleep) = this.write_sleep.as_mut() {
-            if sleep.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
-            }
+        this.begin_write();
+        if tokio::time::Instant::now() >= this.write_deadline.expect("дедлайн записи установлен")
+        {
+            return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
         }
         match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                if this.poll_write_timer(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+                }
+                Poll::Pending
+            }
             Poll::Ready(Ok(())) => {
-                this.write_sleep = None;
+                this.finish_write();
                 Poll::Ready(Ok(()))
             }
             other => other,
@@ -4055,15 +4138,20 @@ where
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.arm_write();
-        if let Some(sleep) = this.write_sleep.as_mut() {
-            if sleep.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
-            }
+        this.begin_write();
+        if tokio::time::Instant::now() >= this.write_deadline.expect("дедлайн записи установлен")
+        {
+            return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
         }
         match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                if this.poll_write_timer(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "таймаут записи")));
+                }
+                Poll::Pending
+            }
             Poll::Ready(Ok(())) => {
-                this.write_sleep = None;
+                this.finish_write();
                 Poll::Ready(Ok(()))
             }
             other => other,
@@ -6470,5 +6558,319 @@ mod tests {
         assert_eq!(trace_i64(auth, "http.response.status_code"), Some(502));
         assert_eq!(trace_text(auth, "error.kind"), Some("connect"));
         assert_eq!(auth.outcome, "error");
+    }
+
+    fn limited_io_pace() -> Arc<Pace> {
+        Arc::new(Pace {
+            epoch: AtomicU64::new(0),
+            idle_ms: AtomicU64::new(75_000),
+        })
+    }
+
+    #[tokio::test]
+    async fn limited_io_vectored_writes_preserve_slices_and_partial_writes() {
+        struct RecordingIo {
+            output: Vec<u8>,
+            vectored_calls: usize,
+            plain_calls: usize,
+            max_write: usize,
+        }
+
+        impl AsyncWrite for RecordingIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.plain_calls += 1;
+                Poll::Ready(Err(io::Error::other("ожидалась vectored-запись")))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls += 1;
+                let mut left = self.max_write;
+                let mut total = 0;
+                for buf in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let n = buf.len().min(left);
+                    self.output.extend_from_slice(&buf[..n]);
+                    left -= n;
+                    total += n;
+                }
+                Poll::Ready(Ok(total))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut io = LimitedIo::new(
+            RecordingIo {
+                output: Vec::new(),
+                vectored_calls: 0,
+                plain_calls: 0,
+                max_write: 5,
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            8192,
+            limited_io_pace(),
+            false,
+        );
+        assert!(io.is_write_vectored());
+
+        let buffers = [
+            b"abc".to_vec(),
+            Vec::new(),
+            b"defghij".to_vec(),
+            b"kl".to_vec(),
+        ];
+        let mut offsets = vec![0usize; buffers.len()];
+        let total: usize = buffers.iter().map(Vec::len).sum();
+        let mut written = 0;
+        while written < total {
+            let mut slices = Vec::new();
+            for (buf, offset) in buffers.iter().zip(&offsets) {
+                if *offset < buf.len() {
+                    slices.push(IoSlice::new(&buf[*offset..]));
+                }
+            }
+            let n = std::future::poll_fn(|cx| Pin::new(&mut io).poll_write_vectored(cx, &slices))
+                .await
+                .unwrap();
+            assert!(n > 0 && n <= total - written, "n={n}");
+            let mut left = n;
+            for (buf, offset) in buffers.iter().zip(offsets.iter_mut()) {
+                if left == 0 {
+                    break;
+                }
+                let take = (buf.len() - *offset).min(left);
+                *offset += take;
+                left -= take;
+            }
+            assert_eq!(left, 0);
+            written += n;
+        }
+
+        assert_eq!(io.inner.output.as_slice(), b"abcdefghijkl");
+        assert_eq!(io.inner.plain_calls, 0);
+        assert_eq!(
+            io.inner.vectored_calls, 3,
+            "max_write=5 должен дать частичные записи"
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_io_vectored_falls_back_for_plain_writer() {
+        struct PlainIo {
+            output: Vec<u8>,
+            plain_calls: usize,
+            max_write: usize,
+        }
+
+        impl AsyncWrite for PlainIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.plain_calls += 1;
+                let n = buf.len().min(self.max_write);
+                self.output.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut io = LimitedIo::new(
+            PlainIo {
+                output: Vec::new(),
+                plain_calls: 0,
+                max_write: 4,
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            8192,
+            limited_io_pace(),
+            false,
+        );
+        assert!(!io.is_write_vectored());
+        let first = std::future::poll_fn(|cx| {
+            Pin::new(&mut io)
+                .poll_write_vectored(cx, &[IoSlice::new(b"ab"), IoSlice::new(b"cdefgh")])
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            first, 2,
+            "не-векторный writer пишет только первый непустой буфер"
+        );
+        let mut rest: &[u8] = b"cdefgh";
+        while !rest.is_empty() {
+            let n = std::future::poll_fn(|cx| {
+                Pin::new(&mut io).poll_write_vectored(cx, &[IoSlice::new(rest)])
+            })
+            .await
+            .unwrap();
+            assert!(n > 0);
+            rest = &rest[n..];
+        }
+        assert_eq!(io.inner.output.as_slice(), b"abcdefgh");
+        assert!(io.inner.plain_calls > 0);
+    }
+
+    #[tokio::test]
+    async fn limited_io_vectored_write_times_out_when_blocked() {
+        struct PendingIo {
+            vectored_calls: usize,
+        }
+
+        impl AsyncWrite for PendingIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls += 1;
+                Poll::Pending
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let mut io = LimitedIo::new(
+            PendingIo { vectored_calls: 0 },
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+            8192,
+            limited_io_pace(),
+            false,
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                Pin::new(&mut io).poll_write_vectored(cx, &[IoSlice::new(b"abc")])
+            }),
+        )
+        .await
+        .expect("LimitedIo должен сам снять таймаут");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(
+            io.inner.vectored_calls, 1,
+            "после истечения таймаута inner не опрашивается"
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_io_vectored_write_timeout_is_inactivity_based() {
+        struct ScriptedIo {
+            first: bool,
+        }
+
+        impl AsyncWrite for ScriptedIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                if self.first {
+                    self.first = false;
+                    Poll::Ready(Ok(1))
+                } else {
+                    Poll::Pending
+                }
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let mut io = LimitedIo::new(
+            ScriptedIo { first: true },
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+            8192,
+            limited_io_pace(),
+            false,
+        );
+        let first = std::future::poll_fn(|cx| {
+            Pin::new(&mut io).poll_write_vectored(cx, &[IoSlice::new(b"abc")])
+        })
+        .await
+        .unwrap();
+        assert_eq!(first, 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                Pin::new(&mut io).poll_write_vectored(cx, &[IoSlice::new(b"abc")])
+            }),
+        )
+        .await
+        .expect("вторая операция должна сама снять таймаут");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "простой между успешными операциями не должен расходовать write timeout"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

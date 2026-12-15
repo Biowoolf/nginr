@@ -1,6 +1,8 @@
 """Фоны для сравнения и клиент потока и почты. Locust сюда не входит."""
 
 import argparse
+import asyncio
+import contextlib
 import csv
 import http.client
 import json
@@ -8,10 +10,9 @@ import math
 import os
 import socket
 import ssl
-import sys
+import struct
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import h2.config
@@ -72,9 +73,9 @@ def http_exchange(port, case):
         return f"обрыв {type(err).__name__}", b""
 
 
-def tcp_exchange(port, case):
+def tcp_exchange(port, case, host="127.0.0.1"):
     try:
-        sock = socket.create_connection(("127.0.0.1", port), 5)
+        sock = socket.create_connection((host, port), 5)
         sock.settimeout(5)
         if case["kind"] == "smtp":
             data = read_line(sock)
@@ -82,24 +83,61 @@ def tcp_exchange(port, case):
             ok = data == case["greeting"]
             return ok, data
         sock.sendall(case["payload"])
-        got = sock.recv(len(case["payload"]))
+        got = recv_exact(sock, len(case["payload"]))
         sock.close()
         return got == case["payload"], got
     except OSError as err:
         return False, f"обрыв {type(err).__name__}".encode()
 
 
-def read_line(sock):
+def read_line(sock, limit=512):
+    """Прочитать строку до \\n, не делая recv(1) на каждый байт."""
     data = b""
-    while not data.endswith(b"\n") and len(data) < 512:
-        chunk = sock.recv(1)
+    while b"\n" not in data and len(data) < limit:
+        chunk = sock.recv(min(4096, limit - len(data)))
         if not chunk:
             break
         data += chunk
-    return data
+    newline = data.find(b"\n")
+    if newline != -1:
+        return data[: newline + 1]
+    return data[:limit]
 
 
-def probe_result(name, nginx_port, nginr_port):
+def recv_exact(sock, size):
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def abortive_close(sock):
+    """Закрыть клиентский сокет RST, не оставляя TIME_WAIT на bench-хосте.
+
+    Нужно для mail, где каждый замер — новое SMTP-соединение: обычный close
+    после FIN исчерпывает эфемерные порты Windows задолго до конца окна
+    (в iter9 оба сервера получили ~26.8k успешных greeting и затем лавину
+    ошибок connect). Greeting уже прочитан и проверен до закрытия.
+    """
+    try:
+        linger = (
+            struct.pack("hh", 1, 0) if os.name == "nt" else struct.pack("ii", 1, 0)
+        )
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def probe_result(name, nginx_port, nginr_port, nginx_host="127.0.0.1", nginr_host="127.0.0.1"):
     case = CASES[name]
     if case["kind"] == "http":
         left = http_exchange(nginx_port, case)
@@ -112,8 +150,8 @@ def probe_result(name, nginx_port, nginr_port):
             "nginx_sample": show(*left),
             "nginr_sample": show(*right),
         }
-    _left_ok, left = tcp_exchange(nginx_port, case)
-    _right_ok, right = tcp_exchange(nginr_port, case)
+    _left_ok, left = tcp_exchange(nginx_port, case, nginx_host)
+    _right_ok, right = tcp_exchange(nginr_port, case, nginr_host)
     return {
         "match": left == right,
         "request": case["request"],
@@ -130,38 +168,12 @@ def percentile(values, percent):
     return float(ordered[rank - 1])
 
 
-def one_tcp(port, case):
-    started = time.perf_counter()
-    ok, _payload = tcp_exchange(port, case)
-    elapsed = (time.perf_counter() - started) * 1000
-    return ok, elapsed
+LOAD_CONNECT_TIMEOUT = 5.0
+LOAD_IO_TIMEOUT = 5.0
 
 
-def load_tcp(name, port, seconds, users):
-    case = CASES[name]
-    latencies = []
-    errors = 0
-    lock = threading.Lock()
-    stop_at = time.perf_counter() + seconds
-
-    def worker():
-        nonlocal errors
-        while time.perf_counter() < stop_at:
-            ok, elapsed = one_tcp(port, case)
-            with lock:
-                latencies.append(elapsed)
-                if not ok:
-                    errors += 1
-
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(users)]
-    started = time.perf_counter()
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    elapsed = max(time.perf_counter() - started, 0.001)
+def _load_result(latencies, errors, label, elapsed):
     total = len(latencies)
-    label = "220" if case["kind"] == "smtp" else "байт"
     statuses = {label: total - errors}
     if errors:
         statuses["ошибка"] = errors
@@ -173,6 +185,126 @@ def load_tcp(name, port, seconds, users):
         "total": total,
         "statuses": statuses,
     }
+
+
+async def _stream_load_async(port, payload, seconds, users, host="127.0.0.1"):
+    """Persistent TCP echo на пользователя: 1 соединение, много обменов.
+
+    Раньше load_tcp открывал новое TCP-соединение на каждый байт и закрывал
+    его активным FIN. На Windows это оставляло десятки тысяч сокетов в
+    TIME_WAIT за минуту и после ~26.8k соединений оба сервера (включая nginx)
+    получали лавину ошибок connect. Теперь stream меряет пропускную
+    способность установленного TCP-туннеля без churn эфемерных портов.
+    """
+    loop = asyncio.get_running_loop()
+    stop_at = loop.time() + seconds
+    latencies = []
+    errors = 0
+
+    async def worker():
+        nonlocal errors
+        reader = None
+        writer = None
+
+        async def close_connection():
+            nonlocal reader, writer
+            if writer is not None:
+                writer.close()
+                with contextlib.suppress(OSError, ConnectionError):
+                    await writer.wait_closed()
+            reader = None
+            writer = None
+
+        try:
+            while loop.time() < stop_at:
+                if writer is None:
+                    started = time.perf_counter()
+                    try:
+                        reader, writer = await asyncio.wait_for(
+                            asyncio.open_connection(host, port),
+                            timeout=LOAD_CONNECT_TIMEOUT,
+                        )
+                    except (asyncio.TimeoutError, OSError, ConnectionError):
+                        errors += 1
+                        latencies.append((time.perf_counter() - started) * 1000.0)
+                        await asyncio.sleep(0.005)
+                        continue
+                started = time.perf_counter()
+                try:
+                    writer.write(payload)
+                    await asyncio.wait_for(writer.drain(), timeout=LOAD_IO_TIMEOUT)
+                    got = await asyncio.wait_for(
+                        reader.readexactly(len(payload)), timeout=LOAD_IO_TIMEOUT
+                    )
+                    latencies.append((time.perf_counter() - started) * 1000.0)
+                    if got != payload:
+                        errors += 1
+                        await close_connection()
+                except (
+                    asyncio.TimeoutError,
+                    OSError,
+                    ConnectionError,
+                    asyncio.IncompleteReadError,
+                ):
+                    errors += 1
+                    latencies.append((time.perf_counter() - started) * 1000.0)
+                    await close_connection()
+                    await asyncio.sleep(0.001)
+        finally:
+            await close_connection()
+
+    started = time.perf_counter()
+    await asyncio.gather(*(worker() for _ in range(users)))
+    elapsed = max(time.perf_counter() - started, 0.001)
+    return latencies, errors, elapsed
+
+
+def load_tcp(name, port, seconds, users, host="127.0.0.1"):
+    case = CASES[name]
+    if case["kind"] == "tcp":
+        latencies, errors, elapsed = asyncio.run(
+            _stream_load_async(port, case["payload"], seconds, users, host)
+        )
+        return _load_result(latencies, errors, "байт", elapsed)
+    if case["kind"] != "smtp":
+        raise ValueError(f"неизвестный kind {case['kind']}")
+
+    latencies = []
+    errors = 0
+    lock = threading.Lock()
+    stop_at = time.perf_counter() + seconds
+
+    def smtp_worker():
+        nonlocal errors
+        while time.perf_counter() < stop_at:
+            started = time.perf_counter()
+            sock = None
+            ok = False
+            try:
+                sock = socket.create_connection((host, port), LOAD_CONNECT_TIMEOUT)
+                sock.settimeout(LOAD_IO_TIMEOUT)
+                data = read_line(sock)
+                ok = data == case["greeting"]
+            except OSError:
+                ok = False
+            elapsed = (time.perf_counter() - started) * 1000.0
+            if sock is not None:
+                abortive_close(sock)
+            with lock:
+                latencies.append(elapsed)
+                if not ok:
+                    errors += 1
+
+    threads = [
+        threading.Thread(target=smtp_worker, daemon=True) for _ in range(users)
+    ]
+    started = time.perf_counter()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed = max(time.perf_counter() - started, 0.001)
+    return _load_result(latencies, errors, "220", elapsed)
 
 
 def read_history(path):
@@ -324,122 +456,130 @@ def set_nodelay(conn):
         pass
 
 
-class ProxyServer(ThreadingHTTPServer):
-    """HTTP-апстрим для proxy: очередь 1024, daemon-потоки, без шумных трейсов."""
-
-    request_queue_size = 1024
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def get_request(self):
-        conn, addr = super().get_request()
-        set_nodelay(conn)
-        return conn, addr
-
-    def handle_error(self, request, client_address):
-        exc = sys.exc_info()[1]
-        if isinstance(
-            exc,
-            (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, TimeoutError),
-        ):
-            # Клиент/прокси закрыл соединение раньше ответа — штатная ситуация
-            # для апстрима, не засоряем stderr трейсбеками.
-            return
-        super().handle_error(request, client_address)
-
-
-class ProxyHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    # Один sendall на заголовки и тело: меньше syscalls и пакетов, чем
-    # send_response + send_header + end_headers + отдельная запись тела.
-    PROXY_RESPONSE = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Type: text/plain\r\n"
-        b"Content-Length: 7\r\n"
-        b"\r\n"
-        b"proxied"
-    )
-
-    def do_GET(self):
-        try:
-            self.wfile.write(self.PROXY_RESPONSE)
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-            self.close_connection = True
-
-    def log_message(self, fmt, *args):
-        return
-
-
 # Стендовые апстримы должны быть доступны контейнерам через интерфейс
 # Docker-хоста. Для изоляции можно задать NGINR_BACKEND_HOST=127.0.0.1
 # (например, при локальных запусках без контейнеров).
 BACKEND_HOST = os.environ.get("NGINR_BACKEND_HOST", "0.0.0.0")
+# Backlog listen-очереди asyncio-серверов (раньше HTTP был 5/1024, а
+# самописные accept — 1024). Это не заменяет немедленный accept event loop.
+BACKEND_BACKLOG = 4096
+BACKEND_IO_LIMIT = 65536
+
+# Один write на заголовки и тело: меньше syscalls/пакетов на горячем пути.
+PROXY_RESPONSE = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"Content-Type: text/plain\r\n"
+    b"Content-Length: 7\r\n"
+    b"\r\n"
+    b"proxied"
+)
+SCGI_RESPONSE = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+    b"Content-Length: 4\r\nConnection: close\r\n\r\npong"
+)
 
 
-def serve_proxy(port):
-    server = ProxyServer((BACKEND_HOST, port), ProxyHandler)
-    server.serve_forever()
-
-
-def serve_accept(port, handler):
-    sock = socket.socket()
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((BACKEND_HOST, port))
-    sock.listen(1024)
-    while True:
-        try:
-            conn, _addr = sock.accept()
-        except InterruptedError:
+def parse_http_head(head):
+    """Разобрать HTTP/1.x заголовки для стендового proxy-апстрима."""
+    lines = head.split(b"\r\n")
+    if not lines or not lines[0]:
+        raise ValueError("пустой HTTP-запрос")
+    request = lines[0].split()
+    if len(request) != 3:
+        raise ValueError("не разобрана строка запроса")
+    method, target, version = request
+    headers = {}
+    for line in lines[1:]:
+        if not line or b":" not in line:
             continue
-        except OSError:
-            # Например, соединение сброшено до accept(). Не роняем фоновый
-            # сервер: иначе все последующие сценарии останутся без апстрима.
-            time.sleep(0.05)
-            continue
-        set_nodelay(conn)
-        threading.Thread(target=handler, args=(conn,), daemon=True).start()
+        name, value = line.split(b":", 1)
+        headers[name.strip().lower()] = value.strip().lower()
+    return method, target, version, headers
 
 
-def scgi_one(conn):
+async def _close_writer(writer):
     try:
-        conn.settimeout(30)
-        buf = b""
-        while b":" not in buf:
-            chunk = conn.recv(1)
-            if not chunk:
-                return
-            buf += chunk
-            if len(buf) > 20:
-                return
-        length = int(buf[:-1])
-        rest = b""
-        while len(rest) < length + 1:
-            chunk = conn.recv(length + 1 - len(rest))
-            if not chunk:
-                return
-            rest += chunk
-        page = (
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-            b"Content-Length: 4\r\n\r\npong"
-        )
-        conn.sendall(page)
-    except (OSError, ValueError):
-        return
-    finally:
-        conn.close()
+        writer.close()
+    except Exception:
+        pass
+    with contextlib.suppress(OSError, ConnectionError):
+        await writer.wait_closed()
 
 
-def echo_one(conn):
+async def _handle_http(reader, writer):
+    """Асинхронный HTTP/1.1 keep-alive апстрим для proxy/прокси-пула."""
+    set_nodelay(writer.get_extra_info("socket"))
     try:
-        conn.settimeout(30)
-        data = conn.recv(64)
-        if data:
-            conn.sendall(data[:1])
-    except OSError:
-        return
+        while True:
+            head = await reader.readuntil(b"\r\n\r\n")
+            _method, _target, version, headers = parse_http_head(head)
+            length = int(headers.get(b"content-length", b"0") or b"0")
+            if length > 0:
+                await reader.readexactly(length)
+            connection = headers.get(b"connection", b"")
+            chunked = headers.get(b"transfer-encoding", b"") == b"chunked"
+            close = (
+                connection == b"close"
+                or chunked
+                or (version == b"HTTP/1.0" and connection != b"keep-alive")
+            )
+            writer.write(PROXY_RESPONSE)
+            await writer.drain()
+            if close:
+                break
+    except (
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+        asyncio.TimeoutError,
+        ConnectionError,
+        OSError,
+        ValueError,
+    ):
+        pass
     finally:
-        conn.close()
+        await _close_writer(writer)
+
+
+async def _handle_scgi(reader, writer):
+    """SCGI-апстрим (apps): один запрос на соединение, ответ pong."""
+    set_nodelay(writer.get_extra_info("socket"))
+    try:
+        prefix = await asyncio.wait_for(reader.readuntil(b":"), timeout=30)
+        if len(prefix) > 21:
+            return
+        length = int(prefix[:-1])
+        if length < 0:
+            return
+        await asyncio.wait_for(reader.readexactly(length + 1), timeout=30)
+        writer.write(SCGI_RESPONSE)
+        await writer.drain()
+    except (
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+        asyncio.TimeoutError,
+        ValueError,
+        ConnectionError,
+        OSError,
+    ):
+        pass
+    finally:
+        await _close_writer(writer)
+
+
+async def _handle_echo(reader, writer):
+    """TCP echo для stream: эхо каждого chunk, соединение живёт до EOF."""
+    set_nodelay(writer.get_extra_info("socket"))
+    try:
+        while True:
+            data = await reader.read(BACKEND_IO_LIMIT)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        await _close_writer(writer)
 
 
 def grpc_reply(h2c, stream_id, replied):
@@ -457,16 +597,18 @@ def grpc_reply(h2c, stream_id, replied):
     h2c.send_data(stream_id, b"grpc-ok", end_stream=True)
 
 
-def grpc_one(conn):
+async def _handle_grpc(reader, writer):
+    """Асинхронный HTTP/2 gRPC-апстрим: h2 state machine на соединение."""
+    set_nodelay(writer.get_extra_info("socket"))
     config = h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
     h2c = h2.connection.H2Connection(config=config)
     h2c.initiate_connection()
     replied = set()
     try:
-        conn.settimeout(60)
-        conn.sendall(h2c.data_to_send())
+        writer.write(h2c.data_to_send())
+        await writer.drain()
         while True:
-            data = conn.recv(65535)
+            data = await reader.read(BACKEND_IO_LIMIT)
             if not data:
                 break
             events = h2c.receive_data(data)
@@ -482,20 +624,72 @@ def grpc_one(conn):
                     grpc_reply(h2c, event.stream_id, replied)
             out = h2c.data_to_send()
             if out:
-                conn.sendall(out)
-    except (OSError, h2.exceptions.H2Error):
-        return
+                writer.write(out)
+                await writer.drain()
+    except (ConnectionError, OSError, h2.exceptions.H2Error):
+        pass
     finally:
-        conn.close()
+        await _close_writer(writer)
+
+
+async def start_backend_servers(host, ports=None, backlog=BACKEND_BACKLOG):
+    """Поднять все четыре стендовых апстрима в одном asyncio event loop."""
+    if ports is None:
+        ports = (19080, 19081, 19082, 19083)
+    proxy_port, grpc_port, scgi_port, echo_port = ports
+    servers = [
+        await asyncio.start_server(
+            _handle_http,
+            host,
+            proxy_port,
+            backlog=backlog,
+            limit=BACKEND_IO_LIMIT,
+            reuse_address=True,
+        ),
+        await asyncio.start_server(
+            _handle_grpc,
+            host,
+            grpc_port,
+            backlog=backlog,
+            limit=BACKEND_IO_LIMIT,
+            reuse_address=True,
+        ),
+        await asyncio.start_server(
+            _handle_scgi,
+            host,
+            scgi_port,
+            backlog=backlog,
+            limit=BACKEND_IO_LIMIT,
+            reuse_address=True,
+        ),
+        await asyncio.start_server(
+            _handle_echo,
+            host,
+            echo_port,
+            backlog=backlog,
+            limit=BACKEND_IO_LIMIT,
+            reuse_address=True,
+        ),
+    ]
+    return servers
+
+
+async def _serve_backends():
+    servers = await start_backend_servers(BACKEND_HOST)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        for server in servers:
+            server.close()
+        for server in servers:
+            await server.wait_closed()
 
 
 def command_serve(_args):
-    threading.Thread(target=serve_proxy, args=(19080,), daemon=True).start()
-    threading.Thread(target=serve_accept, args=(19081, grpc_one), daemon=True).start()
-    threading.Thread(target=serve_accept, args=(19082, scgi_one), daemon=True).start()
-    threading.Thread(target=serve_accept, args=(19083, echo_one), daemon=True).start()
-    while True:
-        time.sleep(3600)
+    try:
+        asyncio.run(_serve_backends())
+    except KeyboardInterrupt:
+        pass
 
 
 def command_probe(args):
@@ -521,9 +715,21 @@ def command_probe(args):
 
 
 def command_load(args):
-    probe = probe_result(args.scenario, args.nginx_port, args.nginr_port)
-    nginx = load_tcp(args.scenario, args.nginx_port, args.seconds, args.users)
-    nginr = load_tcp(args.scenario, args.nginr_port, args.seconds, args.users)
+    nginx_host = getattr(args, "nginx_host", "127.0.0.1")
+    nginr_host = getattr(args, "nginr_host", "127.0.0.1")
+    probe = probe_result(
+        args.scenario,
+        args.nginx_port,
+        args.nginr_port,
+        nginx_host=nginx_host,
+        nginr_host=nginr_host,
+    )
+    nginx = load_tcp(
+        args.scenario, args.nginx_port, args.seconds, args.users, host=nginx_host
+    )
+    nginr = load_tcp(
+        args.scenario, args.nginr_port, args.seconds, args.users, host=nginr_host
+    )
     row = {
         "scenario": args.scenario,
         "request": probe["request"],
@@ -1004,6 +1210,8 @@ def main():
     load.add_argument("--nginr-port", type=int, required=True)
     load.add_argument("--seconds", type=int, default=20)
     load.add_argument("--users", type=int, default=10)
+    load.add_argument("--nginx-host", default="127.0.0.1")
+    load.add_argument("--nginr-host", default="127.0.0.1")
     load.add_argument("--out", required=True)
 
     row = sub.add_parser("row")
