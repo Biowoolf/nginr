@@ -42,6 +42,12 @@ pub struct CacheZone {
     pub(super) levels: Vec<u8>,
     pub(super) state: Mutex<CacheState>,
     pub(super) ready: tokio::sync::OnceCell<()>,
+    /// Поколение таблицы lock-ов и записей кэша. Ожидающие
+    /// `proxy_cache_lock` подписываются на него и просыпаются после
+    /// освобождения lock или появления/замены cache-entry. Один
+    /// watch-канал на зону: ложные пробуждения для чужих ключей безопасны
+    /// (ожидающий повторно проверяет только свой ключ).
+    pub(super) lock_changed: tokio::sync::watch::Sender<u64>,
 }
 
 /// Учёт файлов кэша в памяти. Под `state` выполняются только короткие
@@ -66,6 +72,65 @@ pub(super) struct CacheState {
     /// параллельных запросов. Размер ограничен `uses_capacity()`.
     pub(super) uses: HashMap<String, UseEntry>,
     pub(super) use_tick: u64,
+    /// `proxy_cache_lock`: ключ — SHA256 cache-key (как имя файла), не
+    /// сам ключ. Записи удаляются при освобождении, так что таблица
+    /// ограничена числом одновременно идущих заполнений.
+    pub(super) locks: HashMap<String, CacheLockEntry>,
+    pub(super) lock_seq: u64,
+}
+
+/// Владелец cold-miss lock. `deadline` — момент, после которого другой
+/// запрос может забрать заполнение (`proxy_cache_lock_age`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CacheLockEntry {
+    pub(super) owner: u64,
+    pub(super) deadline: Instant,
+}
+
+/// RAII-владение lock-ом. Пока guard жив, он либо лежит на стеке
+/// заполняющего запроса (до ответа upstream), либо внутри `StoreBody`
+/// (до конца записи/отдачи тела). Drop снимает только свой lock (по
+/// owner-id): захваченный после `lock_age` новый владелец не пострадает
+/// от запоздалого освобождения старого.
+pub(super) struct CacheLockGuard {
+    pub(super) zone: Arc<CacheZone>,
+    pub(super) hash: String,
+    pub(super) owner: u64,
+}
+
+impl Drop for CacheLockGuard {
+    fn drop(&mut self) {
+        let removed = {
+            let mut state = lock(&self.zone.state);
+            if state
+                .locks
+                .get(&self.hash)
+                .is_some_and(|entry| entry.owner == self.owner)
+            {
+                state.locks.remove(&self.hash);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.zone.notify_lock_change();
+        }
+    }
+}
+
+/// Итог ожидания `proxy_cache_lock`.
+pub(super) enum LockWait {
+    /// Пока ждали, в кэше появилась свежая запись — отдать её как HIT.
+    Hit(Found),
+    /// Появилась просроченная запись: этот запрос становится её
+    /// обновляющим (как EXPIRED при обычном lookup).
+    Expired(Found, CacheLockGuard),
+    /// Lock захвачен этим запросом: идти в upstream и сохранять ответ.
+    Holder(CacheLockGuard),
+    /// `proxy_cache_lock_timeout` истёк, а чужой lock ещё жив: идти в
+    /// upstream, но ответ не сохранять (nginx: SCARCE → cacheable=0).
+    Timeout,
 }
 
 #[derive(Debug, Default)]
@@ -189,11 +254,46 @@ impl CacheZone {
             levels,
             state: Mutex::new(CacheState::default()),
             ready: tokio::sync::OnceCell::new(),
+            lock_changed: tokio::sync::watch::channel(0u64).0,
         })
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Разбудить ожидающих lock: изменился состав заполняющих или в кэше
+    /// появилась запись. Поколение только растёт; watch-получатели,
+    /// подписавшиеся заранее, не пропустят изменение между проверками.
+    pub(super) fn notify_lock_change(&self) {
+        self.lock_changed.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Захватить cold-miss lock для `hash` или продлить его после
+    /// `lock_age`. Пустой/истёкший слот занимается этим запросом.
+    fn acquire_lock_locked(
+        self: &Arc<Self>,
+        state: &mut CacheState,
+        hash: &str,
+        now: Instant,
+        age: Duration,
+    ) -> CacheLockGuard {
+        state.lock_seq = state.lock_seq.wrapping_add(1);
+        let owner = state.lock_seq;
+        state.locks.insert(
+            hash.to_string(),
+            CacheLockEntry {
+                owner,
+                deadline: now + age,
+            },
+        );
+        CacheLockGuard {
+            zone: Arc::clone(self),
+            hash: hash.to_string(),
+            owner,
+        }
     }
 
     pub(super) fn hot_entry_limit(&self) -> u64 {
@@ -279,6 +379,82 @@ impl CacheZone {
             hot_max_entry = stats.hot_max_entry,
             "cache stats"
         );
+    }
+}
+
+/// Ожидание `proxy_cache_lock` после холодного промаха (lock уже взят или
+/// занят другим запросом). Повторяет логику nginx-ожидания: пока чужой
+/// lock жив — ждать появления записи/освобождения lock, но не дольше
+/// `lock_timeout`; по истечении `lock_age` забрать заполнение себе; после
+/// `lock_timeout` уйти в upstream без сохранения (если lock всё ещё жив).
+///
+/// Все решения о владении принимаются под коротким std-Mutex состояния
+/// зоны; ожидание идёт на tokio watch + sleep, без удержания Mutex через
+/// `.await`. Ожидающий не держит никакого guard-а, поэтому его отмена
+/// ничего не освобождает и не влияет на владельца.
+pub(super) async fn wait_for_cache_lock(
+    zone: &Arc<CacheZone>,
+    key: &str,
+    want_body: bool,
+    age: Duration,
+    timeout: Duration,
+) -> LockWait {
+    let hash = cache_hash(key);
+    let mut changed = zone.lock_changed.subscribe();
+    let wait_deadline = Instant::now() + timeout;
+    loop {
+        // Как и nginx, перед очередной попыткой lock-а перечитываем кэш:
+        // пока мы ждали, владелец мог сохранить свежую запись.
+        if let Some(found) = zone.lookup(key, want_body).await {
+            if found.fresh {
+                return LockWait::Hit(found);
+            }
+            // Просроченная запись: этот запрос становится её обновляющим
+            // (аналог STALE/EXPIRED в nginx), lock переходит к нему.
+            let guard = {
+                let mut state = lock(&zone.state);
+                zone.acquire_lock_locked(&mut state, &hash, Instant::now(), age)
+            };
+            return LockWait::Expired(found, guard);
+        }
+        enum Step {
+            Acquire(CacheLockGuard),
+            Timeout,
+            Wait(Instant),
+        }
+        let step = {
+            let mut state = lock(&zone.state);
+            let now = Instant::now();
+            match state.locks.get(&hash).copied() {
+                Some(entry) if entry.deadline > now => {
+                    if now >= wait_deadline {
+                        Step::Timeout
+                    } else {
+                        Step::Wait(entry.deadline.min(wait_deadline))
+                    }
+                }
+                // Свободно либо lock старше lock_age — забираем заполнение.
+                _ => Step::Acquire(zone.acquire_lock_locked(&mut state, &hash, now, age)),
+            }
+        };
+        match step {
+            Step::Acquire(guard) => return LockWait::Holder(guard),
+            Step::Timeout => return LockWait::Timeout,
+            Step::Wait(at) => {
+                let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(at));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    _ = &mut sleep => {}
+                    changed = changed.changed() => {
+                        if changed.is_err() {
+                            // Канал жив, пока жива зона (Arc у ожидающего).
+                            // Ошибка невозможна; не крутимся вхолостую.
+                            return LockWait::Timeout;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -917,10 +1093,14 @@ pub(super) struct StoreBody {
     pub(super) done: bool,
     pub(super) write: Option<tokio::task::JoinHandle<()>>,
     pub(super) held: Option<Frame<Bytes>>,
+    /// `proxy_cache_lock` владельца: живёт, пока тело отдаётся и запись
+    /// завершается. При успешном store ожидающие разбудит commit; при
+    /// ошибке/обрыве/некэшируемом ответе Drop освободит lock.
+    pub(super) lock: Option<CacheLockGuard>,
 }
 
 impl StoreBody {
-    pub(super) fn new(inner: UpstreamBody, plan: CachePlan) -> Self {
+    pub(super) fn new(inner: UpstreamBody, plan: CachePlan, lock: Option<CacheLockGuard>) -> Self {
         let need = inner.left;
         let store_trace = Some(StoreTrace::start(plan.zone.name()));
         let mut body = Self {
@@ -935,6 +1115,7 @@ impl StoreBody {
             done: false,
             write: None,
             held: None,
+            lock,
         };
         if need == Some(0) {
             body.commit();
@@ -1164,6 +1345,7 @@ impl Drop for StoreBody {
         self.commit();
         let seen = self.seen;
         self.finish_store("aborted", None, Some(seen), false);
+        self.lock = None;
     }
 }
 
@@ -1233,6 +1415,7 @@ impl Body for StoreBody {
                 if this.poll_write(cx).is_pending() {
                     return Poll::Pending;
                 }
+                this.lock = None;
                 return Poll::Ready(None);
             }
             match Pin::new(&mut this.inner).poll_frame(cx) {
@@ -1253,6 +1436,7 @@ impl Body for StoreBody {
                     if this.poll_write(cx).is_pending() {
                         return Poll::Pending;
                     }
+                    this.lock = None;
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Some(Ok(frame))) => {
@@ -1891,6 +2075,9 @@ impl StoreTicket {
             }
         }
         self.active = false;
+        // Запись появилась в кэше: ждущие proxy_cache_lock могут уже
+        // получить HIT, не дожидаясь освобождения lock владельцем.
+        self.zone.notify_lock_change();
         cleanup
     }
 }

@@ -3394,6 +3394,12 @@ struct ProxyDraft {
     min_uses_here: bool,
     cache_convert_head: Option<bool>,
     convert_head_here: bool,
+    cache_lock: Option<bool>,
+    lock_here: bool,
+    cache_lock_timeout: Option<Duration>,
+    lock_timeout_here: bool,
+    cache_lock_age: Option<Duration>,
+    lock_age_here: bool,
     stale_error: bool,
     stale_timeout: bool,
     stale_here: bool,
@@ -3468,6 +3474,12 @@ fn fresh_draft() -> ProxyDraft {
         min_uses_here: false,
         cache_convert_head: None,
         convert_head_here: false,
+        cache_lock: None,
+        lock_here: false,
+        cache_lock_timeout: None,
+        lock_timeout_here: false,
+        cache_lock_age: None,
+        lock_age_here: false,
         stale_error: false,
         stale_timeout: false,
         stale_here: false,
@@ -3494,6 +3506,9 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.no_cache_here = false;
     draft.min_uses_here = false;
     draft.convert_head_here = false;
+    draft.lock_here = false;
+    draft.lock_timeout_here = false;
+    draft.lock_age_here = false;
     draft.stale_here = false;
     draft.redirects_local = false;
     draft.cookie_domains_local = false;
@@ -3523,6 +3538,8 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_cache_methods"
             | "proxy_cache_use_stale"
             | "proxy_cache_lock"
+            | "proxy_cache_lock_timeout"
+            | "proxy_cache_lock_age"
             | "proxy_cache_background_update"
             | "proxy_cache_revalidate"
             | "proxy_cache_bypass"
@@ -3841,12 +3858,32 @@ fn apply_proxy(
             draft.convert_head_here = true;
         }
         "proxy_cache_use_stale" => parse_cache_stale(args, placed, draft)?,
+        "proxy_cache_lock" => {
+            if draft.lock_here {
+                return Err(placed.invalid("proxy_cache_lock: директива уже задана"));
+            }
+            draft.cache_lock = Some(on_off(args, placed, name)?);
+            draft.lock_here = true;
+        }
+        "proxy_cache_lock_timeout" => {
+            if draft.lock_timeout_here {
+                return Err(placed.invalid("proxy_cache_lock_timeout: директива уже задана"));
+            }
+            draft.cache_lock_timeout = Some(cache_lock_time(name, args, placed)?);
+            draft.lock_timeout_here = true;
+        }
+        "proxy_cache_lock_age" => {
+            if draft.lock_age_here {
+                return Err(placed.invalid("proxy_cache_lock_age: директива уже задана"));
+            }
+            draft.cache_lock_age = Some(cache_lock_time(name, args, placed)?);
+            draft.lock_age_here = true;
+        }
         "mirror" => parse_mirror(args, placed, draft)?,
         "mirror_request_body" => {
             draft.mirror_body = Some(on_off(args, placed, name)?);
         }
-        "proxy_cache_lock"
-        | "proxy_cache_background_update"
+        "proxy_cache_background_update"
         | "proxy_cache_revalidate"
         | "proxy_cache_purge"
         | "proxy_cache_max_range_offset"
@@ -4407,6 +4444,20 @@ fn parse_levels(text: &str) -> Result<Vec<u8>, ()> {
 fn proxy_time(name: &str, args: &[String], placed: &Placed) -> Result<Duration, ConfigError> {
     let value = one_time(args, placed)?;
     check_duration(name, value).map_err(|err| placed.wrap(err))
+}
+
+/// `proxy_cache_lock_timeout`/`proxy_cache_lock_age` — msec-поля nginx
+/// (`ngx_conf_set_msec_slot`): допускают `0`, миллисекунды и единицы
+/// `parse_time` (s/m/h/d/w/M/y). Потолок в 365 дней — только защита
+/// таймеров от переполнения, а не nginx-ограничение.
+fn cache_lock_time(name: &str, args: &[String], placed: &Placed) -> Result<Duration, ConfigError> {
+    let text = one_string(args, placed)?;
+    let value =
+        parse_time(&text).map_err(|_| placed.invalid(format!("{name}: не время ({text})")))?;
+    if value > Duration::from_secs(365 * 24 * 60 * 60) {
+        return Err(placed.invalid(format!("{name}: время больше 365 дней")));
+    }
+    Ok(value)
 }
 
 fn header_token(name: &str) -> bool {
@@ -5002,6 +5053,9 @@ fn build_proxy(
         cache_no_cache: draft.cache_no_cache.clone(),
         cache_min_uses: draft.cache_min_uses.unwrap_or(1),
         cache_convert_head: draft.cache_convert_head.unwrap_or(true),
+        cache_lock: draft.cache_lock.unwrap_or(false),
+        cache_lock_timeout: draft.cache_lock_timeout.unwrap_or(Duration::from_secs(5)),
+        cache_lock_age: draft.cache_lock_age.unwrap_or(Duration::from_secs(5)),
         stale_error: draft.stale_error,
         stale_timeout: draft.stale_timeout,
         mirror,
@@ -10504,7 +10558,6 @@ mod tests {
             "http { proxy_cache_path c keys_zone=one:1m loader_files=1; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { proxy_cache_path c keys_zone=one:1m purger=on; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { proxy_cache_path c keys_zone=one:1m min_free=1g; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_lock on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_background_update on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_revalidate on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_purge on; proxy_pass http://127.0.0.1:1; } } }",

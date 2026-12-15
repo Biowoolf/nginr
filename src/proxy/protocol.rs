@@ -127,6 +127,7 @@ pub(super) async fn dispatch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_response(
     mut delivered: Delivered,
     proxy: &Proxy,
@@ -135,6 +136,7 @@ pub(super) async fn finish_response(
     cache_save: bool,
     ctx: &Ctx,
     vars: Option<&RewriteVars>,
+    lock: Option<CacheLockGuard>,
 ) -> Response<RespBody> {
     if delivered.response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(client_up) = client_up {
@@ -209,8 +211,14 @@ pub(super) async fn finish_response(
         trace,
     };
     let body = match cache_plan(proxy, ctx, method, status, &headers, cache_save) {
-        Some(plan) => StoreBody::new(body, plan).boxed(),
-        None => body.boxed(),
+        Some(plan) => StoreBody::new(body, plan, lock).boxed(),
+        None => {
+            // Ответ не будет сохранён (no_cache, неподходящий статус,
+            // uncacheable-заголовки и т.п.): как nginx, освобождаем
+            // proxy_cache_lock сразу при обработке заголовков ответа.
+            drop(lock);
+            body.boxed()
+        }
     };
     let mut out = Response::new(body);
     *out.status_mut() = status;
@@ -733,14 +741,14 @@ pub(super) async fn finish_slice(
     vars: Option<&RewriteVars>,
 ) -> Response<RespBody> {
     if delivered.response.status() != StatusCode::PARTIAL_CONTENT {
-        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars).await;
+        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars, None).await;
     }
     let span = content_span(delivered.response.headers());
     let Some((start, end, total)) = span else {
-        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars).await;
+        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars, None).await;
     };
     if start != 0 {
-        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars).await;
+        return finish_response(delivered, proxy, None, &Method::GET, true, ctx, vars, None).await;
     }
     let addr = delivered.addr;
     let mut headers = strip_response(delivered.response.headers(), &proxy.hide, false);

@@ -1,11 +1,11 @@
 # Приём соединений
 
 **План:** [этап 1](../../plan.md), [этап 9](../../plan.md)
-**Тесты:** `src/server.rs`, `cargo test`
+**Тесты:** `src/server/`, `cargo test`
 
 ## Назначение
 
-Слушает все адреса конфига. Новый сокет берётся только пока число соединений ниже `worker_connections`. Дольше `worker_shutdown_timeout` открытый сокет после сигнала не живёт.
+Слушает все адреса конфига. Новый сокет берётся только пока число соединений ниже `worker_connections`. Дольше `worker_shutdown_timeout` открытый сокет после сигнала не живёт. Каталог разбит на `mod`/`serve`/`listener`/`tcp`/`quic`/`background`/`dispatch`/`shutdown`/`tests`; API сохранён.
 
 ## Контракты
 

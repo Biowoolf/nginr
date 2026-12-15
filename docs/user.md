@@ -176,6 +176,12 @@ Basic также проверяет `{SSHA}`, `$apr1$` и bcrypt (`$2a$`/`$2b$`/
 
 `$upstream_cache_status` — новый builtin: `MISS`/`HIT`/`BYPASS`/`EXPIRED`/`STALE`, пусто без zone/метода/ключа; доступен в access_log/log_format и deferred `add_header` после proxy. Ограничение `$upstream_*` теперь частичное: остальные `$upstream_*` не реализованы.
 
+## proxy_cache_lock
+
+`proxy_cache_lock on|off` (default off), `proxy_cache_lock_timeout` (default 5s), `proxy_cache_lock_age` (default 5s) — http/server/location, наследование/override, дубли — ошибка. Время: `0`, `ms`/`s`/`m`/`h`/`d`/`w`/`M`/`y`, потолок 365d (`2y` — ошибка); директивы разрешены без `proxy_cache`. Lock берётся только на холодном miss и только запросом, которому можно заполнять кэш (`min_uses` достигнут); bypass сразу пропускает чтение/lock/save; no_cache не пропускает чтение/lock, но не сохраняет и отпускает lock на заголовках; существующий stale/expired — без lock (CACHE-03).
+
+Ожидающий получает `HIT`, если запись появилась раньше `lock_timeout`; иначе идёт в upstream без сохранения (`MISS`), пока lock ещё жив. Timeout отсчитывается от начала ожидания; `0` — как в nginx: свободный holder сохраняет, занятый — пропускает save. По `lock_age` можно перехватить заполнение у живого владельца. Lock — RAII до заголовков upstream; при потоковом теле владение переносится в body-store до завершения записи, освобождается на ошибке/отмене/обрыве клиента/некэшируемом ответе; StoreTicket будит ожидающих при появлении записи. При медленном клиенте и потоковом теле lock держится дольше, чем у nginx с буферизацией.
+
 ## Эксплуатационные метрики
 
 Периодический снимок счётчиков включается переменной окружения `NGINR_METRICS_INTERVAL_MS` — целым числом миллисекунд от 1000 до 600000. По умолчанию он выключен; пустое значение или `0` тоже выключают. Некорректное значение пишет одну ошибку в target `metrics` и оставляет процесс работать без периодического снимка. При включении первый снимок делается сразу, затем раз в интервал, а при штатной остановке — финальный.
@@ -239,7 +245,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter24`; числа сняты на release-образах итераций 3–24. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter25`; числа сняты на release-образах итераций 3–25. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

@@ -14,13 +14,13 @@
 | [main.rs](../src/main.rs) | Точка входа: разбор аргументов, загрузка конфига, runtime/логи, сигналы, код выхода. | ~180 строк |
 | [config.rs](../src/config.rs) | Модель `Config` и директив, значения по умолчанию, проверка/доступ к конфигу; подключает парсер nginx. | ~1,5 тыс. строк |
 | [nginx_conf.rs](../src/nginx_conf.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. | ~11,5 тыс. строк, ~419 КБ |
-| [server.rs](../src/server.rs) | Приём соединений TCP/UDP/QUIC, классификация протокола, TLS/ALPN, запуск обслуживания, фоновые задачи и остановка. | ~3,1 тыс. строк |
+| [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация, лимиты, тело ответа, access log и интеграция с трассировкой. | ~8,3 тыс. строк, ~304 КБ |
 | [reply/mod.rs](../src/reply/mod.rs) | Постобработка ответа: заголовки/expires, диапазоны, правки тела (sub_filter, SSI, charset, add_before/after_body), gzip/gunzip и ограничение скорости отдачи; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
 | [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси; каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests`. | ~10,9 тыс. строк в каталоге |
 | [grpc/mod.rs](../src/grpc/mod.rs) | gRPC-апстрим: публичный API/оркестрация, пул HTTP/2-соединений, транспорт/TLS, метаданные, тела/трейлеры, спаны и тесты; каталог уже разбит на подмодули, подробности ниже. | ~4,1 тыс. строк в каталоге |
 | [apps/mod.rs](../src/apps/mod.rs) | Адаптеры FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к прокси; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
-| [extra.rs](../src/extra.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex, image/XSLT, secure link, медиа и др. | ~4,5 тыс. строк, ~159 КБ |
+| [extra/mod.rs](../src/extra/mod.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex/stub_status, image/XSLT, secure link, FLV/MP4 и OTel-спаны; каталог уже разбит на подмодули, подробности ниже. | ~4,6 тыс. строк в каталоге |
 | [tls/mod.rs](../src/tls/mod.rs) | Профили rustls: серверный конфиг, сертификаты/SNI, CRL, mTLS, сессии, клиентский TLS и QUIC; каталог уже разбит на подмодули, подробности ниже. | ~2,2 тыс. строк в каталоге |
 | [acme/mod.rs](../src/acme/mod.rs) | ACME-клиент: заказы, проверки владения, получение и продление сертификатов; каталог уже разбит на подмодули, подробности ниже. | ~2,1 тыс. строк в каталоге |
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
@@ -62,6 +62,25 @@
 | [prometheus.rs](../src/metrics/prometheus.rs) | Только рендер Prometheus 0.0.4: HELP/TYPE, метки, гистограммы и приближённые перцентили. | 612 |
 | [endpoint.rs](../src/metrics/endpoint.rs) | Loopback/TCP HTTP-эндпоинт: чтение заголовков, bearer-auth, маршруты `/metrics`, `/metrics/prometheus`, `/healthz`. | 401 |
 | [tests.rs](../src/metrics/tests.rs) | Модульные тесты метрик; пути `include_str!` указывают на `configs/monitoring` из нового места. | 1 384 |
+
+## Каталог `server/`
+
+Подмодули приватны; публичный контракт `Server` и `ServeError` остаётся в
+[server/mod.rs](../src/server/mod.rs), а `Server::serve` — тем же публичным методом
+(реализация вынесена в `serve.rs`). `server::tests` сохранён как модуль модульных тестов
+(30 тестов, имена и сценарии перенесены без изменений).
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/server/mod.rs) | Документация, объявления подмодулей, `ServeError`, `Server`, `bind`, `local_addr`/`local_addrs`, `active`; привязка HTTP-дверей. | 147 |
+| [serve.rs](../src/server/serve.rs) | `Server::serve`: цикл приёма TCP/QUIC/потока/почты, лимит соединений, запуск задач соединений, отмена и остановка. | 168 |
+| [listener.rs](../src/server/listener.rs) | `Door`/`QuicDoor`/`Accepted`, привязка TCP-двери и QUIC-endpoint, `bind_door`, `accept_any`, `accept_quic`. | 119 |
+| [tcp.rs](../src/server/tcp.rs) | TCP-соединение: `TcpServe`/`drive`, TLS-рукопожатие и выбор ALPN, классификация H1/H2 (`classify`, `Prefixed`), запуск `http::serve_connection`/`serve_h2`. | 275 |
+| [quic.rs](../src/server/quic.rs) | QUIC/HTTP/3: `quic_endpoint`, QUIC-рукопожатие в `drive_quic`, запуск `http::serve_h3`, `close_quic`, лимит uni-потоков. | 127 |
+| [background.rs](../src/server/background.rs) | Фоновые задачи: периодические метрики и HTTP-эндпоинт, ACME `maintain`, UDP-worker потокового прокси. | 94 |
+| [dispatch.rs](../src/server/dispatch.rs) | Диспетчеризация принятых соединений почты и потока: учёт `live`, `permit`, запуск `stream::drive`/`mail::drive`. | 38 |
+| [shutdown.rs](../src/server/shutdown.rs) | `ActiveGuard` (счётчик активных соединений) и `drain`: ожидание задач до `shutdown_timeout`, затем `abort_all`. | 36 |
+| [tests.rs](../src/server/tests.rs) | Модульные тесты сервера (30 тестов, перенесены из старого `server/`). | 2 223 |
 
 ## Каталог `grpc/`
 
@@ -193,6 +212,30 @@
 | [tunnel.rs](../src/apps/tunnel.rs) | Туннель CONNECT к адресу настроенного прокси: `connect`, `proxy_addrs` и двусторонний `pipe` с таймаутами. | 87 |
 | [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (25 тестов, сценарии перенесены без изменений). | 1 787 |
 
+## Каталог `extra/`
+
+Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::extra::*` сохранены
+реэкспортами в [extra/mod.rs](../src/extra/mod.rs). `extra::tests` остаётся модулем
+модульных тестов (34 теста, сценарии и количество перенесены из старого файла). В
+[extra/mod.rs](../src/extra/mod.rs) оставлены модель и публичный API (`Extra`, `Trace`,
+`Live`, `Listed`, `IndexFormat`, `Referers`, `Userid*`, `DavMethods`, `ImageFilter`,
+`XsltParam`, `SecureLink`); подсистемы разнесены по обязанностям, а не по номерам строк.
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/extra/mod.rs) | Документация, объявления подмодулей, модель публичного API и реэкспорты прежних путей `crate::extra::*`. | 349 |
+| [referer.rs](../src/extra/referer.rs) | Проверка `Referer` по `valid_referers`: `referer_blocked`, `referer_allows`, точные/суффиксные хосты и `none`/`blocked`/`server_names`. | 64 |
+| [secure_link.rs](../src/extra/secure_link.rs) | `secure_link`/`secure_link_md5`: `unlock_uri`, `link_token`, MD5 (`md5_digest`, `md5_base64url`) и строгий base64url (`base64url`, `base64url_decode`). | 104 |
+| [stub_status.rs](../src/extra/stub_status.rs) | Текстовый ответ `stub_status` по счётчикам `Live` (`stub_body`). | 15 |
+| [autoindex.rs](../src/extra/autoindex.rs) | Автоиндекс: `autoindex` (HTML/JSON), `random_regular`, экранирование, размеры и даты (`human_size`, `stamp`). | 250 |
+| [userid.rs](../src/extra/userid.rs) | Кука `userid`: `userid_cookie`, проверка уже пришедшей куки, Path/Domain/Expires/Secure. | 50 |
+| [media.rs](../src/extra/media.rs) | FLV/MP4 range: `FLV_PREFIX`, `MP4_SCAN`, `Mp4Fail`, разбор `start` и времени, `mp4_offset` по `moov`/трекам/ключевым кадрам. | 439 |
+| [dav.rs](../src/extra/dav.rs) | WebDAV в jail: `PendingPut`/`begin_put`, `delete_jailed`, `mkcol_jailed`, `copy_jailed`, `move_jailed`, `propfind_xml`/`propfind_depth`, `destination_path` и path-помощники. | 565 |
+| [image_filter.rs](../src/extra/image_filter.rs) | `ImageFilter`: `filter_image`, `filter_image_blocking`, `ImageOut`/`ImageFail`, разбор PNG/JPEG/GIF, rotate/resize/crop и JPEG-кодирование. | 305 |
+| [xslt.rs](../src/extra/xslt.rs) | XSLT: `xslt_values`, `transform_xml`/`transform_xml_blocking`, `XsltOut`/`XsltFail`, запрет внешних DOCTYPE/include/document() и список media type. | 398 |
+| [span.rs](../src/extra/span.rs) | OTel-спаны: `SpanNote`, `emit_span`, JSON (`span_json`) и POST на endpoint (`post_span`, `https_client`, `send_post`), общий `trace_len`. | 148 |
+| [tests.rs](../src/extra/tests.rs) | Модульные тесты `extra::tests` (34 теста, сценарии перенесены из монолитного `extra/` без изменений). | 1 908 |
+
 ## Куда добавлять код
 
 - **Трассировка:** грамматика/валидация W3C и `RemoteState` — в `propagation.rs`; env и типы
@@ -228,6 +271,12 @@
   открытие upstream — в `stream/tcp.rs`; UDP worker — в `stream/udp.rs`; выбор seat и доступ —
   в `stream/route.rs`; PROXY v1 и `ssl_preread` — в `stream/preread.rs`. Отдельного TLS и
   директивы `return` в stream нет.
+- **Сервер:** публичный API (`Server`, `ServeError`, `bind` и адреса) — в `server/mod.rs`;
+  цикл приёма и диспетчеризация TCP/QUIC/почты/потока — в `server/serve.rs`; двери и
+  accept-хелперы — в `server/listener.rs`; TCP/TLS/HTTP/1/2 — в `server/tcp.rs`;
+  QUIC/HTTP/3 — в `server/quic.rs`; фоновые метрики, ACME и UDP-worker — в
+  `server/background.rs`; запуск почты/потока — в `server/dispatch.rs`; счётчик активных и
+  graceful drain — в `server/shutdown.rs`.
 - **Ответ:** публичный API (`OutMeta`, `Ranges`, `polish`, `classify_range`, `accepts_gzip`,
   `add_vary`) и оркестрация — в `reply/mod.rs`; разбор `Range` — в `reply/ranges.rs`;
   `expires`/`add_header` — в `reply/headers.rs`; `sub_filter`/`charset`/вставки тела — в
@@ -239,6 +288,12 @@
   соединение, дедлайны и ретраи — в `apps/transport.rs`; кодирование/чтение конкретного
   протокола — в `apps/fastcgi.rs`, `apps/scgi.rs`, `apps/uwsgi.rs`, `apps/memcached.rs`;
   общий разбор заголовков ответа — в `apps/response.rs`; CONNECT-туннель — в `apps/tunnel.rs`.
+- **Дополнения (`extra`):** модель `Extra` и общие типы — в `extra/mod.rs`; проверка `Referer` —
+  в `extra/referer.rs`; подписи и base64url `secure_link` — в `extra/secure_link.rs`;
+  `stub_status` — в `extra/stub_status.rs`; автоиндекс — в `extra/autoindex.rs`; кука `userid` —
+  в `extra/userid.rs`; FLV/MP4 — в `extra/media.rs`; WebDAV — в `extra/dav.rs`;
+  `image_filter` — в `extra/image_filter.rs`; XSLT — в `extra/xslt.rs`; OTel-спаны — в
+  `extra/span.rs`.
 - **Границы:** не смешивать парсер, транспорт, формат и тесты. Парсер/валидатор не ходит в
   сеть; кодировщик OTLP — чистая функция модели; транспорт не знает формат OTLP; HTTP-эндпоинт
   метрик только вызывает снимок/рендер и не дублирует их логику. В gRPC пул не разбирает
@@ -251,7 +306,14 @@
   прочитанные байты, а UDP/TCP не смешиваются с выбором seat и доступом. В reply заголовочные
   политики, правки тела, gzip и ограничение скорости разделены, а файловый jail не ходит в
   сеть; в apps общие попытки/таймауты и трассировка отделены от кодировщиков протоколов,
-  policy формирует параметры, а CONNECT-туннель живёт отдельно.
+  policy формирует параметры, а CONNECT-туннель живёт отдельно. В server привязка дверей и
+  accept-цикл не смешиваются с обработкой соединений: TCP/TLS/HTTP/1/2 — в `tcp.rs`,
+  QUIC/HTTP/3 — в `quic.rs`, фоновые задачи — в `background.rs`, а drain и учёт активных —
+  в `shutdown.rs`; почта и поток только диспетчеризуются в `dispatch.rs`, их протоколы
+  остаются в своих каталогах. В extra проверка `Referer`, `secure_link`, автоиндекс/stub_status,
+  `userid`, WebDAV, FLV/MP4, `image_filter`, XSLT и OTel-спаны разнесены по отдельным
+  подмодулям; общая модель и реэкспорты живут только в `extra/mod.rs`, а `trace_len` —
+  общий маленький помощник в `extra/span.rs`.
 - Новые внутренние детали не делать публичными без необходимости. Если элемент должен быть
   виден как `crate::trace::...`, `crate::metrics::...`, `crate::grpc::...` или
   `crate::tls::...`, добавляйте реэкспорт в `mod.rs`; подмодули оставляйте приватными. При
@@ -267,21 +329,22 @@
 |---|---|---|
 | [nginx_conf.rs](../src/nginx_conf.rs) | ~11,5 тыс. строк, ~419 КБ | Самый крупный файл: парсер и сборка конфига. Естественны `nginx_conf/` с тонким диспетчером `build` и группами по контекстам/семействам директив (http/upstream, mail, stream, reply/static, access/tls/acme/extra). |
 | [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
-| [extra.rs](../src/extra.rs) | ~4,5 тыс. строк, ~159 КБ | Много независимых дополнений; делить по возможностям (autoindex, userid/WebDAV, image/XSLT, media, secure link и т. п.), а не по номерам строк. |
-| [server.rs](../src/server.rs) | ~3,1 тыс. строк, ~123 КБ | Приём и классификация TCP/QUIC, TLS/ALPN, запуск HTTP-обслуживания, фоновые задачи и shutdown. |
 | [proxy/tests.rs](../src/proxy/tests.rs) | ~6,1 тыс. строк, ~222 КБ | Продовый proxy уже разбит; крупнейший остаток — тесты. Делить по сценариям (кэш, протокол, транспорт, ретраи/зеркало), не смешивая с кодом. |
 | [vars.rs](../src/vars.rs), [config.rs](../src/config.rs) | ~1,8 и ~1,5 тыс. строк | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
 
-`reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/` и `stream/` уже разбиты на каталоги (см.
-выше), поэтому в списке оставшихся крупных файлов их больше нет.
+`server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/` и `stream/` уже
+разбиты на каталоги (см. выше), поэтому в списке оставшихся крупных файлов их больше нет. В
+таблице выше по-прежнему остаются крупные `nginx_conf.rs`, `http.rs`, `proxy/tests.rs`,
+`vars.rs` и `config.rs` — это следующие кандидаты.
 
 ## Рекомендации по следующим шагам
 
 1. Начать с `nginx_conf.rs` как самого крупного и уже описанного в
    [code-health-plan.md](code-health-plan.md); выносить по одной группе директив, оставляя
    `build` диспетчером и сохраняя характеризующие тесты.
-2. Для `http.rs` и `extra.rs` сначала зафиксировать границы по ответственностям
-   (запрос/транспорт/формат/побочные эффекты), затем переносить небольшими партиями.
+2. Для `http.rs` сначала зафиксировать границы по ответственностям
+   (запрос/транспорт/формат/побочные эффекты), затем переносить небольшими партиями;
+   `extra/` уже разбит по этому принципу (см. `extra/`).
 3. После каждого переноса: точечные тесты модуля, полный офлайн-прогон, clippy с `-D warnings`,
    проверка `fmt` и `git diff --check`; обновлять эту карту. Ссылки на старые пути
    `src/trace.rs`, `src/metrics.rs`, `src/proxy.rs` в [architecture.md](architecture.md),

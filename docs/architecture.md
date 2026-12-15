@@ -80,9 +80,9 @@ flowchart TD
 | запуск | `src/main.rs` | путь конфига, сигнал | код процесса, журнал |
 | CLI | `src/cli.rs` | argv | `Action`, `ArgsError`, help/default config |
 | конфиг | `src/config.rs`, `src/nginx_conf.rs` | текст nginx | `Config` или ошибка |
-| приём | `src/server.rs` | `Config`, сигнал | сокет в HTTP |
+| приём | `src/server/` | `Config`, сигнал | сокет в HTTP |
 | запрос | `src/http.rs` | сокет | ответ |
-| дополнения | `src/extra.rs` | каталог, Referer, ссылка, кука, счётчики, WebDAV, FLV, MP4, картинка, XSLT, MaxMind, OpenTelemetry | список, файл, запись в каталог, JPEG, XML, текст статуса или один span |
+| дополнения | `src/extra/` | каталог, Referer, ссылка, кука, счётчики, WebDAV, FLV, MP4, картинка, XSLT, MaxMind, OpenTelemetry | список, файл, запись в каталог, JPEG, XML, текст статуса или один span |
 | ответ | `src/reply/` | ответ и `Reply` | gzip, диапазон, скорость |
 | прокси | `src/proxy/` | запрос и `Proxy` | ответ апстрима, кэш, зеркало |
 | gRPC | `src/grpc/` | запрос и `Grpc` | ответ HTTP/2 |
@@ -191,6 +191,8 @@ P0-06: `proxy_pass https://...` для direct и `upstream`-группы; лог
 PROXY-01: новый `src/proxy/rewrite.rs` переписывает заголовки ответа upstream до кэша (кэш хранит уже переписанное): `proxy_redirect default|off|redirect replacement` для Location/Refresh, `proxy_cookie_domain`/`proxy_cookie_path` для Domain/Path в Set-Cookie и `proxy_cookie_flags` для флагов. Наследование http/server/location с заменой inherited своими правилами; несколько правил — первое совпадение; regex `~`/`~*` без capture-replacement (`$1..$9` ошибка); переменные pattern/replacement — `$host`/`$scheme`/`$server_port`/`$request_uri`. Значения Set-Cookie не логируются, литералы валидируются строго.
 
 CACHE-01: `proxy_cache_bypass`/`proxy_no_cache` — request-time шаблоны, накопление multi-arg на уровне и замена inherited; evaluated после rewrite до proxy; истина — непустое != "0"; работают в mirror. bypass пропускает чтение (BYPASS), но ответ может сохраняться; no_cache запрещает только save. `proxy_cache_min_uses` — per-zone+key SHA256 counter в cache mutex с bounded LRU; increment на дошедших до cache lookups (включая hit/stale/no_cache), save при uses>=N или stale, clear после store; bypass пропускает. `proxy_cache_methods` — GET/HEAD всегда, POST только opt-in; `proxy_cache_convert_head` default on (HEAD→GET, stored as GET, пустой body клиенту; fresh HEAD hit пуст; off HEAD не кэшируется); `$upstream_cache_status` (MISS/HIT/BYPASS/EXPIRED/STALE; пусто без zone/method/key) доступен в access log и deferred add_header после proxy.
+
+CACHE-02: `proxy_cache_lock on|off` (default off), `proxy_cache_lock_timeout`/`proxy_cache_lock_age` (default 5s) — http/server/location, inheritance/override, дубли ошибка; время `0`/ms/s/m/h/d/w/M/y, ceiling 365d (`2y` ошибка); разрешены без `proxy_cache`. Lock только для cold miss и запроса, способного заполнять (min_uses reached); bypass skip read/lock/save; no_cache не skip read/lock, но не сохраняет и отпускает на заголовках; stale/expired без lock (CACHE-03). Per-zone tokio `watch<u64>` generation + sleep_until; ownership в коротком std Mutex map SHA256(key)->{owner,deadline}; никакого std Mutex across await, active locks bounded, waiters cancel-safe. `lock_timeout` absolute от начала ожидания; при истечении с живым lock — upstream без save (MISS); запись раньше timeout → HIT; timeout0 как nginx; после `lock_age` захват разрешён; guard owner-id защищает новый lock от старого Drop. RAII до upstream headers, затем cache_plan Some переносится в StoreBody до завершения store/stream-body; release on error/cancel/client abort/non-cacheable; StoreTicket будит watch при появлении записи. Осторожно: медленный клиент с streaming body держит lock дольше nginx-buffered.
 
 ### gRPC
 

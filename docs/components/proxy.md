@@ -17,6 +17,7 @@
 - Сокет к апстриму с `TCP_NODELAY`. Без `keepalive` он закрывается после ответа. Повторное использование — только при `keepalive` в `upstream`.
 - Служебные заголовки соединения снимаются в обе стороны. На ответе 101 `Upgrade` сохраняется.
 - Кэш пишет файлы с именем-хэшем в свой каталог и не растёт выше `max_size`.
+- CACHE-02: `proxy_cache_lock on|off` (default off), `proxy_cache_lock_timeout`/`_age` (default 5s) — http/server/location, inheritance/override, дубли ошибка. Lock только на cold miss и запросе с правом заполнения (min_uses); bypass skip read/lock/save, no_cache не skip read/lock, но не сохраняет и отпускает на заголовках; timeout → upstream без save (MISS), запись до timeout → HIT; после age возможен takeover; RAII до заголовков/StoreBody, ошибки/отмена/обрыв освобождают; slow streaming client держит lock дольше nginx-buffered. Детали — [user.md](../user.md#proxy_cache_lock).
 - Зеркало не задерживает ответ клиенту. Свой `mirror` у цели копии не выполняется.
 - `slice` режет только GET и пишет куски по мере прихода. Внутренний запрос диапазона снова не режется.
 

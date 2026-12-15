@@ -7,9 +7,9 @@
 | Модуль | Файл | Страница |
 |---|---|---|
 | конфиг | `src/config.rs`, `src/nginx_conf.rs` | [config.md](config.md) |
-| приём | `src/server.rs` | [server.md](server.md) |
+| приём | `src/server/` | [server.md](server.md) |
 | запрос | `src/http.rs` | [http.md](http.md) |
-| дополнения | `src/extra.rs` | [extra.md](extra.md) |
+| дополнения | `src/extra/` | [extra.md](extra.md) |
 | ответ | `src/reply/` | [reply.md](reply.md) |
 | прокси | `src/proxy/` | [proxy.md](proxy.md) |
 | поток | `src/stream/` | [stream.md](stream.md) |

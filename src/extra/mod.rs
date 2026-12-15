@@ -1,0 +1,349 @@
+//! Независимые дополнения location: модель [`Extra`], referer, secure_link,
+//! autoindex/stub_status, userid, WebDAV, FLV/MP4, image, XSLT и OTel-спаны.
+//!
+//! Подмодули приватны; публичные и `pub(crate)` имена сохранены на прежних
+//! путях `crate::extra::*` реэкспортами ниже.
+
+mod autoindex;
+mod dav;
+mod image_filter;
+mod media;
+mod referer;
+mod secure_link;
+mod span;
+mod stub_status;
+#[cfg(test)]
+mod tests;
+mod userid;
+mod xslt;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::vars::{OtelAttr, Template};
+
+/// Счётчики приёма. `active` — тот же атом, что читает `Server::active`.
+pub struct Live {
+    pub active: Arc<AtomicUsize>,
+    pub accepts: AtomicU64,
+    pub handled: AtomicU64,
+    pub requests: AtomicU64,
+    /// Монотонный идентификатор HTTP-запроса в пределах процесса.
+    pub next_request_id: AtomicU64,
+    pub responses_1xx: AtomicU64,
+    pub responses_2xx: AtomicU64,
+    pub responses_3xx: AtomicU64,
+    pub responses_4xx: AtomicU64,
+    pub responses_5xx: AtomicU64,
+    pub responses_other: AtomicU64,
+}
+
+impl Live {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            accepts: AtomicU64::new(0),
+            handled: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            next_request_id: AtomicU64::new(0),
+            responses_1xx: AtomicU64::new(0),
+            responses_2xx: AtomicU64::new(0),
+            responses_3xx: AtomicU64::new(0),
+            responses_4xx: AtomicU64::new(0),
+            responses_5xx: AtomicU64::new(0),
+            responses_other: AtomicU64::new(0),
+        })
+    }
+
+    /// Принятое соединение, которое сервер берёт в работу.
+    pub fn accepted(&self) {
+        self.accepts.fetch_add(1, Ordering::Relaxed);
+        self.handled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Учитывает принятый HTTP-запрос и выдаёт его идентификатор для журнала.
+    pub fn request(&self) -> u64 {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.next_request_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// Учитывает окончательный HTTP-статус, который сервер сформировал клиенту.
+    pub fn response(&self, status: u16) {
+        let counter = match status {
+            100..=199 => &self.responses_1xx,
+            200..=299 => &self.responses_2xx,
+            300..=399 => &self.responses_3xx,
+            400..=499 => &self.responses_4xx,
+            500..=599 => &self.responses_5xx,
+            _ => &self.responses_other,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexFormat {
+    Html,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Referers {
+    pub none: bool,
+    pub blocked: bool,
+    pub server_names: bool,
+    pub exact: Vec<String>,
+    pub suffix: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseridMode {
+    Off,
+    On,
+    Log,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseridExpiry {
+    Off,
+    Max,
+    Seconds(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Userid {
+    pub mode: UseridMode,
+    pub name: String,
+    pub path: String,
+    pub domain: Option<String>,
+    pub expires: UseridExpiry,
+    pub service: Option<u64>,
+}
+
+impl Default for Userid {
+    fn default() -> Self {
+        Self {
+            mode: UseridMode::Off,
+            name: "uid".to_string(),
+            path: "/".to_string(),
+            domain: None,
+            expires: UseridExpiry::Off,
+            service: None,
+        }
+    }
+}
+
+/// Методы WebDAV, которые location явно перечислил. По умолчанию все выключены.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DavMethods {
+    pub put: bool,
+    pub delete: bool,
+    pub mkcol: bool,
+    pub copy: bool,
+    pub relocate: bool,
+    pub propfind: bool,
+}
+
+impl DavMethods {
+    pub fn allows(self, method: &str) -> bool {
+        match method {
+            "PUT" => self.put,
+            "DELETE" => self.delete,
+            "MKCOL" => self.mkcol,
+            "COPY" => self.copy,
+            "MOVE" => self.relocate,
+            "PROPFIND" => self.propfind,
+            _ => false,
+        }
+    }
+
+    pub fn allow_header(self) -> String {
+        let mut parts = vec!["GET", "HEAD"];
+        if self.put {
+            parts.push("PUT");
+        }
+        if self.delete {
+            parts.push("DELETE");
+        }
+        if self.mkcol {
+            parts.push("MKCOL");
+        }
+        if self.copy {
+            parts.push("COPY");
+        }
+        if self.relocate {
+            parts.push("MOVE");
+        }
+        if self.propfind {
+            parts.push("PROPFIND");
+        }
+        parts.join(", ")
+    }
+}
+
+/// Что делать с телом картинки. По умолчанию фильтр выключен.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFilter {
+    Off,
+    Test,
+    Size,
+    Rotate(u16),
+    Resize { width: u32, height: u32 },
+    Crop { width: u32, height: u32 },
+}
+
+/// Параметр XSLT. Значение — литерал или уже известная переменная.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XsltParam {
+    pub name: String,
+    pub value: Template,
+}
+
+/// Современный `secure_link`/`secure_link_md5`. Оба выражения разворачиваются
+/// на запросе; в nginx пара обязательна, иначе `$secure_link` пуст.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecureLink {
+    /// Выражение вида `$arg_md5,$arg_expires`: хеш и необязательный срок.
+    pub expires: Template,
+    /// Выражение, из которого считается MD5.
+    pub md5: Template,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Extra {
+    pub autoindex: bool,
+    pub exact_size: bool,
+    pub localtime: bool,
+    pub format: IndexFormat,
+    pub random_index: bool,
+    pub stub_status: bool,
+    pub referers: Option<Referers>,
+    pub secure: Option<String>,
+    pub secure_link: Option<SecureLink>,
+    pub userid: Userid,
+    pub dav: DavMethods,
+    pub create_parents: bool,
+    pub min_delete_depth: u32,
+    pub flv: bool,
+    pub mp4: bool,
+    pub mp4_key_frame: bool,
+    pub image: ImageFilter,
+    pub jpeg_quality: u8,
+    pub xslt: Option<PathBuf>,
+    pub xslt_params: Vec<XsltParam>,
+    pub xslt_types: Vec<String>,
+    pub trace: Trace,
+}
+
+impl Default for Extra {
+    fn default() -> Self {
+        Self {
+            autoindex: false,
+            exact_size: true,
+            localtime: false,
+            format: IndexFormat::Html,
+            random_index: false,
+            stub_status: false,
+            referers: None,
+            secure: None,
+            secure_link: None,
+            userid: Userid::default(),
+            dav: DavMethods::default(),
+            create_parents: false,
+            min_delete_depth: 0,
+            flv: false,
+            mp4: false,
+            mp4_key_frame: false,
+            image: ImageFilter::Off,
+            jpeg_quality: 75,
+            xslt: None,
+            xslt_params: Vec::new(),
+            xslt_types: vec!["text/xml".to_string()],
+            trace: Trace::default(),
+        }
+    }
+}
+
+/// Один span на HTTP-запрос. По умолчанию выключен.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Trace {
+    pub on: bool,
+    pub name: Option<Template>,
+    pub attrs: Vec<OtelAttr>,
+}
+
+impl std::fmt::Debug for Extra {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Extra")
+            .field("autoindex", &self.autoindex)
+            .field("exact_size", &self.exact_size)
+            .field("localtime", &self.localtime)
+            .field("format", &self.format)
+            .field("random_index", &self.random_index)
+            .field("stub_status", &self.stub_status)
+            .field("referers", &self.referers)
+            .field("secure", &self.secure.as_ref().map(|_| "скрыт"))
+            .field("secure_link", &self.secure_link.as_ref().map(|_| "задан"))
+            .field("userid", &self.userid)
+            .field("dav", &self.dav)
+            .field("create_parents", &self.create_parents)
+            .field("min_delete_depth", &self.min_delete_depth)
+            .field("flv", &self.flv)
+            .field("mp4", &self.mp4)
+            .field("mp4_key_frame", &self.mp4_key_frame)
+            .field("image", &self.image)
+            .field("jpeg_quality", &self.jpeg_quality)
+            .field("xslt", &self.xslt.as_ref().map(|_| "задан"))
+            .field("xslt_params", &self.xslt_params.len())
+            .field("xslt_types", &self.xslt_types)
+            .field("trace", &self.trace.on)
+            .finish()
+    }
+}
+
+pub struct Listed {
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+pub use self::autoindex::{autoindex, random_regular};
+pub use self::dav::{
+    begin_put, copy_jailed, delete_jailed, destination_path, mkcol_jailed, move_jailed,
+    propfind_depth, propfind_xml, PendingPut,
+};
+pub use self::media::{
+    mp4_offset, parse_byte_offset, query_start, valid_seconds, Mp4Fail, FLV_PREFIX, MP4_SCAN,
+};
+pub use self::referer::referer_blocked;
+pub use self::secure_link::unlock_uri;
+pub use self::span::{emit_span, SpanNote};
+pub use self::stub_status::stub_body;
+pub use self::userid::userid_cookie;
+
+pub(crate) use self::image_filter::{filter_image_blocking, ImageOut};
+pub(crate) use self::secure_link::{base64url_decode, md5_digest};
+
+#[allow(unused_imports)]
+pub(crate) use self::secure_link::base64url;
+pub(crate) use self::xslt::{transform_xml_blocking, xslt_values};
+
+#[allow(unused_imports)]
+pub(crate) use self::image_filter::ImageFail;
+#[allow(unused_imports)]
+pub(crate) use self::secure_link::link_token;
+#[allow(unused_imports)]
+pub(crate) use self::xslt::{XsltFail, XsltOut};
+
+#[cfg(test)]
+pub(crate) use self::autoindex::{human_size, stamp};
+#[cfg(test)]
+pub(crate) use self::image_filter::filter_image;
+#[cfg(test)]
+pub(crate) use self::referer::referer_allows;
+#[cfg(test)]
+pub(crate) use self::secure_link::md5_base64url;
+#[cfg(test)]
+pub(crate) use self::xslt::transform_xml;

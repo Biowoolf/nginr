@@ -94,6 +94,15 @@ pub struct Proxy {
     /// `proxy_cache_convert_head` (по умолчанию on): HEAD для похода в
     /// upstream и сохранения ответа трактуется как GET.
     pub cache_convert_head: bool,
+    /// `proxy_cache_lock` (по умолчанию off): на холодном промахе только
+    /// один запрос заполняет новый элемент, остальные ждут его появления.
+    pub cache_lock: bool,
+    /// `proxy_cache_lock_timeout` (по умолчанию 5s): сколько ждать чужой
+    /// lock, прежде чем пойти в upstream без сохранения ответа.
+    pub cache_lock_timeout: Duration,
+    /// `proxy_cache_lock_age` (по умолчанию 5s): через сколько после
+    /// захвата lock другой запрос может стать новым заполняющим.
+    pub cache_lock_age: Duration,
     pub stale_error: bool,
     pub stale_timeout: bool,
     pub mirror: Option<MirrorTo>,
@@ -509,6 +518,9 @@ async fn drive_inner(
     // становится пригодной); обычный запрос должен набрать min_uses.
     let mut cache_save_ok = slice_on || ctx.cache_bypass;
     let mut stale = None;
+    // Владелец `proxy_cache_lock` (если этот запрос им стал). До получения
+    // заголовков guard лежит здесь; после — внутри тела ответа/StoreBody.
+    let mut cache_lock: Option<CacheLockGuard> = None;
     if cache_applicable {
         let (found, uses) = lookup_cache_counted(proxy, &ctx, &input.method, false).await;
         if let Some(found) = found {
@@ -523,6 +535,39 @@ async fn drive_inner(
             stale = Some(found);
         } else {
             cache_save_ok |= uses >= proxy.cache_min_uses;
+            // proxy_cache_lock применяется только к холодному промаху и
+            // только к запросам, которые вообще способны заполнить кэш
+            // (min_uses уже набран): в nginx запросы ниже min_uses получают
+            // SCARCE и не ждут lock. Bypass в nginx выходит раньше lock и
+            // тоже не участвует в ожидании/владении.
+            if proxy.cache_lock && !ctx.cache_bypass && cache_save_ok {
+                let zone = proxy.cache.as_ref().expect("cache_applicable => zone");
+                let key = ctx.cache_key.as_deref().expect("cache_applicable => key");
+                match wait_for_cache_lock(
+                    zone,
+                    key,
+                    input.method != Method::HEAD,
+                    proxy.cache_lock_age,
+                    proxy.cache_lock_timeout,
+                )
+                .await
+                {
+                    LockWait::Hit(found) => {
+                        *cache_status = Some(CacheStatus::Hit);
+                        return response_from_cache(found, &input.method);
+                    }
+                    LockWait::Expired(found, guard) => {
+                        cache_save_ok = true;
+                        *cache_status = Some(CacheStatus::Expired);
+                        stale = Some(found);
+                        cache_lock = Some(guard);
+                    }
+                    LockWait::Holder(guard) => cache_lock = Some(guard),
+                    // Время ожидания истекло, а чужой lock ещё жив: идём
+                    // в upstream сами, но ответ не кэшируем.
+                    LockWait::Timeout => cache_save_ok = false,
+                }
+            }
         }
     }
     // proxy_cache_convert_head on: HEAD уходит в upstream как GET и его
@@ -670,6 +715,7 @@ async fn drive_inner(
                     cache_save_ok,
                     &ctx,
                     rewrite_vars.as_ref(),
+                    cache_lock.take(),
                 )
                 .await;
                 return if convert_head {
@@ -689,6 +735,7 @@ async fn drive_inner(
             cache_save_ok,
             &ctx,
             rewrite_vars.as_ref(),
+            cache_lock.take(),
         )
         .await;
         return if convert_head {
