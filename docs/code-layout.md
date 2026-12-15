@@ -12,7 +12,7 @@
 |---|---|---|
 | [lib.rs](../src/lib.rs) | Корень библиотеки: объявления `mod`/`pub mod`, экспорт `load`, `Config`, `Server`; имена `mod trace` и `mod metrics` не меняются. | 22 строки |
 | [main.rs](../src/main.rs) | Точка входа: разбор аргументов, загрузка конфига, runtime/логи, сигналы, код выхода. | ~180 строк |
-| [config.rs](../src/config.rs) | Модель `Config` и директив, значения по умолчанию, проверка/доступ к конфигу; подключает парсер nginx. | ~1,5 тыс. строк |
+| [config/mod.rs](../src/config/mod.rs) | Модель `Config` и директив, значения по умолчанию, проверка/доступ к конфигу; каталог уже разбит на `model`, `logs`, `legacy`, `tests`, подключает парсер nginx; подробности ниже. | ~1,6 тыс. строк в каталоге |
 | [nginx_conf.rs](../src/nginx_conf.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. | ~11,5 тыс. строк, ~419 КБ |
 | [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация, лимиты, тело ответа, access log и интеграция с трассировкой. | ~8,3 тыс. строк, ~304 КБ |
@@ -31,6 +31,23 @@
 | [hist.rs](../src/hist.rs) | Лёгкие атомарные гистограммы длительностей и их снимки. | ~280 строк |
 | [trace/mod.rs](../src/trace/mod.rs) | Трассировка: W3C Context, спаны, OTLP-экспорт; подробности ниже. | 4 439 строк в каталоге |
 | [metrics/mod.rs](../src/metrics/mod.rs) | Снимок счётчиков, Prometheus-рендер и HTTP-эндпоинт; подробности ниже. | 2 923 строки в каталоге |
+
+## Каталог `config/`
+
+Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::config::*` сохранены
+реэкспортами в [config/mod.rs](../src/config/mod.rs), включая `Config`, `ConfigError`, `load`,
+типы модели и логирования. `nginx_conf.rs` подключается из `config/mod.rs` через
+`#[path = "../nginx_conf.rs"] mod nginx_conf;`, поэтому путь `config::nginx_conf` и тесты
+`config::nginx_conf::tests` не меняются. `config::tests` остаётся модулем модульных тестов
+(13 тестов, сценарии перенесены без изменений).
+
+| Файл | Ответственность | Строк |
+|---|---|---:|
+| [mod.rs](../src/config/mod.rs) | Документация, объявления подмодулей, реэкспорты прежних путей; публичный API `Config`, `ConfigError`, `load`, реэкспорт `parse`; подключение парсера nginx. | 85 |
+| [model.rs](../src/config/model.rs) | Модель конфигурации и значения по умолчанию: `Endpoint`, `Http2`/`Http3`, `Site`, `Location`, `Reply`, `ContentTypes`/`FALLBACK_CONTENT_TYPE`, `Expires`, `Gzip`/`GzipStatic`, `AddHeader`, `BodyEdit`/`BodyJail`, `LocationKind`, `Files`/`FileBase`/`TryItem`; реэкспорт `TlsSetup`/`ReturnTo`. | 351 |
+| [logs.rs](../src/config/logs.rs) | Конфигурация журналирования: `LogLevel`, `LogFile`, `ErrorLog`/`ErrorLogTarget`, `LogFormat`, `AccessLogSink`, `COMBINED_LOG_FORMAT`, task-local `with_request_error_log`, `ErrorLogLayer` и `Config::error_log_layer`. | 335 |
+| [legacy.rs](../src/config/legacy.rs) | Устаревший TOML-формат: `RawConfig`/`RawServer`/`RawLocation`, `parse`, `TryFrom<RawConfig>`, проверки лимитов/путей/регэкспов и сборка `Site`/`Files`. | 576 |
+| [tests.rs](../src/config/tests.rs) | Модульные тесты `config::tests` (13 тестов, сценарии перенесены без изменений). | 236 |
 
 ## Каталог `trace/`
 
@@ -209,7 +226,7 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
 Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::apps::...` сохранены
 определениями/реэкспортами в [apps/mod.rs](../src/apps/mod.rs): `Kind`, `Param`, `App`,
 `Spec`, `open`, `forward`, `connect` и `App::fastcgi_policy`. `apps::tests` остаётся
-модулем модульных тестов (36 тестов: 25 перенесённых + FCGI-01 pool).
+модулем модульных тестов (45 тестов: 25 перенесённых + FCGI-01 pool + FCGI-02/03).
 
 | Файл | Ответственность | Строк |
 |---|---|---|
@@ -224,7 +241,7 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
 | [memcached.rs](../src/apps/memcached.rs) | memcached: чтение ответа `VALUE`/`END` (`read_memcached`), `value_size` и построчный `read_line`. | 88 |
 | [response.rs](../src/apps/response.rs) | Общий разбор ответа FastCGI/SCGI/uwsgi: `find_split`, `parse_response_head`/`push_header`, чтение HTTP-подобного ответа (`read_http`), `bytes_response`/`full_body`. | 183 |
 | [tunnel.rs](../src/apps/tunnel.rs) | Туннель CONNECT к адресу настроенного прокси: `connect`, `proxy_addrs` и двусторонний `pipe` с таймаутами. | 87 |
-| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (36 тестов; 25 перенесённых и FCGI-01 pool). | 1 787 |
+| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (45 тестов; 25 перенесённых, FCGI-01 pool и FCGI-02/03). | 1 787 |
 
 ## Каталог `extra/`
 
@@ -284,12 +301,16 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
 ## Куда добавлять код
 
 - **Трассировка:** грамматика/валидация W3C и `RemoteState` — в `propagation.rs`; env и типы
-  конфигурации — в `config.rs`; спаны, контекст, recorder и сэмплирование — в `model.rs`;
+  конфигурации — в `trace/config.rs`; спаны, контекст, recorder и сэмплирование — в `model.rs`;
   проводной формат — в `otlp.rs`; сеть — в `transport.rs`; очередь, worker, `init`/`shutdown`
   и тестовые хуки — в `export.rs`; общие низкоуровневые помощники — в `util.rs`.
 - **Метрики:** новое поле/счётчик снимка и гистограмма — в `snapshot.rs`; новая семья или
   правило Prometheus — только в `prometheus.rs`; маршрут, auth или лимит HTTP-эндпоинта — в
-  `endpoint.rs`; переменная окружения и её проверка — в `config.rs`.
+  `endpoint.rs`; переменная окружения и её проверка — в `metrics/config.rs`.
+- **Конфигурация:** публичный API (`Config`, `ConfigError`, `load`) и реэкспорты — в
+  `config/mod.rs`; общие типы и значения по умолчанию — в `config/model.rs`; error/access-логи —
+  в `config/logs.rs`; устаревший TOML-разбор и проверки — в `config/legacy.rs`. Парсер nginx
+  по-прежнему в `nginx_conf.rs` (подключён из `config/mod.rs`).
 - **Переписывание заголовков upstream:** `proxy_redirect`, `proxy_cookie_domain`, `proxy_cookie_path`
   и `proxy_cookie_flags` — в `proxy/rewrite.rs`; оркестрация/pass-through — в `proxy/mod.rs`.
   Правила применяются до кэша; regex replacement captures не поддерживаются.
@@ -375,12 +396,12 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
 |---|---|---|
 | [nginx_conf.rs](../src/nginx_conf.rs) | ~11,5 тыс. строк, ~419 КБ | Самый крупный файл: парсер и сборка конфига. Естественны `nginx_conf/` с тонким диспетчером `build` и группами по контекстам/семействам директив (http/upstream, mail, stream, reply/static, access/tls/acme/extra). |
 | [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
-| [vars.rs](../src/vars.rs), [config.rs](../src/config.rs) | ~1,8 и ~1,5 тыс. строк | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
+| [vars.rs](../src/vars.rs) | ~1,8 тыс. строк, ~61 КБ | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
 
-`server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/` и `stream/`, а также
-тесты `proxy/tests/` уже разбиты на каталоги (см. выше), поэтому в списке оставшихся крупных
-файлов их больше нет. В таблице выше по-прежнему остаются крупные `nginx_conf.rs`, `http.rs`,
-`vars.rs` и `config.rs` — это следующие кандидаты.
+`server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/`, `stream/` и `config/`,
+а также тесты `proxy/tests/` уже разбиты на каталоги (см. выше), поэтому в списке оставшихся
+крупных файлов их больше нет. В таблице выше по-прежнему остаются крупные `nginx_conf.rs`,
+`http.rs` и `vars.rs` — это следующие кандидаты.
 
 ## Рекомендации по следующим шагам
 

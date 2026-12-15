@@ -6,7 +6,7 @@
 
 | Модуль | Файл | Страница |
 |---|---|---|
-| конфиг | `src/config.rs`, `src/nginx_conf.rs` | [config.md](config.md) |
+| конфиг | `src/config/`, `src/nginx_conf.rs` | [config.md](config.md) |
 | приём | `src/server/` | [server.md](server.md) |
 | запрос | `src/http.rs` | [http.md](http.md) |
 | дополнения | `src/extra/` | [extra.md](extra.md) |

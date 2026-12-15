@@ -2133,6 +2133,35 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             return finish(method_not_allowed(), reply, false, guard, &req);
         }
         let response = crate::apps::forward(request, app, &mut req, max_body).await;
+        // FCGI-02: nginx only intercepts a FastCGI response when
+        // `fastcgi_intercept_errors on` and the effective error_page map has
+        // an entry for the upstream status. Without a matching entry the
+        // upstream response passes through unchanged
+        // (ngx_http_upstream_intercept_errors returns NGX_DECLINED).
+        // On a match the upstream body/headers are dropped and the existing
+        // error_page machinery serves the configured internal file with the
+        // original status.
+        if app.intercept_errors() {
+            let status = response.status();
+            if status.as_u16() >= 300 {
+                if let Some(files) = &location.files {
+                    if files.error_page.contains_key(&status.as_u16()) {
+                        let head = ask.method == Method::HEAD;
+                        let mut page =
+                            error_response(files, status, head, &reply, &ask.headers).await;
+                        // nginx carries WWW-Authenticate from an intercepted
+                        // 401 response to the error page (and nothing else).
+                        if status == StatusCode::UNAUTHORIZED {
+                            for value in response.headers().get_all(header::WWW_AUTHENTICATE) {
+                                page.headers_mut()
+                                    .append(header::WWW_AUTHENTICATE, value.clone());
+                            }
+                        }
+                        return finish(page, reply, false, guard, &req);
+                    }
+                }
+            }
+        }
         return finish(response, reply, true, guard, &req);
     }
     let head = ask.method == Method::HEAD;

@@ -29,7 +29,7 @@ use crate::vars::{self, Template};
 use self::observe::usize_i64;
 use self::policy::build_outgoing;
 use self::transport::{
-    content_length, may_retry, method_not_allowed, read_body, status_of, try_one, Fail,
+    content_length, may_retry, method_not_allowed, read_body, status_of, try_one, Fail, RetryBudget,
 };
 
 pub(crate) use self::tunnel::connect;
@@ -85,6 +85,16 @@ pub struct App {
     next_error: bool,
     next_timeout: bool,
     next_non_idempotent: bool,
+    /// `fastcgi_intercept_errors on` (nginx default off).
+    intercept_errors: bool,
+    /// `fastcgi_next_upstream_timeout`; zero disables the limit.
+    next_upstream_timeout: Duration,
+    /// `fastcgi_next_upstream_tries`; zero means no limit.
+    next_upstream_tries: u32,
+    /// `fastcgi_pass_request_headers on` (nginx default on).
+    pass_request_headers: bool,
+    /// `fastcgi_pass_request_body on` (nginx default on).
+    pass_request_body: bool,
     /// `fastcgi_keep_conn on` для этого location (nginx default off).
     keep_conn: bool,
     /// `upstream`-блок, на который смотрит `fastcgi_pass u`. Только он даёт
@@ -120,6 +130,11 @@ pub(crate) struct Spec {
     pub next_error: bool,
     pub next_timeout: bool,
     pub next_non_idempotent: bool,
+    pub intercept_errors: bool,
+    pub next_upstream_timeout: Duration,
+    pub next_upstream_tries: u32,
+    pub pass_request_headers: bool,
+    pub pass_request_body: bool,
     pub keep_conn: bool,
     pub group: Option<Arc<Group>>,
 }
@@ -140,6 +155,11 @@ pub(crate) fn open(spec: Spec) -> App {
         next_error: spec.next_error,
         next_timeout: spec.next_timeout,
         next_non_idempotent: spec.next_non_idempotent,
+        intercept_errors: spec.intercept_errors,
+        next_upstream_timeout: spec.next_upstream_timeout,
+        next_upstream_tries: spec.next_upstream_tries,
+        pass_request_headers: spec.pass_request_headers,
+        pass_request_body: spec.pass_request_body,
         keep_conn: spec.keep_conn,
         group: spec.group,
     }
@@ -174,6 +194,22 @@ impl App {
         self.keep_conn
     }
 
+    /// `fastcgi_intercept_errors on`: true only for the FastCGI family.
+    pub(crate) fn intercept_errors(&self) -> bool {
+        self.kind == Kind::Fastcgi && self.intercept_errors
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fastcgi_policy(&self) -> (bool, Duration, u32, bool, bool) {
+        (
+            self.intercept_errors,
+            self.next_upstream_timeout,
+            self.next_upstream_tries,
+            self.pass_request_headers,
+            self.pass_request_body,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn test_pool_settings(&self) -> Option<(u32, Duration)> {
         self.group
@@ -196,12 +232,21 @@ pub(crate) async fn forward(
     if app.kind == Kind::Memcached && request.method() != Method::GET {
         return method_not_allowed();
     }
-    let (_, incoming) = request.into_parts();
-    let body = match read_body(incoming, max_body, app.send_timeout).await {
-        Ok(body) => body,
-        Err(fail) => return text_response(status_of(fail)),
+    let (parts, incoming) = request.into_parts();
+    // `fastcgi_pass_request_body off`: nginx does not attach the request body
+    // to the upstream request at all. We also do not wait for the client body:
+    // hyper drains (or closes) the unread body on its own, and the response
+    // must be sent even if the client is still sending a large/chunked body.
+    let body = if app.kind == Kind::Fastcgi && !app.pass_request_body {
+        drop(incoming);
+        bytes::Bytes::new()
+    } else {
+        match read_body(incoming, max_body, app.send_timeout).await {
+            Ok(body) => body,
+            Err(fail) => return text_response(status_of(fail)),
+        }
     };
-    let outgoing = match build_outgoing(app, req, &body) {
+    let outgoing = match build_outgoing(app, req, &body, &parts.headers) {
         Ok(outgoing) => outgoing,
         Err(()) => return text_response(StatusCode::BAD_REQUEST),
     };
@@ -225,8 +270,18 @@ pub(crate) async fn forward(
         return text_response(StatusCode::BAD_GATEWAY);
     }
     let mut last = Fail::Error;
+    let mut budget = RetryBudget::new(app);
+    let mut started = false;
     for (index, addr) in app.addrs.iter().copied().enumerate() {
-        let missed = match try_one(app, addr, &outgoing, index, app.addrs.len()).await {
+        // The first attempt is always made; both limits only gate retries,
+        // exactly like nginx's next_upstream checks.
+        if started && !budget.retry_allowed() {
+            break;
+        }
+        budget.record();
+        started = true;
+        let missed = match try_one(app, addr, &outgoing, index, app.addrs.len(), &mut budget).await
+        {
             Ok(response) => return response,
             Err(missed) => missed,
         };

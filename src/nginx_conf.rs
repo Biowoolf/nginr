@@ -2660,8 +2660,7 @@ fn finish_server(
             if let Some(parsed) = location.app {
                 let has_non_root_files = location.alias.is_some()
                     || location.index.is_some()
-                    || location.try_files.is_some()
-                    || location.error_page.is_some();
+                    || location.try_files.is_some();
                 if has_non_root_files {
                     return Err(ConfigError::Invalid(format!(
                         "{} вместе с файлами",
@@ -2671,6 +2670,18 @@ fn finish_server(
                 // root совместим с *_pass (в том числе в типовом PHP-FPM
                 // location); он нужен для SCRIPT_FILENAME/DOCUMENT_ROOT.
                 let app_root = location.root.clone().or_else(|| server.root.clone());
+                // FCGI-02: the effective error_page map (location replaces the
+                // inherited list, otherwise server/http entries are used) is
+                // carried on the app location Files so the existing
+                // error_response machinery can serve the internal error file.
+                let app_error_page = match location
+                    .error_page
+                    .clone()
+                    .or_else(|| server.error_page.clone())
+                {
+                    Some(map) => app_error_pages(&map)?,
+                    None => BTreeMap::new(),
+                };
                 // Сохраняем root и в Files, чтобы `$document_root` и
                 // `$request_filename` (в том числе в `if (-f ...)`) видели
                 // тот же каталог, что и приложение. Runtime выбирает
@@ -2679,7 +2690,7 @@ fn finish_server(
                     base: FileBase::Root(std::path::PathBuf::from(root)),
                     index: Vec::new(),
                     try_files: Vec::new(),
-                    error_page: BTreeMap::new(),
+                    error_page: app_error_page,
                 });
                 let app = build_app(parsed, &location.app_draft, upstreams, app_root)?;
                 locations.push(Location {
@@ -3293,6 +3304,38 @@ fn merge_error_page(
         }
     }
     Ok(())
+}
+
+/// Validate an app location's effective `error_page` map into the `Files`
+/// representation used by the runtime. Mirrors the path rules of
+/// `parse_error_page` (which lives in the config module and is not visible
+/// here): only safe, root-relative internal URIs are accepted.
+fn app_error_pages(map: &BTreeMap<String, String>) -> Result<BTreeMap<u16, String>, ConfigError> {
+    let mut out = BTreeMap::new();
+    for (key, value) in map {
+        let code: u16 = key
+            .parse()
+            .map_err(|_| ConfigError::Invalid(format!("error_page: не код ({key})")))?;
+        if !(100..600).contains(&code) {
+            return Err(ConfigError::Invalid(format!(
+                "error_page: код {code} вне диапазона"
+            )));
+        }
+        if !safe_error_page_path(value) {
+            return Err(ConfigError::Invalid(format!("error_page: путь {value}")));
+        }
+        out.insert(code, value.clone());
+    }
+    Ok(out)
+}
+
+fn safe_error_page_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains(['\\', '%', '\0']) {
+        return false;
+    }
+    path.split('/')
+        .skip(1)
+        .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(':'))
 }
 
 fn one_string(args: &[String], placed: &Placed) -> Result<String, ConfigError> {
@@ -5809,6 +5852,16 @@ struct ProtoDraft {
     next_error: bool,
     next_timeout: bool,
     next_non_idempotent: bool,
+    intercept_errors: Option<bool>,
+    intercept_errors_local: bool,
+    next_upstream_timeout: Option<Duration>,
+    next_upstream_timeout_local: bool,
+    next_upstream_tries: Option<u32>,
+    next_upstream_tries_local: bool,
+    pass_request_headers: Option<bool>,
+    pass_request_headers_local: bool,
+    pass_request_body: Option<bool>,
+    pass_request_body_local: bool,
     key: Option<vars::Template>,
     index: Option<String>,
     split: Option<regex::Regex>,
@@ -5842,6 +5895,16 @@ fn fresh_proto() -> ProtoDraft {
         next_error: true,
         next_timeout: true,
         next_non_idempotent: false,
+        intercept_errors: None,
+        intercept_errors_local: false,
+        next_upstream_timeout: None,
+        next_upstream_timeout_local: false,
+        next_upstream_tries: None,
+        next_upstream_tries_local: false,
+        pass_request_headers: None,
+        pass_request_headers_local: false,
+        pass_request_body: None,
+        pass_request_body_local: false,
         key: None,
         index: None,
         split: None,
@@ -5866,6 +5929,11 @@ fn child_apps(parent: &AppsDraft) -> AppsDraft {
     child.fastcgi.index_local = false;
     child.fastcgi.split_local = false;
     child.fastcgi.keep_conn_local = false;
+    child.fastcgi.intercept_errors_local = false;
+    child.fastcgi.next_upstream_timeout_local = false;
+    child.fastcgi.next_upstream_tries_local = false;
+    child.fastcgi.pass_request_headers_local = false;
+    child.fastcgi.pass_request_body_local = false;
     child
 }
 
@@ -5940,6 +6008,53 @@ fn apply_app(
             Ok(())
         }
         "next_upstream" => parse_app_next(name, args, placed, draft),
+        "intercept_errors" if family == "fastcgi" => app_flag_once(
+            &mut draft.intercept_errors,
+            &mut draft.intercept_errors_local,
+            name,
+            args,
+            placed,
+        ),
+        "pass_request_headers" if family == "fastcgi" => app_flag_once(
+            &mut draft.pass_request_headers,
+            &mut draft.pass_request_headers_local,
+            name,
+            args,
+            placed,
+        ),
+        "pass_request_body" if family == "fastcgi" => app_flag_once(
+            &mut draft.pass_request_body,
+            &mut draft.pass_request_body_local,
+            name,
+            args,
+            placed,
+        ),
+        "next_upstream_timeout" if family == "fastcgi" => {
+            if draft.next_upstream_timeout_local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            let text = one_string(args, placed)?;
+            let value = parse_time(&text)
+                .map_err(|_| placed.invalid(format!("{name}: не время ({text})")))?;
+            draft.next_upstream_timeout = Some(value);
+            draft.next_upstream_timeout_local = true;
+            Ok(())
+        }
+        "next_upstream_tries" if family == "fastcgi" => {
+            if draft.next_upstream_tries_local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            let text = one_string(args, placed)?;
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(placed.invalid(format!("{name}: не число ({text})")));
+            }
+            let value: u32 = text
+                .parse()
+                .map_err(|_| placed.invalid(format!("{name}: не число ({text})")))?;
+            draft.next_upstream_tries = Some(value);
+            draft.next_upstream_tries_local = true;
+            Ok(())
+        }
         "param" if family != "memcached" => {
             let (param, value) = parse_app_param(name, args, placed, known)?;
             draft.params.push((param, value));
@@ -6008,6 +6123,23 @@ fn apply_app(
         }
         _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
     }
+}
+
+/// on|off directive that may appear only once per context level, inherited
+/// from the parent otherwise (nginx's ngx_conf_set_flag_slot duplicate rule).
+fn app_flag_once(
+    slot: &mut Option<bool>,
+    local: &mut bool,
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if *local {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    *slot = Some(on_off(args, placed, name)?);
+    *local = true;
+    Ok(())
 }
 
 fn parse_app_next(
@@ -6189,6 +6321,11 @@ fn build_app(
         next_error: proto.next_error,
         next_timeout: proto.next_timeout,
         next_non_idempotent: proto.next_non_idempotent,
+        intercept_errors: proto.intercept_errors.unwrap_or(false),
+        next_upstream_timeout: proto.next_upstream_timeout.unwrap_or(Duration::ZERO),
+        next_upstream_tries: proto.next_upstream_tries.unwrap_or(0),
+        pass_request_headers: proto.pass_request_headers.unwrap_or(true),
+        pass_request_body: proto.pass_request_body.unwrap_or(true),
         keep_conn: proto.keep_conn.unwrap_or(false),
         group,
     }))
@@ -13865,6 +14002,216 @@ mod tests {
         for (text, needle) in cases {
             let err = text_config(&if_config(text)).unwrap_err();
             assert!(err.to_string().contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn fastcgi_error_and_request_policy_inherits_overrides_and_validates() {
+        // Defaults: intercept off, no retry limits, headers/body forwarded.
+        let default = config_with_location("location /a { fastcgi_pass 127.0.0.1:9; }").unwrap();
+        let app = default.sites[0].locations[0].app.as_ref().unwrap();
+        assert_eq!(
+            app.test_fastcgi_policy(),
+            (false, Duration::ZERO, 0, true, true)
+        );
+
+        // http -> server -> location inheritance; explicit child values
+        // override only that context.
+        let config = text_config(
+            r#"events {} http {
+                fastcgi_intercept_errors on;
+                fastcgi_next_upstream_timeout 1500ms;
+                fastcgi_next_upstream_tries 3;
+                fastcgi_pass_request_headers off;
+                fastcgi_pass_request_body off;
+                server {
+                    listen 127.0.0.1:9; root t;
+                    location /inherit { fastcgi_pass 127.0.0.1:9; }
+                    location /override {
+                        fastcgi_intercept_errors off;
+                        fastcgi_next_upstream_timeout 2s;
+                        fastcgi_next_upstream_tries 0;
+                        fastcgi_pass_request_headers on;
+                        fastcgi_pass_request_body on;
+                        fastcgi_pass 127.0.0.1:9;
+                    }
+                }
+                server {
+                    listen 127.0.0.1:9; root t;
+                    fastcgi_intercept_errors off;
+                    fastcgi_next_upstream_timeout 0;
+                    fastcgi_next_upstream_tries 0;
+                    fastcgi_pass_request_headers on;
+                    fastcgi_pass_request_body on;
+                    location /server { fastcgi_pass 127.0.0.1:9; }
+                    location /back {
+                        fastcgi_intercept_errors on;
+                        fastcgi_next_upstream_timeout 1m;
+                        fastcgi_next_upstream_tries 7;
+                        fastcgi_pass_request_headers off;
+                        fastcgi_pass_request_body off;
+                        fastcgi_pass 127.0.0.1:9;
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let first = &config.sites[0].locations;
+        assert_eq!(
+            first[0].app.as_ref().unwrap().test_fastcgi_policy(),
+            (true, Duration::from_millis(1500), 3, false, false)
+        );
+        assert_eq!(
+            first[1].app.as_ref().unwrap().test_fastcgi_policy(),
+            (false, Duration::from_secs(2), 0, true, true)
+        );
+        let second = &config.sites[1].locations;
+        assert_eq!(
+            second[0].app.as_ref().unwrap().test_fastcgi_policy(),
+            (false, Duration::ZERO, 0, true, true)
+        );
+        assert_eq!(
+            second[1].app.as_ref().unwrap().test_fastcgi_policy(),
+            (true, Duration::from_secs(60), 7, false, false)
+        );
+
+        // Value syntax, arity and per-context duplicate.
+        for directive in [
+            "fastcgi_intercept_errors;",
+            "fastcgi_intercept_errors on off;",
+            "fastcgi_intercept_errors maybe;",
+            "fastcgi_intercept_errors on; fastcgi_intercept_errors off;",
+            "fastcgi_pass_request_headers;",
+            "fastcgi_pass_request_headers on off;",
+            "fastcgi_pass_request_headers maybe;",
+            "fastcgi_pass_request_headers on; fastcgi_pass_request_headers off;",
+            "fastcgi_pass_request_body;",
+            "fastcgi_pass_request_body on off;",
+            "fastcgi_pass_request_body maybe;",
+            "fastcgi_pass_request_body on; fastcgi_pass_request_body off;",
+            "fastcgi_next_upstream_timeout;",
+            "fastcgi_next_upstream_timeout abc;",
+            "fastcgi_next_upstream_timeout -1;",
+            "fastcgi_next_upstream_timeout 1x;",
+            "fastcgi_next_upstream_timeout 10s 20s;",
+            "fastcgi_next_upstream_timeout 1s; fastcgi_next_upstream_timeout 2s;",
+            "fastcgi_next_upstream_tries;",
+            "fastcgi_next_upstream_tries abc;",
+            "fastcgi_next_upstream_tries -1;",
+            "fastcgi_next_upstream_tries 1.5;",
+            "fastcgi_next_upstream_tries 1 2;",
+            "fastcgi_next_upstream_tries 1; fastcgi_next_upstream_tries 2;",
+        ] {
+            let result = config_with_location(&format!(
+                "location /a {{ fastcgi_pass 127.0.0.1:9; {directive} }}"
+            ));
+            let error = result.unwrap_err().to_string();
+            assert!(!error.is_empty(), "{directive}");
+            if directive.contains("; fastcgi_") {
+                assert!(error.contains("повторяется"), "{directive} -> {error}");
+            }
+        }
+
+        // Zero has the nginx "disabled/unlimited" meaning, and millisecond
+        // values are accepted by the timeout slot.
+        let zero = config_with_location(
+            "location /a { fastcgi_pass 127.0.0.1:9; fastcgi_next_upstream_timeout 0; fastcgi_next_upstream_tries 0; }",
+        )
+        .unwrap();
+        assert_eq!(
+            zero.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_fastcgi_policy(),
+            (false, Duration::ZERO, 0, true, true)
+        );
+
+        // Same directive at different levels is inheritance, not a duplicate.
+        let nested = text_config(
+            "events {} http { fastcgi_intercept_errors on; fastcgi_pass_request_headers off; fastcgi_pass_request_body off; server { listen 127.0.0.1:9; root t; fastcgi_intercept_errors on; fastcgi_next_upstream_timeout 2s; location /a { fastcgi_next_upstream_timeout 2s; fastcgi_intercept_errors on; fastcgi_pass_request_headers off; fastcgi_pass_request_body off; fastcgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            nested.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_fastcgi_policy(),
+            (true, Duration::from_secs(2), 0, false, false)
+        );
+
+        // Only the fastcgi family owns these directives, and not upstream.
+        for text in [
+            "location /a { fastcgi_pass 127.0.0.1:9; scgi_intercept_errors on; }",
+            "location /a { fastcgi_pass 127.0.0.1:9; uwsgi_pass_request_body off; }",
+            "location /a { fastcgi_pass 127.0.0.1:9; scgi_next_upstream_tries 1; }",
+        ] {
+            assert!(config_with_location(text).is_err(), "{text}");
+        }
+        assert!(text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; fastcgi_intercept_errors on; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fastcgi_error_page_is_carried_for_app_locations() {
+        let config = text_config(
+            r#"events {} http {
+                error_page 404 /http-404.html;
+                server {
+                    listen 127.0.0.1:9; root t;
+                    error_page 500 /srv-500.html;
+                    location /a { fastcgi_pass 127.0.0.1:9; }
+                    location /b { error_page 502 /loc-502.html; fastcgi_pass 127.0.0.1:9; }
+                    location /c { root other; fastcgi_pass 127.0.0.1:9; }
+                }
+            }"#,
+        )
+        .unwrap();
+        // http error_page inherited by the server and carried on the app
+        // location Files, together with the server-level entry.
+        let files = config.sites[0].locations[0]
+            .files
+            .as_ref()
+            .expect("app location with root has Files");
+        assert_eq!(
+            files.error_page.get(&404).map(String::as_str),
+            Some("/http-404.html")
+        );
+        assert_eq!(
+            files.error_page.get(&500).map(String::as_str),
+            Some("/srv-500.html")
+        );
+        assert_eq!(files.error_page.get(&502), None);
+
+        // A location-level error_page replaces the inherited server list.
+        let files = config.sites[0].locations[1].files.as_ref().unwrap();
+        assert_eq!(
+            files.error_page.get(&502).map(String::as_str),
+            Some("/loc-502.html")
+        );
+        assert_eq!(files.error_page.get(&500), None);
+        assert_eq!(files.error_page.get(&404), None);
+
+        // Own root is still allowed with an inherited error_page.
+        let files = config.sites[0].locations[2].files.as_ref().unwrap();
+        assert!(matches!(files.base, FileBase::Root(_)));
+        assert_eq!(files.error_page.len(), 2);
+
+        // The same rules as static error_page: unsafe paths / "=code" /
+        // absolute redirects are rejected.
+        for bad in [
+            "fastcgi_pass 127.0.0.1:9; error_page 404 /../x;",
+            "fastcgi_pass 127.0.0.1:9; error_page 404 ../x;",
+            "fastcgi_pass 127.0.0.1:9; error_page 404 =200 /x.html;",
+            "fastcgi_pass 127.0.0.1:9; error_page 404 http://example.test/x;",
+        ] {
+            assert!(
+                config_with_location(&format!("location /a {{ {bad} }}")).is_err(),
+                "{bad}"
+            );
         }
     }
 }

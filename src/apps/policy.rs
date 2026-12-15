@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use hyper::header::{self, HeaderMap};
 
 use crate::vars;
 
@@ -12,6 +13,7 @@ pub(super) fn build_outgoing(
     app: &App,
     req: &mut vars::Req<'_>,
     body: &Bytes,
+    headers: &HeaderMap,
 ) -> Result<Outgoing, ()> {
     if app.kind == Kind::Memcached {
         let key = memcached_key(app, req)?;
@@ -22,7 +24,7 @@ pub(super) fn build_outgoing(
         });
     }
     req.set_fastcgi(app.fastcgi_policy());
-    let pairs = merged_params(app, req, body.len())?;
+    let pairs = merged_params(app, req, body.len(), headers)?;
     match app.kind {
         Kind::Fastcgi => build_fastcgi(&pairs, body, app.keep_conn),
         Kind::Scgi => build_scgi(&pairs, body),
@@ -53,8 +55,9 @@ fn merged_params(
     app: &App,
     req: &mut vars::Req<'_>,
     body_len: usize,
+    headers: &HeaderMap,
 ) -> Result<Vec<(String, String)>, ()> {
-    let mut pairs = default_params(app, req, body_len);
+    let mut pairs = default_params(app, req, body_len, headers);
     for param in &app.params {
         let value = req.expand(&param.value)?;
         if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == &param.name) {
@@ -66,7 +69,12 @@ fn merged_params(
     Ok(pairs)
 }
 
-fn default_params(app: &App, req: &vars::Req<'_>, body_len: usize) -> Vec<(String, String)> {
+fn default_params(
+    app: &App,
+    req: &vars::Req<'_>,
+    body_len: usize,
+    headers: &HeaderMap,
+) -> Vec<(String, String)> {
     let len = body_len.to_string();
     let script = if req.uri.is_empty() {
         "/".to_string()
@@ -83,7 +91,7 @@ fn default_params(app: &App, req: &vars::Req<'_>, body_len: usize) -> Vec<(Strin
                 Some(root) => format!("{}{script}", root.trim_end_matches('/')),
                 None => script.clone(),
             };
-            vec![
+            let mut params = vec![
                 ("REQUEST_METHOD".to_string(), req.method.clone()),
                 ("SCRIPT_NAME".to_string(), script.clone()),
                 ("SCRIPT_FILENAME".to_string(), filename),
@@ -95,7 +103,22 @@ fn default_params(app: &App, req: &vars::Req<'_>, body_len: usize) -> Vec<(Strin
                 ),
                 ("QUERY_STRING".to_string(), req.args.clone()),
                 ("CONTENT_LENGTH".to_string(), len),
-            ]
+            ];
+            // Content-Type and Content-Length are CGI parameters, not HTTP_*
+            // copies. They are always derived from the actual request body
+            // length / media type, independently of pass_request_headers.
+            // An explicit `fastcgi_param CONTENT_TYPE ...` still overrides.
+            if let Some(value) = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+            {
+                params.push(("CONTENT_TYPE".to_string(), value.to_string()));
+            }
+            if app.pass_request_headers {
+                append_request_headers(&mut params, headers);
+            }
+            params
         }
         Kind::Scgi => vec![
             ("CONTENT_LENGTH".to_string(), len),
@@ -110,5 +133,105 @@ fn default_params(app: &App, req: &vars::Req<'_>, body_len: usize) -> Vec<(Strin
             ("CONTENT_LENGTH".to_string(), len),
         ],
         Kind::Memcached => Vec::new(),
+    }
+}
+
+/// Headers that are connection-specific and must never be copied into the CGI
+/// environment (RFC 7230 section 6.1 plus the non-standard Proxy-Connection).
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// `HTTP_<UPPER with '-' replaced by '_'>`, or None for a header name that
+/// cannot be represented as a safe CGI parameter name (anything other than
+/// ASCII letters, digits, '-' and '_').
+fn http_param_name(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(5 + name.len());
+    out.push_str("HTTP_");
+    for byte in name.bytes() {
+        match byte {
+            b'a'..=b'z' => out.push(char::from(byte - 32)),
+            b'A'..=b'Z' | b'0'..=b'9' | b'_' => out.push(char::from(byte)),
+            b'-' => out.push('_'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// nginx's `fastcgi_pass_request_headers on` convention: every client header
+/// becomes a `HTTP_*` parameter, with duplicate fields joined by ", " and
+/// Cookie duplicates joined by "; " (ngx_http_fastcgi_create_request).
+/// Hop-by-hop headers, headers nominated in `Connection`, and Content-Type /
+/// Content-Length (already exposed as CONTENT_TYPE / CONTENT_LENGTH) are
+/// omitted. Values are never logged here.
+fn append_request_headers(pairs: &mut Vec<(String, String)>, headers: &HeaderMap) {
+    let mut nominated: Vec<String> = Vec::new();
+    for value in headers.get_all(header::CONNECTION) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for token in text.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                nominated.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for name in headers.keys() {
+        let key = name.as_str();
+        if seen.iter().any(|item| item == key) {
+            continue;
+        }
+        seen.push(key.to_string());
+        if is_hop_by_hop(key)
+            || nominated.iter().any(|item| item == key)
+            || key == "content-length"
+            || key == "content-type"
+        {
+            continue;
+        }
+        let Some(param) = http_param_name(key) else {
+            continue;
+        };
+        let mut joined = String::new();
+        let mut present = false;
+        for value in headers.get_all(name) {
+            let Ok(text) = value.to_str() else {
+                // Opaque non-ASCII header value: not representable as a
+                // UTF-8 CGI parameter, skip rather than corrupt it.
+                continue;
+            };
+            if text
+                .bytes()
+                .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+            {
+                continue;
+            }
+            if present {
+                joined.push_str(if key == "cookie" { "; " } else { ", " });
+            }
+            joined.push_str(text);
+            present = true;
+        }
+        // A header present with only unusable values is skipped entirely.
+        if present {
+            pairs.push((param, joined));
+        }
     }
 }

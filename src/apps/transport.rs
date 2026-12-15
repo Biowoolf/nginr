@@ -42,6 +42,45 @@ pub(super) struct Outgoing {
     pub(super) body: Bytes,
     pub(super) epilogue: Vec<u8>,
 }
+
+/// Per-request retry budget for `fastcgi_next_upstream_tries` and
+/// `fastcgi_next_upstream_timeout`. `tries == 0` and `timeout == Zero` mean
+/// "no limit" (nginx defaults). The first attempt is always allowed; both
+/// limits only gate retries, including the pooled-stale-connection retry.
+pub(super) struct RetryBudget {
+    started: std::time::Instant,
+    tries: u32,
+    max_tries: u32,
+    timeout: Duration,
+}
+
+impl RetryBudget {
+    pub(super) fn new(app: &App) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            tries: 0,
+            max_tries: app.next_upstream_tries,
+            timeout: app.next_upstream_timeout,
+        }
+    }
+
+    /// Whether one more attempt (a retry) is allowed right now.
+    pub(super) fn retry_allowed(&self) -> bool {
+        if self.max_tries != 0 && self.tries >= self.max_tries {
+            return false;
+        }
+        if !self.timeout.is_zero() && self.started.elapsed() >= self.timeout {
+            return false;
+        }
+        true
+    }
+
+    /// Account for one actual upstream attempt.
+    pub(super) fn record(&mut self) {
+        self.tries = self.tries.saturating_add(1);
+    }
+}
+
 pub(super) fn may_retry(miss: &Miss, app: &App) -> bool {
     let allowed = match miss.fail {
         Fail::Timeout => app.next_timeout,
@@ -126,6 +165,7 @@ pub(super) async fn try_one(
     outgoing: &Outgoing,
     index: usize,
     addrs_count: usize,
+    budget: &mut RetryBudget,
 ) -> Result<Response<RespBody>, Miss> {
     let request_bytes = outgoing
         .prelude
@@ -191,8 +231,9 @@ pub(super) async fn try_one(
                 // Idle-соединение могло быть закрыто сервером прямо перед
                 // отправкой (гонка с FIN). Ровно один раз пробуем свежее
                 // соединение к тому же адресу.
-                if was_reused && !retried_fresh && fail == Fail::Error {
+                if was_reused && !retried_fresh && fail == Fail::Error && budget.retry_allowed() {
                     retried_fresh = true;
+                    budget.record();
                     continue;
                 }
                 attempt.finish(outcome);
@@ -252,8 +293,10 @@ pub(super) async fn try_one(
                             && !retried_fresh
                             && !saw_response
                             && error.fail == Fail::Error
+                            && budget.retry_allowed()
                         {
                             retried_fresh = true;
+                            budget.record();
                             continue;
                         }
                         attempt.finish(outcome);

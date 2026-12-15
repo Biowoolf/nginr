@@ -1,0 +1,85 @@
+//! Конфигурация сервера: публичная модель `Config`, ошибки загрузки и точки входа.
+//!
+//! Основной формат (`nginx.conf`) разбирает вложенный модуль `nginx_conf`,
+//! устаревший TOML — `legacy`. Типы модели лежат в `model`, error/access-логи —
+//! в `logs`; прежние пути `crate::config::*` сохранены реэкспортами.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+mod legacy;
+mod logs;
+mod model;
+#[path = "../nginx_conf.rs"]
+mod nginx_conf;
+#[cfg(test)]
+mod tests;
+
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use legacy::parse;
+use legacy::{
+    build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
+    MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS, MIN_HEADER_BYTES,
+    MIN_TIMEOUT_SECS,
+};
+pub(crate) use logs::with_request_error_log;
+#[allow(unused_imports)]
+pub use logs::ErrorLogLayer;
+pub use logs::{
+    AccessLogSink, ErrorLog, ErrorLogTarget, LogFile, LogFormat, LogLevel, COMBINED_LOG_FORMAT,
+};
+#[allow(unused_imports)]
+pub use model::FALLBACK_CONTENT_TYPE;
+pub use model::{
+    AddHeader, BodyEdit, BodyJail, ContentTypes, Endpoint, Expires, FileBase, Files, Gzip,
+    GzipStatic, Http2, Http3, Location, LocationKind, Reply, ReturnTo, Site, TlsSetup, TryItem,
+};
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub max_connections: u32,
+    pub max_header_bytes: u64,
+    pub max_body_bytes: u64,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub shutdown_timeout: Duration,
+    pub sites: Vec<Site>,
+    pub tls: Option<TlsSetup>,
+    pub others: Vec<Endpoint>,
+    pub challenges: crate::acme::ChallengeBoard,
+    pub acme: Vec<crate::acme::Job>,
+    pub zones: Arc<crate::access::Zones>,
+    pub http_vars: Arc<crate::vars::HttpVars>,
+    pub http2: Http2,
+    pub http3: Http3,
+    pub serve_http: bool,
+    pub stream: crate::stream::Runtime,
+    pub mail: crate::mail::Runtime,
+    /// Предупреждения времени загрузки конфига: принятые compatibility-hint
+    /// директивы (`sendfile`, `tcp_nopush`, ...) и явные небезопасные
+    /// настройки (`proxy_ssl_verify off`). main печатает их с target `compat`.
+    pub warnings: Vec<String>,
+    /// Глобальный (main/http) nginx-совместимый error_log. `None` — отдельного
+    /// файла/ stderr-потока нет; tracing в stdout продолжает работать.
+    pub error_log: Option<ErrorLog>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("не удалось прочитать {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("конфиг не разобран: {0}")]
+    Parse(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
+    nginx_conf::load(path.as_ref())
+}

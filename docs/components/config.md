@@ -1,13 +1,15 @@
 # Конфиг
 
 **План:** [этапы 1 и 3б](../../plan.md)
-**Тесты:** `src/config.rs`, `src/nginx_conf.rs`, `cargo test`
+**Тесты:** `src/config/`, `src/nginx_conf.rs`, `cargo test`
 
 ## Назначение
 
 Читает файл nginx и собирает `Config`. Незнакомая директива, битый файл, цикл `include` и значение вне потолка не дают процессу стартовать.
 
 `load` принимает только текст nginx. `parse` оставлен для старых модульных проверок на TOML.
+
+Каталог разбит на `mod`/`model`/`logs`/`legacy`/`tests`; прежние пути `crate::config::*` реэкспортированы. Nginx-парсер по-прежнему в `src/nginx_conf.rs` и подключается через `#[path = "../nginx_conf.rs"] mod nginx_conf` в `config/mod.rs`.
 
 ## Контракты
 

@@ -79,7 +79,7 @@ flowchart TD
 |---|---|---|---|
 | запуск | `src/main.rs` | путь конфига, сигнал | код процесса, журнал |
 | CLI | `src/cli.rs` | argv | `Action`, `ArgsError`, help/default config |
-| конфиг | `src/config.rs`, `src/nginx_conf.rs` | текст nginx | `Config` или ошибка |
+| конфиг | `src/config/`, `src/nginx_conf.rs` | текст nginx | `Config` или ошибка |
 | приём | `src/server/` | `Config`, сигнал | сокет в HTTP |
 | запрос | `src/http.rs` | сокет | ответ |
 | дополнения | `src/extra/` | каталог, Referer, ссылка, кука, счётчики, WebDAV, FLV, MP4, картинка, XSLT, MaxMind, OpenTelemetry | список, файл, запись в каталог, JPEG, XML, текст статуса или один span |
@@ -218,6 +218,10 @@ FastCGI P1: `fastcgi_index name` и `fastcgi_split_path_info regex` (http/server
 
 FCGI-01: `fastcgi_keep_conn on|off` (default off) — http/server/location, inheritance/override, дубли ошибка; только FastCGI. Пул (`src/apps/pool.rs`, `Group.fcgi_pool`) только при on + `fastcgi_pass` в `upstream` с keepalive N>0; direct/off/no-keepalive закрывает. Ключ — kind Fastcgi + peer addr, разные группы изолированы; FIFO/LRU max N; `upstream keepalive_timeout` default60s, 0 бесконечно; lazy expiry, Drop Group закрывает idle. Соединение возвращается только после валидного полного FCGI_END_REQUEST version1 id1 body8 protocolStatus COMPLETE и валидного CGI-заголовка; ошибки/timeout/partial/bad-head/leftover/EOF не пулятся, STDERR вычитывается, stdout буферизуется полностью. EOF до END → protocol error502; BEGIN_REQUEST ставит FCGI_KEEP_CONN при on. Stale idle: EOF/лишние байты отбрасываются, ошибка до первого байта ответа даёт один retry к тому же peer даже для POST; `release_connection` различает pooled/closed. Ограничения: keepalive_timeout принимается во всех upstream-блоках, но исполняет только FastCGI (HTTP pool — UPSTREAM-01); нет keepalive_time/requests/unix/TLS FastCGI/other app pools; stdout буферизуется до MAX_REPLY; CGI CL mismatch не проверяется; нет фоновых таймеров. +13 тестов.
 
+FCGI-02: `fastcgi_intercept_errors` default off, `fastcgi_next_upstream_timeout` default0 disabled, `_tries` default0 unlimited; http/server/location inherit/override, дубли ошибка, fastcgi only. Intercept только при наличии эффективного `error_page` для статуса; иначе response unchanged. При совпадении drop upstream body/headers, существующий file error_page с original status; 401 only WWW-Authenticate; connect502 intercepted; missing/bad error file → text_response fallback без рекурсии/утечки. App-location принимает error_page (root-relative Files base); `=code`/redirect и generic internal redirect отвергаются; без root/files pass through. Timeout from first attempt, `>=` before retry, active attempt not interrupted; `_tries` total attempts incl first; both apply stale keepalive retry; next_upstream flags required.
+
+FCGI-03: `fastcgi_pass_request_headers` default on: `HTTP_<UPPER,-→_>`, duplicate join `", "` (Cookie `"; "`), strip RFC hop-by-hop/Connection-named, Content-Length/Type separate CGI params not HTTP_, safe names only (skip CR/LF/NUL/opaque). Authorization/Cookie forwarded when on, no values in logs/traces (canary). Explicit `fastcgi_param HTTP_X`/CONTENT_TYPE/LENGTH override derived no duplicate. `fastcgi_pass_request_body` default on; off drops Incoming without reading, empty FCGI STDIN, synthesized CONTENT_LENGTH=0; explicit `fastcgi_param CONTENT_LENGTH $content_length` still sends original; chunked/POST no hang, pooled reuse continues. Limits: body-off chunked not read → client_max_body_size not checked except declared CL; Expect100 final immediate; H2 HTTP_HOST not synthesized from authority without Host. +11 lib tests.
+
 ### Поток
 
 | Функция | Что делает |
@@ -296,7 +300,7 @@ AUTH-01: `auth_request_set` — http/server/location; свой список по
 
 ### Журналирование nginx-style
 
-`log_format name [escape=default|json|none] string...` (http-only, встроенный `combined`, forward references) и `access_log path [format]|off` (http/server/location, свои директивы заменяют inherited, несколько sink-ов) разбираются в `nginx_conf.rs`; модель — `LogFormat`, `AccessLogSink`, `LogFile` в `config.rs`. `LogFile::open` создаёт файл в append при старте, родительские каталоги не создаёт. Строку пишет `AccessLogSink::write` в `AccessBody::finish` после фактического тела H1/H2/H3 для complete/abort/error; внутренний `tracing` target `access` при этом остаётся всегда.
+`log_format name [escape=default|json|none] string...` (http-only, встроенный `combined`, forward references) и `access_log path [format]|off` (http/server/location, свои директивы заменяют inherited, несколько sink-ов) разбираются в `nginx_conf.rs`; модель — `LogFormat`, `AccessLogSink`, `LogFile` в `config/`. `LogFile::open` создаёт файл в append при старте, родительские каталоги не создаёт. Строку пишет `AccessLogSink::write` в `AccessBody::finish` после фактического тела H1/H2/H3 для complete/abort/error; внутренний `tracing` target `access` при этом остаётся всегда.
 
 `error_log path|stderr|off [level]` (main/http/server/location, debug…emerg, наследование) представлен `ErrorLog`/`ErrorLogLayer`; слой дублирует tracing-события не ниже порога в nginx-подобном формате и исключает target `access`. `with_request_error_log` кладёт выбранный для запроса sink в task-local; spawned-задачи могут его не видеть. `buffer`/`gzip`/`flush`/`if`/`syslog`/USR1-reopen не поддерживаются.
 

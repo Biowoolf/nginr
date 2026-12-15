@@ -453,6 +453,11 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         next_error: false,
         next_timeout: false,
         next_non_idempotent: false,
+        intercept_errors: false,
+        next_upstream_timeout: Duration::ZERO,
+        next_upstream_tries: 0,
+        pass_request_headers: true,
+        pass_request_body: true,
         keep_conn: true,
         group: Some(Arc::clone(&group)),
     });
@@ -543,6 +548,11 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         next_error: false,
         next_timeout: false,
         next_non_idempotent: false,
+        intercept_errors: false,
+        next_upstream_timeout: Duration::ZERO,
+        next_upstream_tries: 0,
+        pass_request_headers: true,
+        pass_request_body: true,
         keep_conn: false,
         group: None,
     })
@@ -2579,5 +2589,635 @@ async fn fastcgi_cancellation_does_not_pollute_pool() {
             .len(),
         1
     );
+    door.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// FCGI-03: fastcgi_pass_request_headers / fastcgi_pass_request_body
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fastcgi_pass_request_headers_forwards_filtered_headers_and_explicit_overrides() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "fastcgi_pass {};\nfastcgi_param HTTP_X_KEEP server-value;\nfastcgi_param HTTP_EXPLICIT explicit-value;",
+            door.addr
+        ),
+    ))
+    .await;
+    let request = concat!(
+        "GET /app HTTP/1.1\r\n",
+        "Host: t\r\n",
+        "Connection: close, X-Hop\r\n",
+        "Keep-Alive: timeout=5\r\n",
+        "Proxy-Authorization: Basic cHJveHk=\r\n",
+        "Proxy-Connection: keep-alive\r\n",
+        "TE: trailers\r\n",
+        "Trailer: X-Trailer\r\n",
+        "Upgrade: websocket\r\n",
+        "Authorization: Basic dXNlcjpwYXNz\r\n",
+        "Cookie: first=1\r\n",
+        "Cookie: second=2\r\n",
+        "X-Forwarded-For: 203.0.113.7\r\n",
+        "X-Keep: client-value\r\n",
+        "X-Explicit: client-explicit\r\n",
+        "X-Hop: nominated\r\n",
+        "Content-Type: text/plain\r\n",
+        "\r\n",
+    );
+    let response = ask(running.addr, request).await;
+    assert!(response.contains("200"), "{response}");
+    let raw = door.raw(0);
+    let params = fcgi_params(&raw);
+    assert_eq!(
+        fcgi_param_value(&raw, "HTTP_AUTHORIZATION"),
+        "Basic dXNlcjpwYXNz"
+    );
+    assert_eq!(fcgi_param_value(&raw, "HTTP_COOKIE"), "first=1; second=2");
+    assert_eq!(
+        fcgi_param_value(&raw, "HTTP_X_FORWARDED_FOR"),
+        "203.0.113.7"
+    );
+    assert_eq!(fcgi_param_value(&raw, "HTTP_HOST"), "t");
+    // Explicit fastcgi_param HTTP_* overrides the derived client value.
+    assert_eq!(fcgi_param_value(&raw, "HTTP_X_KEEP"), "server-value");
+    assert_eq!(fcgi_param_value(&raw, "HTTP_EXPLICIT"), "explicit-value");
+    // Content-Type/Length are CGI variables, never HTTP_* copies.
+    assert_eq!(fcgi_param_value(&raw, "CONTENT_TYPE"), "text/plain");
+    assert_eq!(fcgi_param_value(&raw, "CONTENT_LENGTH"), "0");
+    for absent in [
+        "HTTP_CONNECTION",
+        "HTTP_KEEP_ALIVE",
+        "HTTP_PROXY_AUTHORIZATION",
+        "HTTP_PROXY_CONNECTION",
+        "HTTP_TE",
+        "HTTP_TRAILER",
+        "HTTP_UPGRADE",
+        "HTTP_X_HOP",
+        "HTTP_CONTENT_TYPE",
+        "HTTP_CONTENT_LENGTH",
+    ] {
+        assert!(
+            !params.iter().any(|(name, _)| name == absent),
+            "{absent} must be stripped: {params:?}"
+        );
+    }
+    let names: Vec<&str> = params.iter().map(|(name, _)| name.as_str()).collect();
+    let mut unique = names.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "duplicate params: {names:?}");
+    assert_eq!(
+        params
+            .iter()
+            .filter(|(name, _)| name == "HTTP_X_KEEP")
+            .count(),
+        1
+    );
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_pass_request_headers_off_omits_all_derived_http_params() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "fastcgi_pass {};\nfastcgi_pass_request_headers off;\nfastcgi_param HTTP_EXPLICIT kept;",
+            door.addr
+        ),
+    ))
+    .await;
+    let request = concat!(
+        "GET /app HTTP/1.1\r\n",
+        "Host: t\r\n",
+        "Authorization: Basic c2VjcmV0\r\n",
+        "Cookie: session=cookie-canary\r\n",
+        "X-Keep: client-value\r\n",
+        "Content-Type: text/plain\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+    let response = ask(running.addr, request).await;
+    assert!(response.contains("200"), "{response}");
+    let raw = door.raw(0);
+    let params = fcgi_params(&raw);
+    let http_names: Vec<&str> = params
+        .iter()
+        .filter_map(|(name, _)| name.starts_with("HTTP_").then_some(name.as_str()))
+        .collect();
+    assert_eq!(
+        http_names,
+        vec!["HTTP_EXPLICIT"],
+        "only an explicitly configured HTTP_* param may remain: {params:?}"
+    );
+    assert_eq!(fcgi_param_value(&raw, "HTTP_EXPLICIT"), "kept");
+    // CONTENT_TYPE/CONTENT_LENGTH stay separate CGI parameters even off.
+    assert_eq!(fcgi_param_value(&raw, "CONTENT_TYPE"), "text/plain");
+    assert_eq!(fcgi_param_value(&raw, "CONTENT_LENGTH"), "0");
+    assert!(!params.iter().any(|(_, value)| value == "cookie-canary"));
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_pass_request_headers_values_never_reach_trace_attributes() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let mut app = test_app(Kind::Fastcgi, vec![door.addr]);
+    app.pass_request_headers = true;
+    let request = concat!(
+        "GET /app HTTP/1.1\r\n",
+        "Host: t\r\n",
+        "Authorization: Bearer canary-trace-token-123\r\n",
+        "Cookie: session=canary-cookie-456\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+    let (response, spans) = ask_forward(app, request).await;
+    assert!(response.contains("200"), "{response}");
+    let raw = door.raw(0);
+    assert_eq!(
+        fcgi_param_value(&raw, "HTTP_AUTHORIZATION"),
+        "Bearer canary-trace-token-123"
+    );
+    assert_eq!(
+        fcgi_param_value(&raw, "HTTP_COOKIE"),
+        "session=canary-cookie-456"
+    );
+    assert_no_canary(&spans, &["canary-trace-token-123", "canary-cookie-456"]);
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_pass_request_body_off_sends_empty_body_and_keeps_the_pool_clean() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_pass_request_body off;",
+    ))
+    .await;
+
+    // Declared Content-Length POST: the body is not forwarded.
+    let post = ask(
+        running.addr,
+        "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 11\r\n\r\nhello=world",
+    )
+    .await;
+    assert!(post.contains("200"), "{post}");
+    let raw = door.raw(0);
+    assert_eq!(fcgi_param_value(&raw, "REQUEST_METHOD"), "POST");
+    assert_eq!(fcgi_param_value(&raw, "CONTENT_LENGTH"), "0");
+    assert_eq!(
+        fcgi_param_value(&raw, "CONTENT_TYPE"),
+        "application/x-www-form-urlencoded"
+    );
+    assert!(
+        fcgi_stdin(&raw).is_empty(),
+        "body off must not send FCGI_STDIN payload"
+    );
+
+    // Chunked POST with body off: the response must not wait for the client
+    // body, and the body must not be forwarded either.
+    let chunked = timeout(
+        Duration::from_secs(5),
+        ask(
+            running.addr,
+            "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nchunk!\r\n0\r\n\r\n",
+        ),
+    )
+    .await
+    .expect("body-off chunked request must not hang");
+    assert!(chunked.contains("200"), "{chunked}");
+    let raw = door.raw(1);
+    assert_eq!(fcgi_param_value(&raw, "REQUEST_METHOD"), "POST");
+    assert_eq!(fcgi_param_value(&raw, "CONTENT_LENGTH"), "0");
+    assert!(fcgi_stdin(&raw).is_empty());
+
+    // Both requests and the following GET share the one pooled FastCGI
+    // connection: dropping the unread client body did not poison the pool.
+    let get_response = ask(running.addr, &get("/app")).await;
+    assert!(get_response.contains("200"), "{get_response}");
+    assert_eq!(get_response.matches("pool-ok").count(), 1, "{get_response}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    door.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// FCGI-02: fastcgi_intercept_errors
+// ---------------------------------------------------------------------------
+
+/// FastCGI mock for error-page tests: the CGI response status depends on the
+/// request URI, so one mock serves 404/500/502/200/301/401/403 scenarios.
+async fn intercept_door() -> Keeper {
+    keepalive_door(|_n, raw| {
+        let uri = fcgi_param_value(&raw, "REQUEST_URI");
+        let page = match uri.as_str() {
+            "/s404" | "/loc" => {
+                "Status: 404 Not Found\r\nContent-Type: text/plain\r\nX-Leak: leak-404\r\n\r\nupstream-body-404"
+            }
+            "/s500" => "Status: 500 Internal Server Error\r\nContent-Type: text/plain\r\nX-Leak: leak-500\r\n\r\nupstream-body-500",
+            "/s502" => "Status: 502 Bad Gateway\r\nContent-Type: text/plain\r\nX-Leak: leak-502\r\n\r\nupstream-body-502",
+            "/s301" => "Status: 301 Moved Permanently\r\nLocation: /moved\r\nX-Leak: leak-301\r\n\r\nupstream-body-301",
+            "/s401" => "Status: 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"app\"\r\nX-Leak: leak-401\r\n\r\nupstream-body-401",
+            "/s403" => "Status: 403 Forbidden\r\nX-Leak: leak-403\r\n\r\nupstream-body-403",
+            _ => "Status: 200 OK\r\nContent-Type: text/plain\r\nX-Leak: leak-200\r\n\r\nupstream-body-200",
+        };
+        async move { fcgi_stdout(page) }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fastcgi_intercept_errors_serves_matching_error_page_without_upstream_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in [
+        ("e401.html", "custom-401-page"),
+        ("e404.html", "custom-404-page"),
+        ("e500.html", "custom-500-page"),
+        ("e502.html", "custom-502-page"),
+        ("loc404.html", "custom-loc-404-page"),
+    ] {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let door = intercept_door().await;
+    let running = Running::boot(&conf_locations(
+        &format!(
+            "root {root};\nerror_page 401 /e401.html;\nerror_page 404 /e404.html;\nerror_page 500 /e500.html;\nerror_page 502 /e502.html;\nerror_page 403 /does-not-exist.html;"
+        ),
+        &format!(
+            "location / {{ fastcgi_pass {}; fastcgi_intercept_errors on; }}\nlocation /dead {{ fastcgi_pass 127.0.0.1:0; fastcgi_intercept_errors on; }}\nlocation /loc {{ root {root}; error_page 404 /loc404.html; fastcgi_pass {}; fastcgi_intercept_errors on; }}",
+            door.addr, door.addr
+        ),
+    ))
+    .await;
+
+    for (path, status, body) in [
+        ("/s404", "404", "custom-404-page"),
+        ("/s500", "500", "custom-500-page"),
+        ("/s502", "502", "custom-502-page"),
+    ] {
+        let response = ask(running.addr, &get(path)).await;
+        let lower = response.to_ascii_lowercase();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{path}: {response}"
+        );
+        assert!(response.contains(body), "{path}: {response}");
+        assert!(!response.contains("upstream-body"), "{path}: {response}");
+        assert!(!lower.contains("x-leak"), "{path}: {response}");
+        assert!(!lower.contains("leak-"), "{path}: {response}");
+    }
+
+    // Successful responses are never intercepted.
+    let ok = ask(running.addr, &get("/s200")).await;
+    assert!(ok.contains("upstream-body-200"), "{ok}");
+    assert!(ok.to_ascii_lowercase().contains("x-leak: leak-200"), "{ok}");
+
+    // 3xx without a matching error_page passes through unchanged (nginx's
+    // ngx_http_upstream_intercept_errors returns NGX_DECLINED).
+    let redirect = ask(running.addr, &get("/s301")).await;
+    assert!(redirect.starts_with("HTTP/1.1 301"), "{redirect}");
+    assert!(redirect.contains("upstream-body-301"), "{redirect}");
+    assert!(
+        redirect.to_ascii_lowercase().contains("location: /moved"),
+        "{redirect}"
+    );
+
+    // 401 keeps only WWW-Authenticate from the upstream response (nginx
+    // copies it to the error page) and drops every other header/body.
+    let unauthorized = ask(running.addr, &get("/s401")).await;
+    assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
+    assert!(unauthorized.contains("custom-401-page"), "{unauthorized}");
+    assert!(
+        !unauthorized.contains("upstream-body-401"),
+        "{unauthorized}"
+    );
+    assert!(
+        !unauthorized.to_ascii_lowercase().contains("x-leak"),
+        "{unauthorized}"
+    );
+    assert!(
+        unauthorized
+            .to_ascii_lowercase()
+            .contains("www-authenticate: basic realm=\"app\""),
+        "{unauthorized}"
+    );
+
+    // Matching error_page whose file is missing: existing error_response
+    // falls back to the standard status response; no upstream body/headers.
+    let forbidden = ask(running.addr, &get("/s403")).await;
+    assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
+    assert!(!forbidden.contains("upstream-body-403"), "{forbidden}");
+    assert!(
+        !forbidden.to_ascii_lowercase().contains("x-leak"),
+        "{forbidden}"
+    );
+
+    // A location-level error_page replaces the server-level map and is
+    // honoured for an app location too.
+    let loc = ask(running.addr, &get("/loc")).await;
+    assert!(loc.starts_with("HTTP/1.1 404"), "{loc}");
+    assert!(loc.contains("custom-loc-404-page"), "{loc}");
+    assert!(!loc.contains("custom-404-page"), "{loc}");
+    assert!(!loc.contains("upstream-body-404"), "{loc}");
+
+    // A 502 produced by the upstream layer itself (connect refused) is also
+    // intercepted when an error_page 502 exists.
+    let dead = ask(running.addr, &get("/dead")).await;
+    assert!(dead.starts_with("HTTP/1.1 502"), "{dead}");
+    assert!(dead.contains("custom-502-page"), "{dead}");
+
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_intercept_errors_off_or_unmatched_passes_upstream_through() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("e404.html"), "custom-404-page").unwrap();
+    std::fs::write(dir.path().join("e500.html"), "custom-500-page").unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let door = keepalive_door(|_n, _raw| async {
+        fcgi_stdout(
+            "Status: 404 Not Found\r\nContent-Type: text/plain\r\nX-Leak: leak-404\r\n\r\nupstream-body-404",
+        )
+    })
+    .await;
+
+    // Default off: error_page exists but the upstream response is untouched.
+    let running = Running::boot(&conf_locations(
+        &format!("root {root};\nerror_page 404 /e404.html;"),
+        &format!("location / {{ fastcgi_pass {}; }}", door.addr),
+    ))
+    .await;
+    let response = ask(running.addr, &get("/s404")).await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(response.contains("upstream-body-404"), "{response}");
+    assert!(!response.contains("custom-404-page"), "{response}");
+    assert!(
+        response.to_ascii_lowercase().contains("x-leak: leak-404"),
+        "{response}"
+    );
+    running.stop().await;
+
+    // On, but no error_page entry for the upstream status: nginx declines the
+    // interception and passes the original response through.
+    let running = Running::boot(&conf_locations(
+        &format!("root {root};\nerror_page 500 /e500.html;"),
+        &format!(
+            "location / {{ fastcgi_pass {}; fastcgi_intercept_errors on; }}",
+            door.addr
+        ),
+    ))
+    .await;
+    let response = ask(running.addr, &get("/s404")).await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(response.contains("upstream-body-404"), "{response}");
+    assert!(!response.contains("custom-500-page"), "{response}");
+    assert!(
+        response.to_ascii_lowercase().contains("x-leak: leak-404"),
+        "{response}"
+    );
+    running.stop().await;
+    door.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// FCGI-02: fastcgi_next_upstream_tries / fastcgi_next_upstream_timeout
+// ---------------------------------------------------------------------------
+
+/// One-shot FastCGI responder for retry tests: reads one request and answers
+/// 200 with `body`.
+async fn ok_fcgi_door(body: &'static str) -> Door {
+    accept_loop(move |mut socket: TcpStream| {
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() {
+                let page = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(&fcgi_stdout(&page)).await;
+            }
+        });
+    })
+    .await
+}
+
+/// FastCGI mock that reads the request, waits `delay`, then closes without
+/// answering (a failing upstream attempt that consumes time).
+async fn slow_fcgi_close_door(delay: Duration) -> Door {
+    accept_loop(move |mut socket: TcpStream| {
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() {
+                tokio::time::sleep(delay).await;
+            }
+            drop(socket);
+        });
+    })
+    .await
+}
+
+fn dead_loopback() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+#[tokio::test]
+async fn fastcgi_next_upstream_tries_limits_total_attempts() {
+    let live = ok_fcgi_door("retry-ok").await;
+    let dead = dead_loopback();
+
+    // tries 1: only the first peer is attempted, no retry to the live one.
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {dead}; server {}; }}\nfastcgi_next_upstream error timeout;",
+            live.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream_tries 1;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(!response.contains("retry-ok"), "{response}");
+    running.stop().await;
+    assert_eq!(
+        live.accepts.load(Ordering::SeqCst),
+        0,
+        "tries 1 must not reach the second peer"
+    );
+
+    // tries 2: the second peer is attempted and its response wins.
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {dead}; server {}; }}\nfastcgi_next_upstream error timeout;",
+            live.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream_tries 2;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("retry-ok"), "{response}");
+    running.stop().await;
+    assert_eq!(live.accepts.load(Ordering::SeqCst), 1);
+
+    // tries 0 is the default/unlimited: the second peer is also tried.
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {dead}; server {}; }}\nfastcgi_next_upstream error timeout;",
+            live.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("retry-ok"), "{response}");
+    running.stop().await;
+    assert_eq!(live.accepts.load(Ordering::SeqCst), 2);
+
+    // fastcgi_next_upstream off still disables retries: the tries limit does
+    // not re-enable a forbidden retry.
+    let running = Running::boot(&conf(
+        &format!("upstream u {{ server {dead}; server {}; }}", live.addr),
+        "fastcgi_pass u;\nfastcgi_next_upstream off;\nfastcgi_next_upstream_tries 3;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(!response.contains("retry-ok"), "{response}");
+    running.stop().await;
+    assert_eq!(live.accepts.load(Ordering::SeqCst), 2);
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_next_upstream_timeout_limits_the_retry_window() {
+    let slow = slow_fcgi_close_door(Duration::from_millis(120)).await;
+    let live = ok_fcgi_door("timeout-ok").await;
+
+    // The first attempt fails after ~120ms; a 20ms retry window is already
+    // exhausted, so the second peer must not be contacted.
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}\nfastcgi_next_upstream error timeout;",
+            slow.addr, live.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream_timeout 20ms;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(!response.contains("timeout-ok"), "{response}");
+    running.stop().await;
+    assert_eq!(slow.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        live.accepts.load(Ordering::SeqCst),
+        0,
+        "expired next_upstream_timeout must stop retries"
+    );
+
+    // A generous window allows the retry after the same slow failure.
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}\nfastcgi_next_upstream error timeout;",
+            slow.addr, live.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream_timeout 5s;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("timeout-ok"), "{response}");
+    running.stop().await;
+    assert_eq!(live.accepts.load(Ordering::SeqCst), 1);
+    slow.stop().await;
+    live.stop().await;
+}
+
+/// First connection answers one request and keeps the socket. On the next
+/// request the server reads a byte and closes (the idle connection went stale
+/// in the race with the next request). Later connections answer failover.
+async fn stale_pool_door() -> (Door, Arc<AtomicU32>) {
+    let next_conn = Arc::new(AtomicU32::new(0));
+    let stale_hit = Arc::new(AtomicU32::new(0));
+    let opened = Arc::clone(&next_conn);
+    let saw = Arc::clone(&stale_hit);
+    let door = accept_loop(move |mut socket: TcpStream| {
+        let index = opened.fetch_add(1, Ordering::SeqCst);
+        let saw = Arc::clone(&saw);
+        tokio::spawn(async move {
+            if index == 0 {
+                if read_fcgi_request(&mut socket).await.is_some() {
+                    let _ = socket.write_all(&fcgi_stdout(FCGI_PAGE)).await;
+                }
+                let mut probe = [0u8; 1];
+                if matches!(socket.read(&mut probe).await, Ok(n) if n > 0) {
+                    saw.fetch_add(1, Ordering::SeqCst);
+                }
+            } else if read_fcgi_request(&mut socket).await.is_some() {
+                let _ = socket.write_all(&fcgi_stdout(FCGI_FAILOVER)).await;
+            }
+        });
+    })
+    .await;
+    (door, stale_hit)
+}
+
+#[tokio::test]
+async fn fastcgi_next_upstream_tries_caps_the_pooled_stale_retry() {
+    // tries 1: the stale pooled connection was the one allowed try, so the
+    // fresh-connection retry must not happen and no second TCP connection is
+    // opened.
+    let (door, stale_hit) = stale_pool_door().await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream_tries 1;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("200"), "{first}");
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.starts_with("HTTP/1.1 502"), "{second}");
+    assert!(!second.contains("failover-ok"), "{second}");
+    assert_eq!(stale_hit.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        door.accepts.load(Ordering::SeqCst),
+        1,
+        "tries 1 must not bypass the limit through the stale retry"
+    );
+    running.stop().await;
+    door.stop().await;
+
+    // tries 2: exactly one stale retry on a fresh connection is allowed.
+    let (door, stale_hit) = stale_pool_door().await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream_tries 2;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("200"), "{first}");
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("failover-ok"), "{second}");
+    assert_eq!(stale_hit.load(Ordering::SeqCst), 1);
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
     door.stop().await;
 }

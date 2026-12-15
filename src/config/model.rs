@@ -1,0 +1,351 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::logs::{AccessLogSink, ErrorLog};
+
+pub use crate::tls::TlsSetup;
+pub use crate::vars::ReturnTo;
+
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    pub listen: SocketAddr,
+    pub sites: Vec<Site>,
+    pub tls: Option<TlsSetup>,
+    pub http2: Http2,
+    pub http3: Http3,
+}
+
+/// Параметры HTTP/3 одного слушающего сокета.
+/// `on` включает UDP только вместе с `listen quic` и `ssl`.
+/// В этом сервере по умолчанию выключено: без явного `http3 on` сокет не открывается.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http3 {
+    pub on: bool,
+    pub max_concurrent_streams: u32,
+    pub handshake_timeout: Duration,
+}
+
+impl Default for Http3 {
+    fn default() -> Self {
+        Self {
+            on: false,
+            max_concurrent_streams: 128,
+            handshake_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Параметры HTTP/2 одного слушающего сокета. `on` по умолчанию выключен.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http2 {
+    pub on: bool,
+    pub max_concurrent_streams: u32,
+    pub max_header_size: u32,
+    pub max_field_size: usize,
+    pub max_requests: u32,
+    pub chunk_size: usize,
+    pub idle_timeout: Duration,
+    pub recv_timeout: Duration,
+}
+
+impl Default for Http2 {
+    fn default() -> Self {
+        Self {
+            on: false,
+            max_concurrent_streams: 128,
+            max_header_size: 16 * 1024,
+            max_field_size: 4 * 1024,
+            max_requests: 1000,
+            chunk_size: 8 * 1024,
+            idle_timeout: Duration::from_secs(180),
+            recv_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Site {
+    pub names: Vec<String>,
+    pub default: bool,
+    pub locations: Vec<Location>,
+    pub redirect: Option<crate::vars::ReturnTo>,
+    pub reply: Reply,
+    pub access: crate::access::Access,
+    pub script: Vec<crate::vars::Op>,
+    pub rewrite_log: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Location {
+    pub kind: LocationKind,
+    pub files: Option<Files>,
+    pub proxy: Option<crate::proxy::Proxy>,
+    pub grpc: Option<crate::grpc::Grpc>,
+    pub app: Option<crate::apps::App>,
+    pub reply: Reply,
+    pub access: crate::access::Access,
+    pub script: Vec<crate::vars::Op>,
+    pub rewrite_log: bool,
+    pub extra: crate::extra::Extra,
+}
+
+/// Встроенный Content-Type для файлов, расширение которых не найдено в
+/// таблице `types` и для которых не задан `default_type`.
+pub const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// MIME-таблица статических файлов из встроенной таблицы и директив
+/// `types { ... }` по пути http → server → location.
+///
+/// Наследование: если на уровне нет своего `types`, контекст получает таблицу
+/// родителя (корень — встроенную). Каждый блок `types` текущего уровня
+/// добавляет свои расширения к уже унаследованным и переопределяет совпавшие;
+/// несколько блоков на одном уровне накапливаются, побеждает последняя запись.
+/// Явный пустой `types {}` таблицу не очищает. Это отличается от nginx, где
+/// локальный `types` заменяет унаследованную таблицу целиком: здесь встроенные
+/// типы (html/css/js/json и т. д.) продолжают работать и при заданном `types`.
+/// `default_type` наследуется как обычное значение; `None` — встроенный
+/// fallback [`FALLBACK_CONTENT_TYPE`] (а не nginx-овский `text/plain`), чтобы
+/// не менять поведение конфигов без `default_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentTypes {
+    /// Расширение в нижнем регистре без точки → значение Content-Type.
+    pub map: Arc<BTreeMap<String, String>>,
+    /// Явный `default_type`; `None` — встроенный fallback.
+    pub default_type: Option<String>,
+}
+
+impl Default for ContentTypes {
+    fn default() -> Self {
+        let mut map = BTreeMap::new();
+        for (ext, mime) in [
+            ("html", "text/html; charset=utf-8"),
+            ("htm", "text/html; charset=utf-8"),
+            ("css", "text/css; charset=utf-8"),
+            ("js", "text/javascript; charset=utf-8"),
+            ("txt", "text/plain; charset=utf-8"),
+            ("json", "application/json"),
+            ("svg", "image/svg+xml"),
+            ("png", "image/png"),
+            ("jpg", "image/jpeg"),
+            ("jpeg", "image/jpeg"),
+            ("gif", "image/gif"),
+            ("xml", "text/xml"),
+            ("xsl", "text/xml"),
+            ("webp", "image/webp"),
+        ] {
+            map.insert(ext.to_string(), mime.to_string());
+        }
+        Self {
+            map: Arc::new(map),
+            default_type: None,
+        }
+    }
+}
+
+impl ContentTypes {
+    /// Content-Type для пути: берётся последнее расширение (`.HTML` и `.html`
+    /// равноправны). Для файла без расширения или с неизвестным расширением
+    /// возвращается `default_type`, а без него — встроенный fallback.
+    pub fn for_path(&self, path: &Path) -> &str {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .and_then(|ext| self.map.get(ext.as_str()).map(String::as_str))
+            .or(self.default_type.as_deref())
+            .unwrap_or(FALLBACK_CONTENT_TYPE)
+    }
+}
+
+/// Политика `expires` из `ngx_http_headers_module`. Время в секундах:
+/// `Access`/`Modified` — относительное (может быть отрицательным),
+/// `Daily` — секунды от локальной полуночи для `@15h30m`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Expires {
+    #[default]
+    Off,
+    Access(i64),
+    Modified(i64),
+    Daily(i64),
+    Epoch,
+    Max,
+}
+
+/// Ответ клиенту: сжатие, диапазоны, скорость, свои заголовки, keepalive.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub gzip: Gzip,
+    pub gzip_static: GzipStatic,
+    pub expires: Expires,
+    pub max_ranges: u32,
+    pub limit_rate: u64,
+    pub limit_rate_after: u64,
+    pub headers: Vec<AddHeader>,
+    pub keepalive_timeout: Duration,
+    pub keepalive_requests: u32,
+    /// 0 — нарезка выключена. Иначе размер куска для `slice`.
+    pub slice: u64,
+    pub body: BodyEdit,
+    /// Таблица MIME из `types` (вместе со встроенной) и `default_type`.
+    pub types: ContentTypes,
+    /// Действующие `access_log` этого контекста (пусто — `off`). Наследуются
+    /// из http/server, если на уровне нет собственных директив.
+    pub access_logs: Vec<Arc<AccessLogSink>>,
+    /// nginx-style error_log этого контекста (наследуется http → server →
+    /// location; `None` — отдельного приёмника нет).
+    pub error_log: Option<ErrorLog>,
+}
+
+impl Default for Reply {
+    fn default() -> Self {
+        Self {
+            gzip: Gzip::default(),
+            gzip_static: GzipStatic::Off,
+            expires: Expires::Off,
+            max_ranges: u32::MAX,
+            limit_rate: 0,
+            limit_rate_after: 0,
+            headers: Vec::new(),
+            keepalive_timeout: Duration::from_secs(75),
+            keepalive_requests: 1000,
+            slice: 0,
+            body: BodyEdit::default(),
+            types: ContentTypes::default(),
+            access_logs: Vec::new(),
+            error_log: None,
+        }
+    }
+}
+
+/// Правка тела ответа: одна замена, вставка файла, charset и урезанный SSI.
+#[derive(Debug, Clone)]
+pub struct BodyEdit {
+    pub sub_search: Option<String>,
+    pub sub_replacement: crate::vars::Template,
+    pub sub_once: bool,
+    pub sub_types: Vec<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub charset_utf8: bool,
+    pub ssi: bool,
+    pub jail: Option<BodyJail>,
+    /// Путь запроса после decode. Нужен SSI `file`, чтобы остаться рядом с документом.
+    pub doc_uri: String,
+}
+
+/// Каталог location, из которого читаются вставки и SSI. Тот же `root`/`alias`, что у файлов.
+#[derive(Debug, Clone)]
+pub struct BodyJail {
+    pub base: FileBase,
+    pub kind: LocationKind,
+}
+
+impl Default for BodyEdit {
+    fn default() -> Self {
+        Self {
+            sub_search: None,
+            sub_replacement: crate::vars::Template::literal(""),
+            sub_once: true,
+            sub_types: vec!["text/html".to_string()],
+            before: None,
+            after: None,
+            charset_utf8: false,
+            ssi: false,
+            jail: None,
+            doc_uri: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Gzip {
+    pub on: bool,
+    /// `gunzip on`: разжимать ответы `Content-Encoding: gzip` для клиентов,
+    /// которым nginx не отдал бы gzip (`gzip_ok` не выполняется).
+    pub gunzip: bool,
+    pub level: u32,
+    pub min_length: u64,
+    pub types: Vec<String>,
+    pub vary: bool,
+    /// 10 — HTTP/1.0 и новее, 11 — только HTTP/1.1.
+    pub http_version: u8,
+    pub proxied_any: bool,
+    pub disable: Vec<regex::Regex>,
+}
+
+impl Default for Gzip {
+    fn default() -> Self {
+        Self {
+            on: false,
+            gunzip: false,
+            level: 1,
+            min_length: 20,
+            types: vec!["text/html".to_string()],
+            vary: false,
+            http_version: 11,
+            proxied_any: false,
+            disable: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GzipStatic {
+    Off,
+    On,
+    Always,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddHeader {
+    pub name: String,
+    pub value: crate::vars::Template,
+    pub always: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum LocationKind {
+    Exact(String),
+    Prefix {
+        path: String,
+        skip_regex: bool,
+    },
+    Regex {
+        ignore_case: bool,
+        compiled: regex::Regex,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Files {
+    pub base: FileBase,
+    pub index: Vec<String>,
+    pub try_files: Vec<TryItem>,
+    pub error_page: BTreeMap<u16, String>,
+}
+
+/// Каталог, внутри которого режется URI. `alias` отрезает совпавший префикс
+/// location, `root` оставляет путь целиком. `..` наружу не выходит.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileBase {
+    Root(PathBuf),
+    Alias(PathBuf),
+}
+
+impl FileBase {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Root(path) | Self::Alias(path) => path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TryItem {
+    Uri,
+    UriDir,
+    Status(u16),
+    File(String),
+}
