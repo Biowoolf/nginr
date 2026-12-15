@@ -4,6 +4,7 @@ mod access;
 mod acme;
 mod apps;
 mod config;
+mod dns;
 mod extra;
 mod grpc;
 mod hist;

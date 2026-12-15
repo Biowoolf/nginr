@@ -91,6 +91,7 @@ flowchart TD
 | почта | `src/mail/` | сокет `mail` | один логин, затем байты TCP |
 | TLS | `src/tls/` | сертификаты | `ServerConfig` и слоты |
 | ACME | `src/acme/` | заказ | сертификат в слотах, токен на время заказа |
+| DNS | `src/dns/` | имя и `ResolverConfig` | `Vec<IpAddr>` (standalone core, в parser/proxy пока не подключён) |
 | доступ | `src/access.rs` | адрес и заголовки | пуск или отказ |
 | переменные | `src/vars.rs` | шаблон, запрос, итоговый снимок | строка данных, эффект rewrite или строка access-лога |
 | метрики | `src/metrics/` | `Config`, `Live`, счётчики зон и пулов, `hist`, `trace` | JSON-снимок в target `metrics` или HTTP `/metrics`; Prometheus `/metrics/prometheus`; `/healthz` |
@@ -256,6 +257,10 @@ P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_u
 | `due` | пора обновлять, если до конца сертификата меньше 30 дней |
 | `loopback_directory` | каталог на петле можно звать по HTTP |
 
+### DNS (standalone core, DNS-01 partial)
+
+Новый `src/dns/{mod,wire,tests}.rs` (в `lib.rs` только `mod dns`) — async `ResolverConfig { nameservers, timeout, ipv6=true, valid: Option<Duration>, cache_capacity=1024 }`; `Resolver` clone делит cache/round-robin, `resolve(name)->Vec<IpAddr>`. Ошибки `Timeout`/`NxDomain`/`NoData`/`ServFail`/`Rcode`/`Format`/`InvalidName`/`NoNameservers`/`CnameLimit`/`Io`. Общий absolute timeout на A/AAAA, UDP→TCP failover и CNAME; connected UDP, чужие ID/QR игнорируются, malformed matched → `Format`; TC → TCP с 2-байтовым framing; nameservers roundrobin failover; `ipv6=false` пропускает AAAA, A/AAAA concurrent, dedup/sort IPv4 first. ASCII lowercase + trailing dot, labels `[alnum_-]`, edge-hyphen/len limits, без IDNA; CNAME в ответе/additional max8; TTL min results+CNAME; TTL0 no cache unless valid; negative min(SOA TTL,MINIMUM) default60 cap3600; valid overrides pos/neg, valid0/capacity0 disable cache; bounded LRU+lazy expiry, tokio Mutex не держится across await; singleflight watch max64 in-flight else inline; wire parser compression pointer32/loop limits. 25 tests fake UDP+TCP. **Не интегрировано** в parser/proxy: `resolver` не принимается, DNS-01 открыт (core done); нет EDNS0/DNSSEC/SRV/search/`ipv4=off`/persistent cache.
+
 ### Доступ
 
 | Функция | Что делает |
@@ -268,6 +273,8 @@ P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_u
 | `charge_req` | пауза или отказ лимита частоты |
 
 `limit_except` (location-only) по фиксированной таблице методов выбирает, к каким методам применять вложенную политику: разрешены `allow`, `deny`, `auth_basic`, `auth_basic_user_file`; свои allow/deny заменяют внешние, basic-auth сливается независимо, `satisfy`/`auth_request`/лимиты наследуются. `GET` включает `HEAD`, один `HEAD` не освобождает HEAD; `all`/`TRACE`/пусто reject. `internal;` (location-only, не наследуется) даёт внешнему запросу 404 до access; `Req.internal_request` выставляется только совпавшим rewrite URI с `last`/`break` и живёт весь запрос. Проверка применяется на входе в location, после последнего rewrite и в auth_request-подзапросе; H1/H2/H3.
+
+AUTH-01: `auth_request_set` — http/server/location; свой список полностью заменяет inherited, иначе наследуется; порядок сохраняется; проверяются `$name`, unknown vars, builtin/reserved collisions, duplicate maps; повтор `auth_request_set` и пересечение с `set` разрешены, побеждает более позднее выполнение. Значения вычисляются после auth-подзапроса ДО маппинга статуса (2xx/401/403/прочие), включают assigned vars и request/response-поля подзапроса, sequential sets видят предыдущие; доступны `$upstream_http_*`, `$upstream_status`, request vars, `$status`/`$sent_http_*`. 401 копирует `WWW-Authenticate`; 403 не форвардит заголовки, но значения доступны через set; эти upstream-переменные не глобальные builtins. Значения идут в `add_header` (вкл. always на 401/403) и `access_log`/`log_format` через `LogSnapshot.auth_vars`. `rewrite`/`return` — до access, поэтому `auth_request_set` там пуст и ранний return не запускает auth/лимиты. Debug `AuthSet` скрывает value; trace/error log значения по умолчанию не пишут. Ограничения: `proxy_set_header` после auth не подключён; `$upstream_http_*` видит только returned proxy headers (скрытые `proxy_hide_header` не видны); прочие `$upstream_*` не расширены.
 
 ### Переменные
 

@@ -23,6 +23,7 @@
 | [extra/mod.rs](../src/extra/mod.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex/stub_status, image/XSLT, secure link, FLV/MP4 и OTel-спаны; каталог уже разбит на подмодули, подробности ниже. | ~4,6 тыс. строк в каталоге |
 | [tls/mod.rs](../src/tls/mod.rs) | Профили rustls: серверный конфиг, сертификаты/SNI, CRL, mTLS, сессии, клиентский TLS и QUIC; каталог уже разбит на подмодули, подробности ниже. | ~2,2 тыс. строк в каталоге |
 | [acme/mod.rs](../src/acme/mod.rs) | ACME-клиент: заказы, проверки владения, получение и продление сертификатов; каталог уже разбит на подмодули, подробности ниже. | ~2,1 тыс. строк в каталоге |
+| [dns/mod.rs](../src/dns/mod.rs) | Отдельное async DNS-ядро (DNS-01 partial): `Resolver`/`ResolverConfig`, A/AAAA, failover, TTL/negative cache, singleflight; в parser/proxy пока не подключено. | ~2,3 тыс. строк в каталоге (25 тестов) |
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
 | [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
 | [vars.rs](../src/vars.rs) | Переменные запроса: подстановка в шаблоны, rewrite и access log. | ~1,8 тыс. строк, ~61 КБ |
@@ -131,6 +132,18 @@
 | [http.rs](../src/acme/http.rs) | HTTP-клиент ACME: `HttpReply`, `Target`/`parse_target`, `http_exchange` с таймаутом и спанами, TCP/TLS-соединение и `https_config`, HTTP/1.1-запрос и чтение ответа. | 203 |
 | [cert.rs](../src/acme/cert.rs) | Сертификаты и состояние на диске: установка в `CertSlots`, срок действия из X.509, чтение/запись `Issued`, пути и атомарная запись файлов, PEM/base64 (включая test-only декодеры), `unix_now`. | 185 |
 | [tests.rs](../src/acme/tests.rs) | Модульные тесты ACME (6 тестов, включая локальный fake CA; сценарии перенесены без изменений). | 951 |
+
+## Каталог `dns/`
+
+Новый отдельный async DNS-модуль для будущей DNS-01; в `src/lib.rs` подключён только `mod dns`, parser/proxy его пока не вызывают. Подмодули:
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/dns/mod.rs) | `Resolver`/`ResolverConfig`/`ResolveError`: shared cache/round-robin, absolute timeout, A/AAAA concurrent, UDP→TCP fallback, CNAME, TTL/`valid`/negative cache, bounded LRU, singleflight до 64. | 765 |
+| [wire.rs](../src/dns/wire.rs) | DNS wire: нормализация имени, encode query, разбор response/records A/AAAA/CNAME/SOA, compression pointers/loop limits. | 340 |
+| [tests.rs](../src/dns/tests.rs) | 25 модульных тестов с fake UDP+TCP: TTL/valid/negative/NODATA/NXDOMAIN/failover/timeout/malformed/TC TCP/CNAME/loop/concurrent/bounded. | 1 171 |
+
+Пока это standalone core: `resolver` в конфиге не принимается, EDNS0/DNSSEC/SRV/search/`ipv4=off`/persistent cache отсутствуют; DNS-01 остаётся открытым (ядро готово).
 
 ## Каталог `mail/`
 

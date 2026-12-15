@@ -249,12 +249,31 @@ pub struct ReqLimit {
     pub nodelay: bool,
 }
 
+/// Одно присваивание `auth_request_set`: значение вычисляется по ответу
+/// auth-подзапроса и сохраняется в переменной основного запроса.
+#[derive(Clone)]
+pub struct AuthSet {
+    pub name: String,
+    pub value: crate::vars::Template,
+}
+
+impl std::fmt::Debug for AuthSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthSet")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct Access {
     pub rules: Vec<Rule>,
     pub satisfy: Satisfy,
     pub basic: Option<BasicAuth>,
     pub auth_request: Option<String>,
+    /// `auth_request_set` этого контекста. Собственный список замещает
+    /// унаследованный целиком; порядок директив сохраняется.
+    pub auth_request_sets: Vec<AuthSet>,
     pub real_ip: RealIp,
     pub conn: Vec<ConnLimit>,
     pub req: Vec<ReqLimit>,
@@ -275,6 +294,7 @@ impl std::fmt::Debug for Access {
             .field("satisfy", &self.satisfy)
             .field("basic", &self.basic.is_some())
             .field("auth_request", &self.auth_request)
+            .field("auth_request_sets", &self.auth_request_sets.len())
             .field("conn", &self.conn.len())
             .field("req", &self.req.len())
             .field("limit_except", &self.limit_except.is_some())
@@ -290,6 +310,7 @@ impl Default for Access {
             satisfy: Satisfy::All,
             basic: None,
             auth_request: None,
+            auth_request_sets: Vec::new(),
             real_ip: RealIp::default(),
             conn: Vec::new(),
             req: Vec::new(),

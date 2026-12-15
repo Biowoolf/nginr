@@ -12,8 +12,8 @@ use super::{
     MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
-    self, Access, BasicAuth, ConnLimit, KeyKind, LimitExcept, RealHeader, RealIp, ReqLimit, Rule,
-    Satisfy, Target as AccessTarget, Zones,
+    self, Access, AuthSet, BasicAuth, ConnLimit, KeyKind, LimitExcept, RealHeader, RealIp,
+    ReqLimit, Rule, Satisfy, Target as AccessTarget, Zones,
 };
 use crate::extra::{
     DavMethods, Extra, ImageFilter, IndexFormat, Referers, Trace, Userid, UseridExpiry, UseridMode,
@@ -1145,9 +1145,15 @@ fn parse_http(
     collect_var_names(body, &mut known);
     let mut set_vars = HashSet::new();
     collect_set_var_names(body, &mut set_vars);
+    let mut auth_set_vars = HashSet::new();
+    collect_auth_set_var_names(body, &mut auth_set_vars);
     let mut log_known = known.clone();
     for name in &set_vars {
-        log_known.remove(name);
+        // Если имя также объявлено auth_request_set, его итоговое значение
+        // сохраняется в снимке access_log и потому известно лог-фазе.
+        if !auth_set_vars.contains(name) {
+            log_known.remove(name);
+        }
     }
     inherit.reply.error_log = main_error_log.clone();
     let mut error_log = main_error_log;
@@ -1316,7 +1322,15 @@ fn parse_http(
                 zones.insert_req(zone, kind, size, rate);
             }
             Stmt::Dir { name, args, .. } if is_access_directive(name) => {
-                apply_access(name, args, &placed, base, &mut inherit.access)?;
+                apply_access(
+                    name,
+                    args,
+                    &placed,
+                    base,
+                    &mut inherit.access,
+                    &known,
+                    &mut owners,
+                )?;
             }
             Stmt::Dir { name, args, .. } if is_http2_directive(name) => {
                 apply_http2(name, args, &placed, &mut inherit.http2)?;
@@ -2119,7 +2133,7 @@ fn parse_server(
                 apply_body(name, args, &placed, &mut server.body, known)?;
             }
             Stmt::Dir { name, args, .. } if is_access_directive(name) => {
-                apply_access(name, args, &placed, base, &mut server.access)?;
+                apply_access(name, args, &placed, base, &mut server.access, known, owners)?;
             }
             Stmt::Dir { name, args, .. } if is_http2_directive(name) => {
                 apply_http2(name, args, &placed, &mut server.http2)?;
@@ -2367,7 +2381,15 @@ fn parse_location_block(
             Stmt::Block {
                 name, args, body, ..
             } if name == "limit_except" => {
-                apply_limit_except(args, body, &placed, base, &mut location.access)?;
+                apply_limit_except(
+                    args,
+                    body,
+                    &placed,
+                    base,
+                    &mut location.access,
+                    script.known,
+                    script.owners,
+                )?;
             }
             Stmt::Dir { name, args, .. } if name == "error_log" => {
                 apply_error_log(args, &placed, limits, &mut location.reply.error_log)?;
@@ -2424,7 +2446,15 @@ fn parse_location_block(
                 apply_body(name, args, &placed, &mut location.body, script.known)?;
             }
             Stmt::Dir { name, args, .. } if is_access_directive(name) => {
-                apply_access(name, args, &placed, base, &mut location.access)?;
+                apply_access(
+                    name,
+                    args,
+                    &placed,
+                    base,
+                    &mut location.access,
+                    script.known,
+                    script.owners,
+                )?;
             }
             Stmt::Dir { name, args, .. } if is_extra_directive(name) => {
                 apply_extra(
@@ -6624,6 +6654,8 @@ struct AccessDraft {
     realm: Option<BasicChoice>,
     user_file: Option<PathBuf>,
     auth_request: Option<AuthChoice>,
+    auth_request_sets: Vec<AuthSet>,
+    auth_sets_here: bool,
     trusted: Vec<crate::access::Net>,
     trusted_here: bool,
     real_header: Option<RealHeader>,
@@ -6681,6 +6713,8 @@ fn fresh_access() -> AccessDraft {
         realm: None,
         user_file: None,
         auth_request: None,
+        auth_request_sets: Vec::new(),
+        auth_sets_here: false,
         trusted: Vec::new(),
         trusted_here: false,
         real_header: None,
@@ -6703,6 +6737,10 @@ fn child_access(parent: &AccessDraft) -> AccessDraft {
     child.trusted_here = false;
     child.conn_here = false;
     child.req_here = false;
+    // Собственный список auth_request_set начинает новую область: первая
+    // директива на уровне очистит унаследованный список, а без неё он
+    // останется прежним (merge_ptr_value в nginx).
+    child.auth_sets_here = false;
     // limit_except и internal — директивы только location; вложенным
     // http/server/location они не передаются.
     child.limit_except = None;
@@ -6808,6 +6846,7 @@ fn finish_access(draft: &AccessDraft, zones: &Zones) -> Result<Access, ConfigErr
         satisfy: draft.satisfy.unwrap_or(Satisfy::All),
         basic,
         auth_request,
+        auth_request_sets: draft.auth_request_sets.clone(),
         real_ip: RealIp {
             from: draft.trusted.clone(),
             header: draft.real_header.unwrap_or(RealHeader::XRealIp),
@@ -6855,6 +6894,8 @@ fn apply_limit_except(
     placed: &Placed,
     base: &Path,
     draft: &mut AccessDraft,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
 ) -> Result<(), ConfigError> {
     if draft.limit_except.is_some() {
         return Err(placed.invalid("limit_except повторяется"));
@@ -6881,7 +6922,7 @@ fn apply_limit_except(
         };
         match name {
             "allow" | "deny" | "auth_basic" | "auth_basic_user_file" => {
-                apply_access(name, inner_args, &here, base, &mut inner)?;
+                apply_access(name, inner_args, &here, base, &mut inner, known, owners)?;
             }
             _ => {
                 return Err(here.invalid(format!("limit_except: директива {name} не принимается")));
@@ -6904,6 +6945,8 @@ fn apply_access(
     placed: &Placed,
     base: &Path,
     draft: &mut AccessDraft,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
 ) -> Result<(), ConfigError> {
     match name {
         "allow" | "deny" => push_rule(name == "allow", args, placed, draft)?,
@@ -6945,7 +6988,15 @@ fn apply_access(
                 AuthChoice::Uri(value)
             });
         }
-        "auth_request_set" | "proxy_protocol" => {
+        "auth_request_set" => {
+            let set = parse_auth_request_set(args, placed, known, owners)?;
+            if !draft.auth_sets_here {
+                draft.auth_request_sets.clear();
+                draft.auth_sets_here = true;
+            }
+            draft.auth_request_sets.push(set);
+        }
+        "proxy_protocol" => {
             return Err(placed.invalid(format!("{name}: ещё не принимается")));
         }
         "real_ip_header" => {
@@ -7544,7 +7595,17 @@ fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
                 apply_stream(name, args, &placed, &mut draft)?;
             }
             Stmt::Dir { name, args, .. } if stream_access(name) => {
-                apply_access(name, args, &placed, base, &mut draft.access)?;
+                // В stream доступны только allow/deny/limit_conn/...;
+                // auth_request_set здесь не бывает и known/owners не нужны.
+                apply_access(
+                    name,
+                    args,
+                    &placed,
+                    base,
+                    &mut draft.access,
+                    &HashSet::new(),
+                    &mut HashMap::new(),
+                )?;
             }
             Stmt::Block {
                 name, args, body, ..
@@ -7615,7 +7676,15 @@ fn parse_stream_server(
                 apply_stream(name, args, &placed, &mut draft)?;
             }
             Stmt::Dir { name, args, .. } if stream_access(name) => {
-                apply_access(name, args, &placed, base, &mut draft.access)?;
+                apply_access(
+                    name,
+                    args,
+                    &placed,
+                    base,
+                    &mut draft.access,
+                    &HashSet::new(),
+                    &mut HashMap::new(),
+                )?;
             }
             other => return Err(reject(other)),
         }
@@ -9386,6 +9455,11 @@ fn collect_var_names(stmts: &[Stmt], out: &mut HashSet<String>) {
                     out.insert(var);
                 }
             }
+            Stmt::Dir { name, args, .. } if name == "auth_request_set" => {
+                if let Some(var) = args.first().and_then(|raw| vars::def_name(raw)) {
+                    out.insert(var);
+                }
+            }
             Stmt::Block {
                 name, args, body, ..
             } if name == "map" || name == "split_clients" => {
@@ -9429,6 +9503,22 @@ fn collect_set_var_names(stmts: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
+/// Имена, объявляемые `auth_request_set`: в отличие от `set`, их значения
+/// сохраняются до log-фазы, поэтому log_format их принимает.
+fn collect_auth_set_var_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "auth_request_set" => {
+                if let Some(var) = args.first().and_then(|raw| vars::def_name(raw)) {
+                    out.insert(var);
+                }
+            }
+            Stmt::Block { body, .. } => collect_auth_set_var_names(body, out),
+            _ => {}
+        }
+    }
+}
+
 fn claim_var(
     owners: &mut HashMap<String, &'static str>,
     name: &str,
@@ -9436,7 +9526,8 @@ fn claim_var(
     placed: &Placed,
 ) -> Result<(), ConfigError> {
     match owners.get(name).copied() {
-        Some("set") if kind == "set" => Ok(()),
+        Some("set") if matches!(kind, "set" | "auth_request_set") => Ok(()),
+        Some("auth_request_set") if matches!(kind, "set" | "auth_request_set") => Ok(()),
         Some(_) => Err(placed.invalid(format!("переменная {name} повторяется"))),
         None => {
             owners.insert(name.to_string(), kind);
@@ -9494,6 +9585,32 @@ fn parse_set(
     let value = vars::parse_template(value, false, known)
         .map_err(|err| placed.invalid(format!("set: {err}")))?;
     Ok(Op::Set { name, value })
+}
+
+fn parse_auth_request_set(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
+) -> Result<AuthSet, ConfigError> {
+    let [raw_name, value] = args else {
+        return Err(placed.invalid("auth_request_set: имя и значение"));
+    };
+    let Some(name) = vars::def_name(raw_name) else {
+        return Err(placed.invalid("auth_request_set: имя"));
+    };
+    // nginx не даёт auth_request_set переопределить неизменяемую встроенную
+    // переменную (в том числе динамические http_/arg_/cookie_/sent_http_ и
+    // upstream_*): ngx_http_add_variable отвергает duplicate variable.
+    if vars::is_builtin(&name) || name.starts_with("upstream_") {
+        return Err(placed.invalid(format!(
+            "auth_request_set: встроенная переменная {name} повторяется"
+        )));
+    }
+    claim_var(owners, &name, "auth_request_set", placed)?;
+    let value = vars::parse_auth_template(value, known)
+        .map_err(|err| placed.invalid(format!("auth_request_set: {err}")))?;
+    Ok(AuthSet { name, value })
 }
 
 fn parse_rewrite(
@@ -10172,10 +10289,6 @@ mod tests {
         let unix = text_config("http { server { listen 127.0.0.1:9; root t; allow unix:; } }")
             .unwrap_err();
         assert!(unix.to_string().contains("ещё не принимается"), "{unix}");
-        let set =
-            text_config("http { server { listen 127.0.0.1:9; root t; auth_request_set $a b; } }")
-                .unwrap_err();
-        assert!(set.to_string().contains("ещё не принимается"), "{set}");
         let protocol = text_config(
             "http { server { listen 127.0.0.1:9; root t; real_ip_header proxy_protocol; } }",
         )
@@ -12702,5 +12815,163 @@ mod tests {
             .unwrap_err();
             assert!(!error.to_string().is_empty(), "{upstream}");
         }
+    }
+
+    #[test]
+    fn auth_request_set_http_server_location_inheritance_and_override() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                auth_request_set $from_http_a $upstream_status;
+                auth_request_set $from_http_b "$from_http_a:$upstream_http_x_h";
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    auth_request_set $from_srv_a $upstream_http_x_s;
+                    location /inherit {}
+                    location /own {
+                        auth_request_set $loc_a $upstream_http_x_l;
+                        auth_request_set $loc_b "$loc_a:$upstream_status";
+                        auth_request_set $loc_c $upstream_http_x_c;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        fn names(access: &crate::access::Access) -> Vec<String> {
+            access
+                .auth_request_sets
+                .iter()
+                .map(|set| set.name.clone())
+                .collect()
+        }
+        // Собственный список server заменяет http целиком.
+        assert_eq!(names(&config.sites[0].access), ["from_srv_a".to_string()]);
+        assert_eq!(
+            names(&config.sites[0].locations[0].access),
+            ["from_srv_a".to_string()]
+        );
+        // Список location заменяет унаследованный server и сохраняет порядок.
+        assert_eq!(
+            names(&config.sites[0].locations[1].access),
+            [
+                "loc_a".to_string(),
+                "loc_b".to_string(),
+                "loc_c".to_string()
+            ]
+        );
+        // Без директив на уровне server действует http, а location без своих
+        // директив наследует уже действующий список.
+        let inherited = text_config(
+            r#"
+            events {}
+            http {
+                auth_request_set $from_http_a $upstream_status;
+                auth_request_set $from_http_b "$from_http_a:$upstream_http_x_h";
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    location /http {}
+                    location /mixed {
+                        auth_request_set $mix $upstream_http_x_m;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            names(&inherited.sites[0].access),
+            ["from_http_a".to_string(), "from_http_b".to_string()]
+        );
+        assert_eq!(
+            names(&inherited.sites[0].locations[0].access),
+            ["from_http_a".to_string(), "from_http_b".to_string()]
+        );
+        assert_eq!(
+            names(&inherited.sites[0].locations[1].access),
+            ["mix".to_string()]
+        );
+    }
+
+    #[test]
+    fn auth_request_set_rejects_bad_names_unknown_vars_and_collisions() {
+        let load = |location: &str| {
+            text_config(&format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; location / {{ {location} }} }} }}"
+            ))
+        };
+        for bad in [
+            "auth_request_set $a;",
+            "auth_request_set $a b c;",
+            "auth_request_set a b;",
+            "auth_request_set $ b;",
+            "auth_request_set $1a b;",
+            "auth_request_set $host x;",
+            "auth_request_set $arg_q x;",
+            "auth_request_set $http_x_collision x;",
+            "auth_request_set $cookie_sid x;",
+            "auth_request_set $sent_http_x x;",
+            "auth_request_set $upstream_status x;",
+            "auth_request_set $upstream_http_x x;",
+            "auth_request_set $a $missing;",
+            // Вне значения auth_request_set переменные upstream не известны.
+            "auth_request_set $a $upstream_addr;",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+        assert!(load("auth_request_set $a $missing;")
+            .unwrap_err()
+            .to_string()
+            .contains("ещё не принимается"));
+        assert!(load("auth_request_set $host x;")
+            .unwrap_err()
+            .to_string()
+            .contains("повторяется"));
+
+        // Повторное объявление/auth_request_set и пересечение с set допустимы:
+        // обе директивы в nginx используют изменяемую переменную.
+        let repeated =
+            load("auth_request_set $a $upstream_status; auth_request_set $a \"$a:x\";").unwrap();
+        assert_eq!(
+            repeated.sites[0].locations[0]
+                .access
+                .auth_request_sets
+                .len(),
+            2
+        );
+        assert!(load("set $a from-set; auth_request_set $a $upstream_status;").is_ok());
+        assert!(load("auth_request_set $a $upstream_status; set $a from-set;").is_ok());
+        assert!(load("set $before $a; auth_request_set $a $upstream_status;").is_ok());
+
+        // Переменная известна парсеру и до текстуальной директивы, поэтому
+        // add_header/log_format могут на неё ссылаться.
+        assert!(load("add_header X-A $a always; auth_request_set $a $upstream_http_x_a;").is_ok());
+        let logged = text_config(
+            "events {} http { log_format mine '$a'; server { listen 127.0.0.1:9; root t; location / { auth_request_set $a $upstream_http_x_a; } } }",
+        )
+        .unwrap();
+        assert_eq!(logged.sites[0].locations[0].reply.headers.len(), 0);
+
+        // В остальных шаблонах upstream-переменные по-прежнему неизвестны.
+        assert!(load("add_header X-A $upstream_status always;").is_err());
+        assert!(load("set $a $upstream_http_x_a;").is_err());
+        assert!(text_config(
+            "events {} http { log_format x '$upstream_status'; server { listen 127.0.0.1:9; root t; location / {} } }"
+        )
+        .is_err());
+
+        // Существующая map-переменная не становится auth_request_set: map не
+        // weak/changeable в принятой модели парсера.
+        let collision = text_config(
+            "events {} http { map $host $taken { default x; } server { listen 127.0.0.1:9; root t; location / { auth_request_set $taken y; } } }",
+        )
+        .unwrap_err();
+        assert!(collision.to_string().contains("повторяется"), "{collision}");
+
+        // auth_request_set не входит в limit_except.
+        assert!(load("limit_except GET { auth_request_set $a b; }").is_err());
     }
 }

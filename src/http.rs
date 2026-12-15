@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, ErrorKind, IoSlice};
 use std::net::SocketAddr;
@@ -392,17 +393,20 @@ async fn answer_h3_inner(
             response: text_response(status),
             reply: reply_for(&headers, sites, &path),
             proxied: false,
+            auth_vars: HashMap::new(),
         },
         None => match acme_challenge_lookup(&config.challenges, &method, &path) {
             Some(body) => Routed {
                 response: challenge_response(&method, body),
                 reply: reply_for(&headers, sites, &path),
                 proxied: false,
+                auth_vars: HashMap::new(),
             },
             None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
                 response: text_response(StatusCode::NOT_FOUND),
                 reply: reply_for(&headers, sites, &path),
                 proxied: false,
+                auth_vars: HashMap::new(),
             },
             None => {
                 route(
@@ -463,6 +467,7 @@ async fn answer_h3_inner(
             sites,
             http_vars: &config.http_vars,
             cache_status,
+            auth_vars: &routed.auth_vars,
         })
     });
     let span = note_span(Noted {
@@ -1211,12 +1216,14 @@ async fn handle_inner(
             response: text_response(StatusCode::BAD_REQUEST),
             reply: reply_for(&headers, sites, &path),
             proxied: false,
+            auth_vars: HashMap::new(),
         }
     } else if let Some(status) = status_limited {
         Routed {
             response: text_response(status),
             reply: reply_for(&headers, sites, &path),
             proxied: false,
+            auth_vars: HashMap::new(),
         }
     } else {
         match acme_challenge_lookup(challenges, &method, &path) {
@@ -1224,11 +1231,13 @@ async fn handle_inner(
                 response: challenge_response(&method, body),
                 reply: reply_for(&headers, sites, &path),
                 proxied: false,
+                auth_vars: HashMap::new(),
             },
             None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
                 response: text_response(StatusCode::NOT_FOUND),
                 reply: reply_for(&headers, sites, &path),
                 proxied: false,
+                auth_vars: HashMap::new(),
             },
             None => {
                 route(
@@ -1302,6 +1311,7 @@ async fn handle_inner(
             sites,
             http_vars,
             cache_status,
+            auth_vars: &routed.auth_vars,
         })
     });
     let span = note_span(Noted {
@@ -1339,6 +1349,8 @@ struct Routed {
     response: Response<RespBody>,
     reply: Reply,
     proxied: bool,
+    /// Значения `auth_request_set` для access_log текущего запроса.
+    auth_vars: HashMap<String, String>,
 }
 
 fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Reply {
@@ -1437,6 +1449,7 @@ struct LogContext<'a> {
     sites: &'a [Site],
     http_vars: &'a Arc<HttpVars>,
     cache_status: Option<crate::proxy::CacheStatus>,
+    auth_vars: &'a HashMap<String, String>,
 }
 
 /// Собрать снимок для access_log: request-часть известна с заголовков,
@@ -1457,6 +1470,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         sites,
         http_vars,
         cache_status,
+        auth_vars,
     } = ctx;
     let host_option = host_name(headers);
     let host = host_option.clone().unwrap_or_default();
@@ -1525,6 +1539,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         upstream_cache_status: cache_status
             .map(|status| status.as_str().to_string())
             .unwrap_or_default(),
+        auth_vars: auth_vars.clone(),
     }
 }
 
@@ -1763,23 +1778,16 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         request_id,
     );
     if let Some(target) = &site.redirect {
-        let screened = screen(&site.access, peer, &ask.headers, gate, true).await;
-        if let Some((status, realm)) = screened.stop {
-            let reply = bake_reply(&site.reply, &mut req);
-            return finish(
-                deny_response(status, realm.as_deref()),
-                reply,
-                false,
-                screened.guard,
-            );
-        }
-        req.set_remote(screened.client.to_string());
+        // `return` на уровне server выполняется в rewrite-фазе до access:
+        // auth-подзапрос и лимиты для него ещё не запускаются.
+        let client = access::client_ip(peer.ip(), &site.access.real_ip, &ask.headers);
+        req.set_remote(client.to_string());
         let mut ops = site.script.clone();
         ops.push(Op::Return(target.clone()));
         let effect = vars::run_ops(&ops, &mut req, site.rewrite_log);
         let reply = bake_reply(&site.reply, &mut req);
         let response = effect_response(effect, &req);
-        return finish(response, reply, false, screened.guard);
+        return finish(response, reply, false, SlotGuard::default(), &req);
     }
     let mut server_rewrite = (!site.script.is_empty())
         .then(|| trace::start_child("vars.rewrite", trace::SpanKind::Internal));
@@ -1803,23 +1811,16 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         server_effect,
         Effect::Redirect { .. } | Effect::Body { .. } | Effect::BadRequest
     ) {
-        let screened = screen(&site.access, peer, &ask.headers, gate, true).await;
-        if let Some((status, realm)) = screened.stop {
-            let reply = bake_reply(&site.reply, &mut req);
-            return finish(
-                deny_response(status, realm.as_deref()),
-                reply,
-                false,
-                screened.guard,
-            );
-        }
-        req.set_remote(screened.client.to_string());
+        // return/if из rewrite-фазы server тоже завершает запрос до access.
+        let client = access::client_ip(peer.ip(), &site.access.real_ip, &ask.headers);
+        req.set_remote(client.to_string());
         let reply = bake_reply(&site.reply, &mut req);
         return finish(
             effect_response(server_effect, &req),
             reply,
             false,
-            screened.guard,
+            SlotGuard::default(),
+            &req,
         );
     }
     let Some(mut index) = location_index(&site.locations, &req.uri) else {
@@ -1837,20 +1838,15 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         let reply = bake_reply(&site.locations[index].reply, &mut req);
         return plain(text_response(StatusCode::NOT_FOUND), reply, false);
     }
-    let effective_access = site.locations[index].access.for_method(ask.method.as_str());
-    let screened = screen(&effective_access, peer, &ask.headers, gate, true).await;
-    if let Some((status, realm)) = screened.stop {
-        let reply = bake_reply(&site.locations[index].reply, &mut req);
-        return finish(
-            deny_response(status, realm.as_deref()),
-            reply,
-            false,
-            screened.guard,
-        );
-    }
-    req.set_remote(screened.client.to_string());
-    let client = screened.client;
-    let guard = screened.guard;
+    // nginx: server rewrite → выбор location → rewrite этого location →
+    // access (auth_request/auth_request_set) → content. Поэтому rewrite/return
+    // выполняются до auth-подзапроса и не видят переменных auth_request_set.
+    let initial_client = access::client_ip(
+        peer.ip(),
+        &site.locations[index].access.real_ip,
+        &ask.headers,
+    );
+    req.set_remote(initial_client.to_string());
     let server_headers = req.extra.len();
     let mut hops = 0u8;
     loop {
@@ -1895,49 +1891,64 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                         text_response(StatusCode::INTERNAL_SERVER_ERROR),
                         reply,
                         false,
-                        guard,
+                        SlotGuard::default(),
+                        &req,
                     );
                 }
                 let Some(next) = location_index(&site.locations, &req.uri) else {
                     let reply = bake_reply(&site.reply, &mut req);
-                    return finish(text_response(StatusCode::NOT_FOUND), reply, false, guard);
+                    return finish(
+                        text_response(StatusCode::NOT_FOUND),
+                        reply,
+                        false,
+                        SlotGuard::default(),
+                        &req,
+                    );
                 };
                 // rewrite ... last — внутреннее перенаправление nginx. С этого
                 // момента запрос вправе попасть в internal-location, и маркер
                 // сохраняется до конца обработки (как r->internal в nginx).
                 req.internal_request = true;
-                if next != index {
-                    // Внутренний redirect заново проходит access-фазу нового
-                    // location (включая limit_except, Basic и auth_request).
-                    // limit_conn/limit_req nginx считает один раз на главный
-                    // запрос, поэтому здесь их не списываем повторно.
-                    let effective_access =
-                        site.locations[next].access.for_method(ask.method.as_str());
-                    let screened =
-                        screen_with(&effective_access, peer, &ask.headers, gate, true, false).await;
-                    if let Some((status, realm)) = screened.stop {
-                        let reply = bake_reply(&site.locations[next].reply, &mut req);
-                        return finish(
-                            deny_response(status, realm.as_deref()),
-                            reply,
-                            false,
-                            guard,
-                        );
-                    }
-                }
                 index = next;
             }
             Effect::BadRequest => {
                 let reply = bake_reply(&site.locations[index].reply, &mut req);
-                return finish(text_response(StatusCode::BAD_REQUEST), reply, false, guard);
+                return finish(
+                    text_response(StatusCode::BAD_REQUEST),
+                    reply,
+                    false,
+                    SlotGuard::default(),
+                    &req,
+                );
             }
             Effect::Redirect { .. } | Effect::Body { .. } => {
                 let reply = bake_reply(&site.locations[index].reply, &mut req);
-                return finish(effect_response(effect, &req), reply, false, guard);
+                return finish(
+                    effect_response(effect, &req),
+                    reply,
+                    false,
+                    SlotGuard::default(),
+                    &req,
+                );
             }
             Effect::Break | Effect::Fallthrough => break,
         }
     }
+    let effective_access = site.locations[index].access.for_method(ask.method.as_str());
+    let screened = screen_req(&effective_access, peer, &ask.headers, gate, true, &mut req).await;
+    if let Some((status, realm)) = screened.stop {
+        let reply = bake_reply(&site.locations[index].reply, &mut req);
+        return finish(
+            deny_response(status, realm.as_deref(), &screened.challenge),
+            reply,
+            false,
+            screened.guard,
+            &req,
+        );
+    }
+    req.set_remote(screened.client.to_string());
+    let client = screened.client;
+    let guard = screened.guard;
     let location = &site.locations[index];
     let target_uri = req.uri.clone();
     // Для proxy add_header со $upstream_cache_status вычисляется после
@@ -1954,6 +1965,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 reply,
                 false,
                 guard,
+                &req,
             );
         }
         let Some(request) = carried.take() else {
@@ -1962,15 +1974,16 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 reply,
                 false,
                 guard,
+                &req,
             );
         };
         if request.method() == Method::CONNECT {
             let response = crate::apps::connect(request, proxy, max_body).await;
-            return finish(response, reply, true, guard);
+            return finish(response, reply, true, guard, &req);
         }
         let request = match retarget(request, &target_uri, &req.args) {
             Ok(request) => request,
-            Err(response) => return finish(response, reply, true, guard),
+            Err(response) => return finish(response, reply, true, guard, &req),
         };
         let authorized = request.headers().contains_key(header::AUTHORIZATION);
         let cache_key = if authorized {
@@ -2024,7 +2037,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             req.bind("upstream_cache_status", status.to_string());
             finish_deferred_headers(&mut reply, &deferred_headers, &mut req);
         }
-        return finish(response, reply, true, guard);
+        return finish(response, reply, true, guard, &req);
     }
     if let Some(grpc) = &location.grpc {
         if files_only {
@@ -2033,6 +2046,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 reply,
                 false,
                 guard,
+                &req,
             );
         }
         let Some(request) = carried.take() else {
@@ -2041,15 +2055,16 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 reply,
                 false,
                 guard,
+                &req,
             );
         };
         if request.method() == Method::CONNECT {
-            return finish(method_not_allowed(), reply, true, guard);
+            return finish(method_not_allowed(), reply, true, guard, &req);
         }
         let http2 = request.version() == Version::HTTP_2;
         let request = match retarget(request, &target_uri, &req.args) {
             Ok(request) => request,
-            Err(response) => return finish(response, reply, true, guard),
+            Err(response) => return finish(response, reply, true, guard, &req),
         };
         let response = crate::grpc::forward(
             request,
@@ -2061,7 +2076,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             },
         )
         .await;
-        return finish(response, reply, true, guard);
+        return finish(response, reply, true, guard, &req);
     }
     if let Some(app) = &location.app {
         if files_only {
@@ -2070,6 +2085,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 reply,
                 false,
                 guard,
+                &req,
             );
         }
         let Some(request) = carried.take() else {
@@ -2078,13 +2094,14 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 reply,
                 false,
                 guard,
+                &req,
             );
         };
         if request.method() == Method::CONNECT {
-            return finish(method_not_allowed(), reply, false, guard);
+            return finish(method_not_allowed(), reply, false, guard, &req);
         }
         let response = crate::apps::forward(request, app, &mut req, max_body).await;
-        return finish(response, reply, true, guard);
+        return finish(response, reply, true, guard, &req);
     }
     let head = ask.method == Method::HEAD;
     if head || ask.method == Method::GET {
@@ -2105,32 +2122,57 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             &reply,
         )
         .await;
-        return finish(response, reply, false, guard);
+        return finish(response, reply, false, guard, &req);
     }
     if location.extra.dav.allows(ask.method.as_str()) {
         let response = dav_answer(location, &target_uri, ask, carried, max_body, https).await;
-        return finish(response, reply, false, guard);
+        return finish(response, reply, false, guard, &req);
     }
     drop(carried);
-    finish(method_denied(location.extra.dav), reply, false, guard)
+    finish(method_denied(location.extra.dav), reply, false, guard, &req)
 }
 
 struct Screened {
     client: std::net::IpAddr,
     guard: SlotGuard,
     stop: Option<(StatusCode, Option<String>)>,
+    /// WWW-Authenticate из ответа auth-подзапроса (401), переносимый в
+    /// итоговый ответ как в ngx_http_auth_request_module.
+    challenge: Vec<header::HeaderValue>,
 }
 
-fn finish(response: Response<RespBody>, reply: Reply, proxied: bool, guard: SlotGuard) -> Routed {
-    plain(hold_guard(response, guard), reply, proxied)
+fn finish(
+    response: Response<RespBody>,
+    reply: Reply,
+    proxied: bool,
+    guard: SlotGuard,
+    req: &vars::Req<'_>,
+) -> Routed {
+    Routed {
+        response: hold_guard(response, guard),
+        reply,
+        proxied,
+        auth_vars: req.auth_values(),
+    }
 }
 
-fn deny_response(status: StatusCode, realm: Option<&str>) -> Response<RespBody> {
+fn deny_response(
+    status: StatusCode,
+    realm: Option<&str>,
+    challenge: &[header::HeaderValue],
+) -> Response<RespBody> {
     let mut response = text_response(status);
     if let Some(realm) = realm {
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, access::www_authenticate(realm));
+    }
+    // auth_request при 401 переносит WWW-Authenticate из ответа (в том числе
+    // upstream-заголовок) в основной ответ; заголовок не попадает в логи.
+    for value in challenge {
+        response
+            .headers_mut()
+            .append(header::WWW_AUTHENTICATE, value.clone());
     }
     response
 }
@@ -2223,6 +2265,7 @@ impl AccessReason {
 struct Denial {
     status: StatusCode,
     realm: Option<String>,
+    challenge: Vec<header::HeaderValue>,
     reason: AccessReason,
     error_kind: Option<&'static str>,
 }
@@ -2250,7 +2293,20 @@ async fn screen(
     gate: Gate<'_>,
     run_auth: bool,
 ) -> Screened {
-    screen_with(access, peer, headers, gate, run_auth, true).await
+    screen_with(access, peer, headers, gate, run_auth, None, true).await
+}
+
+/// Вариант для основного запроса: `auth_request_set` сохраняет значения в
+/// его `Req`. Тесты доступа и вложенный auth-подзапрос передают `None`.
+async fn screen_req(
+    access: &crate::access::Access,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    gate: Gate<'_>,
+    run_auth: bool,
+    req: &mut vars::Req<'_>,
+) -> Screened {
+    screen_with(access, peer, headers, gate, run_auth, Some(req), true).await
 }
 
 /// Как `screen`, но `charge_limits = false` не списывает limit_conn/limit_req
@@ -2262,13 +2318,14 @@ async fn screen_with(
     headers: &HeaderMap,
     gate: Gate<'_>,
     run_auth: bool,
+    req: Option<&mut vars::Req<'_>>,
     charge_limits: bool,
 ) -> Screened {
     let mut span = trace::start_child("access.check", trace::SpanKind::Internal);
     let context = span.context();
     let outcome = trace::in_context(
         context,
-        screen_scoped(access, peer, headers, gate, run_auth, charge_limits),
+        screen_scoped(access, peer, headers, gate, run_auth, req, charge_limits),
     )
     .await;
     if span.is_recording() {
@@ -2304,16 +2361,22 @@ async fn screen_scoped(
     headers: &HeaderMap,
     gate: Gate<'_>,
     run_auth: bool,
+    req: Option<&mut vars::Req<'_>>,
     charge_limits: bool,
 ) -> ScreenOutcome {
     let client = access::client_ip(peer.ip(), &access.real_ip, headers);
     if !charge_limits {
-        let verdict = satisfy(access, client, headers, peer, gate, run_auth).await;
+        let verdict = satisfy(access, client, headers, peer, gate, run_auth, req).await;
+        let (stop, challenge) = match verdict.stop {
+            Some(denial) => (Some((denial.status, denial.realm)), denial.challenge),
+            None => (None, Vec::new()),
+        };
         return ScreenOutcome {
             screened: Screened {
                 client,
                 guard: SlotGuard::default(),
-                stop: verdict.stop.map(|denial| (denial.status, denial.realm)),
+                stop,
+                challenge,
             },
             reason: verdict.reason,
             error_kind: verdict.error_kind,
@@ -2362,6 +2425,7 @@ async fn screen_scoped(
                     client,
                     guard: SlotGuard::default(),
                     stop: Some((status_code(access.conn_status), None)),
+                    challenge: Vec::new(),
                 },
                 reason: AccessReason::LimitConn,
                 error_kind: Some("limit"),
@@ -2410,6 +2474,7 @@ async fn screen_scoped(
                     client,
                     guard,
                     stop: Some((status_code(access.req_status), None)),
+                    challenge: Vec::new(),
                 },
                 reason: AccessReason::LimitReq,
                 error_kind: Some("limit"),
@@ -2436,12 +2501,17 @@ async fn screen_scoped(
         span.finish();
     }
 
-    let verdict = satisfy(access, client, headers, peer, gate, run_auth).await;
+    let verdict = satisfy(access, client, headers, peer, gate, run_auth, req).await;
+    let (stop, challenge) = match verdict.stop {
+        Some(denial) => (Some((denial.status, denial.realm)), denial.challenge),
+        None => (None, Vec::new()),
+    };
     ScreenOutcome {
         screened: Screened {
             client,
             guard,
-            stop: verdict.stop.map(|denial| (denial.status, denial.realm)),
+            stop,
+            challenge,
         },
         reason: verdict.reason,
         error_kind: verdict.error_kind,
@@ -2456,7 +2526,7 @@ fn status_code(value: u16) -> StatusCode {
 enum Check {
     Off,
     Pass,
-    Deny(StatusCode, Option<String>),
+    Deny(StatusCode, Option<String>, Vec<header::HeaderValue>),
 }
 
 async fn satisfy(
@@ -2466,6 +2536,7 @@ async fn satisfy(
     peer: SocketAddr,
     gate: Gate<'_>,
     run_auth: bool,
+    req: Option<&mut vars::Req<'_>>,
 ) -> Satisfied {
     let mut denial: Option<Denial> = None;
     let mut effective = 0u32;
@@ -2474,7 +2545,7 @@ async fn satisfy(
     let rules = match access::rules_allow(&access.rules, client) {
         None => Check::Off,
         Some(true) => Check::Pass,
-        Some(false) => Check::Deny(StatusCode::FORBIDDEN, None),
+        Some(false) => Check::Deny(StatusCode::FORBIDDEN, None, Vec::new()),
     };
     if !matches!(rules, Check::Off) {
         effective = effective.saturating_add(1);
@@ -2497,7 +2568,11 @@ async fn satisfy(
     let basic = match &access.basic {
         None => Check::Off,
         Some(auth) if access::basic_ok(auth, headers) => Check::Pass,
-        Some(auth) => Check::Deny(StatusCode::UNAUTHORIZED, Some(auth.realm.clone())),
+        Some(auth) => Check::Deny(
+            StatusCode::UNAUTHORIZED,
+            Some(auth.realm.clone()),
+            Vec::new(),
+        ),
     };
     if !matches!(basic, Check::Off) {
         effective = effective.saturating_add(1);
@@ -2522,24 +2597,65 @@ async fn satisfy(
         Check::Off
     } else if let Some(uri) = &access.auth_request {
         let mut auth = trace::start_child("access.auth_request", trace::SpanKind::Client);
-        let status =
+        let result =
             trace::in_context(auth.context(), Box::pin(auth_sub(uri, peer, headers, gate))).await;
-        let (check, error_kind) = match status {
-            200..300 => (Check::Pass, None),
-            401 => (Check::Deny(StatusCode::UNAUTHORIZED, None), None),
-            403 => (Check::Deny(StatusCode::FORBIDDEN, None), None),
-            504 => (
-                Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
-                Some("timeout"),
-            ),
-            502 => (
-                Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
-                Some("connect"),
-            ),
-            _ => (
-                Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
-                Some("status"),
-            ),
+        let status = result.status;
+        // nginx вычисляет auth_request_set после завершения подзапроса, но до
+        // проверки его статуса: поэтому 2xx/401/403 и даже ошибки upstream
+        // успевают сохранить значения (включая заголовки deny-ответа).
+        let mut set_error = false;
+        if let Some(main) = req {
+            if !access.auth_request_sets.is_empty() {
+                let path = uri.split('?').next().unwrap_or("/");
+                let decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
+                if main
+                    .apply_auth_sets(
+                        &access.auth_request_sets,
+                        &decoded,
+                        sub_headers(headers),
+                        &result.headers,
+                        status,
+                        result.upstream,
+                    )
+                    .is_err()
+                {
+                    set_error = true;
+                }
+            }
+        }
+        let challenge: Vec<header::HeaderValue> = if status == 401 {
+            result
+                .headers
+                .get_all(header::WWW_AUTHENTICATE)
+                .iter()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (check, error_kind) = if set_error {
+            (
+                Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None, Vec::new()),
+                Some("set"),
+            )
+        } else {
+            match status {
+                200..300 => (Check::Pass, None),
+                401 => (Check::Deny(StatusCode::UNAUTHORIZED, None, challenge), None),
+                403 => (Check::Deny(StatusCode::FORBIDDEN, None, Vec::new()), None),
+                504 => (
+                    Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None, Vec::new()),
+                    Some("timeout"),
+                ),
+                502 => (
+                    Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None, Vec::new()),
+                    Some("connect"),
+                ),
+                _ => (
+                    Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None, Vec::new()),
+                    Some("status"),
+                ),
+            }
         };
         if auth.is_recording() {
             auth.set_i64("http.response.status_code", i64::from(status));
@@ -2601,10 +2717,11 @@ fn fold(
             Satisfy::Any => Some(None),
             Satisfy::All => None,
         },
-        Check::Deny(status, realm) => match satisfy {
+        Check::Deny(status, realm, challenge) => match satisfy {
             Satisfy::All => Some(Some(Denial {
                 status,
                 realm,
+                challenge,
                 reason,
                 error_kind,
             })),
@@ -2614,6 +2731,7 @@ fn fold(
                     Denial {
                         status,
                         realm,
+                        challenge,
                         reason,
                         error_kind,
                     },
@@ -2625,45 +2743,84 @@ fn fold(
 }
 
 fn prefer_unauthorized(previous: Option<Denial>, current: Denial) -> Denial {
+    let Denial {
+        status,
+        realm,
+        challenge,
+        reason,
+        error_kind,
+    } = current;
     match previous {
         Some(mut old) if old.status == StatusCode::UNAUTHORIZED => {
-            if old.realm.is_none() && current.realm.is_some() {
-                old.realm = current.realm;
-                old.reason = current.reason;
-                old.error_kind = current.error_kind;
+            if old.realm.is_none() && realm.is_some() {
+                old.realm = realm;
+                old.reason = reason;
+                old.error_kind = error_kind;
             }
+            old.challenge.extend(challenge);
             old
         }
-        _ => current,
+        _ => Denial {
+            status,
+            realm,
+            challenge,
+            reason,
+            error_kind,
+        },
     }
 }
 
-async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'_>) -> u16 {
+/// Что нужно `auth_request_set` после завершения auth-подзапроса: статус и
+/// заголовки его ответа. `upstream` различает ответ proxy-локации (для
+/// `$upstream_http_*`/`$upstream_status`) и локальный ответ.
+struct AuthResult {
+    status: u16,
+    headers: HeaderMap,
+    upstream: bool,
+}
+
+impl AuthResult {
+    fn plain(status: u16) -> Self {
+        Self {
+            status,
+            headers: HeaderMap::new(),
+            upstream: false,
+        }
+    }
+}
+
+async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'_>) -> AuthResult {
     let path = uri.split('?').next().unwrap_or("/");
     let decoded = match percent_decode(path) {
         Ok(path) if !path.as_bytes().contains(&0) => path,
-        _ => return 400,
+        _ => return AuthResult::plain(400),
     };
     let host = host_name(headers);
     let Some(site) = select_site(gate.sites, host.as_deref()) else {
-        return 404;
+        return AuthResult::plain(404);
     };
     if site.redirect.is_some() {
-        return 404;
+        return AuthResult::plain(404);
     }
     let Some(location) = select_location(&site.locations, &decoded) else {
-        return 404;
+        return AuthResult::plain(404);
     };
     // auth_request — внутренний подзапрос; он всегда идёт методом GET и, как
     // в nginx, вправе попасть в internal-location. Для GET действует
     // limit_except-политика этого location.
     let effective_access = location.access.for_method(Method::GET.as_str());
     let screened = Box::pin(screen(&effective_access, peer, headers, gate, false)).await;
-    if let Some((status, _)) = &screened.stop {
-        return status.as_u16();
+    if let Some((status, realm)) = &screened.stop {
+        let response = deny_response(*status, realm.as_deref(), &screened.challenge);
+        return AuthResult {
+            status: status.as_u16(),
+            headers: response.headers().clone(),
+            upstream: false,
+        };
     }
     let client_peer = SocketAddr::new(screened.client, peer.port());
     let headers = sub_headers(headers);
+    let upstream = location.proxy.is_some();
     let response = if let Some(proxy) = &location.proxy {
         crate::proxy::forward_empty(
             Method::GET,
@@ -2702,9 +2859,14 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
         .await
     };
     let status = response.status().as_u16();
+    let headers = response.headers().clone();
     drop(response);
     drop(screened.guard);
-    status
+    AuthResult {
+        status,
+        headers,
+        upstream,
+    }
 }
 
 fn sub_headers(headers: &HeaderMap) -> HeaderMap {
@@ -2753,6 +2915,7 @@ fn plain(response: Response<RespBody>, reply: Reply, proxied: bool) -> Routed {
         response,
         reply,
         proxied,
+        auth_vars: HashMap::new(),
     }
 }
 
@@ -7816,6 +7979,7 @@ mod tests {
             secure: None,
             fastcgi: None,
             upstream_cache_status: String::new(),
+            auth_vars: HashMap::new(),
         }
     }
 
@@ -8869,5 +9033,236 @@ mod tests {
         assert_eq!(body, b"ok");
         let (status, _) = h3_call(&config, Method::POST, "/getonly").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// Мини-бэкенд для auth-подзапроса: выбирает ответ по X-Want клиента и
+    /// всегда закрывает соединение, поэтому каждый вызов считается отдельно.
+    async fn auth_set_backend(hits: Arc<AtomicU32>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let end = loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        seen.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        if seen.len() > 64 * 1024 {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&seen[..end]).to_ascii_lowercase();
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let reply = if head.contains("\r\nx-want: 401") {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"auth-set\", error=\"invalid_token\"\r\nX-User: denied-user-canary\r\nX-Reason: expired-token-canary\r\n\r\n"
+                    } else if head.contains("\r\nx-want: 403") {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\nX-User: forbidden-user-canary\r\nX-Reason: forbidden-reason-canary\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nX-User: alice-from-auth\r\nX-Role: editor-from-auth\r\nSet-Cookie: authsession=canary-cookie-token; HttpOnly\r\n\r\n"
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn auth_request_set_captures_2xx_and_401_403_into_headers_and_access_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"allowed-body").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let log = dir.path().join("auth-set.log");
+        let log_text = log.display().to_string().replace('\\', "/");
+        let hits = Arc::new(AtomicU32::new(0));
+        let (backend, backend_task) = auth_set_backend(Arc::clone(&hits)).await;
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    proxy_connect_timeout 1s;
+                    proxy_read_timeout 1s;
+                    proxy_send_timeout 1s;
+                    log_format authset '$auth_user|$auth_status|$auth_cookie|$auth_role|$auth_chain|$auth_reason|$auth_bounce';
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        if ($arg_early_server = 1) {{ return 200 "server[$auth_user]"; }}
+                        location / {{
+                            set $auth_user "rewrite-before-auth";
+                            auth_request /auth;
+                            auth_request_set $auth_user $upstream_http_x_user;
+                            auth_request_set $auth_status $upstream_status;
+                            auth_request_set $auth_cookie $upstream_http_set_cookie;
+                            auth_request_set $auth_role $upstream_http_x_role;
+                            auth_request_set $auth_chain "$auth_user:$auth_role:$auth_status";
+                            auth_request_set $auth_reason $upstream_http_x_reason;
+                            auth_request_set $auth_bounce "$auth_user";
+                            auth_request_set $auth_bounce "$auth_bounce+second";
+                            add_header X-Auth-User $auth_user always;
+                            add_header X-Auth-Status $auth_status always;
+                            add_header X-Auth-Reason $auth_reason always;
+                            add_header X-Auth-Chain $auth_chain always;
+                            add_header X-Auth-Bounce $auth_bounce always;
+                            access_log "{log_text}" authset;
+                        }}
+                        location = /auth {{
+                            internal;
+                            proxy_pass http://{backend};
+                        }}
+                        location = /early {{
+                            auth_request /auth;
+                            auth_request_set $early_user $upstream_http_x_user;
+                            add_header X-Early $early_user always;
+                            return 200 "[$early_user]";
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let (status, headers, body) =
+            h1_parsed(addr, &h1_request("GET", "/", "X-Want: 200\r\n")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"allowed-body");
+        assert_eq!(
+            headers.get("x-auth-user").unwrap().to_str().unwrap(),
+            "alice-from-auth"
+        );
+        assert_eq!(
+            headers.get("x-auth-status").unwrap().to_str().unwrap(),
+            "200"
+        );
+        assert_eq!(
+            headers.get("x-auth-chain").unwrap().to_str().unwrap(),
+            "alice-from-auth:editor-from-auth:200"
+        );
+        assert_eq!(
+            headers.get("x-auth-bounce").unwrap().to_str().unwrap(),
+            "alice-from-auth+second"
+        );
+        assert!(headers
+            .get("x-auth-reason")
+            .map(|value| value.is_empty())
+            .unwrap_or(true));
+        assert!(headers.get(header::SET_COOKIE).is_none());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let (status, headers, _) =
+            h1_parsed(addr, &h1_request("GET", "/", "X-Want: 401\r\n")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            headers
+                .get(header::WWW_AUTHENTICATE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer realm=\"auth-set\", error=\"invalid_token\""
+        );
+        assert_eq!(
+            headers.get("x-auth-user").unwrap().to_str().unwrap(),
+            "denied-user-canary"
+        );
+        assert_eq!(
+            headers.get("x-auth-reason").unwrap().to_str().unwrap(),
+            "expired-token-canary"
+        );
+        assert_eq!(
+            headers.get("x-auth-status").unwrap().to_str().unwrap(),
+            "401"
+        );
+        assert_eq!(
+            headers.get("x-auth-chain").unwrap().to_str().unwrap(),
+            "denied-user-canary::401"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let (status, headers, _) =
+            h1_parsed(addr, &h1_request("GET", "/", "X-Want: 403\r\n")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(headers.get(header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(
+            headers.get("x-auth-user").unwrap().to_str().unwrap(),
+            "forbidden-user-canary"
+        );
+        assert_eq!(
+            headers.get("x-auth-reason").unwrap().to_str().unwrap(),
+            "forbidden-reason-canary"
+        );
+        assert_eq!(
+            headers.get("x-auth-status").unwrap().to_str().unwrap(),
+            "403"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        // Один и тот же снимок значений доступен лог-фазе, включая 401/403.
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 3, "{logged}");
+        assert_eq!(
+            lines[0],
+            "alice-from-auth|200|authsession=canary-cookie-token; HttpOnly|editor-from-auth|alice-from-auth:editor-from-auth:200|-|alice-from-auth+second"
+        );
+        assert_eq!(
+            lines[1],
+            "denied-user-canary|401|-|-|denied-user-canary::401|expired-token-canary|denied-user-canary+second"
+        );
+        assert_eq!(
+            lines[2],
+            "forbidden-user-canary|403|-|-|forbidden-user-canary::403|forbidden-reason-canary|forbidden-user-canary+second"
+        );
+
+        // return/rewrite идут до access/auth: значение ещё не присвоено, а сам
+        // auth-подзапрос для этого location не отправляется.
+        let (status, headers, body) = h1_parsed(addr, &h1_request("GET", "/early", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"[]");
+        assert!(headers
+            .get("x-early")
+            .map(|value| value.is_empty())
+            .unwrap_or(true));
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        // return из server rewrite (через if) тоже до access/auth.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/?early_server=1", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"server[]");
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        // Тот же auth_request_set на HTTP/2.
+        let (status, body) = h2_call(addr, Method::GET, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"allowed-body");
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        backend_task.abort();
     }
 }

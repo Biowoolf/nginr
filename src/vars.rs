@@ -440,6 +440,9 @@ pub struct LogSnapshot {
     pub fastcgi: Option<FastcgiPolicy>,
     /// `$upstream_cache_status` прокси-запроса, иначе пустая строка.
     pub upstream_cache_status: String,
+    /// Значения, явно сохранённые `auth_request_set` (включая перекрытые
+    /// последующим `set`). Другие `set`-переменные в лог не переносятся.
+    pub auth_vars: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +471,9 @@ pub struct Req<'a> {
     pub request_length: u64,
     headers: HeaderMap,
     assigned: HashMap<String, String>,
+    /// Только переменные, объявленные `auth_request_set` и уже получившие
+    /// значение. Снимок этих пар переживает конец запроса для access_log.
+    auth_captured: HashMap<String, String>,
     computed: HashMap<String, String>,
     stack: Vec<String>,
     captures: [String; 9],
@@ -487,6 +493,10 @@ pub struct Req<'a> {
     /// в location с `internal;`.
     pub internal_request: bool,
     access: Option<AccessValues>,
+    /// `$upstream_http_*` отвечает auth-подзапроса; только у подзапроса.
+    upstream_headers: Option<HeaderMap>,
+    /// `$upstream_status` отвечает auth-подзапроса; только у подзапроса.
+    upstream_status: Option<u16>,
 }
 
 impl<'a> Req<'a> {
@@ -510,6 +520,7 @@ impl<'a> Req<'a> {
             request_length: parts.request_length,
             headers,
             assigned: HashMap::new(),
+            auth_captured: HashMap::new(),
             computed: HashMap::new(),
             stack: Vec::new(),
             captures: std::array::from_fn(|_| String::new()),
@@ -523,6 +534,8 @@ impl<'a> Req<'a> {
             body_text: String::new(),
             internal_request: false,
             access: None,
+            upstream_headers: None,
+            upstream_status: None,
         }
     }
 
@@ -540,6 +553,86 @@ impl<'a> Req<'a> {
 
     pub fn bind(&mut self, name: &str, value: String) {
         self.assigned.insert(name.to_string(), value);
+    }
+
+    /// Явное сохранение `auth_request_set`: в отличие от обычного `bind`,
+    /// фиксирует имя для снимка access_log. Повторное присваивание в том же
+    /// запросе перекрывает прежнее значение, как запись в r->variables.
+    pub(crate) fn bind_auth(&mut self, name: &str, value: String) {
+        self.assigned.insert(name.to_string(), value.clone());
+        self.auth_captured.insert(name.to_string(), value);
+    }
+
+    pub(crate) fn auth_values(&self) -> HashMap<String, String> {
+        self.auth_captured.clone()
+    }
+
+    /// Вычислить `auth_request_set` по завершённому auth-подзапросу.
+    ///
+    /// В nginx complex value раскрывается с `ctx->subrequest`, при этом массив
+    /// переменных общий с основным запросом. Поэтому подзапрос получает копию
+    /// уже присвоенных переменных и собственные request/response-поля, а
+    /// результаты по порядку записываются и в него, и в основной запрос.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_auth_sets(
+        &mut self,
+        sets: &[crate::access::AuthSet],
+        uri: &str,
+        headers: HeaderMap,
+        sent_headers: &HeaderMap,
+        status: u16,
+        upstream: bool,
+    ) -> Result<(), ()> {
+        if sets.is_empty() {
+            return Ok(());
+        }
+        let http = self.http;
+        let mut sub = Req {
+            uri: uri.to_string(),
+            args: String::new(),
+            request_uri: self.request_uri.clone(),
+            host: self.host.clone(),
+            remote_addr: self.remote_addr.clone(),
+            scheme: self.scheme.clone(),
+            method: self.method.clone(),
+            server_name: self.server_name.clone(),
+            content_length: String::new(),
+            protocol: self.protocol.clone(),
+            remote_port: self.remote_port.clone(),
+            server_addr: self.server_addr.clone(),
+            server_port: self.server_port.clone(),
+            https: self.https,
+            request_id: self.request_id.clone(),
+            request_length: 0,
+            headers,
+            assigned: self.assigned.clone(),
+            auth_captured: HashMap::new(),
+            computed: self.computed.clone(),
+            stack: Vec::new(),
+            captures: std::array::from_fn(|_| String::new()),
+            extra: Vec::new(),
+            http,
+            secure: None,
+            secure_cache: None,
+            secure_evaluating: false,
+            fastcgi: None,
+            redirect_location: String::new(),
+            body_text: String::new(),
+            internal_request: true,
+            access: Some(AccessValues {
+                status,
+                sent_headers: sent_headers.clone(),
+                ..AccessValues::default()
+            }),
+            upstream_headers: upstream.then(|| sent_headers.clone()),
+            upstream_status: upstream.then_some(status),
+        };
+        for set in sets {
+            let value = sub.expand(&set.value)?;
+            sub.bind(&set.name, value.clone());
+            self.bind_auth(&set.name, value);
+        }
+        Ok(())
     }
 
     /// Задать действующую пару `secure_link`/`secure_link_md5` локации.
@@ -678,6 +771,19 @@ impl<'a> Req<'a> {
     }
 
     fn builtin(&self, name: &str) -> String {
+        if let Some(header) = name.strip_prefix("upstream_http_") {
+            return self
+                .upstream_headers
+                .as_ref()
+                .map(|headers| header_value(headers, header))
+                .unwrap_or_default();
+        }
+        if name == "upstream_status" {
+            return self
+                .upstream_status
+                .map(|status| status.to_string())
+                .unwrap_or_default();
+        }
         if let Some(arg) = name.strip_prefix("arg_") {
             return arg_value(&self.args, arg);
         }
@@ -882,7 +988,10 @@ pub fn run_ops(ops: &[Op], req: &mut Req<'_>, rewrite_log: bool) -> Effect {
                 let Ok(text) = req.expand(value) else {
                     return Effect::BadRequest;
                 };
-                req.assigned.insert(name.clone(), text);
+                req.assigned.insert(name.clone(), text.clone());
+                if let Some(slot) = req.auth_captured.get_mut(name) {
+                    *slot = text;
+                }
             }
             Op::Break => return Effect::Break,
             Op::AddHeader(header) => req.extra.push(header.clone()),
@@ -1025,6 +1134,22 @@ pub fn parse_template(
     allow_captures: bool,
     known: &HashSet<String>,
 ) -> Result<Template, String> {
+    parse_template_mode(raw, allow_captures, known, false)
+}
+
+/// Шаблон значения `auth_request_set`. Дополнительно (и только здесь)
+/// принимает runtime-переменные upstream, которые вычисляются по
+/// auth-подзапросу. В остальных директивах они по-прежнему неизвестны.
+pub fn parse_auth_template(raw: &str, known: &HashSet<String>) -> Result<Template, String> {
+    parse_template_mode(raw, false, known, true)
+}
+
+fn parse_template_mode(
+    raw: &str,
+    allow_captures: bool,
+    known: &HashSet<String>,
+    allow_auth_runtime: bool,
+) -> Result<Template, String> {
     let mut pieces = Vec::new();
     let mut rest = raw;
     let mut literal = String::new();
@@ -1036,7 +1161,14 @@ pub fn parse_template(
                 return Err("ещё не принимается".into());
             };
             let name = &rest[1..end];
-            push_name(&mut pieces, &mut literal, name, false, known)?;
+            push_name(
+                &mut pieces,
+                &mut literal,
+                name,
+                false,
+                known,
+                allow_auth_runtime,
+            )?;
             rest = &rest[end + 1..];
             continue;
         }
@@ -1049,7 +1181,14 @@ pub fn parse_template(
             return Err("ещё не принимается".into());
         }
         let name = &rest[..end];
-        push_name(&mut pieces, &mut literal, name, allow_captures, known)?;
+        push_name(
+            &mut pieces,
+            &mut literal,
+            name,
+            allow_captures,
+            known,
+            allow_auth_runtime,
+        )?;
         rest = &rest[end..];
     }
     literal.push_str(rest);
@@ -1065,6 +1204,7 @@ fn push_name(
     name: &str,
     allow_captures: bool,
     known: &HashSet<String>,
+    allow_auth_runtime: bool,
 ) -> Result<(), String> {
     if !literal.is_empty() {
         pieces.push(Piece::Text(std::mem::take(literal)));
@@ -1073,11 +1213,15 @@ fn push_name(
         pieces.push(Piece::Capture(name.as_bytes()[0] - b'0'));
         return Ok(());
     }
-    if !var_known(name, known) {
+    if !var_known(name, known) && !(allow_auth_runtime && is_auth_runtime_var(name)) {
         return Err(format!("${name}: ещё не принимается"));
     }
     pieces.push(Piece::Var(name.to_string()));
     Ok(())
+}
+
+fn is_auth_runtime_var(name: &str) -> bool {
+    name == "upstream_status" || name.starts_with("upstream_http_")
 }
 
 pub fn var_known(name: &str, known: &HashSet<String>) -> bool {
