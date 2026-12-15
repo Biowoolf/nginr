@@ -7,7 +7,7 @@
 Инструмент: `cargo-audit 0.23.0` в образе `nginr-audit`, собранном из `docker/audit/Dockerfile`; RustSec advisory database загружена из GitHub (1645 записей). Запуск через `scripts/check-security.ps1 -AuditOnly` и прямой `docker run` завершились с кодом **0**.
 
 - Первый прогон: `warning: 1 allowed warning found` — `rustls-pemfile 2.2.0`, **RUSTSEC-2025-0134** «unmaintained», дата 2025-11-28, исправленной версии нет. Уязвимостей (vulnerabilities) не найдено.
-- Устранение: прямая зависимость `rustls-pemfile` удалена из `Cargo.toml`/`Cargo.lock`; чтение PEM-сертификатов/ключей переведено на API `rustls_pki_types::pem::PemObject` из уже используемого `rustls-pki-types 1.16.0` (включён feature `std`). Затронуты `src/tls/`, `src/grpc/` (включая тестовый TLS-сервер), `src/mail.rs`, `src/acme.rs` (PKCS#8 аккаунта через `PrivatePkcs8KeyDer::from_pem_slice`). Поведение парсинга и сообщения об ошибках сохранены; для пустого PEM ошибка теперь приходит из `PemObject` как «не разобран».
+- Устранение: прямая зависимость `rustls-pemfile` удалена из `Cargo.toml`/`Cargo.lock`; чтение PEM-сертификатов/ключей переведено на API `rustls_pki_types::pem::PemObject` из уже используемого `rustls-pki-types 1.16.0` (включён feature `std`). Затронуты `src/tls/`, `src/grpc/` (включая тестовый TLS-сервер), `src/mail/`, `src/acme/` (PKCS#8 аккаунта через `PrivatePkcs8KeyDer::from_pem_slice`). Поведение парсинга и сообщения об ошибках сохранены; для пустого PEM ошибка теперь приходит из `PemObject` как «не разобран».
 - Повторный прогон после замены: `Scanning Cargo.lock for vulnerabilities (196 crate dependencies)`, **exit 0, предупреждений и уязвимостей нет**.
 - Все269 библиотечных и3 CLI-теста, включая TLS/ACME/gRPC и почту, после замены прошли; clippy `-D warnings` чистый.
 

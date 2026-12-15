@@ -22,9 +22,9 @@
 | [apps.rs](../src/apps.rs) | Адаптеры FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к прокси. | ~3,2 тыс. строк, ~125 КБ |
 | [extra.rs](../src/extra.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex, image/XSLT, secure link, медиа и др. | ~4,5 тыс. строк, ~159 КБ |
 | [tls/mod.rs](../src/tls/mod.rs) | Профили rustls: серверный конфиг, сертификаты/SNI, CRL, mTLS, сессии, клиентский TLS и QUIC; каталог уже разбит на подмодули, подробности ниже. | ~2,2 тыс. строк в каталоге |
-| [acme.rs](../src/acme.rs) | ACME-клиент: заказы, проверки владения, получение и продление сертификатов. | ~2,1 тыс. строк |
-| [mail.rs](../src/mail.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS. | ~2,0 тыс. строк |
-| [stream.rs](../src/stream.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора. | ~1,7 тыс. строк |
+| [acme/mod.rs](../src/acme/mod.rs) | ACME-клиент: заказы, проверки владения, получение и продление сертификатов; каталог уже разбит на подмодули, подробности ниже. | ~2,1 тыс. строк в каталоге |
+| [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
+| [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
 | [vars.rs](../src/vars.rs) | Переменные запроса: подстановка в шаблоны, rewrite и access log. | ~1,8 тыс. строк, ~61 КБ |
 | [access.rs](../src/access.rs) | Доступ: адреса, Basic, лимиты соединений/частоты, подмена адреса клиента. | ~1,0 тыс. строк |
 | [hist.rs](../src/hist.rs) | Лёгкие атомарные гистограммы длительностей и их снимки. | ~280 строк |
@@ -96,6 +96,62 @@
 | [quic.rs](../src/tls/quic.rs) | `quic_rustls`: `ServerConfig` только TLSv1.3 и ALPN `h3` поверх серверного профиля. | 24 |
 | [tests.rs](../src/tls/tests.rs) | Модульные тесты TLS (сценарии и количество перенесены из старого файла). | 1 119 |
 
+## Каталог `acme/`
+
+Подмодули приватны; прежние пути `crate::acme::{ChallengeBoard, Job, maintain}`
+сохранены определениями в [acme/mod.rs](../src/acme/mod.rs), а `pub(crate)`-помощники
+`challenge`, `loopback_directory` и `due` — там же. Внутренние помощники подмодулей видны
+соседям только внутри каталога. `acme::tests` остаётся модулем модульных тестов (6 тестов,
+сценарии перенесены без изменений).
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/acme/mod.rs) | Объявления подмодулей и реэкспорты; публичный API `ChallengeBoard`, `Job`, `maintain`; `challenge`/`Posted`, `loopback_directory`, `due`; жизненный цикл продления (`maintain`, `ensure`, `renew_wait`), классификация ошибок и атрибуты span (`error_kind`, `set_domains`, `finish_acme_result`). | 275 |
+| [account.rs](../src/acme/account.rs) | Аккаунт ACME: ключ P-256 (`generate_pkcs8`, `load_pkcs8`, `AccountMaterial`, JWK thumbprint), `fresh_nonce`, `register`, подпись JWS (`signed_json`/`signed_body`/`signed_post`/`signed_post_once`), повтор при `badNonce` и разбор problem. | 204 |
+| [order.rs](../src/acme/order.rs) | Заказ и проверки: `Issued`, `Directory`, `place_order`/`place_order_inner`, http-01-challenge, опрос `wait_status`/`wait_certificate`, выпуск и скачивание сертификата, CSR `certificate_request`, `fetch_directory`. | 252 |
+| [http.rs](../src/acme/http.rs) | HTTP-клиент ACME: `HttpReply`, `Target`/`parse_target`, `http_exchange` с таймаутом и спанами, TCP/TLS-соединение и `https_config`, HTTP/1.1-запрос и чтение ответа. | 203 |
+| [cert.rs](../src/acme/cert.rs) | Сертификаты и состояние на диске: установка в `CertSlots`, срок действия из X.509, чтение/запись `Issued`, пути и атомарная запись файлов, PEM/base64 (включая test-only декодеры), `unix_now`. | 185 |
+| [tests.rs](../src/acme/tests.rs) | Модульные тесты ACME (6 тестов, включая локальный fake CA; сценарии перенесены без изменений). | 951 |
+
+## Каталог `mail/`
+
+Подмодули приватны; прежние публичные и `pub(crate)`-пути `crate::mail::...` сохранены
+реэкспортами в [mail/mod.rs](../src/mail/mod.rs): `Protocol`, `StartTls`, `Session`, `Door`,
+`Runtime`, `Bound`, `BindFail`, `Incoming`, `bind_doors`, `accept_conn`, `drive`, `server_tls`.
+`mail::tests` остаётся модулем модульных тестов (12 тестов, сценарии перенесены без изменений).
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/mail/mod.rs) | Документация модуля, объявления подмодулей и реэкспорты прежнего API. | 40 |
+| [session.rs](../src/mail/session.rs) | `End`/`apply_end`, `Protocol`/`StartTls`/`Session`, `Door`/`Runtime`, `Bound`/`BindFail`/`Incoming`, `Busy`; привязка и приём TCP-дверей (`bind_doors`, `Bound::inet_addr`, `accept_conn`). | 200 |
+| [auth.rs](../src/mail/auth.rs) | Проверка логина внешним HTTP: `Attempt`, `AuthOutcome`, `auth_exchange`, `auth_request`, `read_http_head`, `parse_status`, `header_value`; санитизация и декодирование креденшлов (`header_safe`, `utf8_clean`, `decode_plain`, `MAX_HEAD`). | 218 |
+| [backend.rs](../src/mail/backend.rs) | После успешной auth: `login`, подключение к выбранному бэкенду с таймаутом/отменой, отправка prelude и байтовый туннель (`splice`, `Counted`, `TunnelReport`, `ConnectAttempt`). | 237 |
+| [protocol.rs](../src/mail/protocol.rs) | Общий цикл команд: `State`/`Command`/`Talk`/`Action`, `talk`, `dispatch`, `send`, `fail_line`, `read_command`, `split_cmd`, `MAX_COMMAND`. | 177 |
+| [imap.rs](../src/mail/imap.rs) | IMAP-команды (`LOGIN`, `STARTTLS`, `NOOP`, `LOGOUT`) и разбор тегов/токенов/кавычек. | 133 |
+| [pop3.rs](../src/mail/pop3.rs) | POP3-команды (`USER`/`PASS`, `STLS`, `NOOP`, `QUIT`). | 71 |
+| [smtp.rs](../src/mail/smtp.rs) | SMTP-приветствие/EHLO, `STARTTLS`, `AUTH LOGIN/PLAIN`, `NOOP`/`RSET`/`QUIT` и разбор PLAIN-креденшлов. | 192 |
+| [tls.rs](../src/mail/tls.rs) | Серверный TLS-профиль `server_tls` (сертификат/ключ, TLS1.2/1.3), `tls_offer`/`clear_blocked` и драйвер сессии `drive` с STARTTLS-рукопожатием и повторным `talk` на TLS. | 148 |
+| [tests.rs](../src/mail/tests.rs) | Модульные тесты почты (12 тестов, сценарии перенесены без изменений). | 626 |
+
+## Каталог `stream/`
+
+Подмодули приватны; прежние пути `crate::stream::...` сохранены реэкспортами в
+[stream/mod.rs](../src/stream/mod.rs): `BindAddr`, `Pass`, `Virt`, `Seat`, `Spec`, `Runtime`,
+`Meta`, `Bound`, `BindFail`, `Incoming`, `bind_doors`, `accept_conn`, `drive`, `run_udp`.
+`stream::tests` остаётся модулем модульных тестов (15 тестов, сценарии перенесены без
+изменений). TLS-терминации и отдельного TLS-модуля здесь нет: есть только `ssl_preread`
+(разбор SNI из ClientHello) в `preread.rs`. Директивы `return` в stream нет; routing/доступ
+живут в `route.rs`.
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/stream/mod.rs) | Документация, объявления подмодулей и реэкспорты; публичные типы `BindAddr`/`Pass`/`Virt`/`Seat`/`Spec`/`Runtime`/`Meta`/`Bound`/`BindFail`/`Incoming`, привязка TCP/UDP/Unix-дверей (`bind_doors`, `bind_one`, `bind_unix*`), `accept_conn` и методы `Bound`. | 268 |
+| [tcp.rs](../src/stream/tcp.rs) | TCP/Unix-сессия: `drive`/`drive_session`/`drive_io`, `End`/`SessionReport`, `apply_end`/`saturating_i64`, `Busy`, `Ahead`/`Counted`, `splice` и подсчёт байтов; открытие upstream (`open_upstream`/`open_tcp`/`open_unix*`) и метка upstream. | 478 |
+| [udp.rs](../src/stream/udp.rs) | UDP worker: `run_udp`/`run_udp_worker`, `forward_udp`, `send_udp`, `UdpReport`, `MAX_DATAGRAM` и выбор адреса привязки. | 153 |
+| [route.rs](../src/stream/route.rs) | Маршрутизация по SNI/умолчанию (`select_seat`), доверие PROXY-адресу (`peer_trusted`) и допуск доступа (`admit`, `protocol_wait`). | 30 |
+| [preread.rs](../src/stream/preread.rs) | `ssl_preread` без потери байт: чтение ClientHello и разбор SNI (`preread`, `look`, `sni_in`, `host_name`); разбор PROXY v1 (`read_proxy`, `parse_v1`). | 174 |
+| [tests.rs](../src/stream/tests.rs) | Модульные тесты потока (15 тестов, сценарии перенесены без изменений). | 581 |
+
 ## Куда добавлять код
 
 - **Трассировка:** грамматика/валидация W3C и `RemoteState` — в `propagation.rs`; env и типы
@@ -117,13 +173,30 @@
   `ServerConfig`, сертификаты/SNI, mTLS-verifier, CRL, ciphers/curves — в `tls/server.rs`;
   кэш сессий, shared-зоны и tickets — в `tls/session.rs`; клиентский профиль HTTPS/gRPC — в
   `tls/client.rs`; QUIC/ALPN `h3` — в `tls/quic.rs`.
+- **ACME:** публичный API, `ChallengeBoard`/`Posted`, `Job`, `maintain`/`ensure` и атрибуты
+  спанов — в `acme/mod.rs`; ключ аккаунта, регистрация, nonce, JWS-подпись и problem — в
+  `acme/account.rs`; заказ, http-01-challenge, опрос статусов, CSR и скачивание сертификата —
+  в `acme/order.rs`; HTTP/TLS-клиент и разбор `Target`/`HttpReply` — в `acme/http.rs`;
+  установка сертификата, срок действия, файлы состояния, PEM/base64 — в `acme/cert.rs`.
+- **Почта:** типы сессии/протокола, привязка и приём дверей — в `mail/session.rs`; HTTP-проверка
+  логина и декодирование креденшлов — в `mail/auth.rs`; подключение к backend и байтовый
+  туннель — в `mail/backend.rs`; общий цикл команд — в `mail/protocol.rs`; команды конкретного
+  протокола — в `mail/imap.rs`, `mail/pop3.rs`, `mail/smtp.rs`; TLS-профиль и STARTTLS-драйвер
+  сессии — в `mail/tls.rs`.
+- **Поток:** публичные типы и привязка дверей — в `stream/mod.rs`; TCP/Unix-прокси, splice и
+  открытие upstream — в `stream/tcp.rs`; UDP worker — в `stream/udp.rs`; выбор seat и доступ —
+  в `stream/route.rs`; PROXY v1 и `ssl_preread` — в `stream/preread.rs`. Отдельного TLS и
+  директивы `return` в stream нет.
 - **Границы:** не смешивать парсер, транспорт, формат и тесты. Парсер/валидатор не ходит в
   сеть; кодировщик OTLP — чистая функция модели; транспорт не знает формат OTLP; HTTP-эндпоинт
   метрик только вызывает снимок/рендер и не дублирует их логику. В gRPC пул не разбирает
   заголовки и тела, подключение/TLS живёт в `transport.rs`; тела только собирают replay, а
   решение о повторе принимает `attempt.rs`; метаданные не знают о пуле. В TLS сборка
   серверного профиля, клиентский профиль, сессии и QUIC не смешиваются. Тесты держать в
-  `tests.rs` соответствующего каталога, а не в соседних производственных файлах.
+  `tests.rs` соответствующего каталога, а не в соседних производственных файлах. В ACME
+  HTTP-клиент не знает про заказ, а account/order не ходят в сеть напрямую; в почте протоколы
+  не открывают auth- или backend-соединения сами; в stream `ssl_preread` только возвращает
+  прочитанные байты, а UDP/TCP не смешиваются с выбором seat и доступом.
 - Новые внутренние детали не делать публичными без необходимости. Если элемент должен быть
   виден как `crate::trace::...`, `crate::metrics::...`, `crate::grpc::...` или
   `crate::tls::...`, добавляйте реэкспорт в `mod.rs`; подмодули оставляйте приватными. При
@@ -144,10 +217,10 @@
 | [server.rs](../src/server.rs) | ~3,1 тыс. строк, ~123 КБ | Приём и классификация TCP/QUIC, TLS/ALPN, запуск HTTP-обслуживания, фоновые задачи и shutdown. |
 | [reply.rs](../src/reply.rs) | ~3,2 тыс. строк, ~114 КБ | Диапазоны, сжатие/charset/expires, правки тела и потоковая отдача — возможны отдельные подмодули заголовков и тела. |
 | [proxy/tests.rs](../src/proxy/tests.rs) | ~6,1 тыс. строк, ~222 КБ | Продовый proxy уже разбит; крупнейший остаток — тесты. Делить по сценариям (кэш, протокол, транспорт, ретраи/зеркало), не смешивая с кодом. |
-| [acme.rs](../src/acme.rs), [mail.rs](../src/mail.rs), [vars.rs](../src/vars.rs), [stream.rs](../src/stream.rs), [config.rs](../src/config.rs) | ~1,5–2,2 тыс. строк каждый | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
+| [vars.rs](../src/vars.rs), [config.rs](../src/config.rs) | ~1,8 и ~1,5 тыс. строк | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
 
-`grpc/` и `tls/` уже разбиты на каталоги `grpc/` и `tls/` (см. выше), поэтому в списке
-оставшихся крупных файлов их больше нет.
+`grpc/`, `tls/`, `acme/`, `mail/` и `stream/` уже разбиты на каталоги (см. выше), поэтому в
+списке оставшихся крупных файлов их больше нет.
 
 ## Рекомендации по следующим шагам
 

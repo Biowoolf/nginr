@@ -401,7 +401,7 @@ fn snapshot_json_includes_histogram_shapes_and_trace_fields() {
         }
     }
     let trace = value["trace"].as_object().expect("trace — объект");
-    assert_eq!(trace.len(), 7);
+    assert_eq!(trace.len(), 18);
     assert!(trace["enabled"].is_boolean(), "{trace:?}");
     for field in [
         "enqueued_traces",
@@ -410,6 +410,17 @@ fn snapshot_json_includes_histogram_shapes_and_trace_fields() {
         "failed_exports",
         "dropped_spans",
         "exported_spans",
+        "queued_traces",
+        "queued_spans",
+        "queue_high_water",
+        "queued_spans_high_water",
+        "batches",
+        "batches_size",
+        "batches_interval",
+        "batches_shutdown",
+        "batch_spans_total",
+        "max_batch_spans",
+        "batch_spans_last",
     ] {
         assert!(trace[field].is_u64(), "trace.{field}: {trace:?}");
     }
@@ -425,6 +436,17 @@ fn trace_metrics_maps_every_trace_stats_field() {
         failed_exports: 14,
         dropped_spans: 15,
         exported_spans: 16,
+        queued_traces: 17,
+        queued_spans: 18,
+        queue_high_water: 19,
+        queued_spans_high_water: 20,
+        batches: 21,
+        batches_size: 22,
+        batches_interval: 23,
+        batches_shutdown: 24,
+        batch_spans_total: 25,
+        max_batch_spans: 26,
+        batch_spans_last: 27,
     };
     let value = serde_json::to_value(TraceMetrics::from(source)).unwrap();
     assert_eq!(value["enabled"], true);
@@ -434,7 +456,18 @@ fn trace_metrics_maps_every_trace_stats_field() {
     assert_eq!(value["failed_exports"], 14);
     assert_eq!(value["dropped_spans"], 15);
     assert_eq!(value["exported_spans"], 16);
-    assert_eq!(value.as_object().unwrap().len(), 7);
+    assert_eq!(value["queued_traces"], 17);
+    assert_eq!(value["queued_spans"], 18);
+    assert_eq!(value["queue_high_water"], 19);
+    assert_eq!(value["queued_spans_high_water"], 20);
+    assert_eq!(value["batches"], 21);
+    assert_eq!(value["batches_size"], 22);
+    assert_eq!(value["batches_interval"], 23);
+    assert_eq!(value["batches_shutdown"], 24);
+    assert_eq!(value["batch_spans_total"], 25);
+    assert_eq!(value["max_batch_spans"], 26);
+    assert_eq!(value["batch_spans_last"], 27);
+    assert_eq!(value.as_object().unwrap().len(), 18);
 }
 
 #[test]
@@ -697,6 +730,17 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
         "failed_exports",
         "dropped_spans",
         "exported_spans",
+        "queued_traces",
+        "queued_spans",
+        "queue_high_water",
+        "queued_spans_high_water",
+        "batches",
+        "batches_size",
+        "batches_interval",
+        "batches_shutdown",
+        "batch_spans_total",
+        "max_batch_spans",
+        "batch_spans_last",
     ] {
         assert!(
             value["trace"].get(field).is_some(),
@@ -898,6 +942,15 @@ fn prometheus_text_has_help_types_all_histograms_and_valid_names() {
         ("nginr_trace_enabled", "gauge"),
         ("nginr_trace_dropped_traces", "counter"),
         ("nginr_trace_failed_exports", "counter"),
+        ("nginr_trace_queue_depth", "gauge"),
+        ("nginr_trace_queue_spans", "gauge"),
+        ("nginr_trace_queue_high_water", "gauge"),
+        ("nginr_trace_queue_spans_high_water", "gauge"),
+        ("nginr_trace_max_batch_spans", "gauge"),
+        ("nginr_trace_batch_spans_last", "gauge"),
+        ("nginr_trace_batches_total", "counter"),
+        ("nginr_trace_batch_spans_total", "counter"),
+        ("nginr_trace_batch_flushes_total", "counter"),
     ] {
         assert!(text.contains(&format!("# HELP {name} ")), "нет HELP {name}");
         assert!(
@@ -1153,6 +1206,37 @@ fn prometheus_values_match_json_snapshot() {
         assert!(
             prometheus_u64(&text, &metric, "") >= trace[field].as_u64().unwrap(),
             "{metric}"
+        );
+    }
+    for (metric, field) in [
+        ("nginr_trace_queue_depth", "queued_traces"),
+        ("nginr_trace_queue_spans", "queued_spans"),
+        ("nginr_trace_queue_high_water", "queue_high_water"),
+        (
+            "nginr_trace_queue_spans_high_water",
+            "queued_spans_high_water",
+        ),
+        ("nginr_trace_max_batch_spans", "max_batch_spans"),
+        ("nginr_trace_batch_spans_last", "batch_spans_last"),
+        ("nginr_trace_batches_total", "batches"),
+        ("nginr_trace_batch_spans_total", "batch_spans_total"),
+    ] {
+        assert_eq!(
+            prometheus_u64(&text, metric, ""),
+            trace[field].as_u64().unwrap(),
+            "{metric}"
+        );
+    }
+    for (reason, field) in [
+        ("size", "batches_size"),
+        ("interval", "batches_interval"),
+        ("shutdown", "batches_shutdown"),
+    ] {
+        let labels = format!("{{reason=\"{reason}\"}}");
+        assert_eq!(
+            prometheus_u64(&text, "nginr_trace_batch_flushes_total", &labels),
+            trace[field].as_u64().unwrap(),
+            "nginr_trace_batch_flushes_total{labels}"
         );
     }
 }

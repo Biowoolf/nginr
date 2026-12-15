@@ -1,6 +1,6 @@
 # Операционная доска: закрыть открытый backlog nginr
 
-Срез: 2026-12-15, `main` на `decacbf`; учтены изменения рабочего дерева (PROXY-01 и разбиение `grpc/`/`tls/`). **Текущий прогон: 486 lib + 2 bin + 3 CLI**, Python79; образ `nginr-bench:iter22`. После этого раунда в доске: **63 `[ ]`**, **16 `[x]`**, 4 `[!]` (11 групп). Это диспетчер работ, а не отчёт о новых проверках. Объём и приоритеты задаёт [nginx-gap-plan.md](nginx-gap-plan.md); [directives.tsv](../directives.tsv) — исходный каталог (1011 строк данных), а не список статусов. Числа gap-plan (226 из 653 до P0-01–P0-04) — старый срез; после реализаций его не пересчитывали. [context.md](context.md), [plan.md](../plan.md), [optimization-log.md](optimization-log.md) и [code-layout.md](code-layout.md) уточняют факты и раскладку кода.
+Срез: 2026-12-15, `main` на `c604e45`; учтены изменения рабочего дерева (AUTH-02, TRACE-CFG-01, PKG-D0 CLI+man и разбиение `acme`/`mail`/`stream`). **Текущий прогон: 501 lib + 16 bin + 12 CLI**, Python79; образ `nginr-bench:iter23`. После этого раунда в доске: **61 `[ ]`**, **20 `[x]`**, 4 `[!]` (11 групп). Это диспетчер работ, а не отчёт о новых проверках. Объём и приоритеты задаёт [nginx-gap-plan.md](nginx-gap-plan.md); [directives.tsv](../directives.tsv) — исходный каталог (1011 строк данных), а не список статусов. Числа gap-plan (226 из 653 до P0-01–P0-04) — старый срез; после реализаций его не пересчитывали. [context.md](context.md), [plan.md](../plan.md), [optimization-log.md](optimization-log.md) и [code-layout.md](code-layout.md) уточняют факты и раскладку кода.
 
 ## Как пользоваться
 
@@ -29,6 +29,10 @@
 | `[x]` PROXY-01 | `proxy_redirect`, `proxy_cookie_domain`/`proxy_cookie_path`/`proxy_cookie_flags`: rewriting Location/Refresh/Set-Cookie до кэша, inheritance/override, переменные и regex без captures; `Set-Cookie` не логируется | [src/proxy/rewrite.rs](../src/proxy/rewrite.rs); текущий раунд, +12 тестов (486 lib) |
 | `[x]` FastCGI path/index | `fastcgi_index`, `fastcgi_split_path_info`, `$fastcgi_script_name`/`$fastcgi_path_info`; keepalive, интерцепция и pass_request_* — ниже | [итерация 31](optimization-log.md#итерация-31--2026-12-15-secure_link-fastcgi-indexpath-и-разбиение-крупных-модулей), `decacbf` |
 | `[x]` структура кода | `proxy/`, `trace/`, `metrics/` и (текущий раунд) `grpc/`, `tls/` разбиты без изменения API/форматов; тесты grpc32/tls14 сохранены; карта — [code-layout.md](code-layout.md) | [итерация 31](optimization-log.md#итерация-31--2026-12-15-secure_link-fastcgi-indexpath-и-разбиение-крупных-модулей), `decacbf` + текущий раунд |
+| `[x]` AUTH-02 | `limit_except` и `internal`: location-only, nginx method table (GET включает HEAD; all/TRACE/пусто reject), empty block allowed; внутри только allow/deny/auth_basic/auth_basic_user_file, own allow/deny заменяют outer, basic auth merge; внешний выбор internal → 404 до access; marker только из matched rewrite; H1/H2/H3 | текущий раунд, +12 тестов (501 lib) |
+| `[x]` TRACE-CFG-01 | `NGINR_TRACE_BATCH_SPANS` default64 clamp1..256, `NGINR_TRACE_BATCH_INTERVAL_MS` default100 clamp10..60000; invalid/empty disables tracing; новые JSON trace-поля и Prometheus `nginr_trace_*` queue/batch метрики | текущий раунд; [tracing-task.md](tracing-task.md), [monitoring README](../configs/monitoring/README.md) |
+| `[x]` PKG-D0 CLI+man (частично) | `nginr [--] config`, `-h/--help`, `-V/--version` (+ `NGINR_BUILD_COMMIT` 7..64 hex), `-t/--test config` (config only), `--print-default-config`; exit0/1/2; man `nginr.8`/`nginr.5`; legal/SBOM/signing/reproducibility/packaging остаются | текущий раунд, [tests/cli.rs](../tests/cli.rs), [nginr.8](man/nginr.8), [nginr.5](man/nginr.5) |
+| `[x]` REF-09 acme/mail/stream | `acme/`, `mail/`, `stream/` разбиты на подмодули без изменения API; тесты acme6/mail12/stream14 (win15attrs) сохранены; `lib.rs` не менялся | текущий раунд; [code-layout.md](code-layout.md) |
 | `[x]` REF-03 / tls split | `src/grpc.rs` → `src/grpc/{mod,pool,transport,metadata,body,attempt,spans,tests}.rs`, `src/tls.rs` → `src/tls/{mod,server,session,client,quic,tests}.rs`; `lib.rs` не менялся, поведение/API те же | текущий раунд; [code-layout.md](code-layout.md) |
 | `[x]` TRACE-001 и OTLP/gRPC | иерархические спаны, W3C-контекст, tail/сэмплирование и асинхронный экспорт OTLP/HTTP JSON/protobuf и OTLP/gRPC; известные хвосты — ниже | [итерация 17](optimization-log.md#итерация-17--2026-12-15-trace-001-реализован), [итерация 24](optimization-log.md#итерация-24--2026-12-15-финальные-хвосты-traceнаблюдаемости-полная-приёмка-и-план-пробелов-nginx), `f52b6f5` |
 | `[x]` Prometheus | защищённый `/metrics/prometheus`, 15 гистограмм, алерты в `configs/monitoring`; JSON `/metrics` не менялся | [итерация 24](optimization-log.md#итерация-24--2026-12-15-финальные-хвосты-traceнаблюдаемости-полная-приёмка-и-план-пробелов-nginx), `f52b6f5` |
@@ -39,7 +43,6 @@
 ### Auth и доступ
 
 - [ ] **AUTH-01 — `auth_request_set`.** Захват значений после auth-подзапроса по правилам 2xx/401/403, доступ в последующих директивах; не логировать токены/заголовки. Зависит от существующего `auth_request` и P0-02 `[x]`.
-- [ ] **AUTH-02 — `limit_except` и `internal`.** Методные ограничения доступа, наследование allow/deny, внутренний location недоступен извне; проверить цепочки внутренних редиректов в ROUTE-02. Зависит от существующего allow/deny; риск обхода.
 - [ ] **AUTH-03 — `auth_basic` APR1/bcrypt/SSHA.** Сейчас только `{SHA}`; добавить форматы с безопасным сравнением, лимитом стоимости/размера и reject мусора. Новые зависимости — через release-владельца `Cargo.toml`.
 - [ ] **AUTH-04 — остаток `secure_link`.** Комбинации выражений и лимиты, не вошедшие в итерацию 31; не переписывать legacy `secure_link_secret`.
 
@@ -109,7 +112,6 @@
 ## Хвосты TRACE-001 и наблюдаемости
 
 - [ ] **TRACE-PERF-01 — доказуемый p95/RSS.** Pinned A/B с cgroup CPU, heap-профиль, длинный soak; проверить sampling/queue/protobuf и решить default только по данным. Default `errors` и queue 1024 без доказательств не менять; код/скрипты замера, тесты отчётов и docs — часть DoD.
-- [ ] **TRACE-CFG-01 — batch/queue env и метрики.** Сейчас батч 64 спана/100 мс — константы, `NGINR_TRACE_QUEUE_CAPACITY` уже есть; добавить валидируемые env размера батча/интервала и наблюдаемость глубины/задержки очереди и батчей, не только счётчики drops. Зависит от TRACE-PERF-01 в части решения по defaults.
 - [ ] **TRACE-UNIFY-01 — единый TLS→HTTP trace.** Связать TLS-соединение и HTTP-запрос в один контекст без утечки ключей/имён; меняет `server.rs`/`http.rs` — только в окне их эксклюзивного владельца.
 - [ ] **TRACE-PROP-01 — vendor merge и baggage.** Семантика `tracestate` по вендорам/лимитам, декодирование baggage с лимитами и запретом записи значений в логи/атрибуты; зависит от текущей валидации propagation.
 - [ ] **TRACE-EXPORT-01 — OTLP CA и ретраи.** Custom CA (и безопасная политика для insecure, если разрешена), bounded retry/backoff для HTTP/gRPC с тестами недоступного/медленного коллектора; без изменения очереди по умолчанию.
@@ -119,7 +121,7 @@
 
 Статус трека — **запланировано**; [distribution-plan.md](distribution-plan.md) — авторитетный объём. Все строки ниже `[ ]`, даже D0: план не артефакт. D0–D1 можно вести параллельно P1 при одном release-владельце.
 
-- [ ] **PKG-D0 — релизная инженерия.** SemVer/теги, `--version`/`--help`/`--test`/`--print-default-config`, закреплённый toolchain и воспроизводимость, LICENSE/NOTICE (решение владельца), man, SBOM, SHA-256/подписи, security rebuilds. Дробить на CLI и legal/SBOM-коммиты; начать с CLI.
+- [ ] **PKG-D0 — остаток релизной инженерии.** CLI (`--version`/`--help`/`--test`/`--print-default-config`) и man-страницы сделаны (см. `[x]`); остаются SemVer-теги, закреплённый toolchain и воспроизводимость, LICENSE/NOTICE (решение владельца), SBOM, SHA-256/подписи, security rebuilds и упаковка D1+.
 - [ ] **PKG-D1 — первый публичный пакет.** deb/rpm, tar.gz x86_64/aarch64 (glibc и musl static), systemd unit/tmpfiles, пользователь `nginr`, conffile без перезаписи, `/usr/sbin/nginr`, doc/examples, clean install/upgrade/purge, подписи apt/rpm-метаданных. Без `systemctl reload` до реализации reload.
 - [ ] **PKG-D2 — OCI.** Отдельный `Dockerfile.release`, multi-arch amd64/arm64, non-root, read-only rootfs + volumes, SIGTERM graceful, health `/healthz`, digest pin, SBOM/provenance/cosign.
 - [ ] **PKG-D3 — Windows/macOS.** Windows zip/MSI и winget после стабильного шаблона, service wrapper отдельно; macOS tar/pkg/Homebrew после macOS runner; неподписанное не называть stable.
@@ -137,7 +139,7 @@
 - [ ] **REF-06 — `server.rs`.** Классификация TCP/QUIC, TLS/ALPN, запуск, фоновые задачи, shutdown; не вместе с TRACE-UNIFY-01/EDGE-REALIP-01.
 - [ ] **REF-07 — `reply.rs`.** Заголовки/диапазоны/сжатие/тело/потоковая отдача по границам; не вместе с P2-02.
 - [ ] **REF-08 — `proxy/tests.rs`.** Делить по сценариям cache/protocol/transport/retry, а не по объёму; только при заморозке proxy/cache-пакета.
-- [ ] **REF-09 — вторая волна.** `tls/` уже разбит (текущий раунд); остаются `acme.rs`, `mail.rs`, `vars.rs`, `stream.rs`, `config.rs` — по одной понятной границе, после крупных кандидатов и при отсутствии фич в файле.
+- [ ] **REF-09 — вторая волна.** `tls/`, `acme/`, `mail/`, `stream/` уже разбиты; остаются `vars.rs`, `config.rs` — по одной понятной границе, после крупных кандидатов и при отсутствии фич в файле.
 - [ ] **CI-FINAL-01 — финальные ворота.** На финальном дереве: `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --offline --locked -- --test-threads=1`, Python-тесты, `cargo audit`, Semgrep/unsafe-политика, Linux-native smoke, проверка ссылок/доков и воспроизводимости. Текущая зелень — подтверждение прошлых итераций, не этой будущей приёмки.
 
 ## DoD каждого пакета
@@ -162,7 +164,7 @@
 
 ## Волны, очереди и 8 агентов
 
-**Парсерный шлюз.** В каждой волне ровно один владелец `src/nginx_conf.rs` (после REF-01 — `src/nginx_conf/**`) и `src/config.rs`; он же владеет новыми полями модели в `config.rs`. Остальные приносят контракт и runtime-код/тесты в своих файлах; парсерный срез интегрирует владелец. Очередь P1-слотов: AUTH-02 → AUTH-01 → CACHE-01 → FCGI-01 → DNS-01/02 → AUTH-04 → CACHE-02 → FCGI-02/03 → ROUTE-01 → ROUTE-02 → PROXY-03/04/05/06 → CACHE-03 → DNS-03 → остальные по зависимостям. P2 не обгоняют P1 без явного решения.
+**Парсерный шлюз.** В каждой волне ровно один владелец `src/nginx_conf.rs` (после REF-01 — `src/nginx_conf/**`) и `src/config.rs`; он же владеет новыми полями модели в `config.rs`. Остальные приносят контракт и runtime-код/тесты в своих файлах; парсерный срез интегрирует владелец. Очередь P1-слотов: AUTH-01 → CACHE-01 → FCGI-01 → DNS-01/02 → AUTH-04 → CACHE-02 → FCGI-02/03 → ROUTE-01 → ROUTE-02 → PROXY-03/04/05/06 → CACHE-03 → DNS-03 → остальные по зависимостям. P2 не обгоняют P1 без явного решения.
 
 **Закрепление файлов на волну.** `src/proxy/**` — один proxy/cache-владелец (DNS-интеграция в `upstream.rs` — только в его окно или когда proxy-пакет не идёт); `src/apps/**` — apps-владелец; `src/http.rs` + `src/vars.rs` — один routing/access/trace-владелец; `src/trace/**` + `src/metrics/snapshot.rs` — trace-владелец; `src/main.rs`, `Cargo.toml`/`Cargo.lock`, `packaging/**`, релизный CI — release-владелец (зависимости — только через него); docs-статусы — интегратор в конце волны. Никакой агент не пишет в закреплённый чужим пакетом файл «по мелочи».
 
@@ -175,19 +177,19 @@
 
 После W3: TRACE-PERF-01/TRACE-EDGE-01, UPSTREAM-01, GRPC-01, P2-01..08, PKG-D4/D5 и остаток REF — по зависимостям и свободным аренам. REF-01 и REF-02 — только отдельные refactor-окна с заморозкой parser/http: это не параллельная «бесплатная» работа. REF-08 — в окне без proxy/cache; REF-09 — по одной границе в свободном файле. CI-FINAL-01 идёт последним и не заменяет проверки пакетов.
 
-**Быстрые победы для старта:** COMPAT-01 (фикстуры и gate), AUTH-03 (не нужен новый парсер), AUTH-02 (`limit_except`/`internal`), CACHE-01 (bypass/no_cache) (PROXY-01 уже сделан), FCGI-01 (keepalive), STREAM-01 (`stream return`), TRACE-CFG-01; независимые REF-03/04/05. Быстрые — не значит «безопасные»: каждый получает отрицательные тесты и docs.
+**Быстрые победы для старта:** COMPAT-01 (фикстуры и gate), AUTH-03 (не нужен новый парсер), CACHE-01 (bypass/no_cache) (AUTH-02 и PROXY-01 уже сделаны), FCGI-01 (keepalive), STREAM-01 (`stream return`); независимые REF-03/04/05. Быстрые — не значит «безопасные»: каждый получает отрицательные тесты и docs.
 
 ## Следующие 10 пакетов
 
 | # | ID и пакет | Приоритет | Файлы/владелец | Зависит |
 |---:|---|---|---|---|
 | 1 | **COMPAT-01** — фикстуры stock-конфигов и fail-closed gate | P1 (инфраструктура) | `tests/compat/**`, `scripts/compat/**`; QA | нет; лучше до parser-волны |
-| 2 | **AUTH-02** — `limit_except` + `internal` | P1 | parser/config + `access.rs`, `http.rs`; parser-владелец W0 | существующие allow/deny, auth_request |
+| 2 | **AUTH-01** — `auth_request_set` | P1 | parser/config + `access.rs`, `http.rs`, `vars.rs`; auth-владелец | P0-02 `[x]`; существующий auth_request |
 | 3 | **AUTH-03** — APR1/bcrypt/SSHA для `auth_basic` | P1 | `access.rs`, новый `access/**`, `Cargo.toml/lock` через release | существующий `{SHA}`; одобрение hash-зависимости |
 | 4 | **PROXY-02** — семантика cookies после PROXY-01 | P1 | `proxy/**`; parser + proxy-владельцы | PROXY-01 `[x]`; остаточные cookie-края и flags |
 | 5 | **CACHE-01** — bypass/no_cache/min_uses/methods | P1 | parser/config, `proxy/cache.rs`, `vars.rs`; parser + proxy/cache | P0-02 `[x]`, текущий cache API |
 | 6 | **CACHE-02** — `proxy_cache_lock` и его таймеры | P1 | parser/config, `proxy/cache.rs`; тот же proxy/cache-владелец | CACHE-01; тесты на конкурентность |
 | 7 | **FCGI-01** — `fastcgi_keep_conn` и пул | P1 | apps/** + parser/config; parser + apps-владельцы | REF-05; существующий FastCGI-адаптер |
 | 8 | **DNS-01** — ядро resolver и TTL/IPv4/IPv6 | P1 (L) | новый `src/dns/**`, parser/config, `Cargo.toml/lock` через release | дизайн таймаутов/доверия к DNS; DNS-02/03 после |
-| 9 | **TRACE-CFG-01** — env батча/очереди и метрики | P1 (наблюдаемость) | `trace/{config,export}.rs`, `metrics/{config,snapshot}.rs`; trace-владелец | существующий TRACE-001; TRACE-PERF-01 для defaults |
-| 10 | **PKG-D0** — CLI, версия, лицензия, SBOM, воспроизводимость | P1 (релиз) | `main.rs`, `Cargo.toml`, `packaging/**`, `LICENSE`/`NOTICE`, `docs/man/**`; release | решение владельца по лицензии; CLI можно начинать сразу |
+| 9 | **TRACE-EXPORT-01** — OTLP CA и ретраи | P1 (наблюдаемость) | `trace/**`, `metrics/**`; trace-владелец | TRACE-CFG-01 `[x]`; bounded retry/backoff |
+| 10 | **PKG-D0 (остаток)** — legal/SBOM/воспроизводимость/signing | P1 (релиз) | `Cargo.toml`, `packaging/**`, `LICENSE`/`NOTICE`, release CI | CLI+man уже сделаны `[x]`; решение владельца по лицензии |

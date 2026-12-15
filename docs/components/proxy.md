@@ -9,7 +9,8 @@
 
 ## Контракты
 
-- `https://` и `$` в `proxy_pass` отвергаются при разборе.
+- `https://` работает для direct и `upstream`-группы (логический host/TLS-имя сохраняются); `$` в `proxy_pass` по-прежнему отвергается. `proxy_ssl_verify` по умолчанию on; поддерживаемые `proxy_ssl_*` и ограничения — в [user.md](../user.md).
+- PROXY-01: `src/proxy/rewrite.rs` до кэша переписывает `Location`/`Refresh` (`proxy_redirect`) и `Domain`/`Path`/флаги в `Set-Cookie` (`proxy_cookie_domain`/`path`/`flags`); правила наследуются/переопределяются, regex без capture-replacement, значения `Set-Cookie` не логируются.
 - В группе один способ выбора. Липкая кука перекрывает его, пока её сервер жив. `sticky route` и `sticky learn` не принимаются.
 - Повтор на другом сервере — для GET, HEAD и OPTIONS, плюс методы из `proxy_next_upstream`, если назван `non_idempotent`.
 - Обрыв соединения — 502. Таймаут — 504.

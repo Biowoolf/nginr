@@ -1,0 +1,200 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct End {
+    pub(super) outcome: &'static str,
+    pub(super) kind: Option<&'static str>,
+}
+
+impl End {
+    pub(super) fn complete() -> Self {
+        Self {
+            outcome: "complete",
+            kind: None,
+        }
+    }
+
+    pub(super) fn error(kind: &'static str) -> Self {
+        Self {
+            outcome: "error",
+            kind: Some(kind),
+        }
+    }
+
+    pub(super) fn aborted(kind: &'static str) -> Self {
+        Self {
+            outcome: "aborted",
+            kind: Some(kind),
+        }
+    }
+}
+
+pub(super) fn apply_end(span: &mut trace::Span, end: End) {
+    if !span.is_recording() {
+        return;
+    }
+    if let Some(kind) = end.kind {
+        span.set_str("error.kind", kind);
+        if end.outcome == "error" {
+            span.set_bool("error", true);
+        }
+    }
+}
+
+pub(super) fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Imap,
+    Pop3,
+    Smtp,
+}
+
+impl Protocol {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Imap => "imap",
+            Self::Pop3 => "pop3",
+            Self::Smtp => "smtp",
+        }
+    }
+
+    pub(super) fn greeting(self) -> &'static str {
+        match self {
+            Self::Imap => "* OK nginr\r\n",
+            Self::Pop3 => "+OK nginr\r\n",
+            Self::Smtp => "220 nginr\r\n",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartTls {
+    Off,
+    On,
+    Only,
+}
+
+pub struct Session {
+    pub protocol: Protocol,
+    pub auth_addr: SocketAddr,
+    pub auth_host: String,
+    pub auth_path: String,
+    pub auth_timeout: Duration,
+    pub command_timeout: Duration,
+    pub proxy_timeout: Duration,
+    pub max_errors: u32,
+    pub starttls: StartTls,
+    pub tls: Option<Arc<ServerConfig>>,
+    /// Имя из `server_name`. Без него SMTP остаётся `220 nginr`.
+    pub server_name: Option<String>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Session")
+            .field("protocol", &self.protocol)
+            .field("auth_addr", &self.auth_addr)
+            .field("starttls", &self.starttls)
+            .field("tls", &self.tls.is_some())
+            .field("max_errors", &self.max_errors)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Door {
+    pub listen: SocketAddr,
+    pub session: Arc<Session>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Runtime {
+    pub doors: Vec<Door>,
+}
+
+pub struct Bound {
+    listener: TcpListener,
+    session: Arc<Session>,
+}
+
+pub enum BindFail {
+    Inet {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+}
+
+pub struct Incoming {
+    pub(super) socket: TcpStream,
+    pub(super) peer: SocketAddr,
+    pub(super) session: Arc<Session>,
+}
+
+pub(super) struct Busy(Arc<AtomicUsize>);
+
+impl Busy {
+    pub(super) fn enter(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(active))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub async fn bind_doors(runtime: &Runtime) -> Result<Vec<Bound>, BindFail> {
+    let mut doors = Vec::with_capacity(runtime.doors.len());
+    for door in &runtime.doors {
+        let listener = TcpListener::bind(door.listen)
+            .await
+            .map_err(|source| BindFail::Inet {
+                addr: door.listen,
+                source,
+            })?;
+        doors.push(Bound {
+            listener,
+            session: Arc::clone(&door.session),
+        });
+    }
+    Ok(doors)
+}
+
+impl Bound {
+    pub fn inet_addr(&self) -> Option<SocketAddr> {
+        self.listener.local_addr().ok()
+    }
+}
+
+pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
+    let mut waits = Vec::new();
+    for door in doors {
+        let session = Arc::clone(&door.session);
+        waits.push(
+            async move {
+                let (socket, peer) = door.listener.accept().await?;
+                crate::http::disable_nagle(&socket);
+                Ok(Incoming {
+                    socket,
+                    peer,
+                    session,
+                })
+            }
+            .boxed(),
+        );
+    }
+    if waits.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "нет почты",
+        ));
+    }
+    let (result, _, _) = futures_util::future::select_all(waits).await;
+    result
+}

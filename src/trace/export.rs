@@ -1,7 +1,7 @@
 //! Жизненный цикл экспортёра: счётчики, очередь, worker, init/shutdown и тестовые хуки.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 
@@ -23,10 +23,6 @@ use super::propagation::RemoteState;
 use super::transport::{post_grpc, post_otlp};
 use super::util::lock;
 
-/// Максимум спанов в одном POST (один трейс может быть больше, если лимит
-/// `NGINR_TRACE_MAX_SPANS_PER_TRACE` поднят выше; трейс не дробим).
-const MAX_BATCH_SPANS: usize = 64;
-const BATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// Ёмкость внутреннего буфера, когда endpoint не задан.
 const BUFFERED_BATCHES: usize = 64;
 
@@ -38,6 +34,20 @@ pub(crate) struct Counters {
     pub(crate) failed_exports: AtomicU64,
     pub(crate) dropped_spans: AtomicU64,
     pub(crate) exported_spans: AtomicU64,
+    /// Пачек, принятых в `mpsc` и ещё не забранных worker-ом.
+    pub(crate) queued_traces: AtomicUsize,
+    /// Спанов в этих ещё не забранных пачках.
+    pub(crate) queued_spans: AtomicUsize,
+    pub(crate) queue_high_water: AtomicUsize,
+    pub(crate) queued_spans_high_water: AtomicUsize,
+    /// Завершённых сбросов pending-батча (одна отправка или запись в буфер).
+    pub(crate) batches: AtomicU64,
+    pub(crate) batches_size: AtomicU64,
+    pub(crate) batches_interval: AtomicU64,
+    pub(crate) batches_shutdown: AtomicU64,
+    pub(crate) batch_spans_total: AtomicU64,
+    pub(crate) max_batch_spans: AtomicU64,
+    pub(crate) batch_spans_last: AtomicU64,
 }
 
 pub(super) static COUNTERS: Counters = Counters {
@@ -47,6 +57,17 @@ pub(super) static COUNTERS: Counters = Counters {
     failed_exports: AtomicU64::new(0),
     dropped_spans: AtomicU64::new(0),
     exported_spans: AtomicU64::new(0),
+    queued_traces: AtomicUsize::new(0),
+    queued_spans: AtomicUsize::new(0),
+    queue_high_water: AtomicUsize::new(0),
+    queued_spans_high_water: AtomicUsize::new(0),
+    batches: AtomicU64::new(0),
+    batches_size: AtomicU64::new(0),
+    batches_interval: AtomicU64::new(0),
+    batches_shutdown: AtomicU64::new(0),
+    batch_spans_total: AtomicU64::new(0),
+    max_batch_spans: AtomicU64::new(0),
+    batch_spans_last: AtomicU64::new(0),
 };
 
 /// Счётчики ядра трассировки (монотонные, с момента старта процесса).
@@ -66,6 +87,33 @@ pub struct TraceStats {
     pub dropped_spans: u64,
     /// Спанов в успешно экспортированных пачках.
     pub exported_spans: u64,
+    /// Текущее число пачек в ограниченной очереди `mpsc` (ещё не забраны
+    /// worker-ом; pending-буфер самого worker-а сюда не входит). При
+    /// завершении/отмене worker-а остаток сбрасывается в 0.
+    pub queued_traces: u64,
+    /// Текущее число спанов внутри этих ещё не забранных пачек.
+    pub queued_spans: u64,
+    /// Максимальная наблюдённая глубина очереди пачек с момента старта.
+    pub queue_high_water: u64,
+    /// Максимальное наблюдённое число спанов в очереди с момента старта.
+    pub queued_spans_high_water: u64,
+    /// Завершённых сбросов pending-батча (успешных и неудачных), то есть
+    /// попыток экспорта или записей во внутренний буфер.
+    pub batches: u64,
+    /// Сбросов по достижении `batch_spans` (или из-за переполнения при
+    /// добавлении следующей пачки).
+    pub batches_size: u64,
+    /// Сбросов по интервалу `batch_interval`.
+    pub batches_interval: u64,
+    /// Финальных сбросов при закрытии очереди (shutdown/дренаж).
+    pub batches_shutdown: u64,
+    /// Сумма спанов во всех сброшенных батчах, включая неудачные экспорты;
+    /// среднее = `batch_spans_total / batches` (0 при `batches == 0`).
+    pub batch_spans_total: u64,
+    /// Максимум спанов в одном сброшенном батче.
+    pub max_batch_spans: u64,
+    /// Спанов в последнем сброшенном батче (0 до первого сброса).
+    pub batch_spans_last: u64,
 }
 
 /// Снимок глобальных счётчиков трассировки.
@@ -78,6 +126,17 @@ pub fn stats() -> TraceStats {
         failed_exports: COUNTERS.failed_exports.load(Ordering::Relaxed),
         dropped_spans: COUNTERS.dropped_spans.load(Ordering::Relaxed),
         exported_spans: COUNTERS.exported_spans.load(Ordering::Relaxed),
+        queued_traces: COUNTERS.queued_traces.load(Ordering::Relaxed) as u64,
+        queued_spans: COUNTERS.queued_spans.load(Ordering::Relaxed) as u64,
+        queue_high_water: COUNTERS.queue_high_water.load(Ordering::Relaxed) as u64,
+        queued_spans_high_water: COUNTERS.queued_spans_high_water.load(Ordering::Relaxed) as u64,
+        batches: COUNTERS.batches.load(Ordering::Relaxed),
+        batches_size: COUNTERS.batches_size.load(Ordering::Relaxed),
+        batches_interval: COUNTERS.batches_interval.load(Ordering::Relaxed),
+        batches_shutdown: COUNTERS.batches_shutdown.load(Ordering::Relaxed),
+        batch_spans_total: COUNTERS.batch_spans_total.load(Ordering::Relaxed),
+        max_batch_spans: COUNTERS.max_batch_spans.load(Ordering::Relaxed),
+        batch_spans_last: COUNTERS.batch_spans_last.load(Ordering::Relaxed),
     }
 }
 
@@ -132,6 +191,8 @@ fn init_once() {
                 timeout: config.timeout,
                 service_name: config.service_name.clone(),
                 protocol: config.protocol,
+                batch_spans: config.batch_spans,
+                batch_interval: config.batch_interval,
                 counters: &COUNTERS,
             };
             let join = handle.spawn(run_worker(receiver, worker));
@@ -143,6 +204,8 @@ fn init_once() {
                 slow_ms = config.slow_ms,
                 max_spans_per_trace = config.max_spans_per_trace,
                 queue_capacity = config.queue_capacity,
+                batch_spans = config.batch_spans,
+                batch_interval_ms = config.batch_interval.as_millis(),
                 protocol = config.protocol.as_str(),
                 tail = config.tail.as_str(),
                 export = config.endpoint.is_some(),
@@ -200,9 +263,28 @@ pub(crate) fn offer(
     counters: &Counters,
     batch: TraceBatch,
 ) -> bool {
-    match sender.try_send(batch) {
-        Ok(()) => {
+    let spans = batch.spans.len();
+    match sender.try_reserve() {
+        Ok(permit) => {
+            // Резерв слота уже гарантирует успех: учитываем глубину до
+            // `permit.send`, чтобы worker не мог декрементировать её раньше
+            // инкремента (гонка между отправкой и приёмом).
+            let queued = counters
+                .queued_traces
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            counters
+                .queue_high_water
+                .fetch_max(queued, Ordering::Relaxed);
+            let queued_spans = counters
+                .queued_spans
+                .fetch_add(spans, Ordering::Relaxed)
+                .saturating_add(spans);
+            counters
+                .queued_spans_high_water
+                .fetch_max(queued_spans, Ordering::Relaxed);
             counters.enqueued_traces.fetch_add(1, Ordering::Relaxed);
+            permit.send(batch);
             true
         }
         Err(_) => {
@@ -210,6 +292,24 @@ pub(crate) fn offer(
             false
         }
     }
+}
+
+/// Учесть извлечение пачки из очереди: уменьшить текущую глубину.
+/// Вызывается worker-ом сразу после `recv`/`try_recv`; экспорт пачки, включая
+/// неудачный, на глубину очереди уже не влияет. Насыщающее вычитание защищает
+/// счётчик от обёртывания, если пачка пришла в канал в обход [`offer`].
+fn account_dequeue(counters: &Counters, batch: &TraceBatch) {
+    let spans = batch.spans.len();
+    let _ = counters
+        .queued_traces
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(value.saturating_sub(1))
+        });
+    let _ = counters
+        .queued_spans
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(value.saturating_sub(spans))
+        });
 }
 
 /// Неблокирующая постановка готового трейса в глобальную очередь. При
@@ -235,22 +335,55 @@ pub(crate) struct WorkerConfig {
     pub(crate) timeout: Duration,
     pub(crate) service_name: String,
     pub(crate) protocol: TraceProtocol,
+    /// Максимум спанов в одном батче (и одном POST/RPC).
+    pub(crate) batch_spans: usize,
+    /// Максимальная задержка сброса неполного батча.
+    pub(crate) batch_interval: Duration,
     pub(crate) counters: &'static Counters,
 }
 
-/// Единственный worker экспортёра: копит пачки до 64 спанов или 100 мс,
-/// отправляет OTLP (JSON или protobuf), при закрытии очереди досбрасывает
-/// остаток и выходит.
+/// Причина сброса pending-батча; используется только для счётчиков.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushReason {
+    Size,
+    Interval,
+    Shutdown,
+}
+
+/// При выходе worker-а (штатный дренаж, отмена или паника) receiver и все
+/// оставшиеся в канале пачки уничтожаются. Сбрасываем текущую глубину, чтобы
+/// она не замерла на ненулевом значении; high-water сохраняется как история.
+struct QueueDepthReset<'a> {
+    counters: &'a Counters,
+}
+
+impl Drop for QueueDepthReset<'_> {
+    fn drop(&mut self) {
+        self.counters.queued_traces.store(0, Ordering::Relaxed);
+        self.counters.queued_spans.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Единственный worker экспортёра: копит пачки до `batch_spans` спанов или
+/// `batch_interval`, отправляет OTLP (JSON, protobuf или gRPC), при закрытии
+/// очереди досбрасывает остаток и выходит.
 pub(crate) async fn run_worker(mut rx: mpsc::Receiver<TraceBatch>, cfg: WorkerConfig) {
+    let _queue_depth_reset = QueueDepthReset {
+        counters: cfg.counters,
+    };
     let mut pending: Vec<TraceBatch> = Vec::new();
     let mut pending_spans = 0usize;
     let mut closed = false;
-    let mut interval = tokio::time::interval(BATCH_INTERVAL);
+    // Конфигурация уже провалидирована; защита от нуля нужна только для
+    // ручных WorkerConfig в тестах, чтобы не повесить worker.
+    let max_batch_spans = cfg.batch_spans.max(1);
+    let batch_interval = cfg.batch_interval.max(Duration::from_millis(1));
+    let mut interval = tokio::time::interval(batch_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;
     loop {
-        if pending_spans >= MAX_BATCH_SPANS {
-            flush_pending(&mut pending, &cfg).await;
+        if pending_spans >= max_batch_spans {
+            flush_pending(&mut pending, &cfg, FlushReason::Size).await;
             pending_spans = 0;
         }
         if closed {
@@ -259,8 +392,9 @@ pub(crate) async fn run_worker(mut rx: mpsc::Receiver<TraceBatch>, cfg: WorkerCo
         tokio::select! {
             msg = rx.recv() => match msg {
                 Some(batch) => {
-                    if !pending.is_empty() && pending_spans + batch.spans.len() > MAX_BATCH_SPANS {
-                        flush_pending(&mut pending, &cfg).await;
+                    account_dequeue(cfg.counters, &batch);
+                    if !pending.is_empty() && pending_spans + batch.spans.len() > max_batch_spans {
+                        flush_pending(&mut pending, &cfg, FlushReason::Size).await;
                         pending_spans = 0;
                     }
                     pending_spans += batch.spans.len();
@@ -270,17 +404,18 @@ pub(crate) async fn run_worker(mut rx: mpsc::Receiver<TraceBatch>, cfg: WorkerCo
             },
             _ = interval.tick() => {
                 if !pending.is_empty() {
-                    flush_pending(&mut pending, &cfg).await;
+                    flush_pending(&mut pending, &cfg, FlushReason::Interval).await;
                     pending_spans = 0;
                 }
             }
         }
         // Забираем уже готовые пачки без ожидания, ограничивая размер POST.
-        while !closed && pending_spans < MAX_BATCH_SPANS {
+        while !closed && pending_spans < max_batch_spans {
             match rx.try_recv() {
                 Ok(batch) => {
-                    if !pending.is_empty() && pending_spans + batch.spans.len() > MAX_BATCH_SPANS {
-                        flush_pending(&mut pending, &cfg).await;
+                    account_dequeue(cfg.counters, &batch);
+                    if !pending.is_empty() && pending_spans + batch.spans.len() > max_batch_spans {
+                        flush_pending(&mut pending, &cfg, FlushReason::Size).await;
                         pending_spans = 0;
                     }
                     pending_spans += batch.spans.len();
@@ -294,16 +429,37 @@ pub(crate) async fn run_worker(mut rx: mpsc::Receiver<TraceBatch>, cfg: WorkerCo
             }
         }
     }
-    flush_pending(&mut pending, &cfg).await;
+    flush_pending(&mut pending, &cfg, FlushReason::Shutdown).await;
 }
 
-async fn flush_pending(pending: &mut Vec<TraceBatch>, cfg: &WorkerConfig) {
+async fn flush_pending(pending: &mut Vec<TraceBatch>, cfg: &WorkerConfig, reason: FlushReason) {
     if pending.is_empty() {
         return;
     }
     let batches = std::mem::take(pending);
     let traces = batches.len() as u64;
     let spans: u64 = batches.iter().map(|batch| batch.spans.len() as u64).sum();
+    cfg.counters.batches.fetch_add(1, Ordering::Relaxed);
+    match reason {
+        FlushReason::Size => cfg.counters.batches_size.fetch_add(1, Ordering::Relaxed),
+        FlushReason::Interval => cfg
+            .counters
+            .batches_interval
+            .fetch_add(1, Ordering::Relaxed),
+        FlushReason::Shutdown => cfg
+            .counters
+            .batches_shutdown
+            .fetch_add(1, Ordering::Relaxed),
+    };
+    cfg.counters
+        .batch_spans_total
+        .fetch_add(spans, Ordering::Relaxed);
+    cfg.counters
+        .max_batch_spans
+        .fetch_max(spans, Ordering::Relaxed);
+    cfg.counters
+        .batch_spans_last
+        .store(spans, Ordering::Relaxed);
     let Some(endpoint) = cfg.endpoint.as_ref() else {
         {
             let mut buffer = lock(BUFFER.get_or_init(|| Mutex::new(VecDeque::new())));

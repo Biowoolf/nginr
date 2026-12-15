@@ -1,0 +1,218 @@
+use super::*;
+
+pub(super) const MAX_HEAD: usize = 8 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) struct AuthOutcome {
+    pub(super) backend: Option<SocketAddr>,
+    pub(super) status: Option<u16>,
+    pub(super) error_kind: Option<&'static str>,
+}
+
+impl AuthOutcome {
+    fn success(backend: SocketAddr, status: u16) -> Self {
+        Self {
+            backend: Some(backend),
+            status: Some(status),
+            error_kind: None,
+        }
+    }
+
+    fn failure(kind: &'static str) -> Self {
+        Self {
+            backend: None,
+            status: None,
+            error_kind: Some(kind),
+        }
+    }
+
+    fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
+    }
+}
+
+pub(super) struct Attempt {
+    pub(super) prelude: Vec<u8>,
+    pub(super) method: &'static str,
+    pub(super) user: String,
+    pub(super) pass: String,
+    pub(super) protocol: &'static str,
+}
+
+pub(super) async fn auth_exchange(
+    session: &Session,
+    peer: SocketAddr,
+    attempt: &Attempt,
+    shutdown: &CancellationToken,
+) -> AuthOutcome {
+    if shutdown.is_cancelled() {
+        return AuthOutcome::failure("cancel");
+    }
+    if !header_safe(&attempt.user) || !header_safe(&attempt.pass) {
+        return AuthOutcome::failure("invalid");
+    }
+    let Some(request) = auth_request(session, peer, attempt) else {
+        return AuthOutcome::failure("invalid");
+    };
+    let deadline = tokio::time::Instant::now() + session.auth_timeout;
+    let mut stream = tokio::select! {
+        () = shutdown.cancelled() => return AuthOutcome::failure("cancel"),
+        result = timeout_at(deadline, TcpStream::connect(session.auth_addr)) => {
+            match result {
+                Err(_) => return AuthOutcome::failure("timeout"),
+                Ok(Err(_)) => return AuthOutcome::failure("connect"),
+                Ok(Ok(stream)) => stream,
+            }
+        }
+    };
+    crate::http::disable_nagle(&stream);
+    match timeout_at(deadline, stream.write_all(&request)).await {
+        Err(_) => return AuthOutcome::failure("timeout"),
+        Ok(Err(_)) => return AuthOutcome::failure("io"),
+        Ok(Ok(())) => {}
+    }
+    let Some(head) = read_http_head(&mut stream, deadline).await else {
+        return AuthOutcome::failure("protocol");
+    };
+    let Some((status, headers)) = parse_status(&head) else {
+        return AuthOutcome::failure("protocol");
+    };
+    if status != 200 {
+        return AuthOutcome::failure("auth_rejected").with_status(status);
+    }
+    if header_value(&headers, "Auth-Status") != Some("OK") {
+        return AuthOutcome::failure("auth_rejected").with_status(status);
+    }
+    let Some(server) = header_value(&headers, "Auth-Server") else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
+    let Some(port) = header_value(&headers, "Auth-Port") else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
+    let Ok(ip) = server.parse::<IpAddr>() else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
+    if port == 0 {
+        return AuthOutcome::failure("protocol").with_status(status);
+    }
+    AuthOutcome::success(SocketAddr::new(ip, port), status)
+}
+
+pub(super) fn auth_request(
+    session: &Session,
+    peer: SocketAddr,
+    attempt: &Attempt,
+) -> Option<Vec<u8>> {
+    if session
+        .auth_path
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    push_line(&mut out, &format!("GET {} HTTP/1.1", session.auth_path));
+    push_line(&mut out, &format!("Host: {}", session.auth_host));
+    push_line(&mut out, &format!("Auth-Method: {}", attempt.method));
+    push_line(&mut out, &format!("Auth-User: {}", attempt.user));
+    push_line(&mut out, &format!("Auth-Pass: {}", attempt.pass));
+    push_line(&mut out, &format!("Auth-Protocol: {}", attempt.protocol));
+    push_line(&mut out, "Auth-Login-Attempt: 1");
+    push_line(&mut out, &format!("Client-IP: {}", peer.ip()));
+    push_line(&mut out, "Connection: close");
+    out.extend(b"\r\n");
+    Some(out)
+}
+
+pub(super) fn push_line(out: &mut Vec<u8>, line: &str) {
+    out.extend(line.as_bytes());
+    out.extend(b"\r\n");
+}
+
+pub(super) async fn read_http_head<S>(io: &mut S, deadline: tokio::time::Instant) -> Option<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while buf.len() < MAX_HEAD {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match timeout(left, io.read(&mut byte)).await {
+            Ok(Ok(1)) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    return Some(buf);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(super) fn parse_status(head: &[u8]) -> Option<(u16, Vec<(String, String)>)> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next()?;
+    let mut parts = status_line.split(' ');
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code: u16 = parts.next()?.parse().ok()?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        if headers.len() >= 64 {
+            return None;
+        }
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    Some((code, headers))
+}
+
+pub(super) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+pub(super) fn decode_plain(raw: &str) -> Option<(String, String)> {
+    let bytes = crate::access::base64_decode(raw)?;
+    let mut parts = bytes.split(|byte| *byte == 0);
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let third = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let (user, pass) = if let Some(third) = third {
+        (second, third)
+    } else {
+        (first, second)
+    };
+    Some((utf8_clean(user)?, utf8_clean(pass)?))
+}
+
+pub(super) fn utf8_clean(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !header_safe(text) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+pub(super) fn header_safe(value: &str) -> bool {
+    value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
+}

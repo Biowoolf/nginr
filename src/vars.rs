@@ -477,6 +477,13 @@ pub struct Req<'a> {
     fastcgi: Option<FastcgiPolicy>,
     pub redirect_location: String,
     pub body_text: String,
+    /// Запрос уже был перенаправлен внутри сервера (`rewrite` с подменой URI:
+    /// `last` или `break`, в том числе на уровне server/if). Это единственный
+    /// источник маркера: он не читается из заголовков, query или пути и потому
+    /// не может быть подделан клиентом. Только такой запрос (а также внутренние
+    /// подзапросы auth_request/mirror, которые не создают `Req`) вправе попасть
+    /// в location с `internal;`.
+    pub internal_request: bool,
     access: Option<AccessValues>,
 }
 
@@ -512,6 +519,7 @@ impl<'a> Req<'a> {
             fastcgi: None,
             redirect_location: String::new(),
             body_text: String::new(),
+            internal_request: false,
             access: None,
         }
     }
@@ -913,6 +921,10 @@ pub fn run_ops(ops: &[Op], req: &mut Req<'_>, rewrite_log: bool) -> Effect {
                         };
                         req.uri = uri;
                         req.args = args;
+                        // Как ngx_http_script_regex_end_code: любая подмена URI
+                        // (last или break) делает запрос внутренним. Маркер не
+                        // зависит от заголовков/метода и не может быть подделан.
+                        req.internal_request = true;
                         return if *flag == RewriteFlag::Last {
                             Effect::Last
                         } else {

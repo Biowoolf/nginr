@@ -28,6 +28,8 @@ flowchart TD
 
 `main` поднимает журнал `tracing` в stdout и ждёт Ctrl+C, на Unix ещё SIGTERM. Ошибка разбора и ошибка `bind` заканчиваются кодом 1. Разрешение на соединение берётся до `accept`, поэтому лишний сокет не принимается, чтобы тут же его закрыть.
 
+CLI разбирает `src/cli.rs` в `Action` (`Run`, `Test`, `PrintDefaultConfig`, `Help`, `Version`): `nginr [--] config`, `-h/--help`, `-V/--version` (commit из `NGINR_BUILD_COMMIT`, только 7–64 hex), `-t/--test config`, `--print-default-config`; ошибка аргументов — код 2, ошибка конфигурации/запуска — 1. `--test` только загружает конфиг (без runtime/tracing/metrics/bind/sockets; может открыть настроенные логи); runtime и фоновые подсистемы стартуют только для `Run`. Man-страницы — `docs/man/nginr.8` и `docs/man/nginr.5`.
+
 ## Запрос
 
 ```mermaid
@@ -76,6 +78,7 @@ flowchart TD
 | Модуль | Файл | Вход | Выход |
 |---|---|---|---|
 | запуск | `src/main.rs` | путь конфига, сигнал | код процесса, журнал |
+| CLI | `src/cli.rs` | argv | `Action`, `ArgsError`, help/default config |
 | конфиг | `src/config.rs`, `src/nginx_conf.rs` | текст nginx | `Config` или ошибка |
 | приём | `src/server.rs` | `Config`, сигнал | сокет в HTTP |
 | запрос | `src/http.rs` | сокет | ответ |
@@ -84,10 +87,10 @@ flowchart TD
 | прокси | `src/proxy/` | запрос и `Proxy` | ответ апстрима, кэш, зеркало |
 | gRPC | `src/grpc/` | запрос и `Grpc` | ответ HTTP/2 |
 | приложения | `src/apps.rs` | запрос и `App` | FastCGI, SCGI, uwsgi, memcached, CONNECT |
-| поток | `src/stream.rs` | сокет `stream` | байты TCP, одна UDP-ассоциация |
-| почта | `src/mail.rs` | сокет `mail` | один логин, затем байты TCP |
+| поток | `src/stream/` | сокет `stream` | байты TCP, одна UDP-ассоциация |
+| почта | `src/mail/` | сокет `mail` | один логин, затем байты TCP |
 | TLS | `src/tls/` | сертификаты | `ServerConfig` и слоты |
-| ACME | `src/acme.rs` | заказ | сертификат в слотах, токен на время заказа |
+| ACME | `src/acme/` | заказ | сертификат в слотах, токен на время заказа |
 | доступ | `src/access.rs` | адрес и заголовки | пуск или отказ |
 | переменные | `src/vars.rs` | шаблон, запрос, итоговый снимок | строка данных, эффект rewrite или строка access-лога |
 | метрики | `src/metrics/` | `Config`, `Live`, счётчики зон и пулов, `hist`, `trace` | JSON-снимок в target `metrics` или HTTP `/metrics`; Prometheus `/metrics/prometheus`; `/healthz` |
@@ -256,6 +259,8 @@ P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_u
 | `acquire_conn` | слот лимита соединений. Охрана снимает его при сбросе |
 | `charge_req` | пауза или отказ лимита частоты |
 
+`limit_except` (location-only) по фиксированной таблице методов выбирает, к каким методам применять вложенную политику: разрешены `allow`, `deny`, `auth_basic`, `auth_basic_user_file`; свои allow/deny заменяют внешние, basic-auth сливается независимо, `satisfy`/`auth_request`/лимиты наследуются. `GET` включает `HEAD`, один `HEAD` не освобождает HEAD; `all`/`TRACE`/пусто reject. `internal;` (location-only, не наследуется) даёт внешнему запросу 404 до access; `Req.internal_request` выставляется только совпавшим rewrite URI с `last`/`break` и живёт весь запрос. Проверка применяется на входе в location, после последнего rewrite и в auth_request-подзапросе; H1/H2/H3.
+
 ### Переменные
 
 | Функция | Что делает |
@@ -292,6 +297,8 @@ P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_u
 | `stats`, `buffered_batches` | счётчики экспортёра и внутренний буфер без endpoint |
 
 Корневые спаны создаются для HTTP (`http.request`), входящего TLS, ACME, потока и почты; дочерние — в HTTP (включая фильтры тела и проверки доступа), proxy, кэше, gRPC (включая исходящий `tls.handshake` под `grpc.connect`), приложениях (включая `app.response_headers`/`app.response_body`), TLS/ACME, stream и mail. В access log добавляются `trace_id`/`span_id`. Трассировка выключена по умолчанию (`NGINR_TRACE_SAMPLE_PERCENT=0`): `start_root` возвращает no-op без генерации ID и чтения часов. `NGINR_TRACE_TAIL=errors` (по умолчанию) сохраняет ошибки/медленные/5xx даже вне head-sampling; `off` оставляет только head-sampled трейсы (unsampled root сохраняет ID, но не recorder). `NGINR_TRACE_PROTOCOL` выбирает `json` (по умолчанию), `protobuf` или `grpc` (OTLP/gRPC поверх HTTP/2: protobuf в 5-байтном gRPC-фрейме, ALPN `h2` для TLS, успех HTTP 200 + `grpc-status: 0`, одно соединение на POST, путь сервиса фиксирован). Экспорт асинхронный: ограниченная очередь `mpsc`, батчи до 64 спанов или раз в 100 мс, таймаут и shutdown 2 с; без endpoint — последние 64 батча во внутреннем буфере. Входящие `tracestate`/`baggage` валидируются/нормализуются и при recording передаются proxy/gRPC вместе с `traceparent`; vendor-merge и декодирование baggage нет. `trace::stats()` (`enabled`, `enqueued_traces`, `exported_traces`, `dropped_traces`, `failed_exports`, `dropped_spans`, `exported_spans`) выводится в снимке метрик как top-level `trace`. Фактические env, спаны и ограничения — в [tracing-task.md](tracing-task.md).
+
+TRACE-CFG-01: батчи задаются `NGINR_TRACE_BATCH_SPANS` (default 64, clamp 1…256) и `NGINR_TRACE_BATCH_INTERVAL_MS` (default 100, clamp 10…60000); invalid/empty отключает tracing. `trace::stats()`/JSON дополнительно содержит queued/high-water/batches-поля, а Prometheus — `nginr_trace_queue_depth`, `nginr_trace_queue_spans`, `nginr_trace_queue_high_water`, `nginr_trace_queue_spans_high_water`, `nginr_trace_max_batch_spans`, `nginr_trace_batch_spans_last`, `nginr_trace_batches_total`, `nginr_trace_batch_spans_total`, `nginr_trace_batch_flushes_total{reason="size|interval|shutdown"}`; старые поля сохранены. `queued` считает mpsc, а не pending worker; трейс больше батча не дробится.
 
 ### Метрики и HTTP-эндпоинт
 

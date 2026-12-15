@@ -5,10 +5,16 @@ use std::time::Duration;
 const DEFAULT_SLOW_MS: u64 = 1_000;
 const DEFAULT_MAX_SPANS_PER_TRACE: usize = 64;
 const DEFAULT_QUEUE_CAPACITY: usize = 1024;
+pub(super) const DEFAULT_BATCH_SPANS: usize = 64;
+pub(super) const DEFAULT_BATCH_INTERVAL_MS: u64 = 100;
 const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_SERVICE_NAME: &str = "nginr";
 const MIN_QUEUE_CAPACITY: usize = 16;
 const MAX_QUEUE_CAPACITY: usize = 65_536;
+const MIN_BATCH_SPANS: usize = 1;
+const MAX_BATCH_SPANS: usize = 256;
+const MIN_BATCH_INTERVAL_MS: u64 = 10;
+const MAX_BATCH_INTERVAL_MS: u64 = 60_000;
 const MIN_SPANS_PER_TRACE: usize = 2;
 const MAX_SPANS_PER_TRACE: usize = 4_096;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -217,6 +223,10 @@ pub struct TraceConfig {
     pub slow_ms: u64,
     pub max_spans_per_trace: usize,
     pub queue_capacity: usize,
+    /// Максимум спанов в одном POST/RPC (1..=256, по умолчанию 64).
+    pub batch_spans: usize,
+    /// Интервал принудительного сброса неполного батча (10..=60000 мс).
+    pub batch_interval: Duration,
     pub timeout: Duration,
     pub endpoint: Option<TraceEndpoint>,
     pub service_name: String,
@@ -231,6 +241,8 @@ impl Default for TraceConfig {
             slow_ms: DEFAULT_SLOW_MS,
             max_spans_per_trace: DEFAULT_MAX_SPANS_PER_TRACE,
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            batch_spans: DEFAULT_BATCH_SPANS,
+            batch_interval: Duration::from_millis(DEFAULT_BATCH_INTERVAL_MS),
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             endpoint: None,
             service_name: DEFAULT_SERVICE_NAME.to_string(),
@@ -278,6 +290,18 @@ impl TraceConfig {
         let queue_capacity = usize::try_from(queue_capacity)
             .unwrap_or(usize::MAX)
             .clamp(MIN_QUEUE_CAPACITY, MAX_QUEUE_CAPACITY);
+        let batch_spans = number_env(&get, "NGINR_TRACE_BATCH_SPANS", DEFAULT_BATCH_SPANS as u64)?;
+        let batch_spans = usize::try_from(batch_spans)
+            .unwrap_or(usize::MAX)
+            .clamp(MIN_BATCH_SPANS, MAX_BATCH_SPANS);
+        let batch_interval_ms = number_env(
+            &get,
+            "NGINR_TRACE_BATCH_INTERVAL_MS",
+            DEFAULT_BATCH_INTERVAL_MS,
+        )?;
+        let batch_interval = Duration::from_millis(
+            batch_interval_ms.clamp(MIN_BATCH_INTERVAL_MS, MAX_BATCH_INTERVAL_MS),
+        );
         let timeout_ms = number_env(&get, "NGINR_TRACE_TIMEOUT_MS", DEFAULT_TIMEOUT_MS)?;
         let timeout = Duration::from_millis(timeout_ms.clamp(1, MAX_TIMEOUT_MS));
         let protocol = match get("NGINR_TRACE_PROTOCOL")? {
@@ -322,6 +346,8 @@ impl TraceConfig {
             slow_ms,
             max_spans_per_trace,
             queue_capacity,
+            batch_spans,
+            batch_interval,
             timeout,
             endpoint,
             service_name,

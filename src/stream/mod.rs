@@ -1,0 +1,268 @@
+//! Поток TCP и UDP. Это не HTTP: сессия не буферизуется и не разбирается как запрос.
+//! `ssl_preread` только читает SNI из ClientHello и возвращает те же байты.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use futures_util::future::FutureExt;
+use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use crate::access::{self, Access};
+use crate::proxy::Group;
+use crate::trace::{self, SpanKind};
+
+mod preread;
+mod route;
+mod tcp;
+#[cfg(test)]
+mod tests;
+mod udp;
+
+use self::preread::*;
+use self::route::*;
+pub use self::tcp::*;
+pub use self::udp::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindAddr {
+    Inet { addr: SocketAddr, udp: bool },
+    Unix(PathBuf),
+}
+
+#[derive(Clone)]
+pub enum Pass {
+    Direct(SocketAddr),
+    Group(Arc<Group>),
+    Unix(PathBuf),
+}
+
+impl std::fmt::Debug for Pass {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct(addr) => formatter.debug_tuple("Direct").field(addr).finish(),
+            Self::Group(_) => formatter.write_str("Group"),
+            Self::Unix(path) => formatter.debug_tuple("Unix").field(path).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Virt {
+    pub names: Vec<String>,
+    pub preread: bool,
+    pub pass: Pass,
+    pub connect_timeout: Duration,
+    pub session_timeout: Duration,
+    pub protocol_timeout: Duration,
+    pub next_upstream: bool,
+    pub access: Access,
+}
+
+#[derive(Debug, Clone)]
+pub struct Seat {
+    pub virt: Virt,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Spec {
+    pub bind: BindAddr,
+    pub proxy_protocol: bool,
+    pub preread: bool,
+    pub seats: Vec<Seat>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Runtime {
+    pub specs: Vec<Spec>,
+}
+
+#[derive(Clone)]
+pub struct Meta {
+    pub proxy_protocol: bool,
+    pub preread: bool,
+    pub seats: Arc<Vec<Seat>>,
+}
+
+enum Listener {
+    Tcp(TcpListener),
+    Udp(Arc<UdpSocket>),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+pub struct Bound {
+    listener: Listener,
+    meta: Meta,
+}
+
+pub enum BindFail {
+    Inet {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+    Unix {
+        path: String,
+        source: std::io::Error,
+    },
+}
+
+pub enum Incoming {
+    Tcp {
+        socket: TcpStream,
+        peer: SocketAddr,
+        meta: Meta,
+    },
+    #[cfg(unix)]
+    Unix {
+        socket: tokio::net::UnixStream,
+        peer: SocketAddr,
+        meta: Meta,
+    },
+}
+
+impl Bound {
+    pub fn is_conn(&self) -> bool {
+        !matches!(self.listener, Listener::Udp(_))
+    }
+
+    pub fn meta(&self) -> Meta {
+        self.meta.clone()
+    }
+
+    pub fn udp(&self) -> Option<Arc<UdpSocket>> {
+        if let Listener::Udp(socket) = &self.listener {
+            Some(Arc::clone(socket))
+        } else {
+            None
+        }
+    }
+
+    pub fn inet_addr(&self) -> Option<SocketAddr> {
+        match &self.listener {
+            Listener::Tcp(listener) => listener.local_addr().ok(),
+            Listener::Udp(socket) => socket.local_addr().ok(),
+            #[cfg(unix)]
+            Listener::Unix(_) => None,
+        }
+    }
+}
+
+pub async fn bind_doors(runtime: &Runtime) -> Result<Vec<Bound>, BindFail> {
+    let mut doors = Vec::with_capacity(runtime.specs.len());
+    for spec in &runtime.specs {
+        doors.push(bind_one(spec).await?);
+    }
+    Ok(doors)
+}
+
+async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
+    let meta = Meta {
+        proxy_protocol: spec.proxy_protocol,
+        preread: spec.preread,
+        seats: Arc::new(spec.seats.clone()),
+    };
+    let listener = match &spec.bind {
+        BindAddr::Inet { addr, udp: false } => {
+            let listener = TcpListener::bind(*addr)
+                .await
+                .map_err(|source| BindFail::Inet {
+                    addr: *addr,
+                    source,
+                })?;
+            Listener::Tcp(listener)
+        }
+        BindAddr::Inet { addr, udp: true } => {
+            let socket = UdpSocket::bind(*addr)
+                .await
+                .map_err(|source| BindFail::Inet {
+                    addr: *addr,
+                    source,
+                })?;
+            Listener::Udp(Arc::new(socket))
+        }
+        BindAddr::Unix(path) => bind_unix_listener(path)?,
+    };
+    Ok(Bound { listener, meta })
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(path: &std::path::Path) -> Result<Listener, BindFail> {
+    Ok(Listener::Unix(bind_unix(path)?))
+}
+
+#[cfg(not(unix))]
+fn bind_unix_listener(path: &std::path::Path) -> Result<Listener, BindFail> {
+    Err(BindFail::Unix {
+        path: path.display().to_string(),
+        source: std::io::Error::new(std::io::ErrorKind::Unsupported, "unix"),
+    })
+}
+
+#[cfg(unix)]
+fn bind_unix(path: &std::path::Path) -> Result<tokio::net::UnixListener, BindFail> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(BindFail::Unix {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    }
+    tokio::net::UnixListener::bind(path).map_err(|source| BindFail::Unix {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
+    let mut waits = Vec::new();
+    for door in doors {
+        match &door.listener {
+            Listener::Tcp(listener) => {
+                let meta = door.meta.clone();
+                waits.push(
+                    async move {
+                        let (socket, peer) = listener.accept().await?;
+                        crate::http::disable_nagle(&socket);
+                        Ok(Incoming::Tcp { socket, peer, meta })
+                    }
+                    .boxed(),
+                );
+            }
+            Listener::Udp(_) => {}
+            #[cfg(unix)]
+            Listener::Unix(listener) => {
+                let meta = door.meta.clone();
+                waits.push(
+                    async move {
+                        let (socket, _) = listener.accept().await?;
+                        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+                        Ok(Incoming::Unix { socket, peer, meta })
+                    }
+                    .boxed(),
+                );
+            }
+        }
+    }
+    if waits.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "нет потока",
+        ));
+    }
+    let (result, _, _) = futures_util::future::select_all(waits).await;
+    result
+}

@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
+mod cli;
+
 use std::env;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -10,18 +14,85 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    // Путь к файлу конфига, не решение о доступе.
-    let mut args = env::args(); // nosemgrep: rust.lang.security.args.args
-    let _bin = args.next();
-    let path = match (args.next(), args.next()) {
-        (Some(path), None) => path,
-        _ => {
-            eprintln!("использование: nginr <конфиг>");
+fn main() -> ExitCode {
+    // Путь к файлу конфига, не решение о доступе. args_os не паникует на
+    // не-Unicode путях (в отличие от env::args).
+    let action = match cli::parse_args(env::args_os().skip(1)) {
+        Ok(action) => action,
+        Err(err) => return usage_error(&err),
+    };
+
+    match action {
+        cli::Action::Help => write_stdout(cli::USAGE),
+        cli::Action::Version => write_stdout(&format!("{}\n", cli::version_text())),
+        cli::Action::PrintDefaultConfig => write_stdout(cli::DEFAULT_CONFIG),
+        cli::Action::Test(path) => check_config(&path),
+        cli::Action::Run(path) => run(path),
+    }
+}
+
+fn usage_error(err: &cli::ArgsError) -> ExitCode {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(stderr, "nginr: {err}\n\n{}", cli::USAGE);
+    ExitCode::from(2)
+}
+
+fn write_stdout(text: &str) -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr().lock(), "nginr: ошибка вывода в stdout: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Проверяет конфигурацию тем же загрузчиком, что и запуск сервера, но не
+/// создаёт Tokio runtime, не инициализирует tracing/trace и не вызывает bind.
+fn check_config(path: &Path) -> ExitCode {
+    match nginr::load(path) {
+        Ok(config) => {
+            for warning in &config.warnings {
+                let _ = writeln!(io::stderr().lock(), "nginr: предупреждение: {warning}");
+            }
+            write_stdout(&format!(
+                "nginr: конфигурация {} проверена успешно\n",
+                path.display()
+            ))
+        }
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "nginr: проверка конфигурации {} не пройдена: {err}",
+                path.display()
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run(path: PathBuf) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "nginr: не удалось создать runtime: {err}"
+            );
             return ExitCode::from(1);
         }
     };
+    runtime.block_on(run_server(path))
+}
+
+async fn run_server(path: PathBuf) -> ExitCode {
     let config = match nginr::load(&path) {
         Ok(config) => config,
         Err(err) => {

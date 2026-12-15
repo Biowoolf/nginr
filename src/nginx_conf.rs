@@ -12,8 +12,8 @@ use super::{
     MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
-    self, Access, BasicAuth, ConnLimit, KeyKind, RealHeader, RealIp, ReqLimit, Rule, Satisfy,
-    Target as AccessTarget, Zones,
+    self, Access, BasicAuth, ConnLimit, KeyKind, LimitExcept, RealHeader, RealIp, ReqLimit, Rule,
+    Satisfy, Target as AccessTarget, Zones,
 };
 use crate::extra::{
     DavMethods, Extra, ImageFilter, IndexFormat, Referers, Trace, Userid, UseridExpiry, UseridMode,
@@ -2354,6 +2354,20 @@ fn parse_location_block(
             }
             Stmt::Dir { name, args, .. } if name == "error_page" => {
                 merge_error_page(&mut location.error_page, args, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "internal" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("internal не принимает аргументов"));
+                }
+                if location.access.internal {
+                    return Err(placed.invalid("internal повторяется"));
+                }
+                location.access.internal = true;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "limit_except" => {
+                apply_limit_except(args, body, &placed, base, &mut location.access)?;
             }
             Stmt::Dir { name, args, .. } if name == "error_log" => {
                 apply_error_log(args, &placed, limits, &mut location.reply.error_log)?;
@@ -6338,6 +6352,17 @@ struct AccessDraft {
     conn_status: Option<u16>,
     conn_dry: Option<bool>,
     req_status: Option<u16>,
+    limit_except: Option<LimitExceptDraft>,
+    internal: bool,
+}
+
+#[derive(Clone)]
+struct LimitExceptDraft {
+    methods: access::MethodMask,
+    rules: Vec<Rule>,
+    rules_here: bool,
+    realm: Option<BasicChoice>,
+    user_file: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -6384,6 +6409,8 @@ fn fresh_access() -> AccessDraft {
         conn_status: None,
         conn_dry: None,
         req_status: None,
+        limit_except: None,
+        internal: false,
     }
 }
 
@@ -6393,6 +6420,10 @@ fn child_access(parent: &AccessDraft) -> AccessDraft {
     child.trusted_here = false;
     child.conn_here = false;
     child.req_here = false;
+    // limit_except и internal — директивы только location; вложенным
+    // http/server/location они не передаются.
+    child.limit_except = None;
+    child.internal = false;
     child
 }
 
@@ -6406,7 +6437,7 @@ fn finish_access(draft: &AccessDraft, zones: &Zones) -> Result<Access, ConfigErr
     };
     let basic = match &draft.realm {
         Some(BasicChoice::Realm(realm)) => {
-            let users = users.ok_or_else(|| {
+            let users = users.clone().ok_or_else(|| {
                 ConfigError::Invalid("auth_basic без auth_basic_user_file".into())
             })?;
             Some(BasicAuth {
@@ -6415,6 +6446,54 @@ fn finish_access(draft: &AccessDraft, zones: &Zones) -> Result<Access, ConfigErr
             })
         }
         Some(BasicChoice::Off) | None => None,
+    };
+    let limit_except = match &draft.limit_except {
+        None => None,
+        Some(limit) => {
+            // Вложенный блок наследует `auth_basic` и `auth_basic_user_file`
+            // по отдельности, как два независимых merge в nginx.
+            let inner_users = if let Some(path) = &limit.user_file {
+                Some(Arc::new(
+                    access::load_users(path).map_err(ConfigError::Invalid)?,
+                ))
+            } else {
+                users.clone()
+            };
+            let inner_basic = match &limit.realm {
+                Some(BasicChoice::Realm(realm)) => {
+                    let inner_users = inner_users.ok_or_else(|| {
+                        ConfigError::Invalid(
+                            "limit_except: auth_basic без auth_basic_user_file".into(),
+                        )
+                    })?;
+                    Some(BasicAuth {
+                        realm: realm.clone(),
+                        users: inner_users,
+                    })
+                }
+                Some(BasicChoice::Off) => None,
+                None => match &basic {
+                    Some(parent) => {
+                        let users = inner_users.unwrap_or_else(|| parent.users.clone());
+                        Some(BasicAuth {
+                            realm: parent.realm.clone(),
+                            users,
+                        })
+                    }
+                    None => None,
+                },
+            };
+            let rules = if limit.rules_here {
+                limit.rules.clone()
+            } else {
+                draft.rules.clone()
+            };
+            Some(LimitExcept {
+                methods: limit.methods,
+                rules,
+                basic: inner_basic,
+            })
+        }
     };
     let auth_request = match &draft.auth_request {
         Some(AuthChoice::Uri(uri)) => Some(uri.clone()),
@@ -6456,6 +6535,8 @@ fn finish_access(draft: &AccessDraft, zones: &Zones) -> Result<Access, ConfigErr
         conn_status: draft.conn_status.unwrap_or(503),
         conn_dry_run: draft.conn_dry.unwrap_or(false),
         req_status: draft.req_status.unwrap_or(503),
+        limit_except,
+        internal: draft.internal,
     })
 }
 
@@ -6479,6 +6560,59 @@ fn is_access_directive(name: &str) -> bool {
             | "limit_req_status"
             | "proxy_protocol"
     )
+}
+
+/// Разбор location-only блока `limit_except`. Внутри допустимы только
+/// allow/deny/auth_basic/auth_basic_user_file; пустой список методов,
+/// неизвестные методы, `all` и повторный блок в том же location отвергаются.
+/// Повтор метода в списке безвреден и допустим, как в nginx.
+fn apply_limit_except(
+    args: &[String],
+    body: &[Stmt],
+    placed: &Placed,
+    base: &Path,
+    draft: &mut AccessDraft,
+) -> Result<(), ConfigError> {
+    if draft.limit_except.is_some() {
+        return Err(placed.invalid("limit_except повторяется"));
+    }
+    if args.is_empty() {
+        return Err(placed.invalid("limit_except: нужен хотя бы один метод"));
+    }
+    let mut methods = access::MethodMask::default();
+    for arg in args {
+        if !methods.insert_config(arg) {
+            return Err(placed.invalid(format!("limit_except: неизвестный метод {arg}")));
+        }
+    }
+    methods.finish_config();
+
+    let mut inner = fresh_access();
+    for stmt in body {
+        let here = place_of(stmt);
+        let (name, inner_args) = match stmt {
+            Stmt::Dir { name, args, .. } => (name.as_str(), args.as_slice()),
+            Stmt::Block { name, .. } => {
+                return Err(here.invalid(format!("limit_except: блок {name} не принимается")));
+            }
+        };
+        match name {
+            "allow" | "deny" | "auth_basic" | "auth_basic_user_file" => {
+                apply_access(name, inner_args, &here, base, &mut inner)?;
+            }
+            _ => {
+                return Err(here.invalid(format!("limit_except: директива {name} не принимается")));
+            }
+        }
+    }
+    draft.limit_except = Some(LimitExceptDraft {
+        methods,
+        rules: inner.rules,
+        rules_here: inner.rules_here,
+        realm: inner.realm,
+        user_file: inner.user_file,
+    });
+    Ok(())
 }
 
 fn apply_access(
@@ -7965,7 +8099,10 @@ fn known_directive(name: &str) -> bool {
         || is_stream_directive(name)
         || is_mail_directive(name)
         || is_extra_directive(name)
-        || matches!(name, "limit_conn_zone" | "limit_req_zone")
+        || matches!(
+            name,
+            "limit_conn_zone" | "limit_req_zone" | "limit_except" | "internal"
+        )
 }
 
 #[derive(Clone)]
@@ -9783,12 +9920,7 @@ mod tests {
             "http { server { listen 127.0.0.1:9; root t; limit_except GET { deny all; } } }",
         )
         .unwrap_err();
-        assert!(
-            except
-                .to_string()
-                .contains("неизвестная директива limit_except"),
-            "{except}"
-        );
+        assert!(except.to_string().contains("не в этом блоке"), "{except}");
         let realm =
             text_config("http { server { listen 127.0.0.1:9; root t; auth_basic \"a\\r\\nb\"; } }")
                 .unwrap_err();
@@ -11939,5 +12071,223 @@ mod tests {
                 rustls::NamedGroup::secp256r1,
             ]
         );
+    }
+
+    fn config_with_location(location: &str) -> Result<Config, ConfigError> {
+        text_config(&format!(
+            "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; {location} }} }}"
+        ))
+    }
+
+    #[test]
+    fn limit_except_parses_methods_and_stays_location_only() {
+        let config = config_with_location(
+            "location /a { limit_except get HEAD { deny all; } } location /b { }",
+        )
+        .unwrap();
+        let a = &config.sites[0].locations[0];
+        let limit = a.access.limit_except.as_ref().expect("limit_except");
+        assert!(limit.methods.contains("GET"));
+        assert!(limit.methods.contains("HEAD"));
+        assert!(!limit.methods.contains("POST"));
+        assert_eq!(limit.rules.len(), 1);
+        assert!(!limit.rules[0].allow);
+        assert_eq!(limit.rules[0].target, AccessTarget::All);
+        assert!(config.sites[0].locations[1].access.limit_except.is_none());
+
+        let http = text_config(
+            "events {} http { limit_except GET { deny all; } server { listen 127.0.0.1:9; root t; location / {} } }",
+        )
+        .unwrap_err();
+        assert!(http.to_string().contains("не в этом блоке"), "{http}");
+        let server = text_config(
+            "events {} http { server { listen 127.0.0.1:9; root t; limit_except GET { deny all; } location / {} } }",
+        )
+        .unwrap_err();
+        assert!(server.to_string().contains("не в этом блоке"), "{server}");
+    }
+
+    #[test]
+    fn limit_except_rejects_bad_methods_blocks_and_directives() {
+        for (text, needle) in [
+            (
+                "location / { limit_except { deny all; } }",
+                "нужен хотя бы один метод",
+            ),
+            (
+                "location / { limit_except GET BREW { deny all; } }",
+                "неизвестный метод",
+            ),
+            (
+                "location / { limit_except all { deny all; } }",
+                "неизвестный метод",
+            ),
+            (
+                "location / { limit_except TRACE { deny all; } }",
+                "неизвестный метод",
+            ),
+            (
+                "location / { limit_except GET { satisfy any; } }",
+                "не принимается",
+            ),
+            (
+                "location / { limit_except GET { auth_request /auth; } }",
+                "не принимается",
+            ),
+            (
+                "location / { limit_except GET { proxy_pass http://127.0.0.1:9; } }",
+                "не принимается",
+            ),
+            (
+                "location / { limit_except GET { internal; } }",
+                "не принимается",
+            ),
+            (
+                "location / { limit_except GET { deny all; } limit_except POST { deny all; } }",
+                "повторяется",
+            ),
+        ] {
+            let err = config_with_location(text).unwrap_err();
+            assert!(err.to_string().contains(needle), "{text} => {err}");
+        }
+    }
+
+    #[test]
+    fn limit_except_empty_block_and_duplicate_methods_are_accepted() {
+        let config =
+            config_with_location("deny all; location /a { limit_except GET GET get { } }").unwrap();
+        let limit = config.sites[0].locations[0]
+            .access
+            .limit_except
+            .as_ref()
+            .expect("limit_except");
+        assert!(limit.methods.contains("GET"));
+        assert!(limit.methods.contains("HEAD"));
+        // Пустой блок не очищает внешние allow/deny: nginx наследует их,
+        // если во вложенном блоке нет собственных правил.
+        assert_eq!(limit.rules.len(), 1);
+        assert!(!limit.rules[0].allow);
+        assert!(!config.sites[0].locations[0].access.rules.is_empty());
+    }
+
+    #[test]
+    fn limit_except_merges_allow_deny_and_basic_auth_like_nginx() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer.htpasswd");
+        let inner = dir.path().join("inner.htpasswd");
+        std::fs::write(&outer, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n").unwrap();
+        std::fs::write(&inner, "bob:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n").unwrap();
+        let outer_text = outer.display().to_string().replace('\\', "/");
+        let inner_text = inner.display().to_string().replace('\\', "/");
+        let config = config_with_location(&format!(
+            r#"
+            location /outer {{
+                auth_basic "outer realm";
+                auth_basic_user_file "{outer_text}";
+                limit_except GET {{ }}
+            }}
+            location /override {{
+                auth_basic "outer realm";
+                auth_basic_user_file "{outer_text}";
+                limit_except GET {{ auth_basic "inner realm"; }}
+            }}
+            location /off {{
+                auth_basic "outer realm";
+                auth_basic_user_file "{outer_text}";
+                limit_except GET {{ auth_basic off; }}
+            }}
+            location /users {{
+                auth_basic "outer realm";
+                auth_basic_user_file "{outer_text}";
+                limit_except GET {{ auth_basic_user_file "{inner_text}"; }}
+            }}
+            location /own {{
+                limit_except GET {{
+                    auth_basic "own realm";
+                    auth_basic_user_file "{inner_text}";
+                }}
+            }}
+            location /replace {{
+                deny all;
+                limit_except GET {{ allow all; }}
+            }}
+            "#
+        ))
+        .unwrap();
+        let locations = &config.sites[0].locations;
+        let limit = |index: usize| {
+            locations[index]
+                .access
+                .limit_except
+                .as_ref()
+                .expect("limit_except")
+        };
+        let names = |basic: &crate::access::BasicAuth| {
+            basic
+                .users
+                .iter()
+                .map(|user| user.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let inherited = limit(0);
+        let outer_basic = locations[0].access.basic.as_ref().unwrap();
+        assert_eq!(inherited.basic.as_ref().unwrap().realm, "outer realm");
+        assert_eq!(names(inherited.basic.as_ref().unwrap()), vec!["alice"]);
+        assert_eq!(names(outer_basic), vec!["alice"]);
+        assert!(
+            inherited.rules.is_empty(),
+            "пустой блок наследует внешние правила"
+        );
+        assert_eq!(limit(1).basic.as_ref().unwrap().realm, "inner realm");
+        assert_eq!(names(limit(1).basic.as_ref().unwrap()), vec!["alice"]);
+        assert!(limit(2).basic.is_none());
+        assert_eq!(
+            locations[2].access.basic.as_ref().unwrap().realm,
+            "outer realm"
+        );
+        assert_eq!(limit(3).basic.as_ref().unwrap().realm, "outer realm");
+        assert_eq!(names(limit(3).basic.as_ref().unwrap()), vec!["bob"]);
+        assert_eq!(limit(4).basic.as_ref().unwrap().realm, "own realm");
+        assert_eq!(names(limit(4).basic.as_ref().unwrap()), vec!["bob"]);
+        assert!(locations[4].access.basic.is_none());
+        assert!(limit(5).rules[0].allow, "свои allow/deny заменяют внешние");
+        assert!(!locations[5].access.rules[0].allow);
+
+        let missing =
+            config_with_location("location /a { limit_except GET { auth_basic \"no file\"; } }")
+                .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("auth_basic без auth_basic_user_file"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn internal_is_location_only_non_inherited_and_unique() {
+        let config =
+            config_with_location("location /private { internal; } location /public { }").unwrap();
+        assert!(config.sites[0].locations[0].access.internal);
+        assert!(!config.sites[0].locations[1].access.internal);
+
+        let http = text_config(
+            "events {} http { internal; server { listen 127.0.0.1:9; root t; location / {} } }",
+        )
+        .unwrap_err();
+        assert!(http.to_string().contains("не в этом блоке"), "{http}");
+        let server = text_config(
+            "events {} http { server { listen 127.0.0.1:9; root t; internal; location / {} } }",
+        )
+        .unwrap_err();
+        assert!(server.to_string().contains("не в этом блоке"), "{server}");
+        let args = config_with_location("location /a { internal on; }").unwrap_err();
+        assert!(
+            args.to_string().contains("не принимает аргументов"),
+            "{args}"
+        );
+        let duplicate = config_with_location("location /a { internal; internal; }").unwrap_err();
+        assert!(duplicate.to_string().contains("повторяется"), "{duplicate}");
     }
 }

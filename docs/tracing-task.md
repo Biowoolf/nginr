@@ -21,13 +21,15 @@
 | `NGINR_TRACE_SLOW_MS` | `1000` | Порог «медленного» трейса, мс: `duration_ms >= порога` сохраняет трейс. `0` делает медленным любой трейс. |
 | `NGINR_TRACE_MAX_SPANS_PER_TRACE` | `64` | Максимум спанов в трейсе, включая корневой, 2…4096. |
 | `NGINR_TRACE_QUEUE_CAPACITY` | `1024` | Ёмкость ограниченной очереди батчей, 16…65536. |
+| `NGINR_TRACE_BATCH_SPANS` | `64` | Максимум спанов в одном батче (POST/RPC), 1…256. Вне диапазона — clamp. |
+| `NGINR_TRACE_BATCH_INTERVAL_MS` | `100` | Интервал сброса неполного батча, мс, 10…60000. Вне диапазона — clamp. |
 | `NGINR_TRACE_TIMEOUT_MS` | `2000` | Таймаут одного POST/RPC к коллектору, 1…600000 мс. |
 | `NGINR_TRACE_ENDPOINT` | нет | URL коллектора. Для OTLP/HTTP — `http://` или `https://` (без пути `/v1/traces`); для `grpc` — `http://127.0.0.1:4317` или `https://…` (host/port, путь игнорируется). Без переменной сеть не используется: последние 64 батча остаются во внутреннем буфере. |
 | `NGINR_TRACE_SERVICE_NAME` | `nginr` | Значение `service.name` в resource-атрибутах. |
 | `NGINR_TRACE_PROTOCOL` | `json` | `json` (OTLP/HTTP JSON, `application/json`), `protobuf` (OTLP/HTTP protobuf, `application/x-protobuf`) или `grpc` (OTLP/gRPC поверх HTTP/2, `application/grpc`). Строго нижний регистр. |
 | `NGINR_TRACE_TAIL` | `errors` | `errors` — tail-сохранение ошибок/медленных/5xx даже без head-sampling; `off` — head-only. Строго нижний регистр. |
 
-Некорректное значение (не число, пустая строка, `SAMPLE_PERCENT > 100`, невалидный endpoint, пустое имя службы, неизвестные `PROTOCOL` или `TAIL`) пишет ERROR в target `trace` и оставляет трассировку выключенной. Числовые значения `MAX_SPANS_PER_TRACE`, `QUEUE_CAPACITY` и `TIMEOUT_MS` вне диапазона не считаются ошибкой — они ограничиваются границами (`clamp`).
+Некорректное значение (не число, пустая строка, `SAMPLE_PERCENT > 100`, невалидный endpoint, пустое имя службы, неизвестные `PROTOCOL` или `TAIL`, пустая/нечисловая batch-ручка) пишет ERROR в target `trace` и оставляет трассировку выключенной. Числовые значения `MAX_SPANS_PER_TRACE`, `QUEUE_CAPACITY`, `BATCH_SPANS`, `BATCH_INTERVAL_MS` и `TIMEOUT_MS` вне диапазона не считаются ошибкой — они ограничиваются границами (`clamp`).
 
 ## 3. Сэмплирование и `NGINR_TRACE_TAIL`
 
@@ -52,15 +54,15 @@
 
 ## 5. Экспорт
 
-- Один фоновый worker и ограниченная очередь `mpsc`; постановка в очередь неблокирующая (`try_send`). Переполнение очереди не задерживает запросы.
-- Батчи до 64 спанов или раз в 100 мс. Трейс с поднятым лимитом спанов больше 64 не дробится и уходит одним POST/RPC.
+- Один фоновый worker и ограниченная очередь `mpsc`; постановка в очередь неблокирующая (`try_send`) с `try_reserve`; переполнение очереди не задерживает запросы.
+- Батчи по `NGINR_TRACE_BATCH_SPANS` (default 64) или раз в `NGINR_TRACE_BATCH_INTERVAL_MS` (default 100 мс), реально заданы в worker. Трейс с большим числом спанов не дробится и уходит одним POST/RPC, поэтому `max_batch_spans` может превысить лимит.
 - `NGINR_TRACE_ENDPOINT` — коллектор. `NGINR_TRACE_PROTOCOL` выбирает транспорт и формат:
   - `json` (по умолчанию) — OTLP/HTTP JSON, `Content-Type: application/json`, POST на `/v1/traces` (или указанный путь);
   - `protobuf` — OTLP/HTTP protobuf, `Content-Type: application/x-protobuf`;
   - `grpc` — OTLP/gRPC поверх HTTP/2: protobuf `ExportTraceServiceRequest` в gRPC-фрейме `[compressed=0][u32 BE length][message]` (5 байт заголовка), для TLS ALPN `h2`, успех только HTTP 200 и `grpc-status: 0` (trailers или initial headers), одно соединение на POST; путь сервиса фиксирован (`/opentelemetry.proto.collector.trace.v1.TraceService/Export`), `endpoint.path` игнорируется. Это настоящий OTLP/gRPC, а не OTLP/HTTP.
 - Очередь, батчирование, таймаут и shutdown общие для всех трёх форматов. Протокол protobuf кодирует сообщение вручную, без новых зависимостей; поддержаны используемые типы `AnyValue` (String, Int, Bool); `Content-Encoding: gzip` не используется, `trace_state` в OTLP не кодируется, `tracestate`/`baggage` остаются только в W3C-заголовках.
 - Без endpoint worker не делает сетевых запросов и хранит последние 64 батча во внутреннем буфере (диагностический/тестовый hook, старые вытесняются).
-- Потери и ошибки считаются в `trace::stats()`: `enqueued_traces`, `exported_traces`, `dropped_traces`, `failed_exports`, `dropped_spans`, `exported_spans` (плюс `enabled`). Они же выводятся в снимке метрик как top-level `trace` (лог и `/metrics`). Повтора POST/RPC при ошибке коллектора нет.
+- Потери и ошибки считаются в `trace::stats()`: `enqueued_traces`, `exported_traces`, `dropped_traces`, `failed_exports`, `dropped_spans`, `exported_spans` (плюс `enabled`), а также `queued_traces`, `queued_spans`, `queue_high_water`, `queued_spans_high_water`, `batches`, `batches_size`, `batches_interval`, `batches_shutdown`, `batch_spans_total`, `max_batch_spans`, `batch_spans_last`. `queued_*` считает только mpsc (не pending worker), уменьшается на `recv` и сбрасывается на выходе; high-water сохраняется. `batches*` считает непустые попытки сброса, включая failed/internal; разбивка по причинам — size/interval/shutdown. Они же выводятся в снимке метрик как top-level `trace` (лог и `/metrics`) и в Prometheus (`nginr_trace_queue_depth`, `nginr_trace_queue_spans`, `nginr_trace_queue_high_water`, `nginr_trace_queue_spans_high_water`, `nginr_trace_max_batch_spans`, `nginr_trace_batch_spans_last`, `nginr_trace_batches_total`, `nginr_trace_batch_spans_total`, `nginr_trace_batch_flushes_total{reason="size|interval|shutdown"}`); старые поля/метрики сохранены. Повтора POST/RPC при ошибке коллектора нет.
 - При штатной остановке `main` вызывает `trace::shutdown(Duration::from_secs(2))`: сервер до 2 секунд ждёт сброса очереди, затем worker отменяется.
 - Экспорт использует только системное хранилище корневых сертификатов; настройки custom CA или отключения проверки TLS для коллектора нет.
 
@@ -107,4 +109,4 @@ HTTP/3 проходит тот же путь `http.request` и access log с `tr
 
 ## 9. Проверка
 
-Последний прогон: **486 библиотечных тестов, 2 теста бинарника и 3 CLI-теста** (1 doc-тест ignored), Python-тестов стенда **79**; `cargo fmt --all -- --check` и `cargo clippy --all-targets --locked -- -D warnings` зелёные. Финальные тесты добавили OTLP/gRPC, `TAIL=off`, `tracestate`/`baggage`, фазы `app.response_headers`/`app.response_body` (apps::tests — 23), `limit.active`/`limit.rate`/`limit.key_kind`, Prometheus-экспозицию и P0-01/P0-04 (`http::tests` — 57); тесты ядра трассировки проверяют конфигурацию и clamp, сэмплирование и tail, `traceparent`/state, вложенные и поздние спаны, OTLP JSON и protobuf (мини-декодер), OTLP/gRPC-фрейминг, bounded worker и счётчики потерь. Интеграционные тесты проверяют деревья спанов, фильтры/доступ/приложения/исходящий TLS gRPC и отсутствие секретов в атрибутах.
+Последний прогон: **501 библиотечный тест, 16 тестов бинарника и 12 CLI-тестов** (1 doc-тест ignored), Python-тестов стенда **79**; `cargo fmt --all -- --check` и `cargo clippy --all-targets --locked -- -D warnings` зелёные. Финальные тесты добавили OTLP/gRPC, `TAIL=off`, `tracestate`/`baggage`, фазы `app.response_headers`/`app.response_body` (apps::tests — 23), `limit.active`/`limit.rate`/`limit.key_kind`, Prometheus-экспозицию и P0-01/P0-04 (`http::tests` — 57); тесты ядра трассировки проверяют конфигурацию и clamp, сэмплирование и tail, `traceparent`/state, вложенные и поздние спаны, OTLP JSON и protobuf (мини-декодер), OTLP/gRPC-фрейминг, bounded worker и счётчики потерь. Интеграционные тесты проверяют деревья спанов, фильтры/доступ/приложения/исходящий TLS gRPC и отсутствие секретов в атрибутах.

@@ -175,6 +175,17 @@ gauge `nginr_grpc_pool_addrs`.
 | `nginr_trace_failed_exports` | counter | `failed_exports` |
 | `nginr_trace_dropped_spans` | counter | `dropped_spans` |
 | `nginr_trace_exported_spans` | counter | `exported_spans` |
+| `nginr_trace_queue_depth` | gauge | `queued_traces` |
+| `nginr_trace_queue_spans` | gauge | `queued_spans` |
+| `nginr_trace_queue_high_water` | gauge | `queue_high_water` |
+| `nginr_trace_queue_spans_high_water` | gauge | `queued_spans_high_water` |
+| `nginr_trace_max_batch_spans` | gauge | `max_batch_spans` |
+| `nginr_trace_batch_spans_last` | gauge | `batch_spans_last` |
+| `nginr_trace_batches_total` | counter | `batches` |
+| `nginr_trace_batch_spans_total` | counter | `batch_spans_total` |
+| `nginr_trace_batch_flushes_total{reason="size\|interval\|shutdown"}` | counter | `batches_size`, `batches_interval`, `batches_shutdown` |
+
+`queued_*` — только `mpsc` (не pending worker), уменьшается на `recv` и сбрасывается на выходе, high-water сохраняется. `batches*` считает непустые попытки сброса, включая failed/internal; трейс больше `NGINR_TRACE_BATCH_SPANS` не дробится, поэтому `max_batch_spans` может превысить лимит. Env: `NGINR_TRACE_BATCH_SPANS` default 64 (clamp 1…256), `NGINR_TRACE_BATCH_INTERVAL_MS` default 100 (clamp 10…60000); invalid/empty отключает tracing. Старые trace-метрики сохранены.
 
 ### Гистограммы
 

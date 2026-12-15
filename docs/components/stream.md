@@ -1,7 +1,7 @@
 # Поток
 
 **План:** [этап 15](../../plan.md)
-**Тесты:** `src/stream.rs`. Сокет `unix:` гоняет [scripts/test-linux.ps1](../../scripts/test-linux.ps1) в Docker, не прогон Windows-хоста.
+**Тесты:** `src/stream/`. Сокет `unix:` гоняет [scripts/test-linux.ps1](../../scripts/test-linux.ps1) в Docker, не прогон Windows-хоста.
 
 ## Назначение
 

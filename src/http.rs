@@ -1812,14 +1812,16 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             false,
         );
     };
-    let screened = screen(
-        &site.locations[index].access,
-        peer,
-        &ask.headers,
-        gate,
-        true,
-    )
-    .await;
+    // `internal;` — свойство выбранного location, а не унаследованный флаг.
+    // Внешний запрос не может попасть сюда ни методом, ни query, ни путём с
+    // percent-кодированием: путь уже декодирован, а маркер ставится только
+    // внутренним перенаправлением ниже.
+    if site.locations[index].access.internal && !req.internal_request {
+        let reply = bake_reply(&site.locations[index].reply, &mut req);
+        return plain(text_response(StatusCode::NOT_FOUND), reply, false);
+    }
+    let effective_access = site.locations[index].access.for_method(ask.method.as_str());
+    let screened = screen(&effective_access, peer, &ask.headers, gate, true).await;
     if let Some((status, realm)) = screened.stop {
         let reply = bake_reply(&site.locations[index].reply, &mut req);
         return finish(
@@ -1883,29 +1885,23 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                     let reply = bake_reply(&site.reply, &mut req);
                     return finish(text_response(StatusCode::NOT_FOUND), reply, false, guard);
                 };
+                // rewrite ... last — внутреннее перенаправление nginx. С этого
+                // момента запрос вправе попасть в internal-location, и маркер
+                // сохраняется до конца обработки (как r->internal в nginx).
+                req.internal_request = true;
                 if next != index {
-                    let rules = access::rules_allow(&site.locations[next].access.rules, client);
-                    let mut span = trace::start_child("access.check", trace::SpanKind::Internal);
-                    if span.is_recording() {
-                        span.set_str(
-                            "decision",
-                            if rules == Some(false) {
-                                "deny"
-                            } else {
-                                "allow"
-                            },
-                        );
-                        span.set_str("reason", if rules.is_some() { "ip_rules" } else { "none" });
-                        span.set_i64("wait_ms", 0);
-                        if rules == Some(false) {
-                            span.set_i64("http.response.status_code", 403);
-                        }
-                    }
-                    span.finish();
-                    if rules == Some(false) {
+                    // Внутренний redirect заново проходит access-фазу нового
+                    // location (включая limit_except, Basic и auth_request).
+                    // limit_conn/limit_req nginx считает один раз на главный
+                    // запрос, поэтому здесь их не списываем повторно.
+                    let effective_access =
+                        site.locations[next].access.for_method(ask.method.as_str());
+                    let screened =
+                        screen_with(&effective_access, peer, &ask.headers, gate, true, false).await;
+                    if let Some((status, realm)) = screened.stop {
                         let reply = bake_reply(&site.locations[next].reply, &mut req);
                         return finish(
-                            deny_response(StatusCode::FORBIDDEN, None),
+                            deny_response(status, realm.as_deref()),
                             reply,
                             false,
                             guard,
@@ -2207,11 +2203,25 @@ async fn screen(
     gate: Gate<'_>,
     run_auth: bool,
 ) -> Screened {
+    screen_with(access, peer, headers, gate, run_auth, true).await
+}
+
+/// Как `screen`, но `charge_limits = false` не списывает limit_conn/limit_req
+/// повторно: nginx учитывает их один раз на главный запрос, в том числе после
+/// внутреннего redirect.
+async fn screen_with(
+    access: &crate::access::Access,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    gate: Gate<'_>,
+    run_auth: bool,
+    charge_limits: bool,
+) -> Screened {
     let mut span = trace::start_child("access.check", trace::SpanKind::Internal);
     let context = span.context();
     let outcome = trace::in_context(
         context,
-        screen_scoped(access, peer, headers, gate, run_auth),
+        screen_scoped(access, peer, headers, gate, run_auth, charge_limits),
     )
     .await;
     if span.is_recording() {
@@ -2247,8 +2257,22 @@ async fn screen_scoped(
     headers: &HeaderMap,
     gate: Gate<'_>,
     run_auth: bool,
+    charge_limits: bool,
 ) -> ScreenOutcome {
     let client = access::client_ip(peer.ip(), &access.real_ip, headers);
+    if !charge_limits {
+        let verdict = satisfy(access, client, headers, peer, gate, run_auth).await;
+        return ScreenOutcome {
+            screened: Screened {
+                client,
+                guard: SlotGuard::default(),
+                stop: verdict.stop.map(|denial| (denial.status, denial.realm)),
+            },
+            reason: verdict.reason,
+            error_kind: verdict.error_kind,
+            wait_ms: 0,
+        };
+    }
 
     let mut limit_conn = (!access.conn.is_empty())
         .then(|| trace::start_child("access.limit_conn", trace::SpanKind::Internal));
@@ -2583,7 +2607,11 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
     let Some(location) = select_location(&site.locations, &decoded) else {
         return 404;
     };
-    let screened = Box::pin(screen(&location.access, peer, headers, gate, false)).await;
+    // auth_request — внутренний подзапрос; он всегда идёт методом GET и, как
+    // в nginx, вправе попасть в internal-location. Для GET действует
+    // limit_except-политика этого location.
+    let effective_access = location.access.for_method(Method::GET.as_str());
+    let screened = Box::pin(screen(&effective_access, peer, headers, gate, false)).await;
     if let Some((status, _)) = &screened.stop {
         return status.as_u16();
     }
@@ -8270,5 +8298,424 @@ mod tests {
         upstream_task.await.unwrap();
         shutdown.cancel();
         serve.await.unwrap();
+    }
+
+    fn h1_request(method: &str, target: &str, headers: &str) -> String {
+        format!("{method} {target} HTTP/1.1\r\nHost: t\r\n{headers}Connection: close\r\n\r\n")
+    }
+
+    async fn h2_call(addr: SocketAddr, method: Method, uri: &str) -> (StatusCode, Vec<u8>) {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(conn);
+        let request = Request::builder().method(method).uri(uri).body(()).unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = response.status();
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        (status, received)
+    }
+
+    #[tokio::test]
+    async fn limit_except_enforces_methods_and_merges_outer_access_h1_h2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [
+            "getonly",
+            "postonly",
+            "outerdeny",
+            "below",
+            "headonly",
+            "basicloc",
+            "outerauth",
+            "offauth",
+        ] {
+            std::fs::write(root.join(name), b"ok").unwrap();
+        }
+        let users = dir.path().join("users.htpasswd");
+        std::fs::write(&users, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let users_text = users.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location /getonly {{ limit_except GET {{ deny all; }} }}
+                        location /postonly {{ limit_except POST {{ deny all; }} }}
+                        location /outerdeny {{
+                            deny all;
+                            limit_except GET {{ allow all; }}
+                        }}
+                        location /below {{
+                            allow all;
+                            limit_except GET {{ deny all; }}
+                        }}
+                        location /headonly {{ limit_except HEAD {{ deny all; }} }}
+                        location /basicloc {{
+                            limit_except GET {{
+                                auth_basic "inner realm";
+                                auth_basic_user_file "{users_text}";
+                            }}
+                        }}
+                        location /outerauth {{
+                            auth_basic "outer realm";
+                            auth_basic_user_file "{users_text}";
+                            limit_except GET {{ }}
+                        }}
+                        location /offauth {{
+                            auth_basic "outer realm";
+                            auth_basic_user_file "{users_text}";
+                            limit_except GET {{ auth_basic off; }}
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        // --- HTTP/1.1
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/getonly", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ok");
+        let (status, _, body) = h1_parsed(addr, &h1_request("HEAD", "/getonly", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+        for method in ["POST", "OPTIONS", "PUT", "DELETE", "PATCH"] {
+            let (status, _, _) = h1_parsed(addr, &h1_request(method, "/getonly", "")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} /getonly");
+        }
+        // Регистр имени метода не превращает его в GET, query и
+        // percent-кодирование путь не меняют.
+        let (status, _, _) = h1_parsed(addr, &h1_request("get", "/getonly", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "get /getonly");
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/getonly?method=GET", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/getonly?method=POST", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ok");
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/%67etonly", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "percent-encoded path");
+
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/postonly", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = h1_parsed(addr, &h1_request("OPTIONS", "/postonly", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/postonly", "")).await;
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "POST перечислен и проходит access"
+        );
+
+        // Внешний allow/deny действует на перечисленные методы, вложенный — на
+        // остальные; собственные правила блока заменяют внешние целиком.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/below", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/below", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/outerdeny", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/outerdeny", "")).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+        // HEAD без GET ничего не освобождает.
+        for method in ["GET", "HEAD", "POST"] {
+            let (status, _, _) = h1_parsed(addr, &h1_request(method, "/headonly", "")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} /headonly");
+        }
+
+        let auth = "Authorization: Basic YWxpY2U6cGFzc3dvcmQ=\r\n";
+        let wrong = "Authorization: Basic YWxpY2U6d3Jvbmc=\r\n";
+        // Basic из limit_except: GET/HEAD перечислены и проходят без него.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/basicloc", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = h1_parsed(addr, &h1_request("HEAD", "/basicloc", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, _) = h1_parsed(addr, &h1_request("POST", "/basicloc", "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            headers
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Basic realm=\"inner realm\"")
+        );
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/basicloc", auth)).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/basicloc", wrong)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = h1_parsed(addr, &h1_request("OPTIONS", "/basicloc", auth)).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+        // Внешний auth_basic наследуется вложенным блоком, даже пустым.
+        let (status, headers, _) = h1_parsed(addr, &h1_request("GET", "/outerauth", "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            headers
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Basic realm=\"outer realm\"")
+        );
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/outerauth", "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/outerauth", auth)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/outerauth", auth)).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+        // auth_basic off во вложенном блоке отключает Basic только для
+        // не-перечисленных методов, внешний конфиг для GET/HEAD остаётся.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/offauth", "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = h1_parsed(addr, &h1_request("HEAD", "/offauth", "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/offauth", "")).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+        // --- HTTP/2 с тем же конфигом (listen ... http2)
+        let (status, _) = h2_call(addr, Method::GET, "/getonly").await;
+        assert_eq!(status, StatusCode::OK, "h2 GET /getonly");
+        let (status, _) = h2_call(addr, Method::POST, "/getonly").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "h2 POST /getonly");
+        let (status, _) = h2_call(addr, Method::GET, "/outerdeny").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "h2 GET /outerdeny");
+        let (status, _) = h2_call(addr, Method::POST, "/outerdeny").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "h2 POST /outerdeny");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn internal_location_hides_external_requests_and_allows_internal_redirects_h1_h2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, body) in [
+            ("public", "public-body"),
+            ("private", "secret-body"),
+            ("guarded", "guarded-body"),
+            ("auth-internal", "auth-internal-body"),
+            ("locked", "locked-body"),
+            ("private-limit", "limit-internal-body"),
+        ] {
+            std::fs::write(root.join(name), body).unwrap();
+        }
+        let root_text = root.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        rewrite ^/server-go$ /private last;
+                        rewrite ^/server-go-break$ /private break;
+                        location /public {{ }}
+                        location /private {{ internal; }}
+                        location /hop {{ internal; rewrite ^ /private last; }}
+                        location /go {{ rewrite ^ /private last; }}
+                        location /go-chain {{ rewrite ^ /hop last; }}
+                        location /go-post {{ rewrite ^ /private last; }}
+                        location /locked {{ internal; deny all; }}
+                        location /go-locked {{ rewrite ^ /locked last; }}
+                        location /private-limit {{
+                            internal;
+                            limit_except GET {{ deny all; }}
+                        }}
+                        location /go-limit {{ rewrite ^ /private-limit last; }}
+                        location /guarded {{ auth_request /auth-internal; }}
+                        location /auth-internal {{ internal; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        // --- HTTP/1.1: внешний запрос в internal-location — 404 при любом методе.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/public", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"public-body");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/private", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_ne!(body, b"secret-body");
+        for method in ["GET", "HEAD", "POST", "OPTIONS", "PUT", "FOO"] {
+            let (status, _, body) = h1_parsed(addr, &h1_request(method, "/private", "")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} /private");
+            assert_ne!(body, b"secret-body", "{method} /private");
+        }
+        // query, percent-кодирование пути и заголовки не делают запрос внутренним.
+        for target in [
+            "/private?x=1",
+            "/%70rivate",
+            "/privat%65",
+            "/private%2fsecret",
+        ] {
+            let (status, _, _) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{target}");
+        }
+        let spoof = "X-Accel-Redirect: /private\r\nX-Internal-Request: 1\r\nX-Rewrite-URL: /private\r\nX-Original-URL: /private\r\nX-Forwarded-Uri: /go\r\n";
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/private", spoof)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_ne!(body, b"secret-body");
+
+        // rewrite ... last — внутренний redirect: internal-location доступен.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/go", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"secret-body");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/go-chain", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"secret-body");
+        // rewrite на уровне server тоже помечает запрос внутренним, как
+        // ngx_http_script_regex_end_code (и last, и break).
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/server-go", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"secret-body");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/server-go-break", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"secret-body");
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/go-post", "")).await;
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "internal-location доступен POST после redirect"
+        );
+
+        // Access-фаза после redirect всё ещё работает, а internal проверяется до неё.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/locked", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/go-locked", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // limit_except применяется и после внутреннего redirect.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/go-limit", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"limit-internal-body");
+        let (status, _, _) = h1_parsed(addr, &h1_request("POST", "/go-limit", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/private-limit", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // auth_request — внутренний подзапрос: его цель с internal; внешний
+        // клиент по тому же URI всё равно получает 404.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/guarded", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"guarded-body");
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/auth-internal", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // --- HTTP/2
+        let (status, body) = h2_call(addr, Method::GET, "/public").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"public-body");
+        let (status, body) = h2_call(addr, Method::GET, "/private").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_ne!(body, b"secret-body");
+        let (status, body) = h2_call(addr, Method::GET, "/go").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"secret-body");
+        let (status, _) = h2_call(addr, Method::GET, "/go-limit").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = h2_call(addr, Method::POST, "/go-limit").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    async fn h3_call(config: &Config, method: Method, uri: &str) -> (StatusCode, Vec<u8>) {
+        use http_body_util::BodyExt as _;
+        let live = extra::Live::new();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let request = Request::builder().method(method).uri(uri).body(()).unwrap();
+        let (response, _fields) =
+            answer_h3_inner(request, 7, peer, local, config, &config.sites, &live).await;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn internal_and_limit_except_apply_to_http3_answer_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("private"), b"secret-body").unwrap();
+        std::fs::write(root.join("getonly"), b"ok").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location /getonly {{ limit_except GET {{ deny all; }} }}
+                        location /private {{ internal; }}
+                        location /go {{ rewrite ^ /private last; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+
+        let (status, body) = h3_call(&config, Method::GET, "/private").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_ne!(body, b"secret-body");
+        let (status, _) = h3_call(&config, Method::POST, "/private").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = h3_call(&config, Method::GET, "/go").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"secret-body");
+        let (status, body) = h3_call(&config, Method::GET, "/getonly").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"ok");
+        let (status, _) = h3_call(&config, Method::POST, "/getonly").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

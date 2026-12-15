@@ -1256,6 +1256,8 @@ fn config_parses_env_and_clamps_values() {
     assert_eq!(cfg.slow_ms, 1_000);
     assert_eq!(cfg.max_spans_per_trace, 64);
     assert_eq!(cfg.queue_capacity, 1024);
+    assert_eq!(cfg.batch_spans, 64);
+    assert_eq!(cfg.batch_interval, Duration::from_millis(100));
     assert_eq!(cfg.timeout, Duration::from_millis(2_000));
     assert_eq!(cfg.endpoint, None);
     assert_eq!(cfg.service_name, "nginr");
@@ -1264,12 +1266,19 @@ fn config_parses_env_and_clamps_values() {
     assert_eq!(TraceConfig::default().endpoint, None);
     assert_eq!(TraceConfig::default().protocol, TraceProtocol::Json);
     assert_eq!(TraceConfig::default().tail, TraceTail::Errors);
+    assert_eq!(TraceConfig::default().batch_spans, 64);
+    assert_eq!(
+        TraceConfig::default().batch_interval,
+        Duration::from_millis(100)
+    );
 
     let cfg = TraceConfig::parse(lookup(&[
         ("NGINR_TRACE_SAMPLE_PERCENT", "25"),
         ("NGINR_TRACE_SLOW_MS", "500"),
         ("NGINR_TRACE_MAX_SPANS_PER_TRACE", "4"),
         ("NGINR_TRACE_QUEUE_CAPACITY", "1"),
+        ("NGINR_TRACE_BATCH_SPANS", "7"),
+        ("NGINR_TRACE_BATCH_INTERVAL_MS", "2500"),
         ("NGINR_TRACE_TIMEOUT_MS", "0"),
         ("NGINR_TRACE_ENDPOINT", "http://127.0.0.1:4318"),
         ("NGINR_TRACE_SERVICE_NAME", " api "),
@@ -1282,6 +1291,8 @@ fn config_parses_env_and_clamps_values() {
     assert_eq!(cfg.slow_ms, 500);
     assert_eq!(cfg.max_spans_per_trace, 4);
     assert_eq!(cfg.queue_capacity, 16);
+    assert_eq!(cfg.batch_spans, 7);
+    assert_eq!(cfg.batch_interval, Duration::from_millis(2_500));
     assert_eq!(cfg.timeout, Duration::from_millis(1));
     assert_eq!(cfg.service_name, "api");
     assert_eq!(cfg.protocol, TraceProtocol::Protobuf);
@@ -1325,6 +1336,20 @@ fn config_parses_env_and_clamps_values() {
     assert_eq!(cfg.max_spans_per_trace, 4_096);
     assert_eq!(cfg.queue_capacity, 65_536);
     assert_eq!(cfg.timeout, Duration::from_millis(600_000));
+    let cfg = TraceConfig::parse(lookup(&[
+        ("NGINR_TRACE_BATCH_SPANS", "0"),
+        ("NGINR_TRACE_BATCH_INTERVAL_MS", "0"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.batch_spans, 1);
+    assert_eq!(cfg.batch_interval, Duration::from_millis(10));
+    let cfg = TraceConfig::parse(lookup(&[
+        ("NGINR_TRACE_BATCH_SPANS", "999999"),
+        ("NGINR_TRACE_BATCH_INTERVAL_MS", "999999999"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.batch_spans, 256);
+    assert_eq!(cfg.batch_interval, Duration::from_millis(60_000));
     let cfg = TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "100")])).unwrap();
     assert_eq!(cfg.sample_percent, 100);
     assert!(cfg.enabled());
@@ -1383,6 +1408,21 @@ fn config_parses_env_and_clamps_values() {
     assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "on")])).is_err());
     assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "OFF")])).is_err());
     assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "")])).is_err());
+    for (name, raw) in [
+        ("NGINR_TRACE_BATCH_SPANS", ""),
+        ("NGINR_TRACE_BATCH_SPANS", "abc"),
+        ("NGINR_TRACE_BATCH_SPANS", "-1"),
+        ("NGINR_TRACE_BATCH_SPANS", "64spans"),
+        ("NGINR_TRACE_BATCH_INTERVAL_MS", ""),
+        ("NGINR_TRACE_BATCH_INTERVAL_MS", "abc"),
+        ("NGINR_TRACE_BATCH_INTERVAL_MS", "-1"),
+        ("NGINR_TRACE_BATCH_INTERVAL_MS", "1.5"),
+    ] {
+        assert!(
+            TraceConfig::parse(lookup(&[(name, raw)])).is_err(),
+            "{name}={raw:?} должен отклоняться"
+        );
+    }
     assert!(TraceEndpoint::parse("http://user:pass@example/v1/traces").is_err());
     assert!(TraceEndpoint::parse("http://example:99999/v1/traces").is_err());
     assert!(TraceEndpoint::parse("http://").is_err());
@@ -1471,6 +1511,10 @@ async fn queue_offer_is_bounded_and_counts_drops() {
     assert!(offer(&tx, &counters, empty()));
     assert!(offer(&tx, &counters, empty()));
     assert!(!offer(&tx, &counters, empty()));
+    // Отказ не меняет текущую глубину и high-water.
+    assert_eq!(counters.queued_traces.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.queued_spans.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.queue_high_water.load(Ordering::Relaxed), 2);
     assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 2);
     assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 1);
     assert!(rx.try_recv().is_ok());
@@ -1553,6 +1597,24 @@ fn worker_config_with(
         timeout: Duration::from_secs(2),
         service_name: "svc-test".to_string(),
         protocol,
+        batch_spans: 64,
+        batch_interval: Duration::from_millis(100),
+        counters,
+    }
+}
+
+fn buffering_worker_config(
+    counters: &'static Counters,
+    batch_spans: usize,
+    batch_interval: Duration,
+) -> WorkerConfig {
+    WorkerConfig {
+        endpoint: None,
+        timeout: Duration::from_millis(50),
+        service_name: "svc-test".to_string(),
+        protocol: TraceProtocol::Json,
+        batch_spans,
+        batch_interval,
         counters,
     }
 }
@@ -1562,6 +1624,14 @@ fn single_sample_batch() -> TraceBatch {
     root.finish();
     let mut batches = lock(&captured);
     batches.pop().unwrap()
+}
+
+fn batch_with_spans(count: usize) -> TraceBatch {
+    let one = single_sample_batch();
+    TraceBatch {
+        spans: vec![one.spans[0].clone(); count],
+        dropped_spans: 0,
+    }
 }
 
 #[tokio::test]
@@ -1622,6 +1692,13 @@ async fn worker_counts_failed_export_on_non_success() {
     assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
     assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
     assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+    // Неудачная попытка экспорта — всё равно завершённый сброс батча.
+    assert_eq!(counters.batches.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batches_shutdown.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batch_spans_total.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.max_batch_spans.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batch_spans_last.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.queued_traces.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -1635,6 +1712,8 @@ async fn worker_without_endpoint_buffers_internally() {
         timeout: Duration::from_millis(50),
         service_name: "svc-test".to_string(),
         protocol: TraceProtocol::Json,
+        batch_spans: 64,
+        batch_interval: Duration::from_millis(100),
         counters,
     };
     tokio::time::timeout(Duration::from_secs(5), run_worker(rx, config))
@@ -1645,6 +1724,112 @@ async fn worker_without_endpoint_buffers_internally() {
     let buffered = buffered_batches();
     assert!(!buffered.is_empty());
     assert_eq!(buffered.last().unwrap().spans[0].name, "http.request");
+}
+
+#[tokio::test]
+async fn worker_uses_configured_batch_size_and_reports_batches() {
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    for _ in 0..5 {
+        assert!(offer(&tx, counters, batch_with_spans(1)));
+    }
+    // Все пять пачек уже лежат в mpsc; worker ещё не запущен.
+    assert_eq!(counters.queued_traces.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.queued_spans.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.queue_high_water.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.queued_spans_high_water.load(Ordering::Relaxed), 5);
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_worker(
+            rx,
+            buffering_worker_config(counters, 2, Duration::from_secs(60)),
+        ),
+    )
+    .await
+    .expect("worker не завершился по таймауту");
+    // batch_spans=2: [2, 2] по размеру, затем [1] при shutdown-дренаже.
+    assert_eq!(counters.queued_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.queued_spans.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.queue_high_water.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.queued_spans_high_water.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.batches.load(Ordering::Relaxed), 3);
+    assert_eq!(counters.batches_size.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.batches_interval.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.batches_shutdown.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batch_spans_total.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.max_batch_spans.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.batch_spans_last.load(Ordering::Relaxed), 1);
+    // exported_traces считает TraceBatch (трейсы), а не flush-попытки: все 5
+    // исходных пачек успешно попали во внутренний буфер.
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn worker_flushes_pending_on_configured_interval_while_queue_is_open() {
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    let worker = tokio::spawn(run_worker(
+        rx,
+        buffering_worker_config(counters, 64, Duration::from_millis(10)),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while counters.exported_traces.load(Ordering::Relaxed) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "неполный батч не сбросился по настроенному интервалу"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(counters.queued_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.queued_spans.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.batches.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batches_interval.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batches_size.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.batches_shutdown.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.batch_spans_last.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker не завершился по таймауту")
+        .expect("worker завершился с ошибкой");
+    // После interval-сброса pending пуст, shutdown-сброс не нужен.
+    assert_eq!(counters.batches.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batches_interval.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batches_shutdown.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn worker_honors_long_configured_interval() {
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    let worker = tokio::spawn(run_worker(
+        rx,
+        buffering_worker_config(counters, 64, Duration::from_secs(60)),
+    ));
+    // Старый фиксированный интервал (100 мс) уже сбросил бы батч; с
+    // настроенными 60 с он обязан остаться в pending у worker-а.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.batches.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.queued_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.queued_spans.load(Ordering::Relaxed), 0);
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker не завершился по таймауту")
+        .expect("worker завершился с ошибкой");
+    assert_eq!(counters.batches.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batches_interval.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.batches_shutdown.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

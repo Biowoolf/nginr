@@ -55,6 +55,7 @@ UDP для HTTP/3 — отдельный приём рядом с TCP, не че
 
 - `config::load(path)` — только текст nginx. `parse` — старый TOML для чужих тестов, новым кодом не пользоваться.
 - `proxy::Group::live_addrs` — живые адреса upstream. `proxy::SetHeader` и `proxy::HeaderVal` — заголовок с шаблоном.
+- Новые точки: CLI — `src/cli.rs` (`Action`/`parse_args`); переписывание заголовков ответа — `src/proxy/rewrite.rs` (вызывается до кэша); tracing env/батчи — `src/trace/config.rs`/`src/trace/export.rs`; `limit_except`/`internal` — `src/access.rs`/`src/http.rs`.
 - `vars::parse_template(raw, allow_captures, known)` — `$имя` проверяется сразу. Неизвестное имя даёт «${имя}: ещё не принимается». Раскрытие в запросе: `Req::expand`.
 - `http::text_response(status)` — короткий ответ без тела файла.
 - `http::read_response(&mut socket)` — чтение ответа в тесте до EOF.
@@ -76,7 +77,7 @@ UDP для HTTP/3 — отдельный приём рядом с TCP, не че
 
 ## Первая часть открытого набора
 
-Разбор: `fresh_extra`, `child_extra`, `is_extra_directive`, `apply_extra`. `known_directive` зовёт `is_extra_directive`. Имена `secure_link`, `secure_link_md5`, `userid_flags`, `userid_mark`, `userid_p3p`, значение `userid v1` и `autoindex_format` `xml` или `jsonp` входят в список и дают «ещё не принимается». `referer_hash_bucket_size` и `referer_hash_max_size` в список не входят.
+Разбор: `fresh_extra`, `child_extra`, `is_extra_directive`, `apply_extra`. `known_directive` зовёт `is_extra_directive`. Имена `userid_flags`, `userid_mark`, `userid_p3p`, значение `userid v1` и `autoindex_format` `xml` или `jsonp` входят в список и дают «ещё не принимается». `secure_link` и `secure_link_md5` реализованы (P1) и дают `$secure_link`/`$secure_link_expires`; legacy `secure_link_secret` сохранён. `referer_hash_bucket_size` и `referer_hash_max_size` в список не входят.
 
 Выбор файла — `static_answer` в `src/http.rs`. До открытия файла: `referer_blocked`, страница `stub_body`, затем `unlock_uri`. Каталог идёт в `random_regular` или `autoindex`. Кука — `userid_cookie`. Секрет ссылки и значение куки в журнал не пишутся. Путь остаётся внутри `root` или `alias`, как у обычного файла.
 

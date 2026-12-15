@@ -190,6 +190,17 @@ pub(super) struct TraceMetrics {
     pub(super) failed_exports: u64,
     pub(super) dropped_spans: u64,
     pub(super) exported_spans: u64,
+    pub(super) queued_traces: u64,
+    pub(super) queued_spans: u64,
+    pub(super) queue_high_water: u64,
+    pub(super) queued_spans_high_water: u64,
+    pub(super) batches: u64,
+    pub(super) batches_size: u64,
+    pub(super) batches_interval: u64,
+    pub(super) batches_shutdown: u64,
+    pub(super) batch_spans_total: u64,
+    pub(super) max_batch_spans: u64,
+    pub(super) batch_spans_last: u64,
 }
 
 impl From<crate::trace::TraceStats> for TraceMetrics {
@@ -202,6 +213,17 @@ impl From<crate::trace::TraceStats> for TraceMetrics {
             failed_exports: stats.failed_exports,
             dropped_spans: stats.dropped_spans,
             exported_spans: stats.exported_spans,
+            queued_traces: stats.queued_traces,
+            queued_spans: stats.queued_spans,
+            queue_high_water: stats.queue_high_water,
+            queued_spans_high_water: stats.queued_spans_high_water,
+            batches: stats.batches,
+            batches_size: stats.batches_size,
+            batches_interval: stats.batches_interval,
+            batches_shutdown: stats.batches_shutdown,
+            batch_spans_total: stats.batch_spans_total,
+            max_batch_spans: stats.max_batch_spans,
+            batch_spans_last: stats.batch_spans_last,
         }
     }
 }

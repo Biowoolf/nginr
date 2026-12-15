@@ -1,7 +1,7 @@
 # ACME
 
 **План:** [этап 5](../../plan.md)
-**Тесты:** `src/acme.rs`, `cargo test`
+**Тесты:** `src/acme/`, `cargo test`
 
 ## Назначение
 

@@ -1,6 +1,7 @@
 //! Доступ: адрес, Basic, лимиты соединений и частоты, подмена адреса клиента.
 //! Состояние зон живёт в процессе и не выделяет `size` байт заранее.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -129,6 +130,95 @@ impl Default for RealIp {
     }
 }
 
+/// Набор методов `limit_except` из фиксированной таблицы nginx. Бит означает,
+/// что метод перечислен в блоке и обходит его ограничения. Имена методов в
+/// конфигурации сравниваются без учёта регистра (как `ngx_strcasecmp`), а
+/// метод запроса — строго по точному имени: `get` для nginx неизвестный метод,
+/// а не GET, и потому попадает под ограничения блока.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MethodMask(u16);
+
+impl MethodMask {
+    const GET: u16 = 1 << 0;
+    const HEAD: u16 = 1 << 1;
+    const POST: u16 = 1 << 2;
+    const PUT: u16 = 1 << 3;
+    const DELETE: u16 = 1 << 4;
+    const MKCOL: u16 = 1 << 5;
+    const COPY: u16 = 1 << 6;
+    const MOVE: u16 = 1 << 7;
+    const OPTIONS: u16 = 1 << 8;
+    const PROPFIND: u16 = 1 << 9;
+    const PROPPATCH: u16 = 1 << 10;
+    const LOCK: u16 = 1 << 11;
+    const UNLOCK: u16 = 1 << 12;
+    const PATCH: u16 = 1 << 13;
+
+    fn bit(token: &str) -> Option<u16> {
+        Some(match token {
+            "GET" => Self::GET,
+            "HEAD" => Self::HEAD,
+            "POST" => Self::POST,
+            "PUT" => Self::PUT,
+            "DELETE" => Self::DELETE,
+            "MKCOL" => Self::MKCOL,
+            "COPY" => Self::COPY,
+            "MOVE" => Self::MOVE,
+            "OPTIONS" => Self::OPTIONS,
+            "PROPFIND" => Self::PROPFIND,
+            "PROPPATCH" => Self::PROPPATCH,
+            "LOCK" => Self::LOCK,
+            "UNLOCK" => Self::UNLOCK,
+            "PATCH" => Self::PATCH,
+            _ => return None,
+        })
+    }
+
+    /// Добавляет метод из аргументов `limit_except`. Возвращает false для
+    /// имени вне таблицы nginx (в том числе для `all`).
+    pub fn insert_config(&mut self, name: &str) -> bool {
+        let upper = name.to_ascii_uppercase();
+        let Some(bit) = Self::bit(&upper) else {
+            return false;
+        };
+        self.0 |= bit;
+        true
+    }
+
+    /// Постобработка списка методов как в `ngx_http_core_limit_except`:
+    /// указанный GET освобождает также HEAD, а HEAD без GET не освобождает
+    /// ничего (HEAD остаётся под ограничениями блока).
+    pub fn finish_config(&mut self) {
+        if self.0 & Self::GET != 0 {
+            self.0 |= Self::HEAD;
+        } else {
+            self.0 &= !Self::HEAD;
+        }
+    }
+
+    /// Перечислен ли метод запроса в блоке (освобождён ли он от ограничений).
+    pub fn contains(self, method: &str) -> bool {
+        Self::bit(method).is_some_and(|bit| self.0 & bit != 0)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Действующая политика `limit_except` для методов, не перечисленных в
+/// блоке. `rules`/`basic` уже слиты с политикой объемлющего location по
+/// правилам nginx: собственные allow/deny заменяют внешние правила целиком,
+/// а `auth_basic` и `auth_basic_user_file` переопределяются независимо и
+/// иначе наследуются.
+#[derive(Debug, Clone)]
+pub struct LimitExcept {
+    pub methods: MethodMask,
+    pub rules: Vec<Rule>,
+    pub basic: Option<BasicAuth>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnLimit {
     pub zone: Arc<ConnZone>,
@@ -154,6 +244,11 @@ pub struct Access {
     pub conn_status: u16,
     pub conn_dry_run: bool,
     pub req_status: u16,
+    /// `limit_except` этого location; location-only, не наследуется.
+    pub limit_except: Option<LimitExcept>,
+    /// `internal;` этого location; location-only, не наследуется и не может
+    /// быть задан заголовком запроса.
+    pub internal: bool,
 }
 
 impl std::fmt::Debug for Access {
@@ -165,6 +260,8 @@ impl std::fmt::Debug for Access {
             .field("auth_request", &self.auth_request)
             .field("conn", &self.conn.len())
             .field("req", &self.req.len())
+            .field("limit_except", &self.limit_except.is_some())
+            .field("internal", &self.internal)
             .finish()
     }
 }
@@ -182,6 +279,26 @@ impl Default for Access {
             conn_status: 503,
             conn_dry_run: false,
             req_status: 503,
+            limit_except: None,
+            internal: false,
+        }
+    }
+}
+
+impl Access {
+    /// nginx применяет `limit_except` не к перечисленным, а ко всем остальным
+    /// методам: для них действует вложенная политика (свои allow/deny и
+    /// Basic, при отсутствии — унаследованные от location), остальные
+    /// проверки (`satisfy`, `auth_request`, лимиты) остаются внешними.
+    pub fn for_method<'a>(&'a self, method: &str) -> Cow<'a, Access> {
+        match &self.limit_except {
+            Some(limit) if !limit.methods.contains(method) => Cow::Owned(Access {
+                rules: limit.rules.clone(),
+                basic: limit.basic.clone(),
+                limit_except: None,
+                ..self.clone()
+            }),
+            _ => Cow::Borrowed(self),
         }
     }
 }
@@ -1001,6 +1118,82 @@ mod tests {
         assert_eq!(rules_allow(&rules, ip("10.1.2.4")), Some(true));
         assert_eq!(rules_allow(&rules, ip("127.0.0.1")), Some(true));
         assert_eq!(rules_allow(&[], ip("127.0.0.1")), None);
+    }
+
+    #[test]
+    fn limit_except_method_table_matches_nginx() {
+        let mut mask = MethodMask::default();
+        assert!(mask.insert_config("get"));
+        assert!(mask.insert_config("POST"));
+        mask.finish_config();
+        assert!(mask.contains("GET"));
+        assert!(mask.contains("HEAD"), "GET освобождает и HEAD");
+        assert!(mask.contains("POST"));
+        assert!(!mask.contains("PUT"));
+        assert!(!mask.contains("get"), "метод запроса сравнивается точно");
+        assert!(!mask.contains("TRACE"));
+        assert!(!mask.contains("all"));
+    }
+
+    #[test]
+    fn limit_except_head_without_get_does_not_exempt_head() {
+        let mut mask = MethodMask::default();
+        assert!(mask.insert_config("HEAD"));
+        mask.finish_config();
+        assert!(mask.is_empty());
+        assert!(!mask.contains("HEAD"));
+    }
+
+    #[test]
+    fn limit_except_accepts_known_names_case_insensitively_and_rejects_all() {
+        let mut mask = MethodMask::default();
+        assert!(mask.insert_config("pAtCh"));
+        assert!(mask.insert_config("UNLOCK"));
+        assert!(mask.insert_config("GET"));
+        assert!(mask.insert_config("GET"), "повтор метода допустим");
+        assert!(!mask.insert_config("all"));
+        assert!(!mask.insert_config("TRACE"));
+        assert!(!mask.insert_config("BREW"));
+        mask.finish_config();
+        assert!(mask.contains("PATCH"));
+        assert!(mask.contains("HEAD"));
+        assert!(!mask.contains("DELETE"));
+    }
+
+    #[test]
+    fn limit_except_switches_only_unlisted_methods_and_keeps_outer_policy() {
+        let mut mask = MethodMask::default();
+        mask.insert_config("GET");
+        mask.finish_config();
+        let outer = Rule {
+            allow: false,
+            target: Target::All,
+        };
+        let inner = Rule {
+            allow: true,
+            target: Target::All,
+        };
+        let access = Access {
+            rules: vec![outer.clone()],
+            satisfy: Satisfy::Any,
+            limit_except: Some(LimitExcept {
+                methods: mask,
+                rules: vec![inner.clone()],
+                basic: None,
+            }),
+            ..Access::default()
+        };
+        let get = access.for_method("GET");
+        assert_eq!(get.rules, vec![outer.clone()]);
+        let head = access.for_method("HEAD");
+        assert_eq!(head.rules, vec![outer.clone()]);
+        let post = access.for_method("POST");
+        assert_eq!(post.rules, vec![inner.clone()]);
+        assert_eq!(post.satisfy, Satisfy::Any, "satisfy наследуется");
+        assert!(post.limit_except.is_none());
+        // Нижний регистр — не GET: для nginx это неизвестный метод, он
+        // попадает под ограничения блока.
+        assert_eq!(access.for_method("get").rules, vec![inner]);
     }
 
     #[test]

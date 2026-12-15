@@ -12,12 +12,12 @@
 | дополнения | `src/extra.rs` | [extra.md](extra.md) |
 | ответ | `src/reply.rs` | [reply.md](reply.md) |
 | прокси | `src/proxy/` | [proxy.md](proxy.md) |
-| поток | `src/stream.rs` | [stream.md](stream.md) |
-| почта | `src/mail.rs` | [mail.md](mail.md) |
+| поток | `src/stream/` | [stream.md](stream.md) |
+| почта | `src/mail/` | [mail.md](mail.md) |
 | gRPC | `src/grpc/` | [grpc.md](grpc.md) |
 | приложения | `src/apps.rs` | [apps.md](apps.md) |
 | TLS | `src/tls/` | [tls.md](tls.md) |
-| ACME | `src/acme.rs` | [acme.md](acme.md) |
+| ACME | `src/acme/` | [acme.md](acme.md) |
 | доступ | `src/access.rs` | [access.md](access.md) |
 | переменные | `src/vars.rs` | [vars.md](vars.md) |
 | запуск | `src/main.rs` | [main.md](main.md) |

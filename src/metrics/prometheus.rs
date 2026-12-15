@@ -543,6 +543,41 @@ fn write_prometheus(out: &mut String, snapshot: &Snapshot) {
     write_metric(out, "nginr_trace_enabled", &[], u64::from(trace.enabled));
     for (name, help, value) in [
         (
+            "nginr_trace_queue_depth",
+            "Trace batches currently waiting in the exporter queue, excluding the worker pending buffer.",
+            trace.queued_traces,
+        ),
+        (
+            "nginr_trace_queue_spans",
+            "Spans currently waiting in queued trace batches, excluding the worker pending buffer.",
+            trace.queued_spans,
+        ),
+        (
+            "nginr_trace_queue_high_water",
+            "Maximum number of trace batches observed in the exporter queue.",
+            trace.queue_high_water,
+        ),
+        (
+            "nginr_trace_queue_spans_high_water",
+            "Maximum number of spans observed in the exporter queue.",
+            trace.queued_spans_high_water,
+        ),
+        (
+            "nginr_trace_max_batch_spans",
+            "Maximum spans observed in one flushed trace batch.",
+            trace.max_batch_spans,
+        ),
+        (
+            "nginr_trace_batch_spans_last",
+            "Spans in the most recently flushed trace batch (0 before the first flush).",
+            trace.batch_spans_last,
+        ),
+    ] {
+        write_family_header(out, name, help, "gauge");
+        write_metric(out, name, &[], value);
+    }
+    for (name, help, value) in [
+        (
             "nginr_trace_enqueued_traces",
             "Trace batches accepted into the exporter queue.",
             trace.enqueued_traces,
@@ -572,9 +607,37 @@ fn write_prometheus(out: &mut String, snapshot: &Snapshot) {
             "Spans included in successfully exported trace batches.",
             trace.exported_spans,
         ),
+        (
+            "nginr_trace_batches_total",
+            "Completed trace batch flushes, including failed export attempts and internal buffering.",
+            trace.batches,
+        ),
+        (
+            "nginr_trace_batch_spans_total",
+            "Spans in all flushed trace batches, including failed export attempts.",
+            trace.batch_spans_total,
+        ),
     ] {
         write_family_header(out, name, help, "counter");
         write_metric(out, name, &[], value);
+    }
+    write_family_header(
+        out,
+        "nginr_trace_batch_flushes_total",
+        "Trace batch flushes by trigger: batch size, interval timer or shutdown drain.",
+        "counter",
+    );
+    for (reason, value) in [
+        ("size", trace.batches_size),
+        ("interval", trace.batches_interval),
+        ("shutdown", trace.batches_shutdown),
+    ] {
+        write_metric(
+            out,
+            "nginr_trace_batch_flushes_total",
+            &[("reason", reason)],
+            value,
+        );
     }
 
     // --- Гистограммы: все 15 семейств, имена с префиксом nginr_. ---
