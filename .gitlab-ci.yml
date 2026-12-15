@@ -75,8 +75,8 @@ python-tests:
   script:
     - rm -rf .ci-python
     - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
-    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}" python -m unittest scripts.test_compare_backends scripts.test_locust_common -v
-    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}" python -m compileall -q locust scripts
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m unittest scripts.test_compare_backends scripts.test_locust_common -v
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m compileall -q locust scripts
 
 cargo-audit:
   stage: audit
@@ -121,7 +121,7 @@ bench-nightly:
     - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
   script:
     - export BENCH_PYTHON=python
-    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}" python scripts/compare_backends.py check
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S scripts/compare_backends.py check
     - cargo build --release --locked --bin nginr
     - bash scripts/bench-nightly-native.sh
   artifacts:

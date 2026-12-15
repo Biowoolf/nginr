@@ -16,9 +16,13 @@ cd "$ROOT"
 
 # GitLab shell executor и before_script ставят зависимости в проектный
 # .ci-python (PEP668-safe pip --target). Подключаем его прямо здесь, не
-# полагаясь только на экспорт PYTHONPATH родительским shell'ом.
+# полагаясь на экспорт PYTHONPATH родительским shell'ом. -S отключает
+# системные site-packages: namespace-пакет zope из target не должен
+# проигрывать системному regular-пакету zope, где нет zope.event.
+PYTHON_FLAGS=()
 if [[ -d "$ROOT/.ci-python" ]]; then
-    export PYTHONPATH="$ROOT/.ci-python${PYTHONPATH:+:$PYTHONPATH}"
+    export PYTHONPATH="$ROOT/.ci-python"
+    PYTHON_FLAGS=(-S)
 fi
 
 SCENARIO="${BENCH_SCENARIO:-http}"
@@ -88,9 +92,9 @@ if ! command -v curl >/dev/null 2>&1; then
     echo "curl не найден (нужен для проверки готовности)" >&2
     exit 1
 fi
-if ! "$PYTHON" -c "import locust, h2"; then
+if ! "$PYTHON" "${PYTHON_FLAGS[@]}" -c "import locust, h2"; then
     echo "нужны Python-зависимости: $PYTHON -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt" >&2
-    echo "python=$PYTHON PYTHONPATH=${PYTHONPATH:-<пусто>} ROOT=$ROOT" >&2
+    echo "python=$PYTHON flags=${PYTHON_FLAGS[*]:-} PYTHONPATH=${PYTHONPATH:-<пусто>} ROOT=$ROOT" >&2
     exit 1
 fi
 
@@ -144,7 +148,7 @@ fi
 
 echo "Locust (native): scenario=$SCENARIO users=$USERS duration=${DURATION}s port=$PORT"
 locust_status=0
-NGINR_STATUS_PATH="$RUN_DIR/${SCENARIO}-status.json" "$PYTHON" -m locust \
+NGINR_STATUS_PATH="$RUN_DIR/${SCENARIO}-status.json" "$PYTHON" "${PYTHON_FLAGS[@]}" -m locust \
     -f "$ROOT/locust/$SCENARIO.py" \
     --headless -u "$USERS" -r "$USERS" -t "${DURATION}s" \
     --host "http://127.0.0.1:${PORT}" \
