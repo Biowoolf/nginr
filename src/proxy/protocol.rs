@@ -241,6 +241,11 @@ pub(super) async fn finish_response(
         cache_save,
     );
     let accel_buffering = accel_buffering_override(response.headers(), proxy.ignore_headers);
+    // nginx `proxy_limit_rate` only takes effect while responses from the
+    // upstream are buffered. X-Accel-Buffering changes the effective mode
+    // for this response, just like proxy_buffering.
+    let rate = (proxy.limit_rate > 0 && accel_buffering.unwrap_or(proxy.buffers.buffering))
+        .then(|| RateLimit::new(proxy.limit_rate));
     let body = UpstreamBody {
         inner: response.into_body(),
         timeout: proxy.read_timeout,
@@ -250,6 +255,8 @@ pub(super) async fn finish_response(
         guard,
         closer,
         trace,
+        rate,
+        pending: None,
     };
     let body = match plan {
         Some(plan) => StoreBody::new(body, plan, lock).boxed(),
@@ -727,6 +734,84 @@ pub(super) struct Recycle {
     pub(super) key: PoolKey,
 }
 
+/// Token bucket shared by one response body. It paces polls of the upstream
+/// `Incoming` body: once a frame is received, only `rate` bytes per second are
+/// released to the buffering task, which in turn stops reading from the
+/// upstream socket once the proxy buffers are full. The bucket starts empty
+/// so a response cannot burst a whole second ahead of its configured rate.
+pub(super) struct RateLimit {
+    pub(super) rate: u64,
+    pub(super) tokens: u64,
+    pub(super) last: Instant,
+    pub(super) sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl RateLimit {
+    fn new(rate: u64) -> Self {
+        Self {
+            rate: rate.max(1),
+            tokens: 0,
+            last: Instant::now(),
+            sleep: None,
+        }
+    }
+
+    fn refill(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last);
+        let nanos = elapsed.as_nanos();
+        if nanos == 0 {
+            return;
+        }
+        let added = nanos.saturating_mul(self.rate as u128) / 1_000_000_000u128;
+        if added == 0 {
+            // Keep the fractional interval so very low rates still converge.
+            return;
+        }
+        self.last = now;
+        let add = added.min(u64::MAX as u128) as u64;
+        self.tokens = self.tokens.saturating_add(add).min(self.rate);
+    }
+
+    /// Returns true when the bucket holds at least `need` bytes (or a full
+    /// second's worth when the frame is larger than the bucket capacity).
+    fn poll_at_least(&mut self, need: u64, cx: &mut Context<'_>) -> bool {
+        let target = need.min(self.rate).max(1);
+        loop {
+            self.refill();
+            if self.tokens >= target {
+                self.sleep = None;
+                return true;
+            }
+            if let Some(timer) = self.sleep.as_mut() {
+                if timer.as_mut().poll(cx).is_ready() {
+                    self.sleep = None;
+                } else {
+                    return false;
+                }
+            }
+            self.refill();
+            if self.tokens >= target {
+                return true;
+            }
+            let missing = target - self.tokens;
+            let nanos = (missing as u128 * 1_000_000_000u128)
+                .div_ceil(self.rate as u128)
+                .min(u64::MAX as u128) as u64;
+            let mut timer = Box::pin(sleep(Duration::from_nanos(nanos.max(1))));
+            match timer.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    self.sleep = None;
+                }
+                Poll::Pending => {
+                    self.sleep = Some(timer);
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct UpstreamBody {
     pub(super) inner: Incoming,
     pub(super) timeout: Duration,
@@ -736,6 +821,10 @@ pub(super) struct UpstreamBody {
     pub(super) guard: Option<ConnGuard>,
     pub(super) closer: Option<Shut>,
     pub(super) trace: Option<AttemptTrace>,
+    /// `proxy_limit_rate` state; only set for buffered responses.
+    pub(super) rate: Option<RateLimit>,
+    /// Data bytes received from hyper but not yet released by the rate limit.
+    pub(super) pending: Option<Bytes>,
 }
 
 impl Drop for UpstreamBody {
@@ -766,6 +855,18 @@ impl UpstreamBody {
             trace.complete(if reused { "reused" } else { "closed" });
         }
     }
+
+    fn account_data(&mut self, len: usize) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.add_body_bytes(len as u64);
+        }
+        if let Some(left) = self.left.as_mut() {
+            *left = left.saturating_sub(len as u64);
+            if *left == 0 {
+                self.release();
+            }
+        }
+    }
 }
 
 impl Body for UpstreamBody {
@@ -777,55 +878,89 @@ impl Body for UpstreamBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if this.sleep.is_none() {
-            this.sleep = Some(Box::pin(sleep(this.timeout)));
-        }
-        if let Some(sleep) = this.sleep.as_mut() {
-            if sleep.as_mut().poll(cx).is_ready() {
-                if let Some(trace) = this.trace.take() {
-                    trace.error("timeout", Some("error"));
-                }
-                return Poll::Ready(Some(Err(io::Error::new(ErrorKind::TimedOut, "таймаут"))));
-            }
-        }
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.sleep = None;
-                this.release();
-                Poll::Ready(None)
-            }
-            Poll::Ready(Some(Ok(frame))) => {
-                this.sleep = None;
-                if let Some(data) = frame.data_ref() {
-                    if let Some(trace) = this.trace.as_mut() {
-                        trace.add_body_bytes(data.len() as u64);
+        loop {
+            if let Some(data) = this.pending.as_mut() {
+                if data.is_empty() {
+                    this.pending = None;
+                } else {
+                    let need = data.len() as u64;
+                    let ready = match this.rate.as_mut() {
+                        Some(rate) => rate.poll_at_least(need, cx),
+                        None => true,
+                    };
+                    if !ready {
+                        return Poll::Pending;
                     }
-                    if let Some(left) = this.left.as_mut() {
-                        *left = left.saturating_sub(data.len() as u64);
-                        if *left == 0 {
-                            this.release();
+                    let tokens = this.rate.as_ref().map_or(u64::MAX, |rate| rate.tokens);
+                    let take = data
+                        .len()
+                        .min(usize::try_from(tokens).unwrap_or(usize::MAX))
+                        .max(1);
+                    let out = data.split_to(take);
+                    if let Some(rate) = this.rate.as_mut() {
+                        rate.tokens = rate.tokens.saturating_sub(take as u64);
+                    }
+                    if data.is_empty() {
+                        this.pending = None;
+                    }
+                    this.account_data(out.len());
+                    return Poll::Ready(Some(Ok(Frame::data(out))));
+                }
+            }
+            if this.sleep.is_none() {
+                this.sleep = Some(Box::pin(sleep(this.timeout)));
+            }
+            if let Some(sleep) = this.sleep.as_mut() {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    if let Some(trace) = this.trace.take() {
+                        trace.error("timeout", Some("error"));
+                    }
+                    return Poll::Ready(Some(Err(io::Error::new(ErrorKind::TimedOut, "таймаут"))));
+                }
+            }
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.sleep = None;
+                    this.release();
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    this.sleep = None;
+                    match frame.into_data() {
+                        Ok(data) if !data.is_empty() && this.rate.is_some() => {
+                            this.pending = Some(data);
+                            continue;
+                        }
+                        Ok(data) => {
+                            if !data.is_empty() {
+                                this.account_data(data.len());
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+                        Err(frame) => {
+                            if frame.is_trailers() {
+                                // Сервер hyper после кадра трейлеров очищает тело
+                                // и больше его не опрашивает (не ждёт None),
+                                // поэтому возвращаем соединение в пул здесь.
+                                this.release();
+                            }
+                            return Poll::Ready(Some(Ok(frame)));
                         }
                     }
-                } else if frame.is_trailers() {
-                    // Сервер hyper после кадра трейлеров очищает тело и больше его
-                    // не опрашивает (не ждёт None), поэтому возвращаем соединение
-                    // в пул здесь. Трейлеры по HTTP завершают сообщение.
-                    this.release();
                 }
-                Poll::Ready(Some(Ok(frame)))
-            }
-            Poll::Ready(Some(Err(err))) => {
-                this.sleep = None;
-                let kind = if matches!(classify(&err), FailKind::Timeout) {
-                    "timeout"
-                } else {
-                    "upstream_reset"
-                };
-                if let Some(trace) = this.trace.take() {
-                    trace.error(kind, Some("error"));
+                Poll::Ready(Some(Err(err))) => {
+                    this.sleep = None;
+                    let kind = if matches!(classify(&err), FailKind::Timeout) {
+                        "timeout"
+                    } else {
+                        "upstream_reset"
+                    };
+                    if let Some(trace) = this.trace.take() {
+                        trace.error(kind, Some("error"));
+                    }
+                    return Poll::Ready(Some(Err(io::Error::other(err))));
                 }
-                Poll::Ready(Some(Err(io::Error::other(err))))
             }
         }
     }
@@ -973,6 +1108,8 @@ pub(super) fn take_body(delivered: Delivered, proxy: &Proxy) -> UpstreamBody {
         guard,
         closer,
         trace,
+        rate: None,
+        pending: None,
     }
 }
 
@@ -1059,6 +1196,7 @@ pub(super) async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64
     headers.insert(header::RANGE, value);
     let choice = Choice::Single(cont.addr);
     let mut carry = None;
+    let mut budget = RetryBudget::unlimited();
     match send_once(
         Once {
             method: &cont.method,
@@ -1071,6 +1209,7 @@ pub(super) async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64
         None,
         &cont.proxy,
         &cont.ctx,
+        &mut budget,
     )
     .await
     {
@@ -1098,5 +1237,245 @@ pub(super) async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64
         Attempt::ConnectReset | Attempt::SendReset | Attempt::SendInvalidHeader => {
             Err(io::Error::other("срез"))
         }
+    }
+}
+
+/// `proxy_force_ranges on`: apply HTTP byte ranges to an upstream 200
+/// response even when the upstream did not advertise `Accept-Ranges`.
+/// A known full length is required to emit 206/416 before streaming starts;
+/// unknown-length (chunked) bodies and encoded representations pass through
+/// unchanged, as they do in nginx's range filter. If the upstream honours the
+/// client's Range itself, its 206 response is returned untouched.
+pub(super) fn apply_force_ranges(
+    response: Response<RespBody>,
+    request_headers: &HeaderMap,
+    max_ranges: u32,
+) -> Response<RespBody> {
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let encoded = response
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            value
+                .to_str()
+                .map(|text| !text.trim().eq_ignore_ascii_case("identity"))
+                .unwrap_or(true)
+        });
+    if encoded {
+        return response;
+    }
+    let Some(len) = content_length(response.headers()).ok().flatten() else {
+        return response;
+    };
+    let Some(range_text) = request_headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return response;
+    };
+    use crate::reply::Ranges;
+    match crate::reply::classify_range(Some(range_text), len, max_ranges) {
+        Ranges::One { start, end } => {
+            let count = end - start + 1;
+            let (mut parts, body) = response.into_parts();
+            parts.status = StatusCode::PARTIAL_CONTENT;
+            parts.headers.remove(header::TRANSFER_ENCODING);
+            if let Ok(value) = HeaderValue::from_str(&count.to_string()) {
+                parts.headers.insert(header::CONTENT_LENGTH, value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")) {
+                parts.headers.insert(header::CONTENT_RANGE, value);
+            }
+            let body = RangeBody {
+                inner: Some(body),
+                skip: start,
+                remaining: count,
+            }
+            .boxed();
+            Response::from_parts(parts, body)
+        }
+        Ranges::Unsatisfiable { len } => {
+            let mut out = text_response(StatusCode::RANGE_NOT_SATISFIABLE);
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{len}")) {
+                out.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            out
+        }
+        Ranges::Absent | Ranges::Ignore => response,
+    }
+}
+
+struct RangeBody {
+    inner: Option<RespBody>,
+    skip: u64,
+    remaining: u64,
+}
+
+impl RangeBody {
+    /// Once the requested range has been emitted, keep consuming the rest of
+    /// the upstream body in a detached task. This lets a cache store finish
+    /// and a keepalive connection return to the pool instead of being aborted.
+    fn detach(&mut self) {
+        if let Some(mut body) = self.inner.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(
+                    handle.spawn(with_optional_context(trace::current(), async move {
+                        while let Some(frame) = body.frame().await {
+                            if frame.is_err() {
+                                break;
+                            }
+                        }
+                    })),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for RangeBody {
+    fn drop(&mut self) {
+        if self.remaining == 0 {
+            self.detach();
+        }
+    }
+}
+
+impl Body for RangeBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            this.detach();
+            return Poll::Ready(None);
+        }
+        loop {
+            let polled = match this.inner.as_mut() {
+                Some(inner) => Pin::new(inner).poll_frame(cx),
+                None => return Poll::Ready(None),
+            };
+            match polled {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.inner = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err))),
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(mut data) => {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if this.skip > 0 {
+                            let drop = this.skip.min(data.len() as u64) as usize;
+                            data = data.split_off(drop);
+                            this.skip -= drop as u64;
+                            if data.is_empty() {
+                                continue;
+                            }
+                        }
+                        let take = (data.len() as u64).min(this.remaining) as usize;
+                        let out = if take < data.len() {
+                            data.split_to(take)
+                        } else {
+                            data
+                        };
+                        this.remaining -= take as u64;
+                        if this.remaining == 0 {
+                            this.detach();
+                        }
+                        return Poll::Ready(Some(Ok(Frame::data(out))));
+                    }
+                    Err(frame) => return Poll::Ready(Some(Ok(frame))),
+                },
+            }
+        }
+    }
+}
+
+/// Client-disconnect wrapper for `proxy_ignore_client_abort on`. While the
+/// client is reading normally, frames flow straight through. If the response
+/// body is dropped before EOF, ownership of the inner body moves to a detached
+/// task that drains it to completion. For a cached response this finishes
+/// `StoreBody`; for a buffered response this finishes the fill task. Upstream
+/// read timeouts inside the body still bound a stalled upstream.
+pub(super) fn ignore_client_abort_response(response: Response<RespBody>) -> Response<RespBody> {
+    let (parts, body) = response.into_parts();
+    let body = IgnoreAbortBody {
+        inner: Some(body),
+        done: false,
+    }
+    .boxed();
+    Response::from_parts(parts, body)
+}
+
+struct IgnoreAbortBody {
+    inner: Option<RespBody>,
+    done: bool,
+}
+
+impl Body for IgnoreAbortBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        let polled = match this.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll_frame(cx),
+            None => {
+                this.done = true;
+                return Poll::Ready(None);
+            }
+        };
+        match polled {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                this.done = true;
+                this.inner = None;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(err))) => {
+                this.done = true;
+                this.inner = None;
+                Poll::Ready(Some(Err(err)))
+            }
+        }
+    }
+}
+
+impl Drop for IgnoreAbortBody {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let Some(mut body) = self.inner.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        drop(
+            handle.spawn(with_optional_context(trace::current(), async move {
+                while let Some(frame) = body.frame().await {
+                    if frame.is_err() {
+                        break;
+                    }
+                }
+            })),
+        );
     }
 }

@@ -99,8 +99,22 @@ pub struct Proxy {
     pub http_11: bool,
     pub next_error: bool,
     pub next_timeout: bool,
+    /// `proxy_next_upstream invalid_header` (default off in nginx).
+    pub next_invalid_header: bool,
     pub next_non_idempotent: bool,
     pub next_status: Vec<u16>,
+    /// `proxy_intercept_errors on` (default off).
+    pub intercept_errors: bool,
+    /// `proxy_ignore_client_abort on` (default off).
+    pub ignore_client_abort: bool,
+    /// `proxy_next_upstream_timeout`; zero disables the retry window.
+    pub next_upstream_timeout: Duration,
+    /// `proxy_next_upstream_tries`; zero means unlimited, including first try.
+    pub next_upstream_tries: u32,
+    /// `proxy_limit_rate` in bytes/second; zero disables the limit.
+    pub limit_rate: u64,
+    /// `proxy_force_ranges on` (default off).
+    pub force_ranges: bool,
     pub host_label: String,
     pub cache: Option<Arc<CacheZone>>,
     pub cache_key: Template,
@@ -453,6 +467,20 @@ pub async fn forward_empty(
     .await
 }
 
+/// HTTP-layer entry point for `proxy_force_ranges on` (PROXY-05).
+pub(crate) fn force_ranges_response(
+    response: Response<RespBody>,
+    request_headers: &HeaderMap,
+    max_ranges: u32,
+) -> Response<RespBody> {
+    protocol::apply_force_ranges(response, request_headers, max_ranges)
+}
+
+/// HTTP-layer entry point for `proxy_ignore_client_abort on` (PROXY-05).
+pub(crate) fn ignore_client_abort_response(response: Response<RespBody>) -> Response<RespBody> {
+    protocol::ignore_client_abort_response(response)
+}
+
 struct Drive {
     method: Method,
     version: Version,
@@ -792,7 +820,13 @@ async fn drive_inner(
     let mut last_invalid_header = false;
     let mut attempted = false;
     let mut attempt_seq = 0u64;
+    let mut retry_budget = RetryBudget::new(proxy);
     loop {
+        // `proxy_next_upstream_timeout`/`_tries` only gate starting another
+        // attempt; an attempt already in progress is never interrupted.
+        if attempted && !retry_budget.retry_allowed() {
+            break;
+        }
         let held = match &proxy.target {
             Target::Addr(addr) => {
                 if single_used {
@@ -855,6 +889,7 @@ async fn drive_inner(
             ProxyStats::add(&proxy.stats.retries_total, 1);
         }
         attempted = true;
+        retry_budget.record();
         attempt_seq = attempt_seq.saturating_add(1);
         match send_once(
             Once {
@@ -868,51 +903,58 @@ async fn drive_inner(
             input.replay.clone(),
             proxy,
             &ctx,
+            &mut retry_budget,
         )
         .await
         {
             Attempt::Limit => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
             Attempt::ConnectTimeout => {
                 mark(&choice, false);
+                last_status = None;
                 last_timeout = true;
                 last_invalid_header = false;
-                if allows && proxy.next_timeout {
+                if allows && proxy.next_timeout && retry_budget.retry_allowed() {
                     continue;
                 }
                 break;
             }
             Attempt::ConnectReset => {
                 mark(&choice, false);
+                last_status = None;
                 last_timeout = false;
                 last_invalid_header = false;
-                if allows && proxy.next_error {
+                if allows && proxy.next_error && retry_budget.retry_allowed() {
                     continue;
                 }
                 break;
             }
             Attempt::SendTimeout => {
                 mark(&choice, false);
+                last_status = None;
                 last_timeout = true;
                 last_invalid_header = false;
-                if allows && proxy.next_timeout && replayable {
+                if allows && proxy.next_timeout && replayable && retry_budget.retry_allowed() {
                     continue;
                 }
                 break;
             }
             Attempt::SendReset => {
                 mark(&choice, false);
+                last_status = None;
                 last_timeout = false;
                 last_invalid_header = false;
-                if allows && proxy.next_error && replayable {
+                if allows && proxy.next_error && replayable && retry_budget.retry_allowed() {
                     continue;
                 }
                 break;
             }
             Attempt::SendInvalidHeader => {
                 mark(&choice, false);
+                last_status = None;
                 last_timeout = false;
                 last_invalid_header = true;
-                if allows && proxy.next_error && replayable {
+                if allows && proxy.next_invalid_header && replayable && retry_budget.retry_allowed()
+                {
                     continue;
                 }
                 break;
@@ -924,10 +966,15 @@ async fn drive_inner(
                 }
                 delivered.guard = guard;
                 let status = delivered.response.status().as_u16();
-                if allows && replayable && proxy.next_status.contains(&status) {
+                if allows
+                    && replayable
+                    && proxy.next_status.contains(&status)
+                    && retry_budget.retry_allowed()
+                {
                     mark(&choice, false);
                     last_status = Some(delivered);
                     last_timeout = false;
+                    last_invalid_header = false;
                     continue;
                 }
                 mark(&choice, true);

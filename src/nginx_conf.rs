@@ -2639,13 +2639,38 @@ fn finish_server(
                 continue;
             }
             if let Some(pass) = location.pass {
-                if has_files {
-                    return Err(ConfigError::Invalid("proxy_pass вместе с файлами".into()));
-                }
+                // PROXY-05: `error_page` (and the root/alias it resolves
+                // against) is compatible with proxy_pass. The upstream
+                // response is served normally; the effective Files metadata
+                // is used only when `proxy_intercept_errors on` matches an
+                // error_page status. try_files still runs in precontent,
+                // just like app locations (index remains static-only).
+                let (proxy_root, proxy_alias) = if location.alias.is_some() {
+                    (None, location.alias.clone())
+                } else {
+                    (location.root.clone().or_else(|| server.root.clone()), None)
+                };
+                let proxy_index = location.index.clone().or_else(|| server.index.clone());
+                let proxy_error_page = location
+                    .error_page
+                    .clone()
+                    .or_else(|| server.error_page.clone());
+                let proxy_own = file_args(
+                    &proxy_root,
+                    &proxy_alias,
+                    &proxy_index,
+                    &location.try_files,
+                    &proxy_error_page,
+                );
+                let proxy_files = if proxy_own.any() {
+                    Some(build_files(&proxy_own, server_files.as_ref())?)
+                } else {
+                    server_files.clone()
+                };
                 let proxy = build_proxy(&location.kind, pass, &location.draft, upstreams, caches)?;
                 locations.push(Location {
                     kind: location.kind,
-                    files: None,
+                    files: proxy_files,
                     proxy: Some(proxy),
                     grpc: None,
                     app: None,
@@ -3461,8 +3486,26 @@ struct ProxyDraft {
     http_11: Option<bool>,
     next_error: bool,
     next_timeout: bool,
+    next_invalid_header: bool,
     next_non_idempotent: bool,
     next_status: Vec<u16>,
+    /// `proxy_intercept_errors`, `proxy_ignore_client_abort`,
+    /// `proxy_force_ranges`: флаги с наследованием и запретом повтора на
+    /// одном уровне (nginx `ngx_conf_set_flag_slot`).
+    intercept_errors: Option<bool>,
+    intercept_errors_local: bool,
+    ignore_client_abort: Option<bool>,
+    ignore_client_abort_local: bool,
+    force_ranges: Option<bool>,
+    force_ranges_local: bool,
+    /// `proxy_next_upstream_timeout` (0 — без ограничения), `_tries`
+    /// (0 — без ограничения), `proxy_limit_rate` (байт/с, 0 — off).
+    next_upstream_timeout: Option<Duration>,
+    next_upstream_timeout_local: bool,
+    next_upstream_tries: Option<u32>,
+    next_upstream_tries_local: bool,
+    limit_rate: Option<u64>,
+    limit_rate_local: bool,
     cache_zone: Option<String>,
     cache_off: bool,
     cache_key: Option<vars::Template>,
@@ -3610,8 +3653,21 @@ fn fresh_draft() -> ProxyDraft {
         http_11: None,
         next_error: true,
         next_timeout: true,
+        next_invalid_header: false,
         next_non_idempotent: false,
         next_status: Vec::new(),
+        intercept_errors: None,
+        intercept_errors_local: false,
+        ignore_client_abort: None,
+        ignore_client_abort_local: false,
+        force_ranges: None,
+        force_ranges_local: false,
+        next_upstream_timeout: None,
+        next_upstream_timeout_local: false,
+        next_upstream_tries: None,
+        next_upstream_tries_local: false,
+        limit_rate: None,
+        limit_rate_local: false,
         cache_zone: None,
         cache_off: false,
         cache_key: None,
@@ -3690,6 +3746,12 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.pass_request_headers_local = false;
     draft.pass_request_body_local = false;
     draft.ignore_headers_local = false;
+    draft.intercept_errors_local = false;
+    draft.ignore_client_abort_local = false;
+    draft.force_ranges_local = false;
+    draft.next_upstream_timeout_local = false;
+    draft.next_upstream_tries_local = false;
+    draft.limit_rate_local = false;
     draft.valid_here = false;
     draft.methods_here = false;
     draft.bypass_here = false;
@@ -3755,6 +3817,12 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_send_timeout"
             | "proxy_http_version"
             | "proxy_next_upstream"
+            | "proxy_next_upstream_timeout"
+            | "proxy_next_upstream_tries"
+            | "proxy_intercept_errors"
+            | "proxy_ignore_client_abort"
+            | "proxy_limit_rate"
+            | "proxy_force_ranges"
             | "proxy_cache"
             | "proxy_cache_valid"
             | "proxy_cache_key"
@@ -4176,6 +4244,63 @@ fn apply_proxy(
             }
             draft.temp_path = Some((path, levels));
         }
+        "proxy_next_upstream_timeout" => {
+            if draft.next_upstream_timeout_local {
+                return Err(placed.invalid("proxy_next_upstream_timeout: директива уже задана"));
+            }
+            draft.next_upstream_timeout = Some(one_time(args, placed)?);
+            draft.next_upstream_timeout_local = true;
+        }
+        "proxy_next_upstream_tries" => {
+            if draft.next_upstream_tries_local {
+                return Err(placed.invalid("proxy_next_upstream_tries: директива уже задана"));
+            }
+            let text = one_string(args, placed)?;
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(placed.invalid(format!("proxy_next_upstream_tries: не число ({text})")));
+            }
+            let value: u32 = text.parse().map_err(|_| {
+                placed.invalid(format!("proxy_next_upstream_tries: не число ({text})"))
+            })?;
+            draft.next_upstream_tries = Some(value);
+            draft.next_upstream_tries_local = true;
+        }
+        "proxy_intercept_errors" => {
+            if draft.intercept_errors_local {
+                return Err(placed.invalid("proxy_intercept_errors: директива уже задана"));
+            }
+            draft.intercept_errors = Some(on_off(args, placed, name)?);
+            draft.intercept_errors_local = true;
+        }
+        "proxy_ignore_client_abort" => {
+            if draft.ignore_client_abort_local {
+                return Err(placed.invalid("proxy_ignore_client_abort: директива уже задана"));
+            }
+            draft.ignore_client_abort = Some(on_off(args, placed, name)?);
+            draft.ignore_client_abort_local = true;
+        }
+        "proxy_force_ranges" => {
+            if draft.force_ranges_local {
+                return Err(placed.invalid("proxy_force_ranges: директива уже задана"));
+            }
+            draft.force_ranges = Some(on_off(args, placed, name)?);
+            draft.force_ranges_local = true;
+        }
+        "proxy_limit_rate" => {
+            if draft.limit_rate_local {
+                return Err(placed.invalid("proxy_limit_rate: директива уже задана"));
+            }
+            let text = one_string(args, placed)?;
+            if text.contains('$') {
+                return Err(
+                    placed.invalid("proxy_limit_rate: переменные в rate ещё не принимаются")
+                );
+            }
+            let rate = parse_size(&text)
+                .map_err(|_| placed.invalid(format!("proxy_limit_rate: не размер ({text})")))?;
+            draft.limit_rate = Some(rate);
+            draft.limit_rate_local = true;
+        }
         "proxy_next_upstream" => {
             if args.is_empty() {
                 return Err(placed.invalid("proxy_next_upstream без аргументов"));
@@ -4186,24 +4311,27 @@ fn apply_proxy(
                 }
                 draft.next_error = false;
                 draft.next_timeout = false;
+                draft.next_invalid_header = false;
                 draft.next_non_idempotent = false;
                 draft.next_status.clear();
                 return Ok(());
             }
             draft.next_error = false;
             draft.next_timeout = false;
+            draft.next_invalid_header = false;
             draft.next_non_idempotent = false;
             draft.next_status.clear();
             for arg in args {
                 match arg.as_str() {
-                    "error" | "invalid_header" => draft.next_error = true,
+                    "error" => draft.next_error = true,
+                    "invalid_header" => draft.next_invalid_header = true,
                     "timeout" => draft.next_timeout = true,
                     "non_idempotent" => draft.next_non_idempotent = true,
                     other if other.starts_with("http_") => {
                         let code: u16 = other[5..]
                             .parse()
                             .map_err(|_| placed.invalid(format!("proxy_next_upstream: {other}")))?;
-                        if !(100..600).contains(&code) {
+                        if !(300..=599).contains(&code) {
                             return Err(placed.invalid(format!("proxy_next_upstream: {other}")));
                         }
                         draft.next_status.push(code);
@@ -5933,8 +6061,15 @@ fn build_proxy(
         http_11: draft.http_11.unwrap_or(false),
         next_error: draft.next_error,
         next_timeout: draft.next_timeout,
+        next_invalid_header: draft.next_invalid_header,
         next_non_idempotent: draft.next_non_idempotent,
         next_status: draft.next_status.clone(),
+        intercept_errors: draft.intercept_errors.unwrap_or(false),
+        ignore_client_abort: draft.ignore_client_abort.unwrap_or(false),
+        next_upstream_timeout: draft.next_upstream_timeout.unwrap_or(Duration::ZERO),
+        next_upstream_tries: draft.next_upstream_tries.unwrap_or(0),
+        limit_rate: draft.limit_rate.unwrap_or(0),
+        force_ranges: draft.force_ranges.unwrap_or(false),
         host_label,
         cache,
         cache_key: draft
@@ -14998,5 +15133,156 @@ mod tests {
         let config = load(&conf.join("nginx.conf")).unwrap();
         assert!(config.sites[0].locations[0].app.is_some());
         assert!(config.sites[0].locations[1].app.is_some());
+    }
+
+    #[test]
+    fn proxy_error_retry_rate_policy_inherits_overrides_and_validates() {
+        // Defaults: interception/abort-ignore/force-ranges off, no retry
+        // budget limits, no rate limit; nginx next_upstream defaults are
+        // error timeout (invalid_header is a separate default-off flag).
+        let default =
+            config_with_location("location /a { proxy_pass http://127.0.0.1:9; }").unwrap();
+        let proxy = default.sites[0].locations[0].proxy.as_ref().unwrap();
+        assert!(!proxy.intercept_errors);
+        assert!(!proxy.ignore_client_abort);
+        assert!(!proxy.force_ranges);
+        assert_eq!(proxy.next_upstream_timeout, Duration::ZERO);
+        assert_eq!(proxy.next_upstream_tries, 0);
+        assert_eq!(proxy.limit_rate, 0);
+        assert!(proxy.next_error && proxy.next_timeout);
+        assert!(!proxy.next_invalid_header && proxy.next_status.is_empty());
+
+        let config = text_config(
+            r#"events {} http {
+                proxy_intercept_errors on;
+                proxy_ignore_client_abort on;
+                proxy_force_ranges on;
+                proxy_next_upstream_timeout 1500ms;
+                proxy_next_upstream_tries 3;
+                proxy_limit_rate 2k;
+                proxy_next_upstream error timeout invalid_header http_500 http_503;
+                server {
+                    listen 127.0.0.1:9; root t;
+                    location /inherit { proxy_pass http://127.0.0.1:9; }
+                    location /override {
+                        proxy_intercept_errors off;
+                        proxy_ignore_client_abort off;
+                        proxy_force_ranges off;
+                        proxy_next_upstream_timeout 2s;
+                        proxy_next_upstream_tries 1;
+                        proxy_limit_rate 0;
+                        proxy_next_upstream off;
+                        proxy_pass http://127.0.0.1:9;
+                    }
+                }
+                server {
+                    listen 127.0.0.1:9; root t;
+                    proxy_intercept_errors off;
+                    proxy_ignore_client_abort off;
+                    proxy_force_ranges off;
+                    proxy_next_upstream_timeout 0;
+                    proxy_next_upstream_tries 0;
+                    proxy_limit_rate 0;
+                    location /server { proxy_pass http://127.0.0.1:9; }
+                    location /back {
+                        proxy_intercept_errors on;
+                        proxy_ignore_client_abort on;
+                        proxy_force_ranges on;
+                        proxy_next_upstream_timeout 1m;
+                        proxy_next_upstream_tries 7;
+                        proxy_limit_rate 64k;
+                        proxy_next_upstream error invalid_header http_404;
+                        proxy_pass http://127.0.0.1:9;
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let inherit = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        assert!(inherit.intercept_errors && inherit.ignore_client_abort && inherit.force_ranges);
+        assert_eq!(inherit.next_upstream_timeout, Duration::from_millis(1500));
+        assert_eq!(inherit.next_upstream_tries, 3);
+        assert_eq!(inherit.limit_rate, 2048);
+        assert!(inherit.next_error && inherit.next_timeout && inherit.next_invalid_header);
+        assert_eq!(inherit.next_status, vec![500, 503]);
+
+        let over = config.sites[0].locations[1].proxy.as_ref().unwrap();
+        assert!(!over.intercept_errors && !over.ignore_client_abort && !over.force_ranges);
+        assert_eq!(over.next_upstream_timeout, Duration::from_secs(2));
+        assert_eq!(over.next_upstream_tries, 1);
+        assert_eq!(over.limit_rate, 0);
+        assert!(!over.next_error && !over.next_timeout && !over.next_invalid_header);
+        assert!(over.next_status.is_empty());
+
+        let server = config.sites[1].locations[0].proxy.as_ref().unwrap();
+        assert!(!server.intercept_errors && !server.ignore_client_abort && !server.force_ranges);
+        assert_eq!(server.next_upstream_timeout, Duration::ZERO);
+        assert_eq!(server.next_upstream_tries, 0);
+        assert_eq!(server.limit_rate, 0);
+        // next_upstream list itself was inherited from http.
+        assert!(server.next_error && server.next_timeout && server.next_invalid_header);
+        assert_eq!(server.next_status, vec![500, 503]);
+
+        let back = config.sites[1].locations[1].proxy.as_ref().unwrap();
+        assert!(back.intercept_errors && back.ignore_client_abort && back.force_ranges);
+        assert_eq!(back.next_upstream_timeout, Duration::from_secs(60));
+        assert_eq!(back.next_upstream_tries, 7);
+        assert_eq!(back.limit_rate, 64 * 1024);
+        assert!(back.next_error && !back.next_timeout && back.next_invalid_header);
+        assert_eq!(back.next_status, vec![404]);
+
+        for directive in [
+            "proxy_intercept_errors;",
+            "proxy_intercept_errors on off;",
+            "proxy_intercept_errors maybe;",
+            "proxy_intercept_errors on; proxy_intercept_errors off;",
+            "proxy_ignore_client_abort;",
+            "proxy_ignore_client_abort 1;",
+            "proxy_ignore_client_abort off; proxy_ignore_client_abort on;",
+            "proxy_force_ranges;",
+            "proxy_force_ranges no;",
+            "proxy_force_ranges on; proxy_force_ranges off;",
+            "proxy_next_upstream_timeout;",
+            "proxy_next_upstream_timeout abc;",
+            "proxy_next_upstream_timeout -1;",
+            "proxy_next_upstream_timeout 1x;",
+            "proxy_next_upstream_timeout 10s 20s;",
+            "proxy_next_upstream_timeout 1s; proxy_next_upstream_timeout 2s;",
+            "proxy_next_upstream_tries;",
+            "proxy_next_upstream_tries abc;",
+            "proxy_next_upstream_tries -1;",
+            "proxy_next_upstream_tries 1.5;",
+            "proxy_next_upstream_tries 1 2;",
+            "proxy_next_upstream_tries 1; proxy_next_upstream_tries 2;",
+            "proxy_limit_rate;",
+            "proxy_limit_rate off;",
+            "proxy_limit_rate -1;",
+            "proxy_limit_rate 1x;",
+            "proxy_limit_rate $rate;",
+            "proxy_limit_rate 1k 2k;",
+            "proxy_limit_rate 1k; proxy_limit_rate 2k;",
+            "proxy_next_upstream http_200;",
+            "proxy_next_upstream http_600;",
+            "proxy_next_upstream http_500x;",
+            "proxy_next_upstream off error;",
+        ] {
+            let text = format!("location / {{ {directive} proxy_pass http://127.0.0.1:9; }}");
+            assert!(
+                config_with_location(&text).is_err(),
+                "должно быть отклонено: {directive}"
+            );
+        }
+
+        let accepted = config_with_location(
+            "location / { proxy_limit_rate 1m; proxy_next_upstream invalid_header http_500 http_599; \
+             proxy_next_upstream_tries 0; proxy_next_upstream_timeout 0; \
+             proxy_pass http://127.0.0.1:9; }",
+        )
+        .unwrap();
+        let proxy = accepted.sites[0].locations[0].proxy.as_ref().unwrap();
+        assert_eq!(proxy.limit_rate, 1024 * 1024);
+        assert!(proxy.next_invalid_header);
+        assert_eq!(proxy.next_status, vec![500, 599]);
+        assert!(!proxy.next_error && !proxy.next_timeout);
     }
 }

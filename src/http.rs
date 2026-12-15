@@ -2141,30 +2141,73 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             // mirror_dest перебиндивает proxy_host на цель зеркала; вернём
             // основной, чтобы отложенные add_header видели правильную переменную.
             req.bind("proxy_host", proxy.host_label.clone());
-            let response = crate::proxy::forward(
-                request,
-                &location.kind,
-                proxy,
-                mirror,
-                crate::proxy::Ctx {
-                    peer: SocketAddr::new(client, peer.port()),
-                    max_body,
-                    max_header,
-                    cache_key,
-                    mirror_hop: false,
-                    slice: location.reply.slice,
-                    cache_bypass,
-                    cache_no_cache,
-                    https,
-                    server_name: req.server_name.clone(),
-                    server_addr: local.ip().to_string(),
-                    server_port: local.port(),
-                    request_id: format!("{request_id:016x}"),
-                    cache_refresh: false,
-                },
-                &target_uri,
-            )
-            .await;
+            let ctx = crate::proxy::Ctx {
+                peer: SocketAddr::new(client, peer.port()),
+                max_body,
+                max_header,
+                cache_key,
+                mirror_hop: false,
+                slice: location.reply.slice,
+                cache_bypass,
+                cache_no_cache,
+                https,
+                server_name: req.server_name.clone(),
+                server_addr: local.ip().to_string(),
+                server_port: local.port(),
+                request_id: format!("{request_id:016x}"),
+                cache_refresh: false,
+            };
+            // PROXY-05: hyper drops a request future when its client
+            // connection goes away. With `proxy_ignore_client_abort on` the
+            // whole upstream exchange therefore runs in an owned task; if
+            // the client-side route future disappears before headers, the
+            // task still consumes the response body to completion (and so
+            // finishes cache store / releases the upstream connection).
+            // Without the directive the old in-line future/cancellation
+            // semantics are preserved exactly.
+            let mut response = if proxy.ignore_client_abort {
+                let kind = location.kind.clone();
+                let forward_proxy = proxy.clone();
+                let target = target_uri.clone();
+                let trace_context = crate::trace::current();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let forward = async move {
+                        crate::proxy::forward(request, &kind, &forward_proxy, mirror, ctx, &target)
+                            .await
+                    };
+                    let response = match trace_context {
+                        Some(context) => crate::trace::in_context(context, forward).await,
+                        None => forward.await,
+                    };
+                    // If the route future is gone (client disconnect or
+                    // cancellation), tx.send gives the response back. Drain
+                    // it here instead of dropping the upstream body.
+                    if let Err(response) = tx.send(response) {
+                        let mut body = response.into_body();
+                        while let Some(frame) = body.frame().await {
+                            if frame.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                match rx.await {
+                    Ok(response) => response,
+                    Err(_) => {
+                        return finish(
+                            text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                            reply,
+                            false,
+                            guard,
+                            &req,
+                        )
+                    }
+                }
+            } else {
+                crate::proxy::forward(request, &location.kind, proxy, mirror, ctx, &target_uri)
+                    .await
+            };
             if !deferred_headers.is_empty() {
                 let status = response
                     .extensions()
@@ -2173,6 +2216,39 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                     .unwrap_or("");
                 req.bind("upstream_cache_status", status.to_string());
                 finish_deferred_headers(&mut reply, &deferred_headers, &mut req);
+            }
+            if proxy.force_ranges {
+                response =
+                    crate::proxy::force_ranges_response(response, &ask.headers, reply.max_ranges);
+            }
+            // PROXY-05: like fastcgi_intercept_errors, an upstream response
+            // is replaced by the configured error_page only when interception
+            // is enabled AND the effective error_page map has an entry for
+            // the upstream status. This also covers the 502/504 produced by
+            // this proxy layer (e.g. a refused upstream connect).
+            if proxy.intercept_errors {
+                let status = response.status();
+                if status.as_u16() >= 300 {
+                    if let Some(files) = &location.files {
+                        if files.error_page.contains_key(&status.as_u16()) {
+                            let head = ask.method == Method::HEAD;
+                            let mut page =
+                                error_response(files, status, head, &reply, &ask.headers).await;
+                            // nginx carries WWW-Authenticate from an intercepted
+                            // 401 response to the error page (and nothing else).
+                            if status == StatusCode::UNAUTHORIZED {
+                                for value in response.headers().get_all(header::WWW_AUTHENTICATE) {
+                                    page.headers_mut()
+                                        .append(header::WWW_AUTHENTICATE, value.clone());
+                                }
+                            }
+                            return finish(page, reply, false, guard, &req);
+                        }
+                    }
+                }
+            }
+            if proxy.ignore_client_abort {
+                response = crate::proxy::ignore_client_abort_response(response);
             }
             return finish(response, reply, true, guard, &req);
         }

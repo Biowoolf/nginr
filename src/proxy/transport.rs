@@ -205,12 +205,58 @@ impl AsyncWrite for SharedIo {
     }
 }
 
+/// Per-request budget for `proxy_next_upstream_tries` and
+/// `proxy_next_upstream_timeout`. Zero means no limit. The first attempt is
+/// always allowed; both limits gate retries, including the fresh-connection
+/// retry of a stale pooled keepalive connection.
+pub(super) struct RetryBudget {
+    started: Instant,
+    attempts: u32,
+    max_tries: u32,
+    timeout: Duration,
+}
+
+impl RetryBudget {
+    pub(super) fn new(proxy: &Proxy) -> Self {
+        Self {
+            started: Instant::now(),
+            attempts: 0,
+            max_tries: proxy.next_upstream_tries,
+            timeout: proxy.next_upstream_timeout,
+        }
+    }
+
+    pub(super) fn unlimited() -> Self {
+        Self {
+            started: Instant::now(),
+            attempts: 0,
+            max_tries: 0,
+            timeout: Duration::ZERO,
+        }
+    }
+
+    pub(super) fn retry_allowed(&self) -> bool {
+        if self.max_tries != 0 && self.attempts >= self.max_tries {
+            return false;
+        }
+        if !self.timeout.is_zero() && self.started.elapsed() >= self.timeout {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn record(&mut self) {
+        self.attempts = self.attempts.saturating_add(1);
+    }
+}
+
 pub(super) async fn send_once(
     once: Once<'_>,
     carry: &mut Option<Incoming>,
     replay: Option<Replay>,
     proxy: &Proxy,
     ctx: &Ctx,
+    budget: &mut RetryBudget,
 ) -> Attempt {
     ProxyStats::add(&proxy.stats.attempts_total, 1);
     let Once {
@@ -245,10 +291,20 @@ pub(super) async fn send_once(
                     &mut trace,
                 )
                 .await;
-                match result {
-                    Attempt::SendReset | Attempt::SendTimeout | Attempt::SendInvalidHeader => {}
-                    other => return attach_attempt_result(other, trace),
+                let retry_flag = match &result {
+                    Attempt::SendReset => Some(proxy.next_error),
+                    Attempt::SendTimeout => Some(proxy.next_timeout),
+                    Attempt::SendInvalidHeader => Some(proxy.next_invalid_header),
+                    _ => None,
+                };
+                match retry_flag {
+                    Some(enabled)
+                        if enabled && allows_retry(proxy, method) && budget.retry_allowed() => {}
+                    _ => return attach_attempt_result(result, trace),
                 }
+                budget.record();
+                ProxyStats::add(&proxy.stats.attempts_total, 1);
+                ProxyStats::add(&proxy.stats.retries_total, 1);
             }
         }
     }
