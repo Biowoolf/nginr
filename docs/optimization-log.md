@@ -604,6 +604,12 @@ Nginr сохранил ~98,2 % goodput nginx, показал чуть выше �
 - В `.gitlab-ci.yml` убрана хрупкая строка экспорта `PYTHONPATH`; `export BENCH_PYTHON=python` и установка `--target .ci-python` сохранены.
 - Проверка: YAML parses, `bash -n` чистый, native smoke из Git Bash (http,5 пользователей×5с) — **9082 запроса,0 ошибок, p50 2мс**, exit0. Ранее все шесть допустимых сценариев прошли; после этой правки проверен http. Следующий GitLab pipeline должен подтвердить job на реальном shell runner'е.
 
+## Итерация 15 — 2026-12-15: явный PYTHONPATH для проверки стенда в bench-nightly
+
+- Следующий запуск shell-runner'а показал: `pip install --target .ci-python` успешно установил все пакеты (включая locust2.48.0, h24.4.1, gevent26.9.0), но job упал раньше native-скрипта на строке `python scripts/compare_backends.py check`: `ModuleNotFoundError: No module named 'h2'`. Причина — после итерации14 из job был убран глобальный export `PYTHONPATH`, а прямая проверка стенда запускалась без проектного каталога зависимостей.
+- В `.gitlab-ci.yml` команда проверки теперь явно получает окружение на один процесс: `PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}" python scripts/compare_backends.py check`. Native-скрипт по-прежнему сам подключает `$ROOT/.ci-python`, поэтому его запуск от родительского export не зависит. Другие Python-job'ы (`unittest`, `compileall`) уже использовали явный inline `PYTHONPATH`.
+- Проверка: YAML парсится; `.ci-python` успешно создаётся установкой из лога runner'а, а обе потребительские точки теперь явно его подключают. Следующий GitLab pipeline должен пройти check и перейти к native smoke; локальный native smoke ранее прошёл (итерация14:9082 запроса,0 ошибок, p50 2мс).
+
 ## Следующие действия
 
 1. Реализовать TRACE-001 по отдельному плану [tracing-task.md](tracing-task.md): сначала контекст/HTTP root/OTLP bounded exporter, затем критические дочерние спаны.
