@@ -446,6 +446,9 @@ struct Limits {
     shutdown_timeout: Option<Duration>,
     /// Принятые compatibility-hint директивы P0-04, по одному разу на имя.
     hints: BTreeSet<&'static str>,
+    /// Предупреждения времени загрузки конфига, не привязанные к hint-именам
+    /// (например, явный небезопасный `proxy_ssl_verify off`).
+    warnings: BTreeSet<String>,
     /// `log_format` (включая встроенный combined); живёт на время разбора.
     log_formats: HashMap<String, Arc<LogFormat>>,
     /// Один append-обработчик на путь для всех access_log/error_log.
@@ -683,6 +686,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         write_timeout: None,
         shutdown_timeout: None,
         hints: BTreeSet::new(),
+        warnings: BTreeSet::new(),
         log_formats: fresh_log_formats(),
         log_files: HashMap::new(),
     };
@@ -807,6 +811,12 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         (Some(value), None) | (None, Some(value)) => value,
         (None, None) => Duration::from_secs(60),
     };
+    let mut warnings: Vec<String> = limits
+        .hints
+        .iter()
+        .map(|name| compat_hint_warning(name))
+        .collect();
+    warnings.extend(limits.warnings.iter().cloned());
     Ok(Config {
         listen,
         max_connections: in_range(
@@ -847,11 +857,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         serve_http,
         stream,
         mail,
-        warnings: limits
-            .hints
-            .iter()
-            .map(|name| compat_hint_warning(name))
-            .collect(),
+        warnings,
         error_log,
     })
 }
@@ -1194,7 +1200,15 @@ fn parse_http(
                 caches.insert(zone.name().to_string(), zone);
             }
             Stmt::Dir { name, args, .. } if is_proxy_directive(name) => {
-                apply_proxy(name, args, &placed, &mut inherit.proxy, &known)?;
+                apply_proxy(
+                    name,
+                    args,
+                    &placed,
+                    &mut inherit.proxy,
+                    &known,
+                    base,
+                    limits,
+                )?;
             }
             Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
                 apply_grpc(name, args, &placed, &mut inherit.grpc, base)?;
@@ -2015,7 +2029,7 @@ fn parse_server(
                 return Err(placed.invalid("директива large_client_header_buffers не в этом блоке"));
             }
             Stmt::Dir { name, args, .. } if is_proxy_directive(name) => {
-                apply_proxy(name, args, &placed, &mut draft, known)?;
+                apply_proxy(name, args, &placed, &mut draft, known, base, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
                 apply_grpc(name, args, &placed, &mut grpc_draft, base)?;
@@ -2280,7 +2294,7 @@ fn parse_location_block(
                 parse_app_pass_into(name, args, &placed, &mut location)?;
             }
             Stmt::Dir { name, args, .. } if is_proxy_directive(name) => {
-                apply_proxy(name, args, &placed, &mut draft, script.known)?;
+                apply_proxy(name, args, &placed, &mut draft, script.known, base, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
                 apply_grpc(name, args, &placed, &mut grpc_draft, base)?;
@@ -2885,11 +2899,28 @@ struct ProxyDraft {
     stale_here: bool,
     mirror: Option<String>,
     mirror_body: Option<bool>,
+    ssl_server_name: Option<bool>,
+    ssl_name: Option<String>,
+    ssl_verify: Option<bool>,
+    ssl_trusted_certificate: Option<PathBuf>,
+    ssl_protocols: Option<(bool, bool)>,
+    ssl_certificate: Option<PathBuf>,
+    ssl_certificate_key: Option<PathBuf>,
+    ssl_session_reuse: Option<bool>,
+    /// Директивы proxy_ssl_*, уже заданные на этом уровне (nginx-подобный
+    /// duplicate error). Сбрасывается при входе в дочерний контекст.
+    ssl_seen: Vec<String>,
 }
 
 struct ParsedPass {
     target: PassTarget,
     uri: Option<String>,
+    tls: bool,
+    /// Логическое имя цели без порта для TLS-проверки/SNI (хост из
+    /// proxy_pass или имя upstream-группы), а не выбранный SocketAddr.
+    tls_host: String,
+    /// Значение `$proxy_host`/Host по умолчанию: логический authority.
+    host_label: String,
 }
 
 enum PassTarget {
@@ -2923,6 +2954,15 @@ fn fresh_draft() -> ProxyDraft {
         stale_here: false,
         mirror: None,
         mirror_body: None,
+        ssl_server_name: None,
+        ssl_name: None,
+        ssl_verify: None,
+        ssl_trusted_certificate: None,
+        ssl_protocols: None,
+        ssl_certificate: None,
+        ssl_certificate_key: None,
+        ssl_session_reuse: None,
+        ssl_seen: Vec::new(),
     }
 }
 
@@ -2932,6 +2972,7 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.valid_here = false;
     draft.methods_here = false;
     draft.stale_here = false;
+    draft.ssl_seen.clear();
     draft
 }
 
@@ -2962,6 +3003,21 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_store_access"
             | "mirror"
             | "mirror_request_body"
+            | "proxy_ssl_server_name"
+            | "proxy_ssl_name"
+            | "proxy_ssl_verify"
+            | "proxy_ssl_trusted_certificate"
+            | "proxy_ssl_verify_depth"
+            | "proxy_ssl_protocols"
+            | "proxy_ssl_certificate"
+            | "proxy_ssl_certificate_key"
+            | "proxy_ssl_session_reuse"
+            | "proxy_ssl_ciphers"
+            | "proxy_ssl_crl"
+            | "proxy_ssl_password_file"
+            | "proxy_ssl_conf_command"
+            | "proxy_ssl_certificate_cache"
+            | "proxy_ssl_key_log"
     )
 }
 
@@ -2971,6 +3027,8 @@ fn apply_proxy(
     placed: &Placed,
     draft: &mut ProxyDraft,
     known: &HashSet<String>,
+    base: &Path,
+    limits: &mut Limits,
 ) -> Result<(), ConfigError> {
     match name {
         "proxy_set_header" => {
@@ -3085,9 +3143,99 @@ fn apply_proxy(
         | "proxy_store_access" => {
             return Err(placed.invalid(format!("{name} ещё не принимается")));
         }
+        "proxy_ssl_server_name" => {
+            ssl_once(draft, name, placed)?;
+            draft.ssl_server_name = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_name" => {
+            ssl_once(draft, name, placed)?;
+            let value = one_string(args, placed)?;
+            if !crate::tls::valid_client_name(&value) {
+                return Err(placed.invalid(
+                    "proxy_ssl_name: только литеральное DNS-имя или IP без порта, схемы, пути и $",
+                ));
+            }
+            draft.ssl_name = Some(value);
+        }
+        "proxy_ssl_verify" => {
+            ssl_once(draft, name, placed)?;
+            let value = on_off(args, placed, name)?;
+            draft.ssl_verify = Some(value);
+            if !value {
+                limits.warnings.insert(
+                    "proxy_ssl_verify off: проверка TLS-сертификата upstream отключена (небезопасно)"
+                        .to_string(),
+                );
+            }
+        }
+        "proxy_ssl_trusted_certificate" => {
+            ssl_once(draft, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            draft.ssl_trusted_certificate = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_protocols" => {
+            ssl_once(draft, name, placed)?;
+            draft.ssl_protocols = Some(parse_proxy_protocols(args, placed)?);
+        }
+        "proxy_ssl_certificate" => {
+            ssl_once(draft, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            draft.ssl_certificate = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_certificate_key" => {
+            ssl_once(draft, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            draft.ssl_certificate_key = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_session_reuse" => {
+            ssl_once(draft, name, placed)?;
+            draft.ssl_session_reuse = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_verify_depth"
+        | "proxy_ssl_ciphers"
+        | "proxy_ssl_crl"
+        | "proxy_ssl_password_file"
+        | "proxy_ssl_conf_command"
+        | "proxy_ssl_certificate_cache"
+        | "proxy_ssl_key_log" => {
+            return Err(placed.invalid(format!("{name} не поддерживается")));
+        }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
     Ok(())
+}
+
+fn ssl_once(draft: &mut ProxyDraft, name: &str, placed: &Placed) -> Result<(), ConfigError> {
+    if draft.ssl_seen.iter().any(|item| item == name) {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    draft.ssl_seen.push(name.to_string());
+    Ok(())
+}
+
+fn parse_proxy_protocols(args: &[String], placed: &Placed) -> Result<(bool, bool), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("proxy_ssl_protocols пуст"));
+    }
+    let mut tls12 = false;
+    let mut tls13 = false;
+    for arg in args {
+        match arg.as_str() {
+            "TLSv1.2" => tls12 = true,
+            "TLSv1.3" => tls13 = true,
+            "TLSv1" | "TLSv1.1" | "SSLv2" | "SSLv3" => {
+                return Err(placed.invalid("proxy_ssl_protocols: TLS ниже 1.2 не принимается"));
+            }
+            _ => return Err(placed.invalid(format!("proxy_ssl_protocols: {arg}"))),
+        }
+    }
+    if !tls12 && !tls13 {
+        return Err(placed.invalid("proxy_ssl_protocols пуст"));
+    }
+    Ok((tls12, tls13))
 }
 
 fn parse_cache_valid(
@@ -3662,11 +3810,12 @@ fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, Conf
     if raw.contains('$') {
         return Err(placed.invalid("переменные в proxy_pass ещё не принимаются"));
     }
-    if raw.starts_with("https://") {
-        return Err(placed.invalid("https в proxy_pass ещё не принимается"));
-    }
-    let Some(rest) = raw.strip_prefix("http://") else {
-        return Err(placed.invalid("proxy_pass: http://адрес"));
+    let (tls, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(placed.invalid("proxy_pass: http:// или https://адрес"));
     };
     if rest.is_empty() || rest.contains('@') {
         return Err(placed.invalid("proxy_pass: адрес"));
@@ -3683,14 +3832,57 @@ fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, Conf
             return Err(placed.invalid("proxy_pass: путь"));
         }
     }
-    let target = if let Ok(addr) = socket_from_host(authority) {
+    let default_port = if tls { 443 } else { 80 };
+    let target = if let Ok(addr) = socket_with_port(authority, default_port) {
         PassTarget::Addr(addr)
     } else if upstream_name(authority) {
         PassTarget::Name(authority.to_string())
     } else {
         return Err(placed.invalid("proxy_pass: адрес или upstream"));
     };
-    Ok(ParsedPass { target, uri })
+    let tls_host = match &target {
+        PassTarget::Addr(_) => authority_host(authority),
+        PassTarget::Name(name) => name.clone(),
+    };
+    let host_label = match &target {
+        PassTarget::Addr(addr) => {
+            let host = authority_host(authority);
+            let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]")
+            } else {
+                host
+            };
+            if addr.port() == default_port {
+                host
+            } else {
+                format!("{host}:{}", addr.port())
+            }
+        }
+        PassTarget::Name(name) => name.clone(),
+    };
+    Ok(ParsedPass {
+        target,
+        uri,
+        tls,
+        tls_host,
+        host_label,
+    })
+}
+
+/// Хост из authority без порта и квадратных скобок IPv6 (логическое имя).
+fn authority_host(authority: &str) -> String {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.to_string();
+        }
+    }
+    if let Ok(addr) = authority.parse::<SocketAddr>() {
+        return addr.ip().to_string();
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => host.to_string(),
+        _ => authority.to_string(),
+    }
 }
 
 fn upstream_name(text: &str) -> bool {
@@ -3742,7 +3934,14 @@ fn build_proxy(
             "proxy_pass с путём в регулярном location не задаётся".into(),
         ));
     }
-    let target = match pass.target {
+    let ParsedPass {
+        target: pass_target,
+        uri,
+        tls,
+        tls_host,
+        host_label,
+    } = pass;
+    let target = match pass_target {
         PassTarget::Addr(addr) => Target::Addr(addr),
         PassTarget::Name(ref name) => {
             let group = upstreams
@@ -3765,9 +3964,35 @@ fn build_proxy(
     } else {
         None
     };
-    let host_label = match &pass.target {
-        PassTarget::Addr(addr) => crate::proxy::label_of(*addr),
-        PassTarget::Name(name) => name.clone(),
+    if draft.ssl_certificate.is_some() != draft.ssl_certificate_key.is_some() {
+        return Err(ConfigError::Invalid(
+            "proxy_ssl_certificate и proxy_ssl_certificate_key задаются только вместе".into(),
+        ));
+    }
+    let tls_profile = if tls {
+        let verify = draft.ssl_verify.unwrap_or(true);
+        if !verify && draft.ssl_trusted_certificate.is_some() {
+            return Err(ConfigError::Invalid(
+                "proxy_ssl_trusted_certificate несовместим с proxy_ssl_verify off".into(),
+            ));
+        }
+        let (tls12, tls13) = draft.ssl_protocols.unwrap_or((true, true));
+        let effective_name = draft.ssl_name.clone().unwrap_or_else(|| tls_host.clone());
+        let profile = crate::tls::build_client_profile(crate::tls::ClientTlsRequest {
+            name: effective_name,
+            server_name: draft.ssl_server_name.unwrap_or(false),
+            verify,
+            trusted: draft.ssl_trusted_certificate.clone(),
+            tls12,
+            tls13,
+            client_cert: draft.ssl_certificate.clone(),
+            client_key: draft.ssl_certificate_key.clone(),
+            session_reuse: draft.ssl_session_reuse.unwrap_or(true),
+        })
+        .map_err(ConfigError::Invalid)?;
+        Some(Arc::new(profile))
+    } else {
+        None
     };
     let mirror = draft.mirror.clone().map(|uri| MirrorTo {
         uri,
@@ -3775,7 +4000,8 @@ fn build_proxy(
     });
     Ok(Proxy {
         target,
-        uri: pass.uri,
+        tls: tls_profile,
+        uri,
         headers: draft.headers.clone(),
         headers_custom: !draft.headers.is_empty(),
         hide: draft.hide.clone(),
@@ -10251,5 +10477,269 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    fn proxy_tls_config(location: &str) -> Result<Config, ConfigError> {
+        text_config(&format!(
+            "events {{}} http {{ server {{ listen 127.0.0.1:9; location / {{ {location} }} }} }}"
+        ))
+    }
+
+    #[test]
+    fn proxy_ssl_defaults_and_logical_names_are_preserved() {
+        let config = text_config(
+            "events {} http { server { listen 127.0.0.1:9; \
+             location /a { proxy_pass https://127.0.0.1:8443; } \
+             location /b { proxy_pass https://localhost:9443; } \
+             location /c { proxy_pass https://127.0.0.1; } \
+             location /d { proxy_pass https://[::1]:9443; } } }",
+        )
+        .unwrap();
+        let locations = &config.sites[0].locations;
+        let a = locations[0].proxy.as_ref().unwrap();
+        let ta = a.tls.as_ref().expect("https profile");
+        assert!(ta.verify, "verify on by default (safe nginr default)");
+        assert!(!ta.config.enable_sni, "SNI off by default");
+        assert_eq!(ta.config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(ta.name_label, "127.0.0.1");
+        assert_eq!(a.host_label, "127.0.0.1:8443");
+        assert!(matches!(a.target, Target::Addr(addr) if addr.port() == 8443));
+
+        let b = locations[1].proxy.as_ref().unwrap();
+        let tb = b.tls.as_ref().unwrap();
+        assert_eq!(
+            tb.name_label, "localhost",
+            "logical host survives resolution"
+        );
+        assert_eq!(b.host_label, "localhost:9443");
+        assert!(matches!(b.target, Target::Addr(addr) if addr.port() == 9443));
+
+        let c = locations[2].proxy.as_ref().unwrap();
+        let tc = c.tls.as_ref().unwrap();
+        assert!(
+            matches!(c.target, Target::Addr(addr) if addr.port() == 443),
+            "default https port is 443"
+        );
+        assert_eq!(tc.name_label, "127.0.0.1");
+        assert_eq!(c.host_label, "127.0.0.1");
+
+        let d = locations[3].proxy.as_ref().unwrap();
+        let td = d.tls.as_ref().unwrap();
+        assert_eq!(td.name_label, "::1");
+        assert_eq!(d.host_label, "[::1]:9443");
+        assert!(matches!(d.target, Target::Addr(addr) if addr.port() == 9443));
+    }
+
+    #[test]
+    fn proxy_ssl_upstream_group_uses_group_name_and_keeps_server_port() {
+        let config = text_config(
+            "events {} http { \
+             upstream backend { server 127.0.0.1:8443; } \
+             upstream plain { server 127.0.0.1; } \
+             server { listen 127.0.0.1:9; \
+             location /a { proxy_pass https://backend; } \
+             location /b { proxy_pass https://plain; } } }",
+        )
+        .unwrap();
+        let locations = &config.sites[0].locations;
+        let a = locations[0].proxy.as_ref().unwrap();
+        let ta = a.tls.as_ref().unwrap();
+        assert_eq!(
+            ta.name_label, "backend",
+            "upstream group name is the TLS name"
+        );
+        assert_eq!(a.host_label, "backend", "$proxy_host = upstream group name");
+        match &a.target {
+            Target::Group(group) => {
+                assert_eq!(
+                    group.live_addrs(),
+                    vec!["127.0.0.1:8443".parse::<SocketAddr>().unwrap()]
+                );
+            }
+            other => panic!("ожидалась группа, получено {other:?}"),
+        }
+        let b = locations[1].proxy.as_ref().unwrap();
+        let tb = b.tls.as_ref().unwrap();
+        assert_eq!(tb.name_label, "plain");
+        assert_eq!(b.host_label, "plain");
+        match &b.target {
+            Target::Group(group) => {
+                assert_eq!(
+                    group.live_addrs(),
+                    vec!["127.0.0.1:80".parse::<SocketAddr>().unwrap()],
+                    "https://u does not change the port set by upstream server"
+                );
+            }
+            other => panic!("ожидалась группа, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn proxy_ssl_directives_inherit_and_override() {
+        let config = text_config(
+            "events {} http { \
+             proxy_ssl_server_name on; \
+             proxy_ssl_name http-level.test; \
+             proxy_ssl_session_reuse off; \
+             server { listen 127.0.0.1:9; \
+             proxy_ssl_name server-level.test; \
+             location /a { proxy_pass https://127.0.0.1:1; } \
+             location /b { proxy_ssl_server_name off; proxy_ssl_name loc.test; proxy_pass https://127.0.0.1:2; } \
+             location /c { proxy_ssl_session_reuse on; proxy_ssl_name http-level.test; proxy_pass https://127.0.0.1:3; } \
+             location /d { proxy_ssl_verify off; proxy_pass https://127.0.0.1:4; } } }",
+        )
+        .unwrap();
+        let locations = &config.sites[0].locations;
+        let a = locations[0].proxy.as_ref().unwrap();
+        let ta = a.tls.as_ref().unwrap();
+        assert_eq!(ta.name_label, "server-level.test", "server overrides http");
+        assert!(ta.config.enable_sni, "inherited from http");
+        let disabled = format!("{:?}", ta.config.resumption);
+
+        let b = locations[1].proxy.as_ref().unwrap();
+        let tb = b.tls.as_ref().unwrap();
+        assert_eq!(tb.name_label, "loc.test");
+        assert!(!tb.config.enable_sni, "location overrides http");
+        assert_ne!(
+            ta.id, tb.id,
+            "each location profile is assembled separately"
+        );
+
+        let c = locations[2].proxy.as_ref().unwrap();
+        let tc = c.tls.as_ref().unwrap();
+        assert_eq!(tc.name_label, "http-level.test");
+        assert_ne!(
+            disabled,
+            format!("{:?}", tc.config.resumption),
+            "proxy_ssl_session_reuse on differs from inherited off"
+        );
+
+        let d = locations[3].proxy.as_ref().unwrap();
+        assert!(!d.tls.as_ref().unwrap().verify);
+        assert!(
+            config
+                .warnings
+                .iter()
+                .any(|w| w.contains("proxy_ssl_verify off")),
+            "{:?}",
+            config.warnings
+        );
+    }
+
+    #[test]
+    fn proxy_ssl_rejects_bad_values_contexts_duplicates_and_unsupported() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_verify maybe; } } }",
+                "proxy_ssl_verify",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_verify on; proxy_ssl_verify on; } } }",
+                "повторяется",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_name host:443; } } }",
+                "proxy_ssl_name",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_name $host; } } }",
+                "proxy_ssl_name",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_name 'https://x/y'; } } }",
+                "proxy_ssl_name",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_protocols TLSv1.1; } } }",
+                "ниже 1.2",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_protocols TLSv1.4; } } }",
+                "proxy_ssl_protocols",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_verify_depth 1; } } }",
+                "proxy_ssl_verify_depth",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_ciphers DEFAULT; } } }",
+                "proxy_ssl_ciphers",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_crl crl.pem; } } }",
+                "proxy_ssl_crl",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_password_file pass; } } }",
+                "proxy_ssl_password_file",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_conf_command Options; } } }",
+                "proxy_ssl_conf_command",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_certificate_cache max=1; } } }",
+                "proxy_ssl_certificate_cache",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_key_log keys.log; } } }",
+                "proxy_ssl_key_log",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_bogus on; } } }",
+                "proxy_ssl_bogus",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_trusted_certificate no-such-ca.pem; } } }",
+                "proxy_ssl_trusted_certificate",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_verify off; proxy_ssl_trusted_certificate any.pem; } } }",
+                "proxy_ssl_trusted_certificate",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_certificate cert.pem; } } }",
+                "proxy_ssl_certificate_key",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_certificate_key key.pem; } } }",
+                "proxy_ssl_certificate_key",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; location / { proxy_pass https://127.0.0.1:1; proxy_ssl_trusted_certificate $file; } } }",
+                "proxy_ssl_trusted_certificate",
+            ),
+            (
+                "proxy_ssl_verify on; events {} http { server { listen 127.0.0.1:9; } }",
+                "не в этом блоке",
+            ),
+        ];
+        for (text, needle) in cases {
+            let err = text_config(text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn proxy_ssl_verify_off_is_explicit_and_warned() {
+        let config =
+            proxy_tls_config("proxy_ssl_verify off; proxy_pass https://127.0.0.1:1;").unwrap();
+        let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        let tls = proxy.tls.as_ref().unwrap();
+        assert!(!tls.verify);
+        assert_eq!(
+            config
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("proxy_ssl_verify off"))
+                .count(),
+            1,
+            "{:?}",
+            config.warnings
+        );
+        let config = proxy_tls_config("proxy_pass https://127.0.0.1:1;").unwrap();
+        let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        assert!(proxy.tls.as_ref().unwrap().verify, "secure default");
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
     }
 }

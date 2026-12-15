@@ -169,7 +169,7 @@ flowchart TD
 | `accepts_gzip` | клиент прислал подходящий `Accept-Encoding` |
 | `add_vary` | дописывает `Vary` |
 
-`maybe_gunzip` ограничен `client_max_body_size` на распаковку (входной лимит — `max_body + 0,1% + 64 КиБ`), не потоковый (память до лимита), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. `Content-MD5` и `Last-Modified` сохраняются. P0-05/P0-06 (TLS-профиль и HTTPS upstream) пока только в ADR [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md); **не реализованы**, критичная дыра — QUIC-конфиг использует `with_no_client_auth()` и обходил бы mTLS при `ssl_verify_client on`.
+`maybe_gunzip` ограничен `client_max_body_size` на распаковку (входной лимит — `max_body + 0,1% + 64 КиБ`), не потоковый (память до лимита), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. `Content-MD5` и `Last-Modified` сохраняются. P0-05-0 закрыт: общий client verifier для TCP TLS и QUIC/HTTP/3; остальные директивы P0-05 — backlog (см. ADR ниже). P0-06 реализован в `proxy.rs`/`tls.rs`.
 
 ### Прокси
 
@@ -180,6 +180,8 @@ flowchart TD
 | `Group::live_addrs` | живые адреса группы |
 | `default_cache_key` | ключ по умолчанию |
 | `cache_methods` | методы, которые можно класть в кэш |
+
+P0-06: `proxy_pass https://...` для direct и `upstream`-группы; логический `tls_host`/`$proxy_host` сохраняется до `SocketAddr` (direct default 443; для группы TLS-имя и Host по умолчанию — имя группы). `TlsClientProfile` собирает rustls-клиент: ring, ALPN только `http/1.1`, TLS 1.2/1.3, roots/verifier, mTLS, SNI, resumption. `proxy_ssl_verify` default **on** (безопасное отличие от nginx off; off → warning); `proxy_ssl_session_reuse` управляет только TLS resumption. Ключ пула — addr+secure+profile_id+server_name+verify+mtls; профили разных location не делят пул/resumption. TLS/verify fail → 502 (существующие retry-правила ConnectReset), timeout → 504, plaintext fallback нет. Host — логический `proxy.host_label`, не выбранный `SocketAddr`. Ограничения: нет DNS-resolver, только HTTP/1.1 upstream, нет CRL/OCSP. Остальные директивы P0-05 (`ssl_ciphers`, session/tickets/curves/CRL/optional) не реализованы — [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md).
 
 ### gRPC
 
@@ -223,6 +225,8 @@ flowchart TD
 | `build_waiting` | те же настройки с пустыми слотами под ACME |
 | `certified_from_pem` | пара сертификат и ключ в тип rustls |
 | `ring_provider` | криптопровайдер, который собирается на этой машине |
+| `TlsSetup.client_verifier` | общий `WebPkiClientVerifier` для TCP TLS и QUIC/HTTP/3; при `ssl_verify_client on` сертификат обязателен в обоих |
+| `TlsClientProfile` | клиентский профиль HTTPS-upstream: roots/verifier, mTLS, SNI, resumption, ALPN http/1.1, TLS 1.2/1.3 |
 
 ### ACME
 

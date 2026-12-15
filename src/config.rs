@@ -38,9 +38,9 @@ pub struct Config {
     pub serve_http: bool,
     pub stream: crate::stream::Runtime,
     pub mail: crate::mail::Runtime,
-    /// Предупреждения времени загрузки конфига: сейчас это только принятые
-    /// compatibility-hint директивы (`sendfile`, `tcp_nopush`, ...).
-    /// Не влияют на поведение; main печатает их с target `compat`.
+    /// Предупреждения времени загрузки конфига: принятые compatibility-hint
+    /// директивы (`sendfile`, `tcp_nopush`, ...) и явные небезопасные
+    /// настройки (`proxy_ssl_verify off`). main печатает их с target `compat`.
     pub warnings: Vec<String>,
     /// Глобальный (main/http) nginx-совместимый error_log. `None` — отдельного
     /// файла/ stderr-потока нет; tracing в stdout продолжает работать.

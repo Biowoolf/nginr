@@ -1,6 +1,6 @@
 # nginx TLS compatibility: ADR и план P0-05/P0-06
 
-**Статус:** предложение к design review, код не менялся. **Срез:** 2026-12-15.
+**Статус (обновлён 2026-12-15):** P0-05-0 (QUIC mTLS verifier) и P0-06 (HTTPS к upstream) **реализованы**; остальные директивы P0-05 (`ssl_ciphers`, session/tickets/curves/CRL/optional и т.д.) **не реализованы**. Разделы 1–8 — исходный design review и матрица решений; фактическое состояние — в разделе 10.
 **Область:** серверный TLS-профиль P0-05 и HTTPS к обычному HTTP/1.1 upstream P0-06 из [nginx-gap-plan.md](nginx-gap-plan.md). OCSP, TLS для stream/mail и HTTP/2/3 к обычному upstream сюда не входят.
 
 Документ фиксирует не «как назвать директивы», а какой контракт nginr берётся исполнить. Три исхода для директивы:
@@ -9,7 +9,9 @@
 - **SHIM** — принимается только узкая форма; ограничение явно пишется в WARN при старте и в документации. Молчаливого no-op нет.
 - **REJECT** — ошибка конфигурации с именем директивы. Неизвестные значения и OpenSSL-выражения не «угадываются».
 
-## 1. Что есть в коде сейчас
+## 1. Исходный срез кода до реализации (design review)
+
+Раздел фиксирует состояние до P0-05-0/P0-06 и сохранён как обоснование дизайна; актуальные изменения — в разделе 10.
 
 ### 1.1. Серверный TLS
 
@@ -17,7 +19,7 @@
 - [`parse_server`](../src/nginx_conf.rs) принимает из TLS только `ssl_certificate`, `ssl_certificate_key`, `ssl_protocols`, `ssl_client_certificate`, `ssl_verify_client on|off`. `optional` и `optional_no_ca` отвергаются. [`check_ssl`](../src/nginx_conf.rs) требует `ssl_client_certificate` ровно для `on`; при клиентской проверке используется строгий `WebPkiClientVerifier`.
 - [`finish_group`](../src/nginx_conf.rs) требует одинаковых `ssl_protocols` и `ssl_client_certificate` у всех `server` одного адреса. Несколько сертификатов задаются несколькими `server` с `server_name`, а не повторами `ssl_certificate` в одном `server`.
 - HTTP-уровня наследования `ssl_*` сейчас нет: директивы разбираются только в `server`. Многие nginx-примеры кладут их в `server`, но `http { ssl_protocols ...; }` в nginx — другой контекст. Это нужно или реализовать в P0-05, или явно оставить ошибкой; в матрице ниже контекст `server`.
-- **Важная дыра для P0-05:** [`quic_rustls`](../src/tls.rs) строит отдельный `ServerConfig` с `with_no_client_auth()`. Если на адресе одновременно `listen ... ssl ... quic`, `http3 on` и `ssl_verify_client on`, TCP-клиент обязан предъявить сертификат, а HTTP/3-клиент — нет. P0-05 обязан закрыть это до расширения mTLS: либо общий профиль и verifier для TCP и QUIC, либо явный REJECT комбинации клиентской проверки с `quic`/`http3`. Сейчас это небезопасный обход, а не просто отсутствующая директива.
+- **Закрыто в P0-05-0 (2026-12-15):** ранее [`quic_rustls`](../src/tls.rs) строил отдельный `ServerConfig` с `with_no_client_auth()`, поэтому при `listen ... ssl ... quic`, `http3 on` и `ssl_verify_client on` HTTP/3-клиент мог не предъявлять сертификат. Теперь `TlsSetup.client_verifier` — общий `WebPkiClientVerifier` для TCP TLS и QUIC/HTTP/3 (без CA оба используют `with_no_client_auth`, как раньше).
 - Парольных ключей, OCSP и CRL сейчас нет. `ssl_trusted_certificate` существует только в контексте `acme_issuer`, а не как серверная директива.
 
 ### 1.2. HTTPS к обычному upstream
@@ -222,3 +224,10 @@ LogicalProxyTarget {
 ## 9. Ссылки
 
 Проверены 2026-12-15: [nginx `ngx_http_ssl_module`](https://nginx.org/en/docs/http/ngx_http_ssl_module.html) (дефолты и семантика `ssl_*`), [nginx `ngx_http_proxy_module`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) (дефолты `proxy_ssl_*`, `$proxy_host`, keepalive), [rustls `WebPkiClientVerifier`](https://docs.rs/rustls/0.23.49/rustls/server/struct.WebPkiClientVerifier.html) (`allow_unauthenticated`, `with_crls`, проверка цепочки). Внутренние ссылки на исходники и документы выше проверяются по рабочему дереву; внешние страницы доступны.
+
+## 10. Состояние реализации (2026-12-15)
+
+- **P0-05-0 — реализовано (итерация 28).** `TlsSetup.client_verifier` строится из `ssl_client_certificate` через `WebPkiClientVerifier` и применяется и в TCP TLS, и в `quic_rustls`; без CA оба используют `with_no_client_auth`. При `ssl_verify_client on` HTTP/3 больше не обходит mTLS; закрытие подтверждено реальным QUIC/h3 handshake тестом (без сертификата — ошибка, с валидным — HTTP/3 200).
+- **P0-06 — реализовано (итерация 29; +17 тестов, 455 lib +2 bin +3 CLI).** `proxy_pass https://...` работает для direct и `upstream`-группы; логический `tls_host`/`$proxy_host` сохраняется до `SocketAddr` (direct default 443; для группы TLS-имя и Host по умолчанию — имя группы). Директивы http/server/location с наследованием: `proxy_ssl_server_name on|off` default off; `proxy_ssl_name` — literal DNS/IP default логический host/группа (без переменных/wildcard; invalid rustls name → ошибка с подсказкой set name); `proxy_ssl_verify on|off` **default ON** — безопасное отличие от nginx off, `off` даёт warning `Config.warnings`/main compat; `proxy_ssl_trusted_certificate` PEM roots (файл ≤1 МиБ); без директивы — webpki-roots; `proxy_ssl_protocols TLSv1.2|TLSv1.3` default оба, ниже 1.2 reject; `proxy_ssl_certificate`+`proxy_ssl_certificate_key` строгая пара mTLS; `proxy_ssl_session_reuse on|off` default on (только TLS resumption, HTTP keepalive независим). REJECT: `proxy_ssl_verify_depth`, `proxy_ssl_ciphers`, `proxy_ssl_crl`, `proxy_ssl_password_file`, `proxy_ssl_conf_command`, `proxy_ssl_certificate_cache`, `proxy_ssl_key_log`.
+- P0-06 транспорт: ALPN только `http/1.1`; TLS/verify fail → 502 (существующие retry-правила ConnectReset), timeout → 504, plaintext fallback нет. Ключ пула — addr+secure+profile_id+server_name+verify+mtls; одинаковый TLS-профиль в разных location не разделяет пул/resumption; plain HTTP не затронут; Host/`$proxy_host` — логический `proxy.host_label`, не выбранный `SocketAddr`. Ограничения: нет DNS-resolver (IP/localhost/upstream), только HTTP/1.1 upstream, нет CRL/OCSP.
+- **Ещё не реализовано:** остальные директивы P0-05 (`ssl_ciphers`, `ssl_prefer_server_ciphers`, session/tickets/curves/CRL/optional и т.д.). P0-05 целиком не закрыт. P1 `secure_link`, `fastcgi_index`/`fastcgi_split_path_info`, `proxy_redirect`, cache-lock, resolver — backlog.
