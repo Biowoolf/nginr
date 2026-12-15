@@ -1,7 +1,7 @@
 //! Вычисление `map`, `geo` и `split_clients`: модель правил и ленивое
 //! вычисление значений по имени переменной из `Req::get`.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use crate::access::Net;
 
@@ -14,8 +14,26 @@ pub struct Map {
     pub source: String,
     pub dest: String,
     pub default: Template,
+    /// Точные строковые ключи в нижнем регистре (nginx сравнивает строки без
+    /// учёта регистра независимо от `hostnames`).
     pub exact: Vec<(String, Template)>,
+    /// Маски `*.example.com`, в виде домена `example.com`; leading-dot
+    /// сокращение `.example.com` дополнительно совпадает с самим доменом
+    /// (`apex`). Все домены в нижнем регистре.
+    pub prefix_masks: Vec<MapPrefixMask>,
+    /// Маски `example.*`, в виде `example` (нижний регистр).
+    pub suffix_masks: Vec<(String, Template)>,
     pub regexes: Vec<MapRegex>,
+    pub hostnames: bool,
+    pub volatile: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MapPrefixMask {
+    pub domain: String,
+    /// `.example.com` совпадает также с `example.com`; `*.example.com` — нет.
+    pub apex: bool,
+    pub value: Template,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +48,18 @@ pub struct Geo {
     pub dest: String,
     pub default: Template,
     pub rules: Vec<(Net, Template)>,
+    /// Диапазоны `IP-IP` (только IPv4, как в nginx), отсортированы и не
+    /// пересекаются. Только для `ranges;`.
+    pub ranges: Vec<GeoRange>,
+    pub ranges_mode: bool,
+    pub volatile: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GeoRange {
+    pub start: Ipv4Addr,
+    pub end: Ipv4Addr,
+    pub value: Template,
 }
 
 #[derive(Debug, Clone)]
@@ -61,17 +91,56 @@ pub(super) fn crc32(data: &[u8]) -> u32 {
 impl Req<'_> {
     pub(super) fn eval_map(&mut self, index: usize) -> String {
         let map = self.http.maps[index].clone();
-        let source = self.get(&map.source);
-        if let Some((_, value)) = map.exact.iter().find(|(key, _)| key == &source) {
+        let mut source = self.get(&map.source);
+        // nginx `ngx_http_map_variable`: при hostnames снимается ровно одна
+        // завершающая точка; порт и остальные символы не трогаются.
+        if map.hostnames && source.ends_with('.') {
+            source.pop();
+        }
+        let lower = source.to_ascii_lowercase();
+        if let Some((_, value)) = map.exact.iter().find(|(key, _)| key == &lower) {
+            return self.expand(value).unwrap_or_default();
+        }
+        // Приоритет nginx: точное совпадение, затем самая длинная маска
+        // `*.example.com`, затем самая длинная маска `example.*`, затем
+        // первое совпавшее regex-правило, затем default.
+        let mut best_prefix: Option<&MapPrefixMask> = None;
+        for mask in &map.prefix_masks {
+            let matched = if lower == mask.domain {
+                mask.apex
+            } else {
+                lower.len() > mask.domain.len() + 1
+                    && lower.ends_with(mask.domain.as_str())
+                    && lower.as_bytes()[lower.len() - mask.domain.len() - 1] == b'.'
+            };
+            if matched && best_prefix.is_none_or(|best| mask.domain.len() > best.domain.len()) {
+                best_prefix = Some(mask);
+            }
+        }
+        if let Some(mask) = best_prefix {
+            return self.expand(&mask.value).unwrap_or_default();
+        }
+        let mut best_suffix: Option<(&str, &Template)> = None;
+        for (domain, value) in &map.suffix_masks {
+            let matched = lower.len() > domain.len()
+                && lower.starts_with(domain.as_str())
+                && lower.as_bytes()[domain.len()] == b'.';
+            if matched && best_suffix.is_none_or(|(best, _)| domain.len() > best.len()) {
+                best_suffix = Some((domain.as_str(), value));
+            }
+        }
+        if let Some((_, value)) = best_suffix {
             return self.expand(value).unwrap_or_default();
         }
         let saved = self.captures.clone();
-        for item in &map.regexes {
-            if let Some(caps) = item.pattern.captures(&source) {
-                write_captures(&mut self.captures, &caps);
-                let value = self.expand(&item.value).unwrap_or_default();
-                self.captures = saved;
-                return value;
+        if !source.is_empty() {
+            for item in &map.regexes {
+                if let Some(caps) = item.pattern.captures(&source) {
+                    write_captures(&mut self.captures, &caps);
+                    let value = self.expand(&item.value).unwrap_or_default();
+                    self.captures = saved;
+                    return value;
+                }
             }
         }
         self.captures = saved;
@@ -81,9 +150,23 @@ impl Req<'_> {
     pub(super) fn eval_geo(&mut self, index: usize) -> String {
         let geo = self.http.geos[index].clone();
         let source = self.get(&geo.source);
-        let Ok(ip) = source.parse::<IpAddr>() else {
+        let Some(ip) = geo_ip(&source) else {
             return self.expand(&geo.default).unwrap_or_default();
         };
+        if geo.ranges_mode {
+            if let IpAddr::V4(v4) = ip {
+                let target = u32::from(v4);
+                let at = geo
+                    .ranges
+                    .partition_point(|range| u32::from(range.start) <= target);
+                if let Some(range) = at.checked_sub(1).and_then(|index| geo.ranges.get(index)) {
+                    if target <= u32::from(range.end) {
+                        return self.expand(&range.value).unwrap_or_default();
+                    }
+                }
+            }
+            return self.expand(&geo.default).unwrap_or_default();
+        }
         let mut best: Option<(u8, Template)> = None;
         for (net, value) in &geo.rules {
             if net.contains(ip) {
@@ -93,13 +176,14 @@ impl Req<'_> {
                 };
                 let replace = best
                     .as_ref()
-                    .map(|(have, _)| prefix > *have)
+                    .map(|(have, _)| prefix >= *have)
                     .unwrap_or(true);
                 if replace {
                     best = Some((prefix, value.clone()));
                 }
             }
         }
+
         match best {
             Some((_, value)) => self.expand(&value).unwrap_or_default(),
             None => self.expand(&geo.default).unwrap_or_default(),
@@ -123,5 +207,17 @@ impl Req<'_> {
             }
         }
         String::new()
+    }
+}
+
+/// Адрес для geo: как в nginx, IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+/// разворачивается в IPv4 и для CIDR, и для ranges.
+fn geo_ip(source: &str) -> Option<IpAddr> {
+    match source.parse::<IpAddr>().ok()? {
+        IpAddr::V6(v6) => Some(match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        }),
+        ip @ IpAddr::V4(_) => Some(ip),
     }
 }

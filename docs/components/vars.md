@@ -24,6 +24,8 @@
 
 HTTP-CORE-01: `$http_*` lookup treats `-` and `_` as equivalent (`$http_x_private` finds `X_Private`); header map controlled by underscores_in_headers/ignore_invalid_headers; merge_slashes collapses decoded URI slash runs for `$uri`/location/note_span/log snapshot while raw `$request_uri`/query stay unchanged.
 
+VARS-01 remainder: generic include всех контекстов incl map/geo/split_clients (prefix-first main config dir, fallback include dir; glob/nesting/depth/cycle checks/file:line). map exact case-insensitive (lower keys/source ASCII-lower; regex original case); `hostnames` `*.example.com`/`example.*`/`.example.com` apex+subdomains; priority exact>longest prefix>longest suffix>first regex>default; trailing dot strip only hostnames; invalid patterns/conflicts reject; `hostnames`/`volatile` repeated/args/escaped `\`, hostnames order-sensitive following entries; volatile recompute each use vs nonvolatile cached per request; regex skip empty source; map duplicate keys/default error (behavior change). geo ranges before CIDR/default; IPv4 inclusive sorted non-overlap; nested split old override inside; identical replace; partial/enclosing conflict error; reversed/invalid/IPv6 range reject; mixing ranges/CIDR reject; CIDR longest-prefix ties last-wins; later /0 shadows default family; duplicate default last-wins; IPv4-mapped IPv6 normalized; geo volatile/generic include; proxy/proxy_recursive/delete/hostnames reject; IPv6 ranges unsupported. split_clients include generic, hash unchanged. Runtime phases volatile vs cached after uri/args/assigned changes/set; reset per request; access_log/add_header. +9 tests.
+
 ## Зависимости
 
 Крейт `regex`. Ключ кэша и заголовки прокси берут шаблон отсюда.

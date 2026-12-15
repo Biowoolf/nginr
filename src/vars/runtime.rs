@@ -494,17 +494,23 @@ impl<'a> Req<'a> {
             return String::new();
         }
         if let Some(index) = self.http.maps.iter().position(|item| item.dest == name) {
+            let volatile = self.http.maps[index].volatile;
             self.stack.push(name.to_string());
             let value = self.eval_map(index);
             self.stack.pop();
-            self.computed.insert(name.to_string(), value.clone());
+            if !volatile {
+                self.computed.insert(name.to_string(), value.clone());
+            }
             return value;
         }
         if let Some(index) = self.http.geos.iter().position(|item| item.dest == name) {
+            let volatile = self.http.geos[index].volatile;
             self.stack.push(name.to_string());
             let value = self.eval_geo(index);
             self.stack.pop();
-            self.computed.insert(name.to_string(), value.clone());
+            if !volatile {
+                self.computed.insert(name.to_string(), value.clone());
+            }
             return value;
         }
         if let Some(index) = self.http.splits.iter().position(|item| item.dest == name) {

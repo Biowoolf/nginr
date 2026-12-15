@@ -20,7 +20,7 @@ const MAX_EXPAND: usize = 1024 * 1024;
 const MAX_URI: usize = 8 * 1024;
 const MAX_DEPTH: usize = 8;
 
-pub use eval::{Geo, Map, MapRegex, Split, SplitArm};
+pub use eval::{Geo, GeoRange, Map, MapPrefixMask, MapRegex, Split, SplitArm};
 pub use log::{sanitize_log_path, AccessValues, LogEscape, LogSnapshot};
 pub use parser::{
     compile_pattern, def_name, is_builtin, parse_auth_template, parse_share, parse_template,

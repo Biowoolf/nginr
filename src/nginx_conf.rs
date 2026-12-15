@@ -29,8 +29,8 @@ use crate::proxy::{
 };
 use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, Virt};
 use crate::vars::{
-    self, Cond, Geo, HttpVars, LogEscape, Map, MapRegex, Op, OtelAttr, OtelExport, OtelUrl,
-    RewriteFlag, Split, SplitArm,
+    self, Cond, Geo, GeoRange, HttpVars, LogEscape, Map, MapPrefixMask, MapRegex, Op, OtelAttr,
+    OtelExport, OtelUrl, RewriteFlag, Split, SplitArm,
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -99,7 +99,6 @@ fn parse_source(
         line: 1,
         stack,
         depth,
-        hold_include: false,
     };
     if text.starts_with('\u{feff}') {
         parser.index = '\u{feff}'.len_utf8();
@@ -125,7 +124,6 @@ struct Parser<'a> {
     line: usize,
     stack: &'a mut HashSet<PathBuf>,
     depth: usize,
-    hold_include: bool,
 }
 
 enum Stmt {
@@ -205,7 +203,7 @@ impl Parser<'_> {
                 return Err(self.syntax(line, "ожидался ';'"));
             }
             if self.eat(';') {
-                if name == "include" && !self.hold_include {
+                if name == "include" {
                     return self.include(&args, line);
                 }
                 return Ok(vec![Stmt::Dir {
@@ -216,13 +214,7 @@ impl Parser<'_> {
                 }]);
             }
             if self.eat('{') {
-                let hold = matches!(name.as_str(), "map" | "geo" | "split_clients");
-                let previous = self.hold_include;
-                if hold {
-                    self.hold_include = true;
-                }
                 let body = self.block(line)?;
-                self.hold_include = previous;
                 return Ok(vec![Stmt::Block {
                     name,
                     args,
@@ -11254,47 +11246,72 @@ fn parse_map(
     let dest = dest_var(dest, placed)?;
     let mut default = vars::Template::literal("");
     let mut saw_default = false;
-    let mut exact = Vec::new();
+    let mut exact: Vec<(String, vars::Template)> = Vec::new();
+    let mut prefix_masks: Vec<MapPrefixMask> = Vec::new();
+    let mut suffix_masks: Vec<(String, vars::Template)> = Vec::new();
     let mut regexes = Vec::new();
+    let mut hostnames = false;
+    let mut volatile = false;
     for stmt in body {
         let placed = place_of(stmt);
-        match stmt {
-            Stmt::Dir { name, args, .. } if name == "default" => {
-                if saw_default {
-                    return Err(placed.invalid("default повторяется"));
-                }
-                saw_default = true;
-                default = map_value(args, &placed, known)?;
-            }
-            Stmt::Dir { name, args, .. } if name == "hostnames" || name == "volatile" => {
-                if !args.is_empty() {
-                    return Err(placed.invalid(format!("{name} ещё не принимается")));
-                }
-            }
-            Stmt::Dir { name, .. } if name == "include" => {
-                return Err(placed.invalid("include ещё не принимается"));
-            }
-            Stmt::Dir { name, args, .. } => {
-                push_map_key(name, args, &placed, known, &mut exact, &mut regexes)?;
-            }
-            _ => return Err(placed.invalid("map ещё не принимается")),
+        let Stmt::Dir { name, args, .. } = stmt else {
+            return Err(placed.invalid("map: неожиданный блок"));
+        };
+        // nginx различает специальные параметры по числу аргументов:
+        // `hostnames`/`volatile` — ровно один токен, `default` — ровно два.
+        // `hostnames x`/`volatile x` — обычные ключи, `hostnames` после
+        // значений влияет только на последующие записи (как в nginx).
+        if args.is_empty() && name == "hostnames" {
+            hostnames = true;
+            continue;
         }
+        if args.is_empty() && name == "volatile" {
+            volatile = true;
+            continue;
+        }
+        if name == "default" && args.len() == 1 {
+            if saw_default {
+                return Err(placed.invalid("default повторяется"));
+            }
+            saw_default = true;
+            default = map_value(args, &placed, known)?;
+            continue;
+        }
+        push_map_key(
+            name,
+            args,
+            &placed,
+            known,
+            hostnames,
+            &mut exact,
+            &mut prefix_masks,
+            &mut suffix_masks,
+            &mut regexes,
+        )?;
     }
     Ok(Map {
         source,
         dest,
         default,
         exact,
+        prefix_masks,
+        suffix_masks,
         regexes,
+        hostnames,
+        volatile,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_map_key(
     name: &str,
     args: &[String],
     placed: &Placed,
     known: &HashSet<String>,
+    hostnames: bool,
     exact: &mut Vec<(String, vars::Template)>,
+    prefix_masks: &mut Vec<MapPrefixMask>,
+    suffix_masks: &mut Vec<(String, vars::Template)>,
     regexes: &mut Vec<MapRegex>,
 ) -> Result<(), ConfigError> {
     let (pattern, ignore_case, value_args) = if let Some(pattern) = name.strip_prefix("~*") {
@@ -11329,8 +11346,91 @@ fn push_map_key(
         regexes.push(MapRegex { pattern, value });
         return Ok(());
     }
+    // nginx снимает один ведущий `\` с точного ключа (например `\default`
+    // или `\hostnames`) уже после распознавания специальных параметров.
+    let raw_key = name.strip_prefix('\\').unwrap_or(name);
+    let key = raw_key.to_ascii_lowercase();
+    let conflict = || placed.invalid(format!("map: конфликтующий параметр {raw_key}"));
+    let invalid = || placed.invalid(format!("map: недопустимый hostname или маска {raw_key}"));
+    if !hostnames {
+        // Без `hostnames` `*` — обычный символ точного ключа; сравнение
+        // строк и так идёт без учёта регистра.
+        if exact.iter().any(|(exists, _)| exists == &key)
+            || prefix_masks
+                .iter()
+                .any(|mask| mask.apex && mask.domain == key)
+        {
+            return Err(conflict());
+        }
+        let value = map_value(args, placed, known)?;
+        exact.push((key, value));
+        return Ok(());
+    }
+    if key.is_empty() || key.contains('\0') || key.contains("..") {
+        return Err(invalid());
+    }
+    let wildcards = key.matches('*').count();
+    if wildcards > 1 {
+        return Err(invalid());
+    }
+    if let Some(domain) = key.strip_prefix("*.") {
+        if domain.is_empty() || domain.contains('*') {
+            return Err(invalid());
+        }
+        if prefix_masks.iter().any(|mask| mask.domain == domain) {
+            return Err(conflict());
+        }
+        let value = map_value(args, placed, known)?;
+        prefix_masks.push(MapPrefixMask {
+            domain: domain.to_string(),
+            apex: false,
+            value,
+        });
+        return Ok(());
+    }
+    if key.len() > 1 && key.starts_with('.') {
+        let domain = &key[1..];
+        if domain.is_empty() || domain.contains('*') {
+            return Err(invalid());
+        }
+        // `.example.com` в nginx — сокращение для `example.com` +
+        // `*.example.com`, поэтому конфликтует и с точным apex-ключом.
+        if exact.iter().any(|(exists, _)| exists == domain)
+            || prefix_masks.iter().any(|mask| mask.domain == domain)
+        {
+            return Err(conflict());
+        }
+        let value = map_value(args, placed, known)?;
+        prefix_masks.push(MapPrefixMask {
+            domain: domain.to_string(),
+            apex: true,
+            value,
+        });
+        return Ok(());
+    }
+    if let Some(domain) = key.strip_suffix(".*") {
+        if domain.is_empty() || domain.contains('*') {
+            return Err(invalid());
+        }
+        if suffix_masks.iter().any(|(exists, _)| exists == domain) {
+            return Err(conflict());
+        }
+        let value = map_value(args, placed, known)?;
+        suffix_masks.push((domain.to_string(), value));
+        return Ok(());
+    }
+    if wildcards != 0 {
+        return Err(invalid());
+    }
+    if exact.iter().any(|(exists, _)| exists == &key)
+        || prefix_masks
+            .iter()
+            .any(|mask| mask.apex && mask.domain == key)
+    {
+        return Err(conflict());
+    }
     let value = map_value(args, placed, known)?;
-    exact.push((name.to_string(), value));
+    exact.push((key, value));
     Ok(())
 }
 
@@ -11359,27 +11459,70 @@ fn parse_geo(
     let source = source_var(&source, placed, known)?;
     let dest = dest_var(dest, placed)?;
     let mut default = vars::Template::literal("");
-    let mut saw_default = false;
-    let mut rules = Vec::new();
+    let mut rules: Vec<(crate::access::Net, vars::Template)> = Vec::new();
+    let mut ranges: Vec<GeoRange> = Vec::new();
+    let mut ranges_mode = false;
+    // В nginx `ranges` обязан идти до первой записи CIDR/default режима:
+    // те создают radix tree, после чего `ranges` уже не переключить.
+    let mut cidr_seen = false;
+    let mut volatile = false;
     for stmt in body {
         let placed = place_of(stmt);
-        match stmt {
-            Stmt::Dir { name, args, .. } if name == "default" => {
-                if saw_default {
-                    return Err(placed.invalid("default повторяется"));
-                }
-                saw_default = true;
-                default = plain_value(args, &placed, known, "geo")?;
+        let Stmt::Dir { name, args, .. } = stmt else {
+            return Err(placed.invalid("geo: неожиданный блок"));
+        };
+        if args.is_empty() && name == "ranges" {
+            if !ranges_mode && cidr_seen {
+                return Err(placed.invalid("geo: ranges должен быть первой директивой в блоке"));
             }
-            Stmt::Dir { name, .. } if name == "include" || name == "ranges" => {
-                return Err(placed.invalid(format!("{name} ещё не принимается")));
+            ranges_mode = true;
+            continue;
+        }
+        if args.is_empty() && name == "volatile" {
+            volatile = true;
+            continue;
+        }
+        if name == "proxy_recursive" {
+            return Err(placed.invalid("geo: proxy_recursive ещё не принимается"));
+        }
+        if name == "proxy" {
+            return Err(placed.invalid("geo: proxy ещё не принимается"));
+        }
+        if name == "delete" {
+            return Err(placed.invalid("geo: delete ещё не принимается"));
+        }
+        if name == "include" {
+            // Парсер раскрывает include до вызова parse_geo; ветка остаётся
+            // защитой на случай ручной сборки Stmt.
+            return Err(placed.invalid("geo: include не раскрыт"));
+        }
+        if name == "default" && args.len() == 1 {
+            let value = plain_value(args, &placed, known, "geo")?;
+            default = value;
+            if !ranges_mode {
+                cidr_seen = true;
+                // В CIDR-режиме `default` вставляет /0 в оба дерева. Более
+                // поздний default перекрывает ранее заданные /0, как и в
+                // nginx (повторное вставление заменяет значение).
+                rules.retain(|(net, _)| match net {
+                    crate::access::Net::V4 { prefix, .. } => *prefix != 0,
+                    crate::access::Net::V6 { prefix, .. } => *prefix != 0,
+                });
             }
-            Stmt::Dir { name, args, .. } => {
-                let net = parse_geo_net(name).map_err(|_| placed.invalid("geo: адрес"))?;
-                let value = plain_value(args, &placed, known, "geo")?;
-                rules.push((net, value));
-            }
-            _ => return Err(placed.invalid("geo ещё не принимается")),
+            continue;
+        }
+        if ranges_mode {
+            let (start, end) =
+                parse_geo_range(name).map_err(|_| placed.invalid("geo: диапазон"))?;
+            let value = plain_value(args, &placed, known, "geo")?;
+            add_geo_range(&mut ranges, start, end, value).map_err(|_| {
+                placed.invalid("geo: диапазон пересекается с уже заданным диапазоном")
+            })?;
+        } else {
+            let net = parse_geo_net(name).map_err(|_| placed.invalid("geo: адрес"))?;
+            let value = plain_value(args, &placed, known, "geo")?;
+            cidr_seen = true;
+            rules.push((net, value));
         }
     }
     Ok(Geo {
@@ -11387,6 +11530,9 @@ fn parse_geo(
         dest,
         default,
         rules,
+        ranges,
+        ranges_mode,
+        volatile,
     })
 }
 
@@ -11408,6 +11554,71 @@ fn parse_geo_net(text: &str) -> Result<crate::access::Net, ()> {
         IpAddr::V4(addr) => Ok(crate::access::Net::V4 { addr, prefix: 32 }),
         IpAddr::V6(addr) => Ok(crate::access::Net::V6 { addr, prefix: 128 }),
     }
+}
+
+fn parse_geo_range(text: &str) -> Result<(Ipv4Addr, Ipv4Addr), ()> {
+    let (start, end) = text.split_once('-').ok_or(())?;
+    let start: Ipv4Addr = start.parse().map_err(|_| ())?;
+    let end: Ipv4Addr = end.parse().map_err(|_| ())?;
+    if u32::from(start) > u32::from(end) {
+        return Err(());
+    }
+    Ok((start, end))
+}
+
+/// Добавить диапазон с семантикой `ngx_http_geo_add_range`: новый диапазон
+/// либо не пересекается с существующими, либо целиком лежит в одном из них.
+/// В последнем случае он вытесняет старое значение только внутри себя
+/// (старый диапазон делится на левую/правую части). Идентичный диапазон
+/// заменяет значение (последний выигрывает). Частичное пересечение и
+/// диапазон, накрывающий существующий, — ошибка.
+fn add_geo_range(
+    ranges: &mut Vec<GeoRange>,
+    start: Ipv4Addr,
+    end: Ipv4Addr,
+    value: vars::Template,
+) -> Result<(), ()> {
+    let s = u32::from(start);
+    let e = u32::from(end);
+    let mut overlaps = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, range)| u32::from(range.end) >= s && u32::from(range.start) <= e)
+        .map(|(index, _)| index);
+    let Some(first) = overlaps.next() else {
+        let at = ranges.partition_point(|range| u32::from(range.start) < s);
+        ranges.insert(at, GeoRange { start, end, value });
+        return Ok(());
+    };
+    if overlaps.next().is_some() {
+        return Err(());
+    }
+    let range = &ranges[first];
+    let old_start = u32::from(range.start);
+    let old_end = u32::from(range.end);
+    if old_start > s || e > old_end {
+        return Err(());
+    }
+    let old_value = range.value.clone();
+    ranges.remove(first);
+    let mut replacement = Vec::with_capacity(3);
+    if old_start < s {
+        replacement.push(GeoRange {
+            start: Ipv4Addr::from(old_start),
+            end: Ipv4Addr::from(s - 1),
+            value: old_value.clone(),
+        });
+    }
+    replacement.push(GeoRange { start, end, value });
+    if e < old_end {
+        replacement.push(GeoRange {
+            start: Ipv4Addr::from(e + 1),
+            end: Ipv4Addr::from(old_end),
+            value: old_value,
+        });
+    }
+    ranges.splice(first..first, replacement);
+    Ok(())
 }
 
 fn parse_split(
@@ -11856,10 +12067,6 @@ mod tests {
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; location / { if ($uri = /) { proxy_pass http://127.0.0.1:9; } } } }",
-                "ещё не принимается",
-            ),
-            (
-                "http { map $uri $name { include other.conf; } server { listen 127.0.0.1:9; root t; } }",
                 "ещё не принимается",
             ),
             (
@@ -16007,5 +16214,585 @@ mod tests {
                 assert!(err.to_string().contains("if_not_owner"), "{err}");
             }
         }
+    }
+
+    fn vars_req<'a>(
+        http: &'a vars::HttpVars,
+        uri: &str,
+        args: &str,
+        host: &str,
+        remote_addr: &str,
+    ) -> vars::Req<'a> {
+        vars::Req::from_parts(
+            vars::Parts {
+                uri: uri.to_string(),
+                args: args.to_string(),
+                request_uri: uri.to_string(),
+                host: host.to_string(),
+                remote_addr: remote_addr.to_string(),
+                scheme: "http".to_string(),
+                method: "GET".to_string(),
+                server_name: host.to_string(),
+                ..vars::Parts::default()
+            },
+            hyper::HeaderMap::new(),
+            http,
+        )
+    }
+
+    /// `$arg_name` и `$arg_ip` одновременно получают переданное значение.
+    fn arg_lookup(config: &Config, dest: &str, value: &str) -> String {
+        let args = format!("name={value}&ip={value}");
+        let mut req = vars_req(&config.http_vars, "/", &args, "example.test", "127.0.0.1");
+        req.get(dest)
+    }
+
+    #[test]
+    fn map_hostnames_priority_case_and_params_follow_nginx() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                map $arg_name $domains {
+                    hostnames;
+                    default miss;
+                    Exact.Example exact;
+                    *.example.com head;
+                    *.deep.example.com deep;
+                    foo.* tailfoo;
+                    mail.* tailmail;
+                    ~^MiXeD regex;
+                    ~*^lower regex_ci;
+                    \default escaped_default;
+                }
+                map $arg_name $dot {
+                    hostnames;
+                    default miss;
+                    .example.net both;
+                }
+                map $arg_name $literal {
+                    default miss;
+                    *.example.com literal;
+                }
+                map $arg_name $hosts_key {
+                    hostnames;
+                    hostnames x;
+                    volatile;
+                }
+                server { listen 127.0.0.1:9; root t; }
+            }
+            "#,
+        )
+        .unwrap();
+        let maps = &config.http_vars.maps;
+        assert!(maps[0].hostnames && !maps[0].volatile);
+        assert_eq!(maps[0].default.as_static(), Some("miss"));
+        assert!(maps[0].exact.iter().any(|(key, _)| key == "exact.example"));
+        // `\default` is an ordinary exact key, not the special parameter.
+        assert!(maps[0].exact.iter().any(|(key, _)| key == "default"));
+        assert!(maps[0]
+            .prefix_masks
+            .iter()
+            .any(|mask| mask.domain == "example.com" && !mask.apex));
+        assert!(maps[0]
+            .prefix_masks
+            .iter()
+            .any(|mask| mask.domain == "deep.example.com" && !mask.apex));
+        assert!(maps[0]
+            .suffix_masks
+            .iter()
+            .any(|(domain, _)| domain == "foo"));
+        assert_eq!(maps[0].regexes.len(), 2);
+        assert!(maps[1]
+            .prefix_masks
+            .iter()
+            .any(|mask| mask.domain == "example.net" && mask.apex));
+        // Without `hostnames`, a `*` is part of a literal exact key.
+        assert!(maps[2].exact.iter().any(|(key, _)| key == "*.example.com"));
+        assert!(maps[3].volatile);
+        // `hostnames x;` is an exact mapping, not a bad special parameter.
+        assert!(maps[3].exact.iter().any(|(key, _)| key == "hostnames"));
+
+        let cases = [
+            ("domains", "Exact.Example", "exact"),
+            ("domains", "EXACT.EXAMPLE.", "exact"),
+            ("domains", "a.example.com", "head"),
+            ("domains", "A.EXAMPLE.COM.", "head"),
+            ("domains", "a.deep.example.com", "deep"),
+            ("domains", "deep.example.com", "head"),
+            // `*.example.com` does not match the bare apex.
+            ("domains", "example.com", "miss"),
+            // hostnames map does not strip a port or other trailing data.
+            ("domains", "a.example.com:8080", "miss"),
+            ("domains", "foo.bar.baz", "tailfoo"),
+            ("domains", "FOO.BAR", "tailfoo"),
+            ("domains", "mail.example.org", "tailmail"),
+            // A prefix mask beats a suffix mask regardless of lengths.
+            ("domains", "mail.example.com", "head"),
+            ("domains", "MiXeD", "regex"),
+            ("domains", "LOWER-case", "regex_ci"),
+            ("domains", "mixed", "miss"),
+            // Wildcards are checked before regexes.
+            ("domains", "MiXeD.example.com", "head"),
+            ("domains", "default", "escaped_default"),
+            ("dot", "example.net", "both"),
+            ("dot", "a.example.net", "both"),
+            ("dot", "EXAMPLE.NET.", "both"),
+            ("dot", "a.example.net:80", "miss"),
+            ("dot", "badexample.net", "miss"),
+            ("literal", "*.EXAMPLE.COM", "literal"),
+            ("literal", "a.example.com", "miss"),
+            ("hosts_key", "Hostnames", "x"),
+        ];
+        for (dest, name, expected) in cases {
+            assert_eq!(arg_lookup(&config, dest, name), expected, "{dest}: {name}");
+        }
+        assert!(arg_lookup(&config, "hosts_key", "other").is_empty());
+    }
+
+    #[test]
+    fn map_parameters_and_hostname_patterns_are_validated() {
+        let map_config = |body: &str| {
+            text_config(&format!(
+                "events {{}} http {{ map $arg_name $value {{ {body} }} server {{ listen 127.0.0.1:9; root t; }} }}"
+            ))
+        };
+        for body in [
+            "default a; default b;",
+            "Foo bar; foo baz;",
+            "hostnames; Foo bar; foo baz;",
+            "hostnames; example.com a; .example.com b;",
+            "hostnames; .example.com b; example.com a;",
+            "hostnames; .example.com b; *.example.com a;",
+            "hostnames; *.example.com a; .example.com b;",
+            "hostnames; *.example.com a; *.example.com b;",
+            "hostnames; foo.* a; FOO.* b;",
+            "hostnames; *.*.example.com a;",
+            "hostnames; a*b.example.com a;",
+            "hostnames; *. a;",
+            "hostnames; .* a;",
+            "hostnames; foo..bar a;",
+            "hostnames; * a;",
+            "hostnames; a*b a;",
+            "hostnames; *.example.* a;",
+            "hostnames x y;",
+            "volatile x y;",
+            "unknown_param;",
+            "default;",
+            "default a b;",
+            "foo bar baz;",
+        ] {
+            assert!(map_config(body).is_err(), "{body}");
+        }
+        // nginx allows exact `example.com` together with `*.example.com`,
+        // leading-dot shorthand, repeated switches, and escaped special keys.
+        for body in [
+            "hostnames; *.example.com a; example.com b;",
+            "hostnames; hostnames; volatile; volatile; default miss; *.example.com a;",
+            "hostnames; .example.net both;",
+            "hostnames; \\default escaped;",
+            "default miss; \\default escaped;",
+            "hostnames; *.Example.COM A;",
+            "hostnames; foo bar; hostnames; *.example.com b;",
+        ] {
+            assert!(map_config(body).is_ok(), "{body}");
+        }
+        // hostnames applies to following entries only: a wildcard-looking key
+        // before it is a literal exact key (nginx source behaviour).
+        let late = map_config("early.* literal; hostnames; *.example.com mask;").unwrap();
+        let map = &late.http_vars.maps[0];
+        assert!(map.exact.iter().any(|(key, _)| key == "early.*"));
+        assert!(map
+            .prefix_masks
+            .iter()
+            .any(|mask| mask.domain == "example.com"));
+        let mut req = vars_req(&late.http_vars, "/", "name=early.*", "t", "127.0.0.1");
+        assert_eq!(req.get("value"), "literal");
+        let mut req = vars_req(&late.http_vars, "/", "name=a.example.com", "t", "127.0.0.1");
+        assert_eq!(req.get("value"), "mask");
+    }
+
+    #[test]
+    fn geo_ranges_match_inclusive_boundaries_and_nginx_overlap_semantics() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                geo $arg_ip $range_geo {
+                    ranges;
+                    default out;
+                    10.0.0.0-10.0.0.9 block;
+                    10.0.0.5-10.0.0.6 inner;
+                    10.0.0.10-10.0.0.11 adjacent;
+                    10.0.0.20-10.0.0.20 single;
+                    10.0.0.30-10.0.0.40 dup1;
+                    10.0.0.30-10.0.0.40 dup2;
+                }
+                geo $arg_ip $cidr_geo {
+                    default out;
+                    10.0.0.0/8 ten;
+                    10.1.0.0/16 one;
+                    10.1.2.0/24 two;
+                    10.1.2.0/24 two_last;
+                    10.1.2.3/32 host;
+                    2001:db8::/32 v6;
+                    2001:db8:1::/48 v6deep;
+                }
+                geo $arg_ip $default_first { default D; 0.0.0.0/0 Z; }
+                geo $arg_ip $default_last { 0.0.0.0/0 Z; default D; }
+                geo $arg_ip $v6only { ::/0 V6ALL; }
+                server { listen 127.0.0.1:9; root t; }
+            }
+            "#,
+        )
+        .unwrap();
+        let range = &config.http_vars.geos[0];
+        assert!(range.ranges_mode && range.rules.is_empty());
+        assert_eq!(range.default.as_static(), Some("out"));
+        // [0,9] split by [5,6], then the duplicate [30,40] replaced the value.
+        let starts: Vec<u32> = range
+            .ranges
+            .iter()
+            .map(|item| u32::from(item.start))
+            .collect();
+        let ends: Vec<u32> = range
+            .ranges
+            .iter()
+            .map(|item| u32::from(item.end))
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 5)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 7)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 10)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 20)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 30)),
+            ]
+        );
+        assert_eq!(
+            ends,
+            vec![
+                u32::from(Ipv4Addr::new(10, 0, 0, 4)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 6)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 9)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 11)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 20)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 40)),
+            ]
+        );
+        for (ip, expected) in [
+            ("10.0.0.0", "block"),
+            ("10.0.0.4", "block"),
+            ("10.0.0.5", "inner"),
+            ("10.0.0.6", "inner"),
+            ("10.0.0.7", "block"),
+            ("10.0.0.9", "block"),
+            ("10.0.0.10", "adjacent"),
+            ("10.0.0.11", "adjacent"),
+            ("10.0.0.12", "out"),
+            ("10.0.0.19", "out"),
+            ("10.0.0.20", "single"),
+            ("10.0.0.21", "out"),
+            ("10.0.0.30", "dup2"),
+            ("10.0.0.40", "dup2"),
+            ("10.0.0.41", "out"),
+            // Ranges mode is IPv4-only in nginx; non-mapped IPv6 is default.
+            ("2001:db8::1", "out"),
+            ("::ffff:10.0.0.5", "inner"),
+            ("not-an-ip", "out"),
+        ] {
+            assert_eq!(
+                arg_lookup(&config, "range_geo", ip),
+                expected,
+                "range_geo: {ip}"
+            );
+        }
+        for (ip, expected) in [
+            ("10.9.9.9", "ten"),
+            ("10.1.9.9", "one"),
+            ("10.1.2.9", "two_last"),
+            ("10.1.2.3", "host"),
+            ("2001:db8:ffff::1", "v6"),
+            ("2001:db8:1::1", "v6deep"),
+            ("2001:db9::1", "out"),
+            ("192.0.2.1", "out"),
+            ("::ffff:10.1.2.9", "two_last"),
+            ("garbage", "out"),
+        ] {
+            assert_eq!(
+                arg_lookup(&config, "cidr_geo", ip),
+                expected,
+                "cidr_geo: {ip}"
+            );
+        }
+        // A later explicit /0 overrides default for IPv4 only; a later
+        // default replaces an earlier explicit /0 for both families.
+        assert_eq!(arg_lookup(&config, "default_first", "1.2.3.4"), "Z");
+        assert_eq!(arg_lookup(&config, "default_first", "2001:db8::1"), "D");
+        assert_eq!(arg_lookup(&config, "default_last", "1.2.3.4"), "D");
+        assert_eq!(arg_lookup(&config, "default_last", "2001:db8::1"), "D");
+        assert_eq!(arg_lookup(&config, "v6only", "2001:db8::1"), "V6ALL");
+        assert_eq!(arg_lookup(&config, "v6only", "1.2.3.4"), "");
+    }
+
+    #[test]
+    fn geo_rejects_invalid_ranges_modes_and_overlaps() {
+        let geo_config = |body: &str| {
+            text_config(&format!(
+                "events {{}} http {{ geo $arg_ip $value {{ {body} }} server {{ listen 127.0.0.1:9; root t; }} }}"
+            ))
+        };
+        for body in [
+            "default out; ranges; 10.0.0.0-10.0.0.1 a;",
+            "10.0.0.0/8 a; ranges; 10.0.0.0-10.0.0.1 b;",
+            "ranges; 10.0.0.0/8 a;",
+            "10.0.0.0-10.0.0.5 a;",
+            "ranges; 10.0.0.5-10.0.0.1 a;",
+            "ranges; 10.0.0.0- a;",
+            "ranges; 10.0.0.0-10.0.0.256 a;",
+            "ranges; 2001:db8::1-2001:db8::2 a;",
+            "ranges; 10.0.0.0-10.0.0.10 a; 10.0.0.5-10.0.0.20 b;",
+            "ranges; 10.0.0.5-10.0.0.6 a; 10.0.0.0-10.0.0.10 b;",
+            "ranges; 10.0.0.0-10.0.0.1 a; 10.0.0.2-10.0.0.3 b; 10.0.0.0-10.0.0.3 c;",
+            "ranges; default;",
+            "proxy 127.0.0.1;",
+            "proxy_recursive;",
+            "hostnames;",
+            "delete 10.0.0.0/8;",
+            "ranges; 10.0.0.0-10.0.0.1;",
+        ] {
+            assert!(geo_config(body).is_err(), "{body}");
+        }
+        // In ranges mode nginx accepts duplicate default (later wins),
+        // repeated `ranges`, and `volatile`.
+        let config =
+            geo_config("volatile; ranges; ranges; default old; default new; 10.0.0.0-10.0.0.1 a;")
+                .unwrap();
+        let geo = &config.http_vars.geos[0];
+        assert!(geo.ranges_mode && geo.volatile);
+        assert_eq!(arg_lookup(&config, "value", "10.0.0.1"), "a");
+        assert_eq!(arg_lookup(&config, "value", "10.0.0.2"), "new");
+    }
+
+    #[test]
+    fn map_geo_and_split_include_entries_relative_to_prefix_and_including_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conf = root.join("nginx.conf");
+        std::fs::create_dir_all(root.join("conf.d/nested")).unwrap();
+        std::fs::create_dir_all(root.join("conf.d/local")).unwrap();
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(
+            &conf,
+            r#"
+            events {}
+            http {
+                map $arg_name $inc_map { include conf.d/map.conf; }
+                geo $arg_ip $inc_geo { include conf.d/geo.conf; }
+                split_clients $arg_k $inc_split { include conf.d/split.conf; }
+                server { listen 127.0.0.1:9; root t; }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("conf.d/map.conf"),
+            "include nested/map-extra.conf;\ninclude local/only.conf;\ndefault miss;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("nested/map-extra.conf"),
+            "hostnames;\n*.example.com prefix_extra;\n",
+        )
+        .unwrap();
+        // Same nested name relative to the including file must not win over
+        // the prefix-relative candidate.
+        std::fs::write(
+            root.join("conf.d/nested/map-extra.conf"),
+            "hostnames;\n*.example.com decoy;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("conf.d/local/only.conf"), "exact.test exact;\n").unwrap();
+        // geo.conf -> geo-extra.conf falls back to the including directory;
+        // geo-extra.conf -> geo-more.conf falls back once more.
+        std::fs::write(
+            root.join("conf.d/geo.conf"),
+            "ranges;\ninclude geo-extra.conf;\ndefault out;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("conf.d/geo-extra.conf"),
+            "include geo-more.conf;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("conf.d/geo-more.conf"),
+            "10.0.0.0-10.0.0.5 inc;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("conf.d/split.conf"), "50% one;\n* two;\n").unwrap();
+        let config = load(&conf).unwrap();
+        assert_eq!(arg_lookup(&config, "inc_map", "exact.test"), "exact");
+        assert_eq!(
+            arg_lookup(&config, "inc_map", "a.example.com"),
+            "prefix_extra"
+        );
+        assert_eq!(arg_lookup(&config, "inc_map", "EXAMPLE.COM"), "miss");
+        assert_eq!(arg_lookup(&config, "inc_geo", "10.0.0.0"), "inc");
+        assert_eq!(arg_lookup(&config, "inc_geo", "10.0.0.5"), "inc");
+        assert_eq!(arg_lookup(&config, "inc_geo", "10.0.0.6"), "out");
+        let mut req = vars_req(&config.http_vars, "/", "k=anything", "t", "127.0.0.1");
+        let picked = req.get("inc_split");
+        assert!(picked == "one" || picked == "two", "{picked}");
+    }
+
+    #[test]
+    fn include_inside_map_missing_and_cycles_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conf = root.join("nginx.conf");
+        std::fs::write(
+            &conf,
+            "events {} http { map $arg_name $v { include missing.conf; } server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap();
+        let err = load(&conf).unwrap_err().to_string();
+        assert!(err.contains("missing.conf"), "{err}");
+        std::fs::write(
+            &conf,
+            "events {} http { map $arg_name $v { include a.conf; } server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap();
+        std::fs::write(root.join("a.conf"), "include b.conf;\n").unwrap();
+        std::fs::write(root.join("b.conf"), "include a.conf;\n").unwrap();
+        let err = load(&conf).unwrap_err().to_string();
+        assert!(err.contains("зациклен"), "{err}");
+    }
+
+    #[test]
+    fn volatile_map_and_geo_recompute_while_regular_variables_cache() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                map $uri $cached_uri { default miss; /a A; /b B; }
+                map $uri $volatile_uri { volatile; default miss; /a A; /b B; }
+                map $changed $cached_changed { default miss; a A; b B; }
+                map $changed $volatile_changed { volatile; default miss; a A; b B; }
+                geo $arg_ip $cached_geo { default miss; 10.0.0.1 A; 10.0.0.2 B; }
+                geo $arg_ip $volatile_geo { volatile; default miss; 10.0.0.1 A; 10.0.0.2 B; }
+                server { listen 127.0.0.1:9; root t; set $changed a; }
+            }
+            "#,
+        )
+        .unwrap();
+        let http = &config.http_vars;
+        let mut req = vars_req(http, "/a", "ip=10.0.0.1", "t", "127.0.0.1");
+        req.bind("changed", "a".to_string());
+        assert_eq!(req.get("cached_uri"), "A");
+        assert_eq!(req.get("volatile_uri"), "A");
+        assert_eq!(req.get("cached_changed"), "A");
+        assert_eq!(req.get("volatile_changed"), "A");
+        assert_eq!(req.get("cached_geo"), "A");
+        assert_eq!(req.get("volatile_geo"), "A");
+        req.uri = "/b".to_string();
+        req.args = "ip=10.0.0.2".to_string();
+        req.bind("changed", "b".to_string());
+        assert_eq!(req.get("cached_uri"), "A");
+        assert_eq!(req.get("volatile_uri"), "B");
+        assert_eq!(req.get("volatile_uri"), "B");
+        assert_eq!(req.get("cached_changed"), "A");
+        assert_eq!(req.get("volatile_changed"), "B");
+        assert_eq!(req.get("cached_geo"), "A");
+        assert_eq!(req.get("volatile_geo"), "B");
+        // Every request gets a fresh cache.
+        let mut next = vars_req(http, "/b", "ip=10.0.0.2", "t", "127.0.0.1");
+        next.bind("changed", "b".to_string());
+        assert_eq!(next.get("cached_uri"), "B");
+        assert_eq!(next.get("cached_changed"), "B");
+        assert_eq!(next.get("cached_geo"), "B");
+    }
+
+    #[test]
+    fn volatile_map_recomputes_between_set_uses_in_one_script() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                map $changed $cached { default miss; a A; b B; }
+                map $changed $volatile_changed { volatile; default miss; a A; b B; }
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    location / {
+                        set $changed a;
+                        set $cached_first $cached;
+                        set $cached_before $cached;
+                        set $volatile_first $volatile_changed;
+                        set $changed b;
+                        set $cached_second $cached;
+                        set $volatile_second $volatile_changed;
+                        return 200 "$cached_first,$cached_before,$cached_second,$volatile_first,$volatile_second";
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let mut req = vars_req(&config.http_vars, "/", "", "t", "127.0.0.1");
+        let effect = vars::run_ops(&config.sites[0].locations[0].script, &mut req, false);
+        assert!(
+            matches!(effect, vars::Effect::Body { status: 200 }),
+            "{effect:?}"
+        );
+        assert_eq!(req.body_text, "A,A,A,A,B");
+    }
+
+    #[tokio::test]
+    async fn volatile_map_recomputes_after_rewrite_in_headers_and_body() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                map $uri $cached_uri { default miss; /start start; /next next; }
+                map $uri $volatile_uri { volatile; default miss; /start start; /next next; }
+                server {
+                    listen 127.0.0.1:0;
+                    root t;
+                    location /start {
+                        set $first "$cached_uri|$volatile_uri";
+                        rewrite ^/start$ /next last;
+                    }
+                    location /next {
+                        add_header X-First $first always;
+                        add_header X-Cached $cached_uri always;
+                        add_header X-Volatile $volatile_uri always;
+                        return 200 "$cached_uri|$volatile_uri";
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+        let response = ask(
+            addr,
+            "GET /start HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("200"), "{response}");
+        assert_eq!(body_of(&response), "start|next", "{response}");
+        let lower = response.to_ascii_lowercase();
+        assert!(lower.contains("x-first: start|start"), "{response}");
+        assert!(lower.contains("x-cached: start"), "{response}");
+        assert!(lower.contains("x-volatile: next"), "{response}");
+        shutdown.cancel();
+        serve.await.unwrap();
     }
 }
