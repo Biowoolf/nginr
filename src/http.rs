@@ -27,8 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{self, Satisfy, SlotGuard};
 use crate::config::{
-    AddHeader, Config, FileBase, Files, GzipStatic, Http2, Location, LocationKind, Reply, Site,
-    TryItem,
+    AccessLogSink, AddHeader, Config, FileBase, Files, GzipStatic, Http2, Location, LocationKind,
+    Reply, Site, TryItem,
 };
 use crate::extra;
 use crate::reply::{self, OutMeta, Ranges};
@@ -42,6 +42,8 @@ pub(crate) struct Transport {
     pub https: bool,
     pub alt_svc: Option<header::HeaderValue>,
     pub live: Arc<extra::Live>,
+    /// Локальный адрес принятого соединения (для `$server_addr`/`$server_port`).
+    pub local: SocketAddr,
 }
 
 tokio::task_local! {
@@ -95,6 +97,7 @@ pub async fn serve_connection<IO>(
     let https = transport.https;
     let alt_svc = transport.alt_svc;
     let live = transport.live;
+    let local = transport.local;
     let service = service_fn(move |request| {
         let sites = sites.clone();
         let board = board.clone();
@@ -119,6 +122,7 @@ pub async fn serve_connection<IO>(
                     request_number: n,
                     pace: &pace,
                     https,
+                    local,
                     http_vars: &http_vars,
                     max_field: 0,
                     h2_idle_ms: 0,
@@ -183,6 +187,7 @@ pub async fn serve_h2<IO>(
     let https = transport.https;
     let alt_svc = transport.alt_svc;
     let live = transport.live;
+    let local = transport.local;
     let service = service_fn(move |request| {
         let sites = sites.clone();
         let board = board.clone();
@@ -210,6 +215,7 @@ pub async fn serve_h2<IO>(
                             request_number: n,
                             pace: &pace,
                             https,
+                            local,
                             http_vars: &http_vars,
                             max_field,
                             h2_idle_ms,
@@ -264,6 +270,7 @@ pub(crate) async fn serve_h3(
     sites: &[Site],
     shutdown: CancellationToken,
     live: Arc<extra::Live>,
+    local: SocketAddr,
 ) {
     let mut h3 = match h3::server::Connection::new(h3_quinn::Connection::new(connection)).await {
         Ok(conn) => conn,
@@ -286,7 +293,8 @@ pub(crate) async fn serve_h3(
                             let Ok((request, stream)) = resolver.resolve_request().await else {
                                 return;
                             };
-                            let response = answer_h3(request, peer, &config, &sites, &live).await;
+                            let response =
+                                answer_h3(request, peer, &config, &sites, &live, local).await;
                             let _ = write_h3(stream, response).await;
                         });
                     }
@@ -315,6 +323,7 @@ async fn answer_h3(
     config: &Config,
     sites: &[Site],
     live: &extra::Live,
+    local: SocketAddr,
 ) -> Response<AccessBody> {
     let request_id = live.request();
     let root = start_http_root(
@@ -325,9 +334,13 @@ async fn answer_h3(
         protocol_version(Version::HTTP_3),
     );
     let context = root.context();
+    let error_log = reply_for(request.headers(), sites, request.uri().path()).error_log;
     let (response, mut fields) = trace::in_context(
         context,
-        answer_h3_inner(request, request_id, peer, config, sites, live),
+        crate::config::with_request_error_log(
+            error_log,
+            answer_h3_inner(request, request_id, peer, local, config, sites, live),
+        ),
     )
     .await;
     fields.trace_root = Some(root);
@@ -338,6 +351,7 @@ async fn answer_h3_inner(
     request: Request<()>,
     request_id: u64,
     peer: SocketAddr,
+    local: SocketAddr,
     config: &Config,
     sites: &[Site],
     live: &extra::Live,
@@ -347,6 +361,11 @@ async fn answer_h3_inner(
     let method = request.method().clone();
     let version = Version::HTTP_3;
     let path = request.uri().path().to_string();
+    let target = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| path.clone());
     let headers = request.headers().clone();
     let ask = Ask {
         method: method.clone(),
@@ -391,6 +410,9 @@ async fn answer_h3_inner(
                     None,
                     Scope {
                         peer,
+                        local,
+                        request_id,
+                        version,
                         sites,
                         max_body: config.max_body_bytes,
                         max_header: config.max_header_bytes as usize,
@@ -420,11 +442,31 @@ async fn answer_h3_inner(
     let status = response.status().as_u16();
     let static_stream = take_static_stream(&mut response);
     live.response(status);
+    let access_logs = reply.access_logs.clone();
+    let log = (!access_logs.is_empty()).then(|| {
+        build_log_snapshot(LogContext {
+            request_id,
+            peer,
+            local,
+            https: true,
+            method: &method,
+            version,
+            target: &target,
+            path: &path,
+            headers: &headers,
+            sent_headers: response.headers(),
+            sites,
+            http_vars: &config.http_vars,
+        })
+    });
     let span = note_span(Noted {
         sites,
         http_vars: &config.http_vars,
         headers: &headers,
         peer,
+        local,
+        request_id,
+        version,
         https: true,
         method: &method,
         path: &path,
@@ -442,6 +484,8 @@ async fn answer_h3_inner(
         span,
         trace_root: None,
         static_stream,
+        access_logs,
+        log,
     };
     (response, fields)
 }
@@ -675,6 +719,10 @@ struct AccessFields {
     /// `static.stream`, если ответ отдаёт статический файл. Фактические байты
     /// и исход становятся известны только в `AccessBody::finish`.
     static_stream: Option<trace::Span>,
+    /// nginx-style `access_log` приёмники выбранного location/server/http.
+    access_logs: Vec<Arc<AccessLogSink>>,
+    /// Снимок запроса для отрисовки формата; `Some` только если есть sink.
+    log: Option<vars::LogSnapshot>,
 }
 
 /// Кто определяет конец тела. hyper (H1/H2) после последнего data-кадра может
@@ -754,7 +802,8 @@ impl AccessBody {
         let Some(mut fields) = self.fields.take() else {
             return;
         };
-        let duration_ms = u64::try_from(fields.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed = fields.started.elapsed();
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         crate::metrics::observe_http_response(fields.status, duration_ms);
         let (trace_id, span_id) = fields
             .trace_root
@@ -799,6 +848,24 @@ impl AccessBody {
                 );
             }
             root.finish_with(outcome.as_str());
+        }
+        // nginx-style access_log пишется по тому же итогу тела (complete /
+        // aborted / error), что и внутреннее tracing-событие `access`.
+        if let Some(log) = fields.log.take() {
+            if !fields.access_logs.is_empty() {
+                let header_bytes =
+                    response_header_bytes(&log.parts.protocol, fields.status, &log.sent_headers);
+                let access = vars::AccessValues {
+                    status: fields.status,
+                    request_time: elapsed,
+                    body_bytes_sent: self.stats.bytes_sent,
+                    bytes_sent: self.stats.bytes_sent.saturating_add(header_bytes),
+                    sent_headers: log.sent_headers.clone(),
+                };
+                for sink in &fields.access_logs {
+                    sink.write(&log, &access);
+                }
+            }
         }
     }
 }
@@ -873,6 +940,9 @@ struct Noted<'a> {
     http_vars: &'a HttpVars,
     headers: &'a HeaderMap,
     peer: SocketAddr,
+    local: SocketAddr,
+    request_id: u64,
+    version: Version,
     https: bool,
     method: &'a Method,
     path: &'a str,
@@ -888,6 +958,9 @@ fn note_span(note: Noted<'_>) -> Option<extra::SpanNote> {
         http_vars,
         headers,
         peer,
+        local,
+        request_id,
+        version,
         https,
         method,
         path,
@@ -911,12 +984,15 @@ fn note_span(note: Noted<'_>) -> Option<extra::SpanNote> {
     };
     let mut req = request_state(
         &ask,
-        peer.ip(),
+        peer,
         site,
         https,
         http_vars,
         host.as_deref(),
         &decoded,
+        version,
+        local,
+        request_id,
     );
     let client = access::client_ip(peer.ip(), &location.access.real_ip, headers);
     req.set_remote(client.to_string());
@@ -1009,6 +1085,7 @@ struct Pace {
 struct Call<'a> {
     request_id: u64,
     peer: SocketAddr,
+    local: SocketAddr,
     sites: &'a [Site],
     challenges: &'a crate::acme::ChallengeBoard,
     acme_on: bool,
@@ -1017,7 +1094,7 @@ struct Call<'a> {
     request_number: u32,
     pace: &'a Pace,
     https: bool,
-    http_vars: &'a HttpVars,
+    http_vars: &'a Arc<HttpVars>,
     max_field: usize,
     h2_idle_ms: u64,
     alt_svc: Option<header::HeaderValue>,
@@ -1033,7 +1110,12 @@ async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody
         protocol_version(request.version()),
     );
     let context = root.context();
-    let (response, mut fields) = trace::in_context(context, handle_inner(request, call)).await;
+    let error_log = reply_for(request.headers(), call.sites, request.uri().path()).error_log;
+    let (response, mut fields) = trace::in_context(
+        context,
+        crate::config::with_request_error_log(error_log, handle_inner(request, call)),
+    )
+    .await;
     fields.trace_root = Some(root);
     access_logged(response, fields)
 }
@@ -1045,6 +1127,7 @@ async fn handle_inner(
     let Call {
         request_id,
         peer,
+        local,
         sites,
         challenges,
         acme_on,
@@ -1063,6 +1146,11 @@ async fn handle_inner(
     let method = request.method().clone();
     let version = request.version();
     let path = request.uri().path().to_string();
+    let target = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| path.clone());
     let headers = request.headers().clone();
     let ask = Ask {
         method: method.clone(),
@@ -1142,6 +1230,9 @@ async fn handle_inner(
                     Some(request),
                     Scope {
                         peer,
+                        local,
+                        request_id,
+                        version,
                         sites,
                         max_body,
                         max_header,
@@ -1184,11 +1275,31 @@ async fn handle_inner(
     let status = response.status().as_u16();
     let static_stream = take_static_stream(&mut response);
     live.response(status);
+    let access_logs = reply.access_logs.clone();
+    let log = (!access_logs.is_empty()).then(|| {
+        build_log_snapshot(LogContext {
+            request_id,
+            peer,
+            local,
+            https,
+            method: &method,
+            version,
+            target: &target,
+            path: &path,
+            headers: &headers,
+            sent_headers: response.headers(),
+            sites,
+            http_vars,
+        })
+    });
     let span = note_span(Noted {
         sites,
         http_vars,
         headers: &headers,
         peer,
+        local,
+        request_id,
+        version,
         https,
         method: &method,
         path: &path,
@@ -1206,6 +1317,8 @@ async fn handle_inner(
         span,
         trace_root: None,
         static_stream,
+        access_logs,
+        log,
     };
     (response, fields)
 }
@@ -1227,6 +1340,163 @@ fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Reply {
     select_location(&site.locations, &decoded)
         .map(|location| location.reply.clone())
         .unwrap_or_else(|| site.reply.clone())
+}
+
+/// Строка протокола для `$request`/строки запроса в CLF.
+fn request_protocol_line(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_09 => "HTTP/0.9",
+        Version::HTTP_10 => "HTTP/1.0",
+        Version::HTTP_11 => "HTTP/1.1",
+        Version::HTTP_2 => "HTTP/2.0",
+        Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// Оценка `$request_length`: строка запроса (метод, цель, версия) + заголовки,
+/// как их видит hyper (имя: значение CRLF), + заявленный Content-Length.
+/// Тело chunked и сжатые/бинарные заголовки HTTP/2–3 не измеряются побайтно:
+/// для них это приближение, а не длина кадров на проводе.
+fn request_length_estimate(
+    method: &Method,
+    target: &str,
+    version: Version,
+    headers: &HeaderMap,
+) -> u64 {
+    let mut len =
+        method.as_str().len() + 1 + target.len() + 1 + request_protocol_line(version).len() + 2;
+    for (name, value) in headers.iter() {
+        len = len
+            .saturating_add(name.as_str().len())
+            .saturating_add(2)
+            .saturating_add(value.len())
+            .saturating_add(2);
+    }
+    // Пустая строка после заголовков HTTP/1.x тоже пришла по сети.
+    if request_protocol_line(version).starts_with("HTTP/1") {
+        len = len.saturating_add(2);
+    }
+    if let Some(length) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+    {
+        len = len.saturating_add(usize::try_from(length).unwrap_or(usize::MAX));
+    }
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// Оценка `$bytes_sent`: тело, фактически отданное транспорту, плюс
+/// сериализованные заголовки ответа. Для HTTP/1.x это статус-строка + поля +
+/// пустая строка; для HTTP/2–3 заголовки на проводе сжаты (HPACK/QPACK), тут
+/// считается их несжатый размер. Точная длина байтов, которые hyper/h3
+/// действительно вывели в сокет, наружу не отдаётся.
+fn response_header_bytes(protocol: &str, status: u16, headers: &HeaderMap) -> u64 {
+    let mut len: u64 = 0;
+    if protocol.starts_with("HTTP/1") {
+        let reason = StatusCode::from_u16(status)
+            .ok()
+            .and_then(|code| code.canonical_reason())
+            .unwrap_or("");
+        len = len.saturating_add(protocol.len() as u64 + 1 + 3 + 1 + reason.len() as u64 + 2);
+    }
+    for (name, value) in headers.iter() {
+        len = len
+            .saturating_add(name.as_str().len() as u64)
+            .saturating_add(2)
+            .saturating_add(value.len() as u64)
+            .saturating_add(2);
+    }
+    len.saturating_add(2)
+}
+
+struct LogContext<'a> {
+    request_id: u64,
+    peer: SocketAddr,
+    local: SocketAddr,
+    https: bool,
+    method: &'a Method,
+    version: Version,
+    target: &'a str,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    sent_headers: &'a HeaderMap,
+    sites: &'a [Site],
+    http_vars: &'a Arc<HttpVars>,
+}
+
+/// Собрать снимок для access_log: request-часть известна с заголовков,
+/// `sent_headers` — уже после polish/apply_connection, тело и время добавятся
+/// в `AccessBody::finish`.
+fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
+    let LogContext {
+        request_id,
+        peer,
+        local,
+        https,
+        method,
+        version,
+        target,
+        path,
+        headers,
+        sent_headers,
+        sites,
+        http_vars,
+    } = ctx;
+    let host_option = host_name(headers);
+    let host = host_option.clone().unwrap_or_default();
+    let site = select_site(sites, host_option.as_deref());
+    let decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
+    let (server_name, remote_ip) = match site {
+        Some(site) => {
+            let server_name = if site.names.iter().any(|name| name == &host) {
+                host.clone()
+            } else {
+                site.names.first().cloned().unwrap_or_default()
+            };
+            // Как и при разборе location, real_ip выбирается по уровню
+            // выбранного location, а не только server.
+            let real_ip = select_location(&site.locations, &decoded)
+                .map(|location| &location.access.real_ip)
+                .unwrap_or(&site.access.real_ip);
+            (server_name, access::client_ip(peer.ip(), real_ip, headers))
+        }
+        None => (String::new(), peer.ip()),
+    };
+    let args = target
+        .split_once('?')
+        .map(|(_, query)| query.to_string())
+        .unwrap_or_default();
+    let content_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let parts = vars::Parts {
+        uri: decoded,
+        args,
+        request_uri: target.to_string(),
+        host,
+        remote_addr: remote_ip.to_string(),
+        scheme: if https { "https" } else { "http" }.to_string(),
+        method: method.as_str().to_string(),
+        server_name,
+        content_length,
+        protocol: request_protocol_line(version).to_string(),
+        remote_port: peer.port().to_string(),
+        server_addr: local.ip().to_string(),
+        server_port: local.port().to_string(),
+        https,
+        request_id: format!("{request_id:016x}"),
+        request_length: request_length_estimate(method, target, version, headers),
+    };
+    vars::LogSnapshot {
+        parts,
+        headers: headers.clone(),
+        sent_headers: sent_headers.clone(),
+        http_vars: Arc::clone(http_vars),
+    }
 }
 
 fn apply_connection(
@@ -1365,6 +1635,9 @@ struct Ask {
 
 struct Scope<'a> {
     peer: SocketAddr,
+    local: SocketAddr,
+    request_id: u64,
+    version: Version,
     sites: &'a [Site],
     max_body: u64,
     max_header: usize,
@@ -1388,6 +1661,9 @@ fn effect_kind(effect: &Effect) -> &'static str {
 async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'_>) -> Routed {
     let Scope {
         peer,
+        local,
+        request_id,
+        version,
         sites,
         max_body,
         max_header,
@@ -1447,12 +1723,15 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
     };
     let mut req = request_state(
         ask,
-        peer.ip(),
+        peer,
         site,
         https,
         http_vars,
         host.as_deref(),
         &decoded,
+        version,
+        local,
+        request_id,
     );
     if let Some(target) = &site.redirect {
         let screened = screen(&site.access, peer, &ask.headers, gate, true).await;
@@ -2380,16 +2659,20 @@ fn method_denied(dav: extra::DavMethods) -> Response<RespBody> {
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_state<'a>(
     ask: &Ask,
-    peer: std::net::IpAddr,
+    peer: SocketAddr,
     site: &Site,
     https: bool,
     http_vars: &'a HttpVars,
     host: Option<&str>,
     decoded: &str,
+    version: Version,
+    local: SocketAddr,
+    request_id: u64,
 ) -> vars::Req<'a> {
-    let client = access::client_ip(peer, &site.access.real_ip, &ask.headers);
+    let client = access::client_ip(peer.ip(), &site.access.real_ip, &ask.headers);
     let host = host.unwrap_or("").to_string();
     let server_name = if site.names.iter().any(|name| name == &host) {
         host.clone()
@@ -2408,6 +2691,13 @@ fn request_state<'a>(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let protocol = request_protocol_line(version).to_string();
+    let target = ask
+        .uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| ask.uri.path());
+    let request_length = request_length_estimate(&ask.method, target, version, &ask.headers);
     vars::Req::from_parts(
         vars::Parts {
             uri: decoded.to_string(),
@@ -2419,6 +2709,13 @@ fn request_state<'a>(
             method: ask.method.as_str().to_string(),
             server_name,
             content_length,
+            protocol,
+            remote_port: peer.port().to_string(),
+            server_addr: local.ip().to_string(),
+            server_port: local.port().to_string(),
+            https,
+            request_id: format!("{request_id:016x}"),
+            request_length,
         },
         ask.headers.clone(),
         http_vars,
@@ -4724,6 +5021,8 @@ mod tests {
             span: None,
             trace_root: None,
             static_stream: None,
+            access_logs: Vec::new(),
+            log: None,
         }
     }
 
@@ -5601,6 +5900,9 @@ mod tests {
                 http_vars: &http_vars,
                 headers: &headers,
                 peer,
+                local: peer,
+                request_id: 1,
+                version: Version::HTTP_11,
                 https: false,
                 method: &method,
                 path: "/stream",
@@ -7255,6 +7557,365 @@ mod tests {
             header(&gz_response, "content-length"),
             Some(expected_gz.as_str())
         );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    // --- P0-02/P0-03: снимок переменных и файловые access-логи ---
+
+    fn unit_access_sink(dir: &tempfile::TempDir, name: &str, format: &str) -> Arc<AccessLogSink> {
+        use crate::config::{LogFile, LogFormat};
+        let path = dir.path().join(name);
+        let template =
+            vars::parse_template(format, false, &std::collections::HashSet::new()).unwrap();
+        Arc::new(AccessLogSink {
+            path: path.clone(),
+            format: Arc::new(LogFormat {
+                name: "unit".to_string(),
+                template,
+                escape: vars::LogEscape::Default,
+            }),
+            file: LogFile::open(&path).unwrap(),
+        })
+    }
+
+    fn unit_log_snapshot(sent_headers: HeaderMap) -> vars::LogSnapshot {
+        vars::LogSnapshot {
+            parts: vars::Parts {
+                uri: "/stream".into(),
+                args: "x=1".into(),
+                request_uri: "/stream?x=1".into(),
+                host: "t".into(),
+                remote_addr: "127.0.0.1".into(),
+                scheme: "http".into(),
+                method: "GET".into(),
+                server_name: "t".into(),
+                content_length: String::new(),
+                protocol: "HTTP/1.1".into(),
+                remote_port: "8080".into(),
+                server_addr: "127.0.0.1".into(),
+                server_port: "80".into(),
+                https: false,
+                request_id: "0000000000000007".into(),
+                request_length: 42,
+            },
+            headers: HeaderMap::new(),
+            sent_headers,
+            http_vars: Arc::new(HttpVars::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn file_access_log_uses_final_body_values_for_complete_and_aborted_h3() {
+        let dir = tempfile::tempdir().unwrap();
+        let format =
+            "$status|$body_bytes_sent|$bytes_sent|$request_time|$sent_http_x_unit|$request";
+        let sink = unit_access_sink(&dir, "complete.log", format);
+        let mut sent = HeaderMap::new();
+        sent.insert("x-unit", "yes".parse().unwrap());
+        let body: RespBody =
+            TestBody::new([TestFrame::Data(b"ab"), TestFrame::Data(b"cde")]).boxed();
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header("x-unit", "yes")
+            .body(body)
+            .unwrap();
+        let mut fields = test_access_fields(Method::GET, StatusCode::OK);
+        fields.access_logs = vec![Arc::clone(&sink)];
+        fields.log = Some(unit_log_snapshot(sent.clone()));
+        let mut response = access_logged(response, fields);
+        while next_frame(&mut response).is_some() {}
+        let text = std::fs::read_to_string(&sink.path).unwrap();
+        let fields: Vec<&str> = text.trim_end().split('|').collect();
+        assert_eq!(fields.len(), 6, "{text}");
+        assert_eq!(fields[0], "200");
+        assert_eq!(fields[1], "5");
+        // 5 байт тела + статус-строка "HTTP/1.1 200 OK\r\n" (17) + пустая
+        // строка (2) + заголовок "x-unit: yes\r\n" (13) = 5 + 32.
+        assert_eq!(fields[2], "37", "{text}");
+        assert_eq!(fields[3].split_once('.').unwrap().1.len(), 3);
+        assert_eq!(fields[4], "yes");
+        assert_eq!(fields[5], "GET /stream?x=1 HTTP/1.1");
+        drop(response);
+        assert_eq!(
+            std::fs::read_to_string(&sink.path).unwrap().lines().count(),
+            1
+        );
+
+        let sink = unit_access_sink(&dir, "abort.log", "$status|$body_bytes_sent|$bytes_sent");
+        let body: RespBody = TestBody::new([TestFrame::Data(b"abc"), TestFrame::Pending]).boxed();
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .body(body)
+            .unwrap();
+        let mut fields = test_access_fields(Method::GET, StatusCode::OK);
+        fields.access_logs = vec![Arc::clone(&sink)];
+        fields.log = Some(unit_log_snapshot(HeaderMap::new()));
+        let mut response = access_body(response, fields, AccessMode::H3);
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        assert!(
+            std::fs::read_to_string(&sink.path).unwrap().is_empty(),
+            "до завершения H3-тела строка не пишется"
+        );
+        drop(response);
+        let text = std::fs::read_to_string(&sink.path).unwrap();
+        // 3 байта тела + 19 байт оценки заголовков (статус-строка 17 + CRLF 2).
+        assert_eq!(text.trim_end(), "200|3|22", "{text}");
+
+        // H1/H2 (AccessMode::Hyper): Drop до конца тела — aborted, но строка
+        // пишется с уже отданными байтами и итоговым статусом.
+        let sink = unit_access_sink(
+            &dir,
+            "hyper-abort.log",
+            "$status|$body_bytes_sent|$bytes_sent",
+        );
+        let body: RespBody = TestBody::new([TestFrame::Data(b"ab"), TestFrame::Pending]).boxed();
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .body(body)
+            .unwrap();
+        let mut fields = test_access_fields(Method::GET, StatusCode::OK);
+        fields.access_logs = vec![Arc::clone(&sink)];
+        fields.log = Some(unit_log_snapshot(HeaderMap::new()));
+        let mut response = access_logged(response, fields);
+        let frame = next_frame(&mut response).unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"ab"));
+        drop(response);
+        let text = std::fs::read_to_string(&sink.path).unwrap();
+        assert_eq!(text.trim_end(), "200|2|21", "{text}");
+    }
+
+    async fn wait_log_lines(path: &std::path::Path, want: usize) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.lines().count() >= want {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "нет {want} строк в {}: {text:?}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn h1_exchange(addr: SocketAddr, request: &str) -> (String, u16) {
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let local_port = client.local_addr().unwrap().port();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(2), read_response(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        (String::from_utf8_lossy(&raw).into_owned(), local_port)
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_file_gets_final_snapshot_and_off_silences() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"hello body").unwrap();
+        std::fs::write(root.join("own"), b"own-body").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let log_text = dir
+            .path()
+            .join("access.log")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let own_text = dir
+            .path()
+            .join("own.log")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format snap '$remote_addr|$remote_port|$server_addr|$server_port|$status|$request_time|$request_length|$body_bytes_sent|$bytes_sent|$request|$is_args|$content_type|$https|$request_id|$cookie_sid|$sent_http_content_type|$sent_http_x_custom|$sent_http_connection';
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        add_header X-Custom yes;
+                        access_log "{log_text}" snap;
+                        location / {{ }}
+                        location /quiet {{ access_log off; }}
+                        location /own {{ access_log "{own_text}" combined; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let request = "GET /index.html?x=1 HTTP/1.1\r\nHost: t\r\nCookie: sid=abc123\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+        let (response, client_port) = h1_exchange(addr, request).await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(
+            response.to_ascii_lowercase().contains("x-custom: yes"),
+            "{response}"
+        );
+        let text = wait_log_lines(&dir.path().join("access.log"), 1).await;
+        let fields: Vec<&str> = text.lines().next().unwrap().split('|').collect();
+        assert_eq!(fields.len(), 18, "{text}");
+        assert_eq!(fields[0], "127.0.0.1");
+        assert_eq!(fields[1].parse::<u16>().unwrap(), client_port);
+        assert_eq!(fields[2], "127.0.0.1");
+        assert_eq!(fields[3].parse::<u16>().unwrap(), addr.port());
+        assert_eq!(fields[4], "200");
+        let (whole, frac) = fields[5].split_once('.').unwrap();
+        assert!(
+            !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()),
+            "{}",
+            fields[5]
+        );
+        assert_eq!(frac.len(), 3, "{}", fields[5]);
+        // Для HTTP/1.1 оценка совпадает с реально отправленными байтами
+        // (строка запроса + заголовки, тела нет).
+        assert_eq!(fields[6], request.len().to_string());
+        assert_eq!(fields[7], "10");
+        assert!(fields[8].parse::<u64>().unwrap() > 10, "{}", fields[8]);
+        assert_eq!(fields[9], "GET /index.html?x=1 HTTP/1.1");
+        assert_eq!(fields[10], "?");
+        assert_eq!(fields[11], "text/plain");
+        assert_eq!(fields[12], "-");
+        assert_eq!(fields[13].len(), 16);
+        assert_eq!(u64::from_str_radix(fields[13], 16).unwrap(), 1);
+        assert_eq!(fields[14], "abc123");
+        assert!(fields[15].contains("text/html"), "{}", fields[15]);
+        assert_eq!(fields[16], "yes");
+        assert_eq!(fields[17], "close");
+        let before_quiet = std::fs::read_to_string(dir.path().join("access.log")).unwrap();
+
+        let quiet_request = "GET /quiet HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        let (quiet_response, _) = h1_exchange(addr, quiet_request).await;
+        assert!(
+            quiet_response.starts_with("HTTP/1.1 404"),
+            "{quiet_response}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("access.log")).unwrap(),
+            before_quiet,
+            "access_log off не должен писать файл"
+        );
+
+        let own_request = "GET /own HTTP/1.1\r\nHost: t\r\nCookie: sid=CANARY_COOKIE_VALUE\r\nAuthorization: Basic YWxpY2U6c2VjcmV0LWNhbmFyeQ==\r\nUser-Agent: test-agent\r\nConnection: close\r\n\r\n";
+        let (own_response, _) = h1_exchange(addr, own_request).await;
+        assert!(
+            own_response.starts_with("HTTP/1.1 200 OK"),
+            "{own_response}"
+        );
+        let own_text = wait_log_lines(&dir.path().join("own.log"), 1).await;
+        let own_line = own_text.lines().next().unwrap();
+        assert!(own_line.starts_with("127.0.0.1 - alice "), "{own_line}");
+        assert!(
+            own_line.contains("\"GET /own HTTP/1.1\" 200 8 \"-\" \"test-agent\""),
+            "{own_line}"
+        );
+        // Authorization/Cookie не попадают в combined ни значением, ни токеном.
+        assert!(!own_line.contains("CANARY_COOKIE_VALUE"), "{own_line}");
+        assert!(!own_line.contains("secret-canary"), "{own_line}");
+        assert!(
+            !own_line.contains("YWxpY2U6c2VjcmV0LWNhbmFyeQ"),
+            "{own_line}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("access.log")).unwrap(),
+            before_quiet,
+            "свой формат location не должен дублироваться в server-лог"
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_works_for_cleartext_http2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"h2 body").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let log_text = dir
+            .path()
+            .join("h2.log")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format h2 '$request|$status|$body_bytes_sent|$bytes_sent|$cookie_theme|$sent_http_content_type';
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        access_log "{log_text}" h2;
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(conn);
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/index.html")
+            .header("cookie", "theme=dark")
+            .body(())
+            .unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        assert_eq!(received, b"h2 body");
+        drop(client);
+        let text = wait_log_lines(&dir.path().join("h2.log"), 1).await;
+        let fields: Vec<&str> = text.lines().next().unwrap().split('|').collect();
+        assert_eq!(fields.len(), 6, "{text}");
+        assert_eq!(fields[0], "GET /index.html HTTP/2.0");
+        assert_eq!(fields[1], "200");
+        assert_eq!(fields[2], "7");
+        assert!(fields[3].parse::<u64>().unwrap() > 7, "{}", fields[3]);
+        assert_eq!(fields[4], "dark");
+        assert!(fields[5].contains("text/html"), "{}", fields[5]);
 
         shutdown.cancel();
         serve.await.unwrap();

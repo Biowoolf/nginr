@@ -326,6 +326,7 @@ impl Server {
                             let live = Arc::clone(&self.live);
                             let active = Arc::clone(&self.live.active);
                             let child_stop = shutdown.clone();
+                            let local = self.doors[index].local_addr;
                             tasks.spawn(async move {
                                 let _permit = permit;
                                 let _guard = ActiveGuard::enter(&active);
@@ -337,6 +338,7 @@ impl Server {
                                     sites,
                                     child_stop,
                                     live,
+                                    local,
                                 )
                                 .await;
                             });
@@ -417,6 +419,9 @@ async fn drive(
         http2,
         alt_svc,
     } = job;
+    let local = socket
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::new(peer.ip(), 0));
     http::disable_nagle(&socket);
     if let Some(setup) = tls {
         let mut handshake = crate::trace::start_root("tls.handshake", 0);
@@ -454,6 +459,7 @@ async fn drive(
                                 https: true,
                                 alt_svc: alt_svc.clone(),
                                 live: Arc::clone(&live),
+                                local,
                             },
                             &http2,
                         )
@@ -470,6 +476,7 @@ async fn drive(
                                 https: true,
                                 alt_svc: alt_svc.clone(),
                                 live: Arc::clone(&live),
+                                local,
                             },
                         )
                         .await;
@@ -485,6 +492,7 @@ async fn drive(
                                 https: true,
                                 alt_svc,
                                 live: Arc::clone(&live),
+                                local,
                             },
                         )
                         .await;
@@ -522,6 +530,7 @@ async fn drive(
                         https: false,
                         alt_svc: alt_svc.clone(),
                         live: Arc::clone(&live),
+                        local,
                     },
                     &http2,
                 )
@@ -538,6 +547,7 @@ async fn drive(
                         https: false,
                         alt_svc,
                         live: Arc::clone(&live),
+                        local,
                     },
                 )
                 .await;
@@ -558,11 +568,13 @@ async fn drive(
             https: false,
             alt_svc,
             live,
+            local,
         },
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_quic(
     incoming: quinn::Incoming,
     handshake_timeout: Duration,
@@ -571,6 +583,7 @@ async fn drive_quic(
     sites: Vec<Site>,
     shutdown: CancellationToken,
     live: Arc<extra::Live>,
+    local: SocketAddr,
 ) {
     let mut handshake = crate::trace::start_root("tls.handshake", 0);
     if handshake.is_recording() {
@@ -610,7 +623,7 @@ async fn drive_quic(
         }
     };
     handshake.finish_with("complete");
-    http::serve_h3(connection, peer, &config, &sites, shutdown, live).await;
+    http::serve_h3(connection, peer, &config, &sites, shutdown, live, local).await;
 }
 
 enum Accepted {
@@ -898,6 +911,7 @@ mod tests {
             stream: crate::stream::Runtime::default(),
             mail: crate::mail::Runtime::default(),
             warnings: Vec::new(),
+            error_log: None,
         }
     }
 

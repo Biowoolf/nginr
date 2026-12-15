@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
-    AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes, Files, GzipStatic, Location,
-    LocationKind, Reply, Site, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
+    AccessLogSink, AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes, ErrorLog,
+    ErrorLogTarget, Files, GzipStatic, Location, LocationKind, LogFile, LogFormat, LogLevel, Reply,
+    Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
     MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
@@ -27,8 +28,8 @@ use crate::proxy::{
 };
 use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, Virt};
 use crate::vars::{
-    self, Cond, Geo, HeaderAdd, HttpVars, Map, MapRegex, Op, OtelAttr, OtelExport, OtelUrl,
-    RewriteFlag, Split, SplitArm,
+    self, Cond, Geo, HeaderAdd, HttpVars, LogEscape, Map, MapRegex, Op, OtelAttr, OtelExport,
+    OtelUrl, RewriteFlag, Split, SplitArm,
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -445,6 +446,10 @@ struct Limits {
     shutdown_timeout: Option<Duration>,
     /// Принятые compatibility-hint директивы P0-04, по одному разу на имя.
     hints: BTreeSet<&'static str>,
+    /// `log_format` (включая встроенный combined); живёт на время разбора.
+    log_formats: HashMap<String, Arc<LogFormat>>,
+    /// Один append-обработчик на путь для всех access_log/error_log.
+    log_files: HashMap<PathBuf, Arc<LogFile>>,
 }
 
 impl Limits {
@@ -678,16 +683,22 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         write_timeout: None,
         shutdown_timeout: None,
         hints: BTreeSet::new(),
+        log_formats: fresh_log_formats(),
+        log_files: HashMap::new(),
     };
     let mut http = None;
     let mut stream_body = None;
     let mut mail_body = None;
+    let mut main_error_log: Option<ErrorLog> = None;
     for stmt in stmts {
         let placed = place_of(&stmt);
         match stmt {
             Stmt::Dir { name, args, .. } if name == "worker_shutdown_timeout" => {
                 let value = one_time(&args, &placed)?;
                 Limits::set(&mut limits.shutdown_timeout, value, &placed, &name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "error_log" => {
+                apply_error_log(&args, &placed, &mut limits, &mut main_error_log)?;
             }
             Stmt::Block {
                 name, args, body, ..
@@ -747,9 +758,10 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         MailRuntime::default()
     };
     let serve_http = http.is_some();
-    let (listen, sites, tls, http2, http3, others, jobs, zones, http_vars) =
+    let (listen, sites, tls, http2, http3, others, jobs, zones, http_vars, error_log) =
         if let Some(body) = http {
-            let (endpoints, jobs, zones, http_vars) = parse_http(&body, &mut limits, base)?;
+            let (endpoints, jobs, zones, http_vars, http_error_log) =
+                parse_http(&body, &mut limits, base, main_error_log)?;
             let mut endpoints = endpoints.into_iter();
             let first = endpoints
                 .next()
@@ -764,6 +776,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
                 jobs,
                 zones,
                 http_vars,
+                http_error_log,
             )
         } else {
             (
@@ -776,6 +789,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
                 Vec::new(),
                 Arc::new(Zones::default()),
                 Arc::new(crate::vars::HttpVars::default()),
+                main_error_log,
             )
         };
     let header = match (limits.header_small, limits.header_large) {
@@ -838,6 +852,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
             .iter()
             .map(|name| compat_hint_warning(name))
             .collect(),
+        error_log,
     })
 }
 
@@ -855,14 +870,201 @@ fn parse_events(body: &[Stmt], limits: &mut Limits) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn fresh_log_formats() -> HashMap<String, Arc<LogFormat>> {
+    let template = vars::parse_template(COMBINED_LOG_FORMAT, false, &HashSet::new())
+        .expect("встроенный combined должен разбираться");
+    let mut formats = HashMap::new();
+    formats.insert(
+        "combined".to_string(),
+        Arc::new(LogFormat {
+            name: "combined".to_string(),
+            template,
+            escape: LogEscape::Default,
+        }),
+    );
+    formats
+}
+
+fn parse_log_format(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<Arc<LogFormat>, ConfigError> {
+    let Some(name) = args.first() else {
+        return Err(placed.invalid("log_format: имя формата"));
+    };
+    if name.is_empty() || name.contains('$') || name.contains('=') || name.contains('"') {
+        return Err(placed.invalid(format!("log_format: имя {name:?}")));
+    }
+    let mut rest = &args[1..];
+    let mut escape = LogEscape::Default;
+    if let Some(first) = rest.first() {
+        if let Some(value) = first.strip_prefix("escape=") {
+            escape = match value {
+                "default" => LogEscape::Default,
+                "json" => LogEscape::Json,
+                "none" => LogEscape::None,
+                _ => return Err(placed.invalid("log_format: escape=default|json|none")),
+            };
+            rest = &rest[1..];
+        }
+    }
+    if rest.is_empty() {
+        return Err(placed.invalid("log_format: пустая строка формата"));
+    }
+    let joined = rest.concat();
+    let template = vars::parse_template(&joined, false, known)
+        .map_err(|err| placed.invalid(format!("log_format {name}: {err}")))?;
+    Ok(Arc::new(LogFormat {
+        name: name.clone(),
+        template,
+        escape,
+    }))
+}
+
+fn log_file_handle(
+    limits: &mut Limits,
+    path: &Path,
+    placed: &Placed,
+    directive: &str,
+) -> Result<Arc<LogFile>, ConfigError> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+        return Err(placed.invalid(format!("{directive}: пустой путь")));
+    }
+    if let Some(file) = limits.log_files.get(path) {
+        return Ok(Arc::clone(file));
+    }
+    let file = LogFile::open(path).map_err(|err| {
+        placed.invalid(format!(
+            "{directive}: не открыт файл {}: {err}",
+            path.display()
+        ))
+    })?;
+    limits
+        .log_files
+        .insert(path.to_path_buf(), Arc::clone(&file));
+    Ok(file)
+}
+
+/// `access_log path [format] | off;`. `buffer=`, `gzip`, `flush=`, `if=`
+/// распознаются и отвергаются с явным сообщением (в этот пакет не входят).
+fn apply_access_log(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ReplyDraft,
+    limits: &mut Limits,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("access_log: путь или off"));
+    }
+    if args[0] == "off" {
+        if args.len() != 1 {
+            return Err(placed.invalid("access_log: off не сочетается с параметрами"));
+        }
+        if draft.access_log_own
+            && draft
+                .access_logs
+                .as_ref()
+                .is_some_and(|sinks| !sinks.is_empty())
+        {
+            return Err(placed.invalid("access_log off вместе с другими access_log"));
+        }
+        draft.access_logs = Some(Vec::new());
+        draft.access_log_own = true;
+        return Ok(());
+    }
+    let path = Path::new(&args[0]);
+    if args[0].contains('$') {
+        return Err(placed.invalid("access_log: переменные в пути ещё не принимаются"));
+    }
+    let mut index = 1;
+    let mut format_name = "combined";
+    if let Some(candidate) = args.get(index) {
+        if !candidate.contains('=') {
+            format_name = candidate.as_str();
+            index += 1;
+        }
+    }
+    let Some(format) = limits.log_formats.get(format_name).cloned() else {
+        return Err(placed.invalid(format!("access_log: неизвестный формат {format_name}")));
+    };
+    if let Some(arg) = args.get(index) {
+        let key = arg.split('=').next().unwrap_or(arg);
+        if matches!(key, "buffer" | "gzip" | "flush" | "if") {
+            return Err(placed.invalid(format!("access_log: параметр {arg} ещё не принимается")));
+        }
+        return Err(placed.invalid(format!("access_log: неизвестный параметр {arg}")));
+    }
+    let file = log_file_handle(limits, path, placed, "access_log")?;
+    if !draft.access_log_own {
+        draft.access_logs = Some(Vec::new());
+        draft.access_log_own = true;
+    }
+    draft
+        .access_logs
+        .get_or_insert_with(Vec::new)
+        .push(Arc::new(AccessLogSink {
+            path: path.to_path_buf(),
+            format,
+            file,
+        }));
+    Ok(())
+}
+
+/// `error_log path|stderr|off [level];`. Уровень по умолчанию — error.
+fn apply_error_log(
+    args: &[String],
+    placed: &Placed,
+    limits: &mut Limits,
+    slot: &mut Option<ErrorLog>,
+) -> Result<(), ConfigError> {
+    let Some(target) = args.first() else {
+        return Err(placed.invalid("error_log: путь, stderr или off"));
+    };
+    if args.len() > 2 {
+        return Err(placed.invalid("error_log: цель и необязательный уровень"));
+    }
+    let level = match args.get(1) {
+        Some(text) => LogLevel::parse(text)
+            .ok_or_else(|| placed.invalid(format!("error_log: неизвестный уровень {text}")))?,
+        None => LogLevel::Error,
+    };
+    let log = match target.as_str() {
+        "off" => ErrorLog::off(),
+        "stderr" => ErrorLog {
+            target: ErrorLogTarget::Stderr,
+            level,
+        },
+        "syslog" => return Err(placed.invalid("error_log: syslog ещё не принимается")),
+        path if path.starts_with("syslog:") => {
+            return Err(placed.invalid("error_log: syslog ещё не принимается"))
+        }
+        path => {
+            let file = log_file_handle(limits, Path::new(path), placed, "error_log")?;
+            ErrorLog {
+                target: ErrorLogTarget::File(file),
+                level,
+            }
+        }
+    };
+    *slot = Some(log);
+    Ok(())
+}
+
 type HttpBuilt = (
     Vec<super::Endpoint>,
     Vec<crate::acme::Job>,
     Arc<Zones>,
     Arc<HttpVars>,
+    Option<ErrorLog>,
 );
 
-fn parse_http(body: &[Stmt], limits: &mut Limits, base: &Path) -> Result<HttpBuilt, ConfigError> {
+fn parse_http(
+    body: &[Stmt],
+    limits: &mut Limits,
+    base: &Path,
+    main_error_log: Option<ErrorLog>,
+) -> Result<HttpBuilt, ConfigError> {
     let mut inherit = Inherit {
         root: None,
         index: None,
@@ -883,6 +1085,28 @@ fn parse_http(body: &[Stmt], limits: &mut Limits, base: &Path) -> Result<HttpBui
     let mut issuers = BTreeMap::new();
     let mut known = HashSet::new();
     collect_var_names(body, &mut known);
+    let mut set_vars = HashSet::new();
+    collect_set_var_names(body, &mut set_vars);
+    let mut log_known = known.clone();
+    for name in &set_vars {
+        log_known.remove(name);
+    }
+    inherit.reply.error_log = main_error_log.clone();
+    let mut error_log = main_error_log;
+    // log_format может стоять после access_log, который на него ссылается:
+    // собираем форматы заранее (как и nginx, формат живёт в http целиком).
+    for stmt in body {
+        if let Stmt::Dir { name, args, .. } = stmt {
+            if name == "log_format" {
+                let placed = place_of(stmt);
+                let format = parse_log_format(args, &placed, &log_known)?;
+                if limits.log_formats.contains_key(&format.name) {
+                    return Err(placed.invalid(format!("log_format {} повторяется", format.name)));
+                }
+                limits.log_formats.insert(format.name.clone(), format);
+            }
+        }
+    }
     let mut owners: HashMap<String, &'static str> = HashMap::new();
     let mut http_vars = HttpVars::default();
     let mut rewrite_log = false;
@@ -895,6 +1119,14 @@ fn parse_http(body: &[Stmt], limits: &mut Limits, base: &Path) -> Result<HttpBui
         }
         let placed = place_of(stmt);
         match stmt {
+            Stmt::Dir { name, .. } if name == "log_format" => {}
+            Stmt::Dir { name, args, .. } if name == "error_log" => {
+                apply_error_log(args, &placed, limits, &mut error_log)?;
+                inherit.reply.error_log = error_log.clone();
+            }
+            Stmt::Dir { name, args, .. } if name == "access_log" => {
+                apply_access_log(args, &placed, &mut inherit.reply, limits)?;
+            }
             Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
                 let value = one_size(args, &placed)?;
                 Limits::set(&mut limits.body, value, &placed, name)?;
@@ -1127,7 +1359,7 @@ fn parse_http(body: &[Stmt], limits: &mut Limits, base: &Path) -> Result<HttpBui
     };
     let zones = Arc::new(zones);
     let (endpoints, jobs) = assemble(servers, &upstreams, &issuers, &zones, &caches)?;
-    Ok((endpoints, jobs, zones, Arc::new(http_vars)))
+    Ok((endpoints, jobs, zones, Arc::new(http_vars), error_log))
 }
 
 struct IssuerDraft {
@@ -1757,6 +1989,12 @@ fn parse_server(
             Stmt::Dir { name, args, .. } if name == "error_page" => {
                 merge_error_page(&mut server.error_page, args, &placed)?;
             }
+            Stmt::Dir { name, args, .. } if name == "error_log" => {
+                apply_error_log(args, &placed, limits, &mut server.reply.error_log)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "access_log" => {
+                apply_access_log(args, &placed, &mut server.reply, limits)?;
+            }
             Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
                 let value = one_size(args, &placed)?;
                 Limits::set(&mut limits.body, value, &placed, name)?;
@@ -2001,6 +2239,12 @@ fn parse_location_block(
             }
             Stmt::Dir { name, args, .. } if name == "error_page" => {
                 merge_error_page(&mut location.error_page, args, &placed)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "error_log" => {
+                apply_error_log(args, &placed, limits, &mut location.reply.error_log)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "access_log" => {
+                apply_access_log(args, &placed, &mut location.reply, limits)?;
             }
             Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
                 let value = one_size(args, &placed)?;
@@ -4402,6 +4646,13 @@ struct ReplyDraft {
     slice: Option<u64>,
     /// Унаследованная (или встроенная) таблица плюс локальные `types`.
     types: ContentTypes,
+    /// `None` — на этом уровне своих `access_log` нет (наследуем); `Some`
+    /// замещает унаследованный набор целиком; пустой вектор — `off`.
+    access_logs: Option<Vec<Arc<AccessLogSink>>>,
+    /// Были ли уже директивы `access_log` именно на этом уровне.
+    access_log_own: bool,
+    /// Действующий error_log контекста (наследуется как значение).
+    error_log: Option<ErrorLog>,
 }
 
 fn fresh_reply() -> ReplyDraft {
@@ -4425,6 +4676,9 @@ fn fresh_reply() -> ReplyDraft {
         keepalive_requests: None,
         slice: None,
         types: ContentTypes::default(),
+        access_logs: None,
+        access_log_own: false,
+        error_log: None,
     }
 }
 
@@ -4444,6 +4698,7 @@ fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
     let mut child = parent.clone();
     child.headers = effective_headers(parent);
     child.own_headers.clear();
+    child.access_log_own = false;
     child
 }
 
@@ -4478,6 +4733,8 @@ fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
         slice: draft.slice.unwrap_or(0),
         body: finish_body(body),
         types: draft.types.clone(),
+        access_logs: draft.access_logs.clone().unwrap_or_default(),
+        error_log: draft.error_log.clone(),
     }
 }
 
@@ -7387,6 +7644,22 @@ fn collect_var_names(stmts: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
+/// Имена, которые задаются `set`: в лог-фазе их значения не сохраняются,
+/// поэтому `log_format` с ними отвергается, а не печатает пустоту.
+fn collect_set_var_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Dir { name, args, .. } if name == "set" => {
+                if let Some(var) = args.first().and_then(|raw| vars::def_name(raw)) {
+                    out.insert(var);
+                }
+            }
+            Stmt::Block { body, .. } => collect_set_var_names(body, out),
+            _ => {}
+        }
+    }
+}
+
 fn claim_var(
     owners: &mut HashMap<String, &'static str>,
     name: &str,
@@ -9391,9 +9664,6 @@ mod tests {
                 "ssl_session_cache shared:SSL:10m;",
                 "ssl_session_cache",
             ),
-            ("http", "access_log off;", "access_log"),
-            ("http", "error_log error.log;", "error_log"),
-            ("http", "log_format main '$remote_addr';", "log_format"),
         ];
         for (scope, line, name) in cases {
             let err = hint_in(scope, line).unwrap_err();
@@ -9475,5 +9745,242 @@ mod tests {
         assert!(response.contains("FROMSTOCK"), "{response}");
         shutdown.cancel();
         serve.await.unwrap();
+    }
+
+    fn log_path(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
+    #[test]
+    fn log_format_and_access_log_inherit_per_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let http_log = log_path(&dir.path().join("http-access.log"));
+        let loc_log = log_path(&dir.path().join("loc-access.log"));
+        let text = format!(
+            r#"
+            events {{}}
+            http {{
+                log_format custom escape=default '$remote_addr "$request" $status';
+                access_log "{http_log}" custom;
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    location / {{ }}
+                    location /quiet {{ access_log off; }}
+                    location /own {{ access_log "{loc_log}"; }}
+                }}
+            }}
+            "#
+        );
+        let config = text_config(&text).unwrap();
+        assert!(config.error_log.is_none());
+        let site = &config.sites[0];
+        let inherited = &site.locations[0].reply.access_logs;
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].format.name, "custom");
+        assert!(site.locations[1].reply.access_logs.is_empty());
+        let own = &site.locations[2].reply.access_logs;
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].format.name, "combined");
+        assert_eq!(own[0].path, Path::new(&loc_log));
+        // Один и тот же путь — общий append-обработчик.
+        assert!(!Arc::ptr_eq(&inherited[0].file, &own[0].file));
+        // Файл создаётся при разборе (append), а не при первом запросе.
+        assert!(dir.path().join("http-access.log").exists());
+        assert!(dir.path().join("loc-access.log").exists());
+    }
+
+    #[test]
+    fn server_and_location_share_the_same_log_file_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_path(&dir.path().join("shared.log"));
+        let text = format!(
+            r#"
+            events {{}}
+            http {{
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    access_log "{log}";
+                    location / {{ }}
+                    location /more {{ access_log "{log}"; }}
+                }}
+            }}
+            "#
+        );
+        let config = text_config(&text).unwrap();
+        let site = &config.sites[0];
+        let server_sink = &site.reply.access_logs[0];
+        let inherited = &site.locations[0].reply.access_logs[0];
+        let own = &site.locations[1].reply.access_logs[0];
+        assert!(Arc::ptr_eq(&server_sink.file, &inherited.file));
+        assert!(Arc::ptr_eq(&server_sink.file, &own.file));
+    }
+
+    #[test]
+    fn error_log_is_inherited_and_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = log_path(&dir.path().join("main-error.log"));
+        let http = log_path(&dir.path().join("http-error.log"));
+        let text = format!(
+            r#"
+            error_log "{main}" warn;
+            events {{}}
+            http {{
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    location / {{ }}
+                }}
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    error_log off;
+                    location / {{ }}
+                    location /debug {{ error_log stderr info; }}
+                }}
+            }}
+            "#
+        );
+        let config = text_config(&text).unwrap();
+        let main_sink = config.error_log.as_ref().unwrap();
+        assert_eq!(main_sink.level, LogLevel::Warn);
+        assert!(matches!(main_sink.target, ErrorLogTarget::File(_)));
+        let first = &config.sites[0].locations[0].reply.error_log;
+        assert!(matches!(
+            first.as_ref().map(|log| &log.target),
+            Some(ErrorLogTarget::File(_))
+        ));
+        // http error_log имеет приоритет над main и наследуется server/location.
+        let text = text.replace(
+            r#"http {"#,
+            &format!("http {{\n                error_log \"{http}\" error;"),
+        );
+        let config = text_config(&text).unwrap();
+        let root = config.sites[0].locations[0]
+            .reply
+            .error_log
+            .clone()
+            .unwrap();
+        assert!(
+            matches!(root.target, ErrorLogTarget::File(ref file) if file.path() == Path::new(&http))
+        );
+        assert_eq!(root.level, LogLevel::Error);
+        // server error_log off сильнее унаследованного http.
+        assert!(matches!(
+            config.sites[1].locations[0]
+                .reply
+                .error_log
+                .as_ref()
+                .map(|log| &log.target),
+            Some(ErrorLogTarget::Off)
+        ));
+        let debug = config.sites[1].locations[1]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap();
+        assert!(matches!(debug.target, ErrorLogTarget::Stderr));
+        assert_eq!(debug.level, LogLevel::Info);
+    }
+
+    #[test]
+    fn log_directives_reject_unknown_formats_variables_and_unsupported_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_path(&dir.path().join("a.log"));
+        let base = |http: &str| {
+            format!(
+                "events {{}} http {{ {http} server {{ listen 127.0.0.1:9; root t; location / {{}} }} }}"
+            )
+        };
+        let err = text_config(&base(&format!("access_log \"{log}\" missing;"))).unwrap_err();
+        assert!(err.to_string().contains("неизвестный формат"), "{err}");
+        let err = text_config(&base("log_format bad '$nosuch';")).unwrap_err();
+        assert!(err.to_string().contains("ещё не принимается"), "{err}");
+        // $upstream_* в этот пакет не входят: явная ошибка, а не пустое значение.
+        let err = text_config(&base("log_format up '$upstream_addr';")).unwrap_err();
+        assert!(err.to_string().contains("ещё не принимается"), "{err}");
+        let err = text_config(&base(
+            "log_format twice '$status'; log_format twice '$bytes_sent';",
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("повторяется"), "{err}");
+        let err = text_config(&base("log_format combined '$status';")).unwrap_err();
+        assert!(err.to_string().contains("повторяется"), "{err}");
+        let err = text_config(&base("log_format bad escape=weird '$status';")).unwrap_err();
+        assert!(err.to_string().contains("escape="), "{err}");
+        let err = text_config(&base("log_format empty;")).unwrap_err();
+        assert!(err.to_string().contains("пустая строка"), "{err}");
+        let err =
+            text_config(&base(&format!("access_log \"{log}\" combined buffer=32k;"))).unwrap_err();
+        assert!(err.to_string().contains("ещё не принимается"), "{err}");
+        let err = text_config(&base(&format!("access_log \"{log}\" combined gzip;"))).unwrap_err();
+        assert!(err.to_string().contains("ещё не принимается"), "{err}");
+        let err =
+            text_config(&base(&format!("access_log \"{log}\" combined if=$status;"))).unwrap_err();
+        assert!(err.to_string().contains("ещё не принимается"), "{err}");
+        // log_format только в http.
+        let err = text_config(
+            "events {} http { server { listen 127.0.0.1:9; root t; log_format x '$status'; } }",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("log_format"), "{err}");
+        // error_log: неизвестный уровень и syslog.
+        let err = text_config("error_log stderr loud; events {} http {}").unwrap_err();
+        assert!(err.to_string().contains("уровень"), "{err}");
+        let err = text_config("error_log syslog:server=127.0.0.1; events {} http {}").unwrap_err();
+        assert!(err.to_string().contains("syslog"), "{err}");
+        // Невозможный путь: ошибка открытия называет путь.
+        let missing = log_path(&dir.path().join("no-such-dir").join("x.log"));
+        let err = text_config(&base(&format!("access_log \"{missing}\";"))).unwrap_err();
+        assert!(err.to_string().contains("no-such-dir"), "{err}");
+        let err =
+            text_config(&format!("error_log \"{missing}\"; events {{}} http {{}}")).unwrap_err();
+        assert!(err.to_string().contains("no-such-dir"), "{err}");
+    }
+
+    #[test]
+    fn set_variables_are_not_silently_empty_in_log_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_path(&dir.path().join("set.log"));
+        let text = format!(
+            r#"
+            events {{}}
+            http {{
+                log_format mine '$mine';
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    set $mine value;
+                    location / {{ set $mine other; access_log "{log}" mine; }}
+                }}
+            }}
+            "#
+        );
+        let err = text_config(&text).unwrap_err();
+        assert!(err.to_string().contains("mine"), "{err}");
+    }
+
+    #[test]
+    fn log_format_accepts_dynamic_cookie_and_sent_http_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_path(&dir.path().join("dyn.log"));
+        let text = format!(
+            r#"
+            events {{}}
+            http {{
+                log_format dyn escape=json '{{"sid":"$cookie_sid","ct":"$sent_http_content_type","rid":"$request_id","t":$request_time}}';
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    location / {{ access_log "{log}" dyn; }}
+                }}
+            }}
+            "#
+        );
+        let config = text_config(&text).unwrap();
+        let sink = &config.sites[0].locations[0].reply.access_logs[0];
+        assert_eq!(sink.format.name, "dyn");
+        assert_eq!(sink.format.escape, LogEscape::Json);
     }
 }

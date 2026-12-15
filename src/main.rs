@@ -5,7 +5,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer as _;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -27,10 +30,16 @@ async fn main() -> ExitCode {
         }
     };
 
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stdout)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    // stdout-tracing остаётся как был; error_log-layer дополнительно пишет
+    // события не ниже настроенного порога в nginx-style error_log.
+    let error_log_layer = config.error_log_layer();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(error_log_layer)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stdout)
+                .with_filter(filter),
         )
         .init();
 

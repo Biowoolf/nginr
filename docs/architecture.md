@@ -89,7 +89,7 @@ flowchart TD
 | TLS | `src/tls.rs` | сертификаты | `ServerConfig` и слоты |
 | ACME | `src/acme.rs` | заказ | сертификат в слотах, токен на время заказа |
 | доступ | `src/access.rs` | адрес и заголовки | пуск или отказ |
-| переменные | `src/vars.rs` | шаблон и запрос | строка данных или эффект rewrite |
+| переменные | `src/vars.rs` | шаблон, запрос, итоговый снимок | строка данных, эффект rewrite или строка access-лога |
 | метрики | `src/metrics.rs` | `Config`, `Live`, счётчики зон и пулов, `hist`, `trace` | JSON-снимок в target `metrics` или HTTP `/metrics`; Prometheus `/metrics/prometheus`; `/healthz` |
 | гистограммы | `src/hist.rs` | длительности в мс | снимок корзин и приближённых перцентилей |
 | трассировка | `src/trace.rs` | env `NGINR_TRACE_*`, входящий `traceparent`, события фаз | иерархия спанов, `trace_id`/`span_id` в access log, OTLP/HTTP JSON или protobuf |
@@ -247,9 +247,18 @@ flowchart TD
 | `parse_template` | разбирает `$имя` сразу. Неизвестное имя — ошибка, не пустая строка. `$geoip_country_code` и `$geoip_city` известны |
 | `run_ops` | выполняет `set`, `rewrite`, `return`, `if` над одним запросом |
 | `Req::expand` | подставляет шаблон в данные запроса |
+| `Req::get` | встроенные переменные, включая request-time (`$remote_port`/`$server_addr`/`$server_port`/`$content_type`/`$https`/`$is_args`/`$request_id`/`$request`/`$time_local`/`$remote_user`/`$cookie_*`) и response/log-phase (`$status`/`$request_time`/`$request_length`/`$body_bytes_sent`/`$bytes_sent`/`$sent_http_*`); response-переменные пусты до `set_access` |
+| `Req::expand_log`, `LogEscape` | рендер `log_format` с escape `default`/`json`/`none`; пустое значение — `-` |
+| `LogSnapshot`, `AccessValues` | снимок до ответа и итоговые `status`/`request_time`/`body_bytes_sent`/`bytes_sent`/`sent_headers`; заполняются в `AccessBody::finish` для H1/H2/H3 |
 | `accept_rewritten` | новый URI не выходит из каталога |
 | `var_known` | имя встроенное или объявленное |
 | `compile_pattern` | регулярное выражение без обратной ссылки PCRE |
+
+### Журналирование nginx-style
+
+`log_format name [escape=default|json|none] string...` (http-only, встроенный `combined`, forward references) и `access_log path [format]|off` (http/server/location, свои директивы заменяют inherited, несколько sink-ов) разбираются в `nginx_conf.rs`; модель — `LogFormat`, `AccessLogSink`, `LogFile` в `config.rs`. `LogFile::open` создаёт файл в append при старте, родительские каталоги не создаёт. Строку пишет `AccessLogSink::write` в `AccessBody::finish` после фактического тела H1/H2/H3 для complete/abort/error; внутренний `tracing` target `access` при этом остаётся всегда.
+
+`error_log path|stderr|off [level]` (main/http/server/location, debug…emerg, наследование) представлен `ErrorLog`/`ErrorLogLayer`; слой дублирует tracing-события не ниже порога в nginx-подобном формате и исключает target `access`. `with_request_error_log` кладёт выбранный для запроса sink в task-local; spawned-задачи могут его не видеть. `buffer`/`gzip`/`flush`/`if`/`syslog`/USR1-reopen не поддерживаются.
 
 ### Трассировка
 

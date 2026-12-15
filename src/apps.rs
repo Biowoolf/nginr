@@ -1601,6 +1601,7 @@ mod tests {
             method: "GET".to_string(),
             server_name: "t".to_string(),
             content_length: "0".to_string(),
+            ..crate::vars::Parts::default()
         }
     }
 
@@ -1659,6 +1660,7 @@ mod tests {
                                     method: parts.method.clone(),
                                     server_name: parts.server_name.clone(),
                                     content_length: parts.content_length.clone(),
+                                    ..crate::vars::Parts::default()
                                 },
                                 hyper::HeaderMap::new(),
                                 &http_vars,

@@ -9,6 +9,8 @@
 
 Реализация находится в [src/trace.rs](../src/trace.rs). Она не заменяет экспериментальный `otel_trace` (он остаётся отдельным плоским span-событием) и не меняет формат `stub_status`.
 
+С P0-03 nginx-style `access_log` пишется отдельно в `AccessBody::finish` для H1/H2/H3 и не отключает внутренний tracing target `access`; `error_log`-слой дублирует tracing-события не ниже уровня, кроме target `access`, и использует task-local server/location. Поэтому `access_log off` не выключает трассировку, а `error_log` не заменяет OTLP-экспорт. Переменные P0-02 и логи применяются и к HTTP/3.
+
 ## 2. Включение и переменные окружения
 
 Трассировка выключена по умолчанию. Переменные окружения читаются один раз при старте, в `trace::init()`.
@@ -105,4 +107,4 @@ HTTP/3 проходит тот же путь `http.request` и access log с `tr
 
 ## 9. Проверка
 
-Последний прогон: **404 библиотечных теста, 2 теста бинарника и 3 CLI-теста** (1 doc-тест ignored), Python-тестов стенда **79**; `cargo fmt --all -- --check` и `cargo clippy --all-targets --locked -- -D warnings` зелёные. Финальные тесты добавили OTLP/gRPC, `TAIL=off`, `tracestate`/`baggage`, фазы `app.response_headers`/`app.response_body` (apps::tests — 23), `limit.active`/`limit.rate`/`limit.key_kind`, Prometheus-экспозицию и P0-01/P0-04 (`http::tests` — 57); тесты ядра трассировки проверяют конфигурацию и clamp, сэмплирование и tail, `traceparent`/state, вложенные и поздние спаны, OTLP JSON и protobuf (мини-декодер), OTLP/gRPC-фрейминг, bounded worker и счётчики потерь. Интеграционные тесты проверяют деревья спанов, фильтры/доступ/приложения/исходящий TLS gRPC и отсутствие секретов в атрибутах.
+Последний прогон: **421 библиотечный тест, 2 теста бинарника и 3 CLI-теста** (1 doc-тест ignored), Python-тестов стенда **79**; `cargo fmt --all -- --check` и `cargo clippy --all-targets --locked -- -D warnings` зелёные. Финальные тесты добавили OTLP/gRPC, `TAIL=off`, `tracestate`/`baggage`, фазы `app.response_headers`/`app.response_body` (apps::tests — 23), `limit.active`/`limit.rate`/`limit.key_kind`, Prometheus-экспозицию и P0-01/P0-04 (`http::tests` — 57); тесты ядра трассировки проверяют конфигурацию и clamp, сэмплирование и tail, `traceparent`/state, вложенные и поздние спаны, OTLP JSON и protobuf (мини-декодер), OTLP/gRPC-фрейминг, bounded worker и счётчики потерь. Интеграционные тесты проверяют деревья спанов, фильтры/доступ/приложения/исходящий TLS gRPC и отсутствие секретов в атрибутах.

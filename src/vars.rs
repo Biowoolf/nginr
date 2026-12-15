@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hyper::HeaderMap;
 use serde::Deserialize;
@@ -351,6 +352,7 @@ pub enum Effect {
     BadRequest,
 }
 
+#[derive(Default, Clone)]
 pub struct Parts {
     pub uri: String,
     pub args: String,
@@ -361,6 +363,42 @@ pub struct Parts {
     pub method: String,
     pub server_name: String,
     pub content_length: String,
+    /// Строка протокола для `$request`: `HTTP/1.1`, `HTTP/2.0`, `HTTP/3.0`.
+    pub protocol: String,
+    pub remote_port: String,
+    pub server_addr: String,
+    pub server_port: String,
+    pub https: bool,
+    /// Шестнадцатеричная запись идентификатора запроса (`$request_id`).
+    pub request_id: String,
+    /// Оценка размера запроса: строка запроса + заголовки + Content-Length.
+    pub request_length: u64,
+}
+
+/// Итоговые величины запроса, известные только после формирования ответа и
+/// фактической передачи тела (лог-фаза nginx).
+#[derive(Clone, Default)]
+pub struct AccessValues {
+    pub status: u16,
+    pub request_time: Duration,
+    pub body_bytes_sent: u64,
+    pub bytes_sent: u64,
+    pub sent_headers: HeaderMap,
+}
+
+/// Всё, что нужно, чтобы отрисовать формат access-лога после завершения тела.
+pub struct LogSnapshot {
+    pub parts: Parts,
+    pub headers: HeaderMap,
+    pub sent_headers: HeaderMap,
+    pub http_vars: Arc<HttpVars>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogEscape {
+    Default,
+    Json,
+    None,
 }
 
 pub struct Req<'a> {
@@ -373,6 +411,13 @@ pub struct Req<'a> {
     pub method: String,
     pub server_name: String,
     pub content_length: String,
+    pub protocol: String,
+    pub remote_port: String,
+    pub server_addr: String,
+    pub server_port: String,
+    pub https: bool,
+    pub request_id: String,
+    pub request_length: u64,
     headers: HeaderMap,
     assigned: HashMap<String, String>,
     computed: HashMap<String, String>,
@@ -382,6 +427,7 @@ pub struct Req<'a> {
     http: &'a HttpVars,
     pub redirect_location: String,
     pub body_text: String,
+    access: Option<AccessValues>,
 }
 
 impl<'a> Req<'a> {
@@ -396,6 +442,13 @@ impl<'a> Req<'a> {
             method: parts.method,
             server_name: parts.server_name,
             content_length: parts.content_length,
+            protocol: parts.protocol,
+            remote_port: parts.remote_port,
+            server_addr: parts.server_addr,
+            server_port: parts.server_port,
+            https: parts.https,
+            request_id: parts.request_id,
+            request_length: parts.request_length,
             headers,
             assigned: HashMap::new(),
             computed: HashMap::new(),
@@ -405,7 +458,13 @@ impl<'a> Req<'a> {
             http,
             redirect_location: String::new(),
             body_text: String::new(),
+            access: None,
         }
+    }
+
+    /// Подставить итоговые величины ответа/тела (лог-фаза).
+    pub fn set_access(&mut self, access: AccessValues) {
+        self.access = Some(access);
     }
 
     pub fn set_remote(&mut self, addr: String) {
@@ -460,6 +519,16 @@ impl<'a> Req<'a> {
         if let Some(header) = name.strip_prefix("http_") {
             return header_value(&self.headers, header);
         }
+        if let Some(cookie) = name.strip_prefix("cookie_") {
+            return cookie_value(&self.headers, cookie);
+        }
+        if let Some(header) = name.strip_prefix("sent_http_") {
+            return self
+                .access
+                .as_ref()
+                .map(|access| header_value(&access.sent_headers, header))
+                .unwrap_or_default();
+        }
         match name {
             "uri" | "document_uri" => self.uri.clone(),
             "request_uri" => self.request_uri.clone(),
@@ -470,10 +539,87 @@ impl<'a> Req<'a> {
             "request_method" => self.method.clone(),
             "server_name" => self.server_name.clone(),
             "content_length" => self.content_length.clone(),
+            "content_type" => header_value(&self.headers, "content-type"),
+            "remote_port" => self.remote_port.clone(),
+            "server_addr" => self.server_addr.clone(),
+            "server_port" => self.server_port.clone(),
+            "https" => {
+                if self.https {
+                    "on".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            "is_args" => {
+                if self.args.is_empty() {
+                    String::new()
+                } else {
+                    "?".to_string()
+                }
+            }
+            "request_id" => self.request_id.clone(),
+            "request" => format!("{} {} {}", self.method, self.request_uri, self.protocol),
+            "request_length" => self.request_length.to_string(),
+            "time_local" => log_time_local(),
+            "remote_user" => remote_user(&self.headers),
+            "status" => self
+                .access
+                .as_ref()
+                .map(|access| access.status.to_string())
+                .unwrap_or_default(),
+            "request_time" => self
+                .access
+                .as_ref()
+                .map(|access| format!("{:.3}", access.request_time.as_secs_f64()))
+                .unwrap_or_default(),
+            "body_bytes_sent" => self
+                .access
+                .as_ref()
+                .map(|access| access.body_bytes_sent.to_string())
+                .unwrap_or_default(),
+            "bytes_sent" => self
+                .access
+                .as_ref()
+                .map(|access| access.bytes_sent.to_string())
+                .unwrap_or_default(),
             "geoip_country_code" => self.http.geoip.country_code(&self.remote_addr),
             "geoip_city" => self.http.geoip.city_name(&self.remote_addr),
             _ => String::new(),
         }
+    }
+
+    /// Отрисовать строку `log_format`: литералы копируются как есть, значения
+    /// переменных экранируются выбранным способом, пустое значение — `-`
+    /// (так делает модуль log в nginx).
+    pub fn expand_log(&mut self, template: &Template, escape: LogEscape) -> Result<String, ()> {
+        let mut out = String::new();
+        for piece in &template.pieces {
+            let raw = match piece {
+                Piece::Text(text) => {
+                    if out.len().saturating_add(text.len()) > MAX_EXPAND {
+                        return Err(());
+                    }
+                    out.push_str(text);
+                    continue;
+                }
+                Piece::Var(name) => self.get(name),
+                Piece::Capture(index) => self
+                    .captures
+                    .get(usize::from(*index) - 1)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            let part = if raw.is_empty() {
+                "-".to_string()
+            } else {
+                escape_log(&raw, escape)
+            };
+            if out.len().saturating_add(part.len()) > MAX_EXPAND {
+                return Err(());
+            }
+            out.push_str(&part);
+        }
+        Ok(out)
     }
 
     fn eval_map(&mut self, index: usize) -> String {
@@ -782,10 +928,27 @@ pub fn is_builtin(name: &str) -> bool {
             | "request_method"
             | "server_name"
             | "content_length"
+            | "content_type"
+            | "remote_port"
+            | "server_addr"
+            | "server_port"
+            | "https"
+            | "is_args"
+            | "request_id"
+            | "request"
+            | "request_length"
+            | "time_local"
+            | "remote_user"
+            | "status"
+            | "request_time"
+            | "body_bytes_sent"
+            | "bytes_sent"
             | "geoip_country_code"
             | "geoip_city"
     ) || name.starts_with("arg_")
         || name.starts_with("http_")
+        || name.starts_with("cookie_")
+        || name.starts_with("sent_http_")
 }
 
 fn name_char(ch: char) -> bool {
@@ -949,6 +1112,161 @@ fn header_value(headers: &HeaderMap, name: &str) -> String {
     out
 }
 
+/// Значение cookie с именем без учёта регистра. Просматриваются все заголовки
+/// `Cookie` по порядку, побеждает первое совпадение (как в nginx). Значение не
+/// декодируется и не раскавычивается.
+fn cookie_value(headers: &HeaderMap, name: &str) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    for value in headers.get_all("cookie").iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for pair in text.split(';') {
+            let Some((key, val)) = pair.trim_start().split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case(name) {
+                return val.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn log_time_local() -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = usize::from(now.month() as u8).saturating_sub(1);
+    let minutes = now.offset().whole_minutes();
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.unsigned_abs();
+    format!(
+        "{:02}/{}/{:04}:{:02}:{:02}:{:02} {}{:02}{:02}",
+        now.day(),
+        MONTHS.get(month).copied().unwrap_or("Jan"),
+        now.year(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        sign,
+        minutes / 60,
+        minutes % 60,
+    )
+}
+
+/// `$remote_user` — имя пользователя из `Authorization: Basic`.
+fn remote_user(headers: &HeaderMap) -> String {
+    let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return String::new();
+    };
+    let Some((scheme, token)) = value.trim().split_once(' ') else {
+        return String::new();
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return String::new();
+    }
+    let Some(decoded) = base64_decode(token.trim()) else {
+        return String::new();
+    };
+    let Ok(text) = String::from_utf8(decoded) else {
+        return String::new();
+    };
+    text.split_once(':')
+        .map(|(user, _)| user.to_string())
+        .unwrap_or_default()
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index + 1 == bytes.len() / 4;
+        let a = digit(chunk[0])?;
+        let b = digit(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(digit(chunk[2])?)
+        };
+        let d = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(digit(chunk[3])?)
+        };
+        if (c.is_none() || d.is_none()) && !last {
+            return None;
+        }
+        if c.is_none() && d.is_some() {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+        if let Some(c) = c {
+            out.push((b << 4) | (c >> 2));
+            if let Some(d) = d {
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Экранирование значения переменной для `log_format`.
+pub fn escape_log(value: &str, escape: LogEscape) -> String {
+    match escape {
+        LogEscape::None => value.to_string(),
+        LogEscape::Default => {
+            let mut out = String::with_capacity(value.len());
+            for byte in value.bytes() {
+                if byte == b'"' || byte == b'\\' {
+                    out.push('\\');
+                    out.push(char::from(byte));
+                } else if !(0x20..0x7f).contains(&byte) {
+                    out.push_str(&format!("\\x{byte:02X}"));
+                } else {
+                    out.push(char::from(byte));
+                }
+            }
+            out
+        }
+        LogEscape::Json => {
+            let mut out = String::with_capacity(value.len());
+            for ch in value.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\u{08}' => out.push_str("\\b"),
+                    '\u{0c}' => out.push_str("\\f"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    ch if (ch as u32) < 0x20 => {
+                        out.push_str(&format!("\\u{:04x}", ch as u32));
+                    }
+                    ch => out.push(ch),
+                }
+            }
+            out
+        }
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for byte in data {
@@ -985,6 +1303,7 @@ mod tests {
                 method: "GET".into(),
                 server_name: "h".into(),
                 content_length: String::new(),
+                ..Parts::default()
             },
             headers,
             &http,
@@ -1022,5 +1341,187 @@ mod tests {
         assert!(parse_share("0.5%").unwrap() == 50);
         assert!(parse_share("100%").unwrap() == 10_000);
         assert!(parse_share("101%").is_err());
+    }
+
+    fn phase_req<'a>(http: &'a HttpVars, https: bool) -> Req<'a> {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "Example.Test".parse().unwrap());
+        headers.insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+        headers.insert(
+            "cookie",
+            "Session=first; a=one; Theme=dark".parse().unwrap(),
+        );
+        headers.append("cookie", "session=second; b=two".parse().unwrap());
+        headers.insert("authorization", "Basic YWxpY2U6c2VjcmV0".parse().unwrap());
+        headers.insert("x-multi", "one".parse().unwrap());
+        headers.append("x-multi", "two".parse().unwrap());
+        headers.insert("x-canary", "a\"b\\c\tline".parse().unwrap());
+        Req::from_parts(
+            Parts {
+                uri: "/path".into(),
+                args: "a=1&b=2".into(),
+                request_uri: "/path?a=1&b=2".into(),
+                host: "example.test".into(),
+                remote_addr: "203.0.113.5".into(),
+                scheme: if https { "https" } else { "http" }.into(),
+                method: "GET".into(),
+                server_name: "example.test".into(),
+                content_length: "0".into(),
+                protocol: "HTTP/1.1".into(),
+                remote_port: "51234".into(),
+                server_addr: "198.51.100.7".into(),
+                server_port: "8443".into(),
+                https,
+                request_id: "00000000000000ff".into(),
+                request_length: 321,
+            },
+            headers,
+            http,
+        )
+    }
+
+    #[test]
+    fn request_phase_builtins_have_real_values() {
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, true);
+        assert_eq!(req.get("remote_port"), "51234");
+        assert_eq!(req.get("server_addr"), "198.51.100.7");
+        assert_eq!(req.get("server_port"), "8443");
+        assert_eq!(req.get("content_type"), "text/plain; charset=utf-8");
+        assert_eq!(req.get("https"), "on");
+        assert_eq!(req.get("is_args"), "?");
+        assert_eq!(req.get("request_id"), "00000000000000ff");
+        assert_eq!(req.get("request"), "GET /path?a=1&b=2 HTTP/1.1");
+        assert_eq!(req.get("request_length"), "321");
+        assert_eq!(req.get("remote_user"), "alice");
+        assert_eq!(req.get("cookie_session"), "first");
+        assert_eq!(req.get("cookie_a"), "one");
+        assert_eq!(req.get("cookie_theme"), "dark");
+        assert_eq!(req.get("cookie_missing"), "");
+        assert_eq!(req.get("http_x_multi"), "one, two");
+        // Ответных величин до лог-фазы ещё нет.
+        assert_eq!(req.get("status"), "");
+        assert_eq!(req.get("request_time"), "");
+        assert_eq!(req.get("body_bytes_sent"), "");
+        assert_eq!(req.get("bytes_sent"), "");
+        assert_eq!(req.get("sent_http_content_type"), "");
+        // Время локальное в формате Common Log Format.
+        let time = req.get("time_local");
+        assert_eq!(time.len(), 26, "{time}");
+        assert_eq!(&time[2..3], "/");
+        assert_eq!(time.as_bytes()[20], b' ');
+        assert!(matches!(time.as_bytes()[21], b'+' | b'-'), "{time}");
+        // Без args `$is_args` пуст, `$https` для http пуст.
+        req.args.clear();
+        assert_eq!(req.get("is_args"), "");
+        let mut plain = phase_req(&http, false);
+        assert_eq!(plain.get("https"), "");
+    }
+
+    #[test]
+    fn response_phase_builtins_are_filled_from_access_values() {
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, true);
+        let mut sent = HeaderMap::new();
+        sent.insert("content-type", "application/json".parse().unwrap());
+        sent.insert("x-test", "one".parse().unwrap());
+        sent.append("x-test", "two".parse().unwrap());
+        sent.insert("set-cookie", "sid=secret-cookie".parse().unwrap());
+        req.set_access(AccessValues {
+            status: 201,
+            request_time: Duration::from_micros(1_234_000),
+            body_bytes_sent: 17,
+            bytes_sent: 231,
+            sent_headers: sent,
+        });
+        assert_eq!(req.get("status"), "201");
+        assert_eq!(req.get("request_time"), "1.234");
+        assert_eq!(req.get("body_bytes_sent"), "17");
+        assert_eq!(req.get("bytes_sent"), "231");
+        assert_eq!(req.get("sent_http_content_type"), "application/json");
+        assert_eq!(req.get("sent_http_x_test"), "one, two");
+        assert_eq!(req.get("sent_http_set_cookie"), "sid=secret-cookie");
+        assert_eq!(req.get("sent_http_missing"), "");
+    }
+
+    #[test]
+    fn validation_accepts_snapshot_names_and_dynamic_prefixes() {
+        let template = parse_template(
+            "$remote_port $server_addr $server_port $content_type $https $is_args $request_id \
+             $cookie_sid $sent_http_content_type $status $request_time $request_length \
+             $body_bytes_sent $bytes_sent $request $time_local $remote_user",
+            false,
+            &known(),
+        )
+        .unwrap();
+        assert!(template.mentions("status"));
+        assert!(parse_template("$cookie_", false, &known()).is_ok());
+        assert!(parse_template("$sent_http_", false, &known()).is_ok());
+        // Неизвестные и нереализованные (upstream_*) по-прежнему ошибка.
+        for raw in ["$hostname", "$upstream_addr", "$upstream_status"] {
+            let err = parse_template(raw, false, &known()).unwrap_err();
+            assert!(err.contains("ещё не принимается"), "{raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn log_rendering_escapes_values_and_uses_dash_for_empty() {
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, true);
+        let template = parse_template(
+            "\"$http_x_canary\" \"$http_referer\" \"$cookie_a\" \"$status\"",
+            false,
+            &known(),
+        )
+        .unwrap();
+        let line = req.expand_log(&template, LogEscape::Default).unwrap();
+        // Кавычки/обратный слеш экранируются, перевод строки — \x0A, пустое
+        // значение — дефис, литералы формата остаются как есть.
+        assert_eq!(line, "\"a\\\"b\\\\c\\x09line\" \"-\" \"one\" \"-\"");
+
+        let template = parse_template("$http_x_canary", false, &known()).unwrap();
+        let line = req.expand_log(&template, LogEscape::None).unwrap();
+        assert_eq!(line, "a\"b\\c\tline");
+
+        let mut json_req = Req::from_parts(
+            Parts {
+                method: "GET".into(),
+                ..Parts::default()
+            },
+            HeaderMap::new(),
+            &http,
+        );
+        // Значение с переводом строки и управляющим байтом нельзя положить в
+        // HeaderValue, поэтому подставляем его как уже присвоенную переменную.
+        json_req
+            .assigned
+            .insert("http_x_json".into(), "q\"\\\n\u{1}привет".into());
+        let template = parse_template("$http_x_json", false, &known()).unwrap();
+        let line = json_req.expand_log(&template, LogEscape::Json).unwrap();
+        assert_eq!(line, "q\\\"\\\\\\n\\u0001привет");
+    }
+
+    #[test]
+    fn combined_template_renders_without_secrets() {
+        use crate::config::COMBINED_LOG_FORMAT;
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, false);
+        req.set_access(AccessValues {
+            status: 200,
+            request_time: Duration::from_millis(12),
+            body_bytes_sent: 2,
+            bytes_sent: 120,
+            sent_headers: HeaderMap::new(),
+        });
+        let template = parse_template(COMBINED_LOG_FORMAT, false, &known()).unwrap();
+        let line = req.expand_log(&template, LogEscape::Default).unwrap();
+        assert!(line.starts_with("203.0.113.5 - alice ["), "{line}");
+        assert!(
+            line.contains("\"GET /path?a=1&b=2 HTTP/1.1\" 200 2 \"-\" \"-\""),
+            "{line}"
+        );
+        assert!(!line.contains("YWxpY2U6c2VjcmV0"), "{line}");
+        assert!(!line.contains("Session=first"), "{line}");
+        assert!(!line.contains("secret"), "{line}");
     }
 }
