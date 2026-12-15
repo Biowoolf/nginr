@@ -525,11 +525,26 @@ impl ContentTypes {
     }
 }
 
+/// Политика `expires` из `ngx_http_headers_module`. Время в секундах:
+/// `Access`/`Modified` — относительное (может быть отрицательным),
+/// `Daily` — секунды от локальной полуночи для `@15h30m`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Expires {
+    #[default]
+    Off,
+    Access(i64),
+    Modified(i64),
+    Daily(i64),
+    Epoch,
+    Max,
+}
+
 /// Ответ клиенту: сжатие, диапазоны, скорость, свои заголовки, keepalive.
 #[derive(Debug, Clone)]
 pub struct Reply {
     pub gzip: Gzip,
     pub gzip_static: GzipStatic,
+    pub expires: Expires,
     pub max_ranges: u32,
     pub limit_rate: u64,
     pub limit_rate_after: u64,
@@ -554,6 +569,7 @@ impl Default for Reply {
         Self {
             gzip: Gzip::default(),
             gzip_static: GzipStatic::Off,
+            expires: Expires::Off,
             max_ranges: u32::MAX,
             limit_rate: 0,
             limit_rate_after: 0,
@@ -612,6 +628,9 @@ impl Default for BodyEdit {
 #[derive(Debug, Clone)]
 pub struct Gzip {
     pub on: bool,
+    /// `gunzip on`: разжимать ответы `Content-Encoding: gzip` для клиентов,
+    /// которым nginx не отдал бы gzip (`gzip_ok` не выполняется).
+    pub gunzip: bool,
     pub level: u32,
     pub min_length: u64,
     pub types: Vec<String>,
@@ -626,6 +645,7 @@ impl Default for Gzip {
     fn default() -> Self {
         Self {
             on: false,
+            gunzip: false,
             level: 1,
             min_length: 20,
             types: vec!["text/html".to_string()],

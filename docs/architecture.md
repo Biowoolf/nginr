@@ -162,10 +162,14 @@ flowchart TD
 
 | Функция | Что делает |
 |---|---|
-| `polish` | правка тела, свои заголовки, gzip и ограничение скорости. Вызов асинхронный |
+| `polish` | порядок: `expires` → `add_header` → `gunzip` → `edit_body` → `maybe_gzip`; затем ограничение скорости. Вызов асинхронный |
+| `apply_expires` | заменяет upstream `Expires`/`Cache-Control` по политике `expires` на безопасных статусах; `modified` использует `Last-Modified` с fallback от now (nginx 1.28) |
+| `maybe_gunzip` | разжимает `Content-Encoding: gzip`, только если `gunzip on` и клиент не gzip-ok; MultiGz, буферизация до лимита, снятие CE/AR/TE, пересчёт CL, weak ETag; ошибки → 500 |
 | `classify_range` | нет диапазона, один кусок, весь файл или 416 |
 | `accepts_gzip` | клиент прислал подходящий `Accept-Encoding` |
 | `add_vary` | дописывает `Vary` |
+
+`maybe_gunzip` ограничен `client_max_body_size` на распаковку (входной лимит — `max_body + 0,1% + 64 КиБ`), не потоковый (память до лимита), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. `Content-MD5` и `Last-Modified` сохраняются. P0-05/P0-06 (TLS-профиль и HTTPS upstream) пока только в ADR [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md); **не реализованы**, критичная дыра — QUIC-конфиг использует `with_no_client_auth()` и обходил бы mTLS при `ssl_verify_client on`.
 
 ### Прокси
 

@@ -7,9 +7,9 @@ use std::time::Duration;
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
     AccessLogSink, AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes, ErrorLog,
-    ErrorLogTarget, Files, GzipStatic, Location, LocationKind, LogFile, LogFormat, LogLevel, Reply,
-    Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
-    MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
+    ErrorLogTarget, Expires, Files, GzipStatic, Location, LocationKind, LogFile, LogFormat,
+    LogLevel, Reply, Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES,
+    MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
     self, Access, BasicAuth, ConnLimit, KeyKind, RealHeader, RealIp, ReqLimit, Rule, Satisfy,
@@ -4635,6 +4635,11 @@ struct ReplyDraft {
     gzip_proxied: Option<bool>,
     gzip_disable: Vec<regex::Regex>,
     gzip_static: Option<GzipStatic>,
+    gunzip: Option<bool>,
+    gunzip_local: bool,
+    expires: Option<Expires>,
+    /// `expires` уже задан именно на этом уровне (nginx отвергает дубли).
+    expires_local: bool,
     max_ranges: Option<u32>,
     limit_rate: Option<u64>,
     limit_rate_after: Option<u64>,
@@ -4666,6 +4671,10 @@ fn fresh_reply() -> ReplyDraft {
         gzip_proxied: None,
         gzip_disable: Vec::new(),
         gzip_static: None,
+        gunzip: None,
+        gunzip_local: false,
+        expires: None,
+        expires_local: false,
         max_ranges: None,
         limit_rate: None,
         limit_rate_after: None,
@@ -4699,6 +4708,8 @@ fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
     child.headers = effective_headers(parent);
     child.own_headers.clear();
     child.access_log_own = false;
+    child.gunzip_local = false;
+    child.expires_local = false;
     child
 }
 
@@ -4713,6 +4724,7 @@ fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
     Reply {
         gzip: super::Gzip {
             on: draft.gzip_on.unwrap_or(false),
+            gunzip: draft.gunzip.unwrap_or(false),
             level: draft.gzip_level.unwrap_or(1),
             min_length: draft.gzip_min.unwrap_or(20),
             types,
@@ -4722,6 +4734,7 @@ fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
             disable: draft.gzip_disable.clone(),
         },
         gzip_static: draft.gzip_static.unwrap_or(GzipStatic::Off),
+        expires: draft.expires.unwrap_or(Expires::Off),
         max_ranges: draft.max_ranges.unwrap_or(u32::MAX),
         limit_rate: draft.limit_rate.unwrap_or(0),
         limit_rate_after: draft.limit_rate_after.unwrap_or(0),
@@ -4760,6 +4773,8 @@ fn is_reply_directive(name: &str) -> bool {
             | "gzip_proxied"
             | "gzip_disable"
             | "gzip_static"
+            | "gunzip"
+            | "expires"
             | "max_ranges"
             | "limit_rate"
             | "limit_rate_after"
@@ -4825,6 +4840,20 @@ fn apply_reply(
                 _ => return Err(placed.invalid("gzip_static: on, off или always")),
             });
         }
+        "gunzip" => {
+            if draft.gunzip_local {
+                return Err(placed.invalid("gunzip повторяется"));
+            }
+            draft.gunzip = Some(on_off(args, placed, name)?);
+            draft.gunzip_local = true;
+        }
+        "expires" => {
+            if draft.expires_local {
+                return Err(placed.invalid("expires повторяется"));
+            }
+            draft.expires = Some(parse_expires(args, placed)?);
+            draft.expires_local = true;
+        }
         "max_ranges" => draft.max_ranges = Some(one_u32(args, placed)?),
         "limit_rate" => draft.limit_rate = Some(one_size(args, placed)?),
         "limit_rate_after" => draft.limit_rate_after = Some(one_size(args, placed)?),
@@ -4863,6 +4892,100 @@ fn apply_reply(
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
     Ok(())
+}
+
+fn parse_expires(args: &[String], placed: &Placed) -> Result<Expires, ConfigError> {
+    match args {
+        [value] => match value.as_str() {
+            "off" => Ok(Expires::Off),
+            "epoch" => Ok(Expires::Epoch),
+            "max" => Ok(Expires::Max),
+            _ => parse_expires_value(value, false, placed),
+        },
+        [modified, value] if modified == "modified" => parse_expires_value(value, true, placed),
+        _ => Err(placed.invalid("expires: [modified] time | epoch | max | off")),
+    }
+}
+
+fn parse_expires_value(
+    value: &str,
+    modified: bool,
+    placed: &Placed,
+) -> Result<Expires, ConfigError> {
+    if let Some(rest) = value.strip_prefix('@') {
+        if modified {
+            return Err(placed.invalid("expires: @ нельзя использовать с modified"));
+        }
+        let secs = parse_expires_seconds(rest)
+            .ok_or_else(|| placed.invalid(format!("expires: не время ({value})")))?;
+        if secs > 24 * 60 * 60 {
+            return Err(placed.invalid("expires: @ время больше 24h"));
+        }
+        return Ok(Expires::Daily(secs));
+    }
+    let (negative, rest) = match value.as_bytes().first() {
+        Some(b'+') => (false, &value[1..]),
+        Some(b'-') => (true, &value[1..]),
+        _ => (false, value),
+    };
+    let secs = parse_expires_seconds(rest)
+        .ok_or_else(|| placed.invalid(format!("expires: не время ({value})")))?;
+    let signed = if negative {
+        secs.checked_neg()
+            .ok_or_else(|| placed.invalid("expires: переполнение времени"))?
+    } else {
+        secs
+    };
+    Ok(if modified {
+        Expires::Modified(signed)
+    } else {
+        Expires::Access(signed)
+    })
+}
+
+/// `ngx_parse_time(..., 1)` для `expires`: последовательность чисел с единицами
+/// `y M w d h m s` в этом порядке; хвост без единицы — секунды. Как и в nginx,
+/// единица без предшествующего числа допустима (`h30m` == 30m), а `ms` — нет.
+fn parse_expires_seconds(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut value = 0i64;
+    let mut total = 0i64;
+    let mut step = 0u8;
+    let mut digit = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_digit() {
+            digit = true;
+            value = value.checked_mul(10)?.checked_add(i64::from(byte - b'0'))?;
+            index += 1;
+            continue;
+        }
+        if byte == b'm' && bytes.get(index + 1) == Some(&b's') {
+            return None;
+        }
+        let (rank, scale): (u8, i64) = match byte {
+            b'y' => (1, 365 * 24 * 60 * 60),
+            b'M' => (2, 30 * 24 * 60 * 60),
+            b'w' => (3, 7 * 24 * 60 * 60),
+            b'd' => (4, 24 * 60 * 60),
+            b'h' => (5, 60 * 60),
+            b'm' => (6, 60),
+            b's' => (7, 1),
+            _ => return None,
+        };
+        if step >= rank {
+            return None;
+        }
+        step = rank;
+        total = total.checked_add(value.checked_mul(scale)?)?;
+        value = 0;
+        index += 1;
+    }
+    if !digit {
+        return None;
+    }
+    total.checked_add(value)
 }
 
 fn on_off(args: &[String], placed: &Placed, name: &str) -> Result<bool, ConfigError> {
@@ -9982,5 +10105,151 @@ mod tests {
         let sink = &config.sites[0].locations[0].reply.access_logs[0];
         assert_eq!(sink.format.name, "dyn");
         assert_eq!(sink.format.escape, LogEscape::Json);
+    }
+
+    #[test]
+    fn expires_and_gunzip_parse_inherit_and_override() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                expires 1h;
+                gunzip on;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    expires modified +2d30m;
+                    location /inherit {}
+                    location /off { expires off; gunzip off; }
+                    location /epoch { expires epoch; }
+                    location /max { expires max; }
+                    location /daily { expires @15h30m; }
+                    location /neg { expires -1h; }
+                    location /zero { expires 0; }
+                    location /minute { expires 1M; }
+                    location /units { expires 1y2M3w4d5h6m7s; }
+                }
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    location / {}
+                    location /off { gunzip off; }
+                    location /on { gunzip on; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let site = &config.sites[0];
+        assert_eq!(site.reply.expires, Expires::Modified(174_600));
+        assert!(site.reply.gzip.gunzip);
+        let expires = |path: &str| {
+            site.locations
+                .iter()
+                .find(|loc| matches!(&loc.kind, LocationKind::Prefix { path: p, .. } if p == path))
+                .unwrap()
+                .reply
+                .expires
+        };
+        let gunzip = |path: &str| {
+            site.locations
+                .iter()
+                .find(|loc| matches!(&loc.kind, LocationKind::Prefix { path: p, .. } if p == path))
+                .unwrap()
+                .reply
+                .gzip
+                .gunzip
+        };
+        assert_eq!(expires("/inherit"), Expires::Modified(174_600));
+        assert!(gunzip("/inherit"));
+        assert_eq!(expires("/off"), Expires::Off);
+        assert!(!gunzip("/off"));
+        assert_eq!(expires("/epoch"), Expires::Epoch);
+        assert_eq!(expires("/max"), Expires::Max);
+        assert_eq!(expires("/daily"), Expires::Daily(55_800));
+        assert_eq!(expires("/neg"), Expires::Access(-3_600));
+        assert_eq!(expires("/zero"), Expires::Access(0));
+        assert_eq!(expires("/minute"), Expires::Access(2_592_000));
+        assert_eq!(expires("/units"), Expires::Access(38_898_367));
+
+        let site = &config.sites[1];
+        assert_eq!(site.reply.expires, Expires::Access(3_600));
+        assert!(site.reply.gzip.gunzip);
+        assert_eq!(site.locations[0].reply.expires, Expires::Access(3_600));
+        assert!(!site.locations[1].reply.gzip.gunzip);
+        assert!(site.locations[2].reply.gzip.gunzip);
+    }
+
+    #[test]
+    fn expires_time_grammar_matches_nginx() {
+        assert_eq!(parse_expires_seconds("0"), Some(0));
+        assert_eq!(parse_expires_seconds("1h30"), Some(3_630));
+        // nginx разрешает единицу без числа перед ней, если позже есть цифры.
+        assert_eq!(parse_expires_seconds("h30m"), Some(1_800));
+        assert_eq!(parse_expires_seconds("1h30m15s"), Some(5_415));
+        assert_eq!(parse_expires_seconds("1y2M3w4d5h6m7s"), Some(38_898_367));
+        for bad in [
+            "", "m", "1ms", "30m1h", "1h2h", "1H", "1d2M", "1.5h", " 1h", "1h ", "--1h",
+        ] {
+            assert_eq!(parse_expires_seconds(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn expires_and_gunzip_reject_invalid_values_and_contexts() {
+        let one = |directive: &str| {
+            format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; location / {{ {directive} }} }} }}"
+            )
+        };
+        let error = |directive: &str| text_config(&one(directive)).unwrap_err().to_string();
+        for directive in [
+            "expires;",
+            "expires 1h 2h;",
+            "expires modified;",
+            "expires modified epoch;",
+            "expires modified max;",
+            "expires modified off;",
+            "expires modified @1h;",
+            "expires @25h;",
+            "expires 1ms;",
+            "expires bogus;",
+            "expires +;",
+            "expires 1h; expires 2h;",
+            "gunzip;",
+            "gunzip maybe;",
+            "gunzip on off;",
+            "gunzip on; gunzip off;",
+        ] {
+            let message = error(directive);
+            assert!(
+                message.contains("expires")
+                    || message.contains("gunzip")
+                    || message.contains("аргумент"),
+                "{directive} -> {message}"
+            );
+        }
+        assert!(error("expires 1h; expires 2h;").contains("повторяется"));
+        assert!(error("gunzip on; gunzip off;").contains("повторяется"));
+
+        for scope in ["events", "stream"] {
+            let text = if scope == "events" {
+                "events { expires 1h; } http {}".to_string()
+            } else {
+                "events {} http {} stream { server { listen 127.0.0.1:9; expires 1h; } }"
+                    .to_string()
+            };
+            let message = text_config(&text).unwrap_err().to_string();
+            assert!(
+                message.contains("expires") && message.contains("не в этом блоке"),
+                "{message}"
+            );
+            let text = text.replace("expires 1h;", "gunzip on;");
+            let message = text_config(&text).unwrap_err().to_string();
+            assert!(
+                message.contains("gunzip") && message.contains("не в этом блоке"),
+                "{message}"
+            );
+        }
     }
 }

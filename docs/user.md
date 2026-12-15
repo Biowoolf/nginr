@@ -62,6 +62,16 @@ Response/log-phase переменные: `$status`, `$request_time` (секун�
 
 `error_log path|stderr|off [level]` работает в `main`, `http`, `server` и `location`; уровни от `debug` до `emerg`, наследование как обычно. Runtime tracing-layer дублирует события не ниже уровня в nginx-подобном формате (`дата [уровень] pid#0: ...`), кроме target `access`. Для запроса выбирается task-local `error_log` server/location; spawned-задачи могут этот контекст не видеть. `error_log off` выключает только nginx-совместимый поток, stdout-tracing остаётся.
 
+## expires и gunzip
+
+`expires off|epoch|max|time|modified time|@time` работает в `http`, `server`, `location` с наследованием. Единицы — `y`/`M`/`w`/`d`/`h`/`m`/`s`, допустимы составные значения и знак `+/-`. `modified` считается от `Last-Modified`; без него — от текущего времени (fallback как в nginx 1.28). Политика применяется к статусам 200, 201, 204, 206, 301, 302, 303, 304, 307, 308. Она заменяет все upstream-заголовки `Expires` и `Cache-Control`, а следующие за ней `add_header` добавляют свои значения поверх. `epoch`/`max`/`no-cache` дают nginx-совместимые значения. Неверные значения, `@modified`, дубли директивы и `$`-переменные — ошибка. Ограничение: `@time` считается по локальной TZ, DST не моделируется.
+
+`gunzip on|off` по умолчанию `off`; работает в `http`, `server`, `location` с наследованием. Разжимает только при `gunzip on`, ровно одном `Content-Encoding: gzip` (без учёта регистра) и клиенте, который **не** проходит `gzip_ok` (`Accept-Encoding`, `gzip_http_version`, `gzip_proxied`, `gzip_disable`). Gzip-ok клиент получает исходное сжатое тело без изменений. Используется `MultiGzDecoder`; конкатенированные, streaming- и chunked-ответы буферизуются. При успехе снимаются `Content-Encoding`, `Accept-Ranges`, `Transfer-Encoding` и пересчитывается `Content-Length`; ETag ослабляется до `W/`; `Content-Type`, `Last-Modified` и `Content-MD5` сохраняются; `gzip_vary` добавляет `Vary`. HEAD/204/304 снимают CE/CL/Accept-Ranges и ослабляют ETag. Malformed, truncated, trailing garbage, пустое тело, ошибка чтения тела или превышение лимита дают fail-closed 500 без stale-заголовков. Лимит распаковки — `client_max_body_size`, входной лимит — `max_body + 0,1% + 64 КиБ`. Ограничения: не потоковый (память до `client_max_body_size`), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. Порядок `polish`: `expires` → `add_header` → `gunzip` → `edit_body` → `maybe_gzip`.
+
+## TLS-совместимость: план P0-05/P0-06
+
+Матрица ENFORCED/SHIM+WARN/REJECT, безопасный `proxy_ssl_verify on` по умолчанию (в отличие от nginx `off`), раздельные SNI/имя/Host, пул по TLS-профилю и открытые решения — в [docs/nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). **P0-05 и P0-06 не реализованы.** Критично: QUIC-конфиг в `tls.rs` пока использует `with_no_client_auth()`, поэтому при `ssl_verify_client on` HTTP/3 обходил бы обязательную mTLS; до P0-05 нужно закрыть это общим verifier TCP/QUIC или reject комбинации.
+
 ## Что уже отвечает
 
 Статические файлы. `root` и `alias` не выпускают запрос через `..` и через `%2e%2e`. `location` выбирается как у nginx: точное совпадение, самый длинный префикс, затем регулярное выражение. Обратная ссылка PCRE в шаблоне отвергается при запуске. В замене `rewrite` допустимы `$1`…`$9`.
@@ -161,7 +171,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter16`; числа сняты на release-образах итераций 3–16. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter17`; числа сняты на release-образах итераций 3–17. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

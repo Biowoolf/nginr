@@ -1,20 +1,21 @@
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame};
 use hyper::header::{self, HeaderMap, HeaderValue};
-use hyper::{Method, Response, Version};
+use hyper::{Method, Response, StatusCode, Version};
 use tokio::time::{sleep, Sleep};
 
-use crate::config::{AddHeader, BodyEdit, BodyJail, FileBase, Gzip, LocationKind, Reply};
+use crate::config::{AddHeader, BodyEdit, BodyJail, Expires, FileBase, Gzip, LocationKind, Reply};
 use crate::http::RespBody;
 use crate::trace;
 
@@ -120,8 +121,10 @@ pub(crate) async fn polish(
     reply: &Reply,
     max_body: u64,
 ) -> Response<RespBody> {
-    response = edit_body(response, meta, &reply.body, max_body).await;
+    response = apply_expires(response, reply.expires);
     apply_add_headers(&mut response, &reply.headers);
+    response = maybe_gunzip(response, meta, &reply.gzip, max_body).await;
+    response = edit_body(response, meta, &reply.body, max_body).await;
     response = maybe_gzip(response, meta, &reply.gzip);
     if reply.limit_rate > 0 {
         let (parts, body) = response.into_parts();
@@ -129,6 +132,312 @@ pub(crate) async fn polish(
         response = Response::from_parts(parts, body);
     }
     response
+}
+
+const EXPIRES_EPOCH: &str = "Thu, 01 Jan 1970 00:00:01 GMT";
+const EXPIRES_MAX: &str = "Thu, 31 Dec 2037 23:55:55 GMT";
+const MAX_AGE_TEN_YEARS: &str = "max-age=315360000";
+const HTTP_DATE_MAX: i64 = 253_402_300_799;
+
+fn usual_status(status: u16) -> bool {
+    matches!(
+        status,
+        200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
+    )
+}
+
+/// HTTP-date в формате IMF-fixdate, как `ngx_http_time`: отрицательное время
+/// прижимается к epoch, слишком большое — к 31 Dec 9999 23:59:59 GMT.
+fn http_date(timestamp: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let clamped = timestamp.clamp(0, HTTP_DATE_MAX);
+    let date = time::OffsetDateTime::from_unix_timestamp(clamped)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    let weekday = WEEKDAYS[usize::from(date.weekday().number_from_monday() % 7)];
+    let month = MONTHS[usize::from(date.month() as u8 - 1)];
+    format!(
+        "{weekday}, {:02} {month} {:04} {:02}:{:02}:{:02} GMT",
+        date.day(),
+        date.year(),
+        date.hour(),
+        date.minute(),
+        date.second()
+    )
+}
+
+/// Разбор Last-Modified для `expires modified`: IMF-fixdate, RFC 850 и
+/// asctime (те же три формата, что принимает `ngx_parse_http_time`).
+fn parse_http_date(raw: &str) -> Option<i64> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    match tokens.as_slice() {
+        [weekday, day, month, year, clock, zone]
+            if weekday.ends_with(',') && zone.eq_ignore_ascii_case("GMT") =>
+        {
+            http_date_from_parts(day, month, year.parse().ok()?, clock)
+        }
+        [weekday, date, clock, zone]
+            if weekday.ends_with(',') && zone.eq_ignore_ascii_case("GMT") =>
+        {
+            let mut pieces = date.split('-');
+            let day = pieces.next()?;
+            let month = pieces.next()?;
+            let year = pieces.next()?.parse::<i32>().ok()?;
+            if pieces.next().is_some() {
+                return None;
+            }
+            let year = if year < 70 { year + 2000 } else { year + 1900 };
+            http_date_from_parts(day, month, year, clock)
+        }
+        [weekday, month, day, clock, year] if !weekday.ends_with(',') => {
+            http_date_from_parts(day, month, year.parse().ok()?, clock)
+        }
+        _ => None,
+    }
+}
+
+fn http_date_from_parts(day: &str, month: &str, year: i32, clock: &str) -> Option<i64> {
+    let month = match month {
+        "Jan" => time::Month::January,
+        "Feb" => time::Month::February,
+        "Mar" => time::Month::March,
+        "Apr" => time::Month::April,
+        "May" => time::Month::May,
+        "Jun" => time::Month::June,
+        "Jul" => time::Month::July,
+        "Aug" => time::Month::August,
+        "Sep" => time::Month::September,
+        "Oct" => time::Month::October,
+        "Nov" => time::Month::November,
+        "Dec" => time::Month::December,
+        _ => return None,
+    };
+    let mut pieces = clock.split(':');
+    let hour = pieces.next()?.parse::<u8>().ok()?;
+    let minute = pieces.next()?.parse::<u8>().ok()?;
+    let second = pieces.next()?.parse::<u8>().ok()?;
+    if pieces.next().is_some() {
+        return None;
+    }
+    let date = time::Date::from_calendar_date(year, month, day.parse().ok()?).ok()?;
+    let clock = time::Time::from_hms(hour, minute, second).ok()?;
+    Some(
+        time::PrimitiveDateTime::new(date, clock)
+            .assume_utc()
+            .unix_timestamp(),
+    )
+}
+
+/// `expires` из `ngx_http_headers_filter_module`: только безопасные статусы,
+/// замена всех Expires/Cache-Control (последующие add_header добавляются после).
+fn apply_expires(mut response: Response<RespBody>, policy: Expires) -> Response<RespBody> {
+    if policy == Expires::Off || !usual_status(response.status().as_u16()) {
+        return response;
+    }
+    let local =
+        time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let last_modified = response
+        .headers()
+        .get(header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_http_date);
+    let Some((expires_value, cache_control)) = expires_headers(
+        policy,
+        local.unix_timestamp(),
+        last_modified,
+        i64::from(local.hour()) * 3600 + i64::from(local.minute()) * 60 + i64::from(local.second()),
+    ) else {
+        return response;
+    };
+    let headers = response.headers_mut();
+    headers.remove(header::EXPIRES);
+    if let Ok(value) = HeaderValue::from_str(&expires_value) {
+        headers.insert(header::EXPIRES, value);
+    }
+    headers.remove(header::CACHE_CONTROL);
+    if let Ok(value) = HeaderValue::from_str(&cache_control) {
+        headers.insert(header::CACHE_CONTROL, value);
+    }
+    response
+}
+
+/// Чистый расчёт пары заголовков `expires` (now/Last-Modified/second-of-day
+/// переданы явно, чтобы семантику можно было проверить без гонки с часами).
+fn expires_headers(
+    policy: Expires,
+    now: i64,
+    last_modified: Option<i64>,
+    local_second_of_day: i64,
+) -> Option<(String, String)> {
+    Some(match policy {
+        Expires::Off => return None,
+        Expires::Epoch => (EXPIRES_EPOCH.to_string(), "no-cache".to_string()),
+        Expires::Max => (EXPIRES_MAX.to_string(), MAX_AGE_TEN_YEARS.to_string()),
+        Expires::Access(time) => {
+            if time == 0 {
+                (http_date(now), "max-age=0".to_string())
+            } else {
+                let cache_control = if time < 0 {
+                    "no-cache".to_string()
+                } else {
+                    format!("max-age={time}")
+                };
+                (http_date(now.saturating_add(time)), cache_control)
+            }
+        }
+        Expires::Modified(time) => {
+            if time == 0 {
+                (http_date(now), "max-age=0".to_string())
+            } else {
+                let (expires, max_age) = match last_modified {
+                    Some(last_modified) => {
+                        let expires = last_modified.saturating_add(time);
+                        (expires, expires.saturating_sub(now))
+                    }
+                    // nginx: без Last-Modified modified ведёт себя как обычное время.
+                    None => (now.saturating_add(time), time),
+                };
+                let cache_control = if time < 0 || max_age < 0 {
+                    "no-cache".to_string()
+                } else {
+                    format!("max-age={max_age}")
+                };
+                (http_date(expires), cache_control)
+            }
+        }
+        Expires::Daily(time) => {
+            let mut max_age = time.saturating_sub(local_second_of_day);
+            if max_age <= 0 {
+                max_age = max_age.saturating_add(86_400);
+            }
+            (
+                http_date(now.saturating_add(max_age)),
+                format!("max-age={max_age}"),
+            )
+        }
+    })
+}
+
+fn gzip_encoding(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    value
+        .to_str()
+        .ok()
+        .is_some_and(|text| text.trim().eq_ignore_ascii_case("gzip"))
+}
+
+fn client_gzip_ok(meta: &OutMeta<'_>, gzip: &Gzip) -> bool {
+    accepts_gzip(meta.headers)
+        && version_ok(meta.version, gzip.http_version)
+        && !(meta.proxied && !gzip.proxied_any)
+        && !gzip_disabled(&gzip.disable, meta.headers)
+}
+
+fn weaken_etag(headers: &mut HeaderMap) {
+    let values: Vec<HeaderValue> = headers.get_all(header::ETAG).iter().cloned().collect();
+    if values.is_empty() {
+        return;
+    }
+    headers.remove(header::ETAG);
+    for value in values {
+        if value.as_bytes().starts_with(b"W/") {
+            headers.append(header::ETAG, value);
+            continue;
+        }
+        let mut weak = Vec::with_capacity(value.len() + 2);
+        weak.extend_from_slice(b"W/");
+        weak.extend_from_slice(value.as_bytes());
+        if let Ok(value) = HeaderValue::from_bytes(&weak) {
+            headers.append(header::ETAG, value);
+        }
+    }
+}
+
+fn strip_gunzipped_headers(headers: &mut HeaderMap) {
+    headers.remove(header::CONTENT_ENCODING);
+    headers.remove(header::CONTENT_LENGTH);
+    headers.remove(header::ACCEPT_RANGES);
+    weaken_etag(headers);
+}
+
+fn gunzip_input_limit(max_body: u64) -> u64 {
+    max_body
+        .saturating_add(max_body / 1000)
+        .saturating_add(64 * 1024)
+}
+
+async fn collect_limited(mut body: RespBody, limit: u64) -> Result<Vec<u8>, ()> {
+    let mut output = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| ())?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let next = (output.len() as u64).saturating_add(data.len() as u64);
+        if next > limit {
+            return Err(());
+        }
+        output.extend_from_slice(&data);
+    }
+    Ok(output)
+}
+
+/// `gunzip`: nginx разжимает только тогда, когда клиент не проходит
+/// `ngx_http_gzip_ok` (Accept-Encoding, gzip_http_version, gzip_proxied,
+/// gzip_disable). Тело буферизуется: потоковые и chunked-ответы тоже
+/// поддерживаются, но не более `max_body` байт после разжатия.
+async fn maybe_gunzip(
+    response: Response<RespBody>,
+    meta: &OutMeta<'_>,
+    gzip: &Gzip,
+    max_body: u64,
+) -> Response<RespBody> {
+    if !gzip.gunzip || !gzip_encoding(response.headers()) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    if gzip.vary {
+        add_vary(&mut parts.headers);
+    }
+    if client_gzip_ok(meta, gzip) {
+        return Response::from_parts(parts, body);
+    }
+    if *meta.method == Method::HEAD
+        || parts.status == StatusCode::NO_CONTENT
+        || parts.status == StatusCode::NOT_MODIFIED
+    {
+        strip_gunzipped_headers(&mut parts.headers);
+        return Response::from_parts(parts, full_body(Vec::new()));
+    }
+    let Ok(compressed) = collect_limited(body, gunzip_input_limit(max_body)).await else {
+        return crate::http::text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    if compressed.is_empty() {
+        return crate::http::text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let mut output = Vec::new();
+    let decoder = MultiGzDecoder::new(compressed.as_slice());
+    let mut limited = decoder.take(max_body.saturating_add(1));
+    if limited.read_to_end(&mut output).is_err() || output.len() as u64 > max_body {
+        return crate::http::text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    strip_gunzipped_headers(&mut parts.headers);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    if let Ok(value) = HeaderValue::from_str(&output.len().to_string()) {
+        parts.headers.insert(header::CONTENT_LENGTH, value);
+    }
+    Response::from_parts(parts, full_body(output))
 }
 
 fn apply_charset(headers: &mut HeaderMap) {
@@ -2024,5 +2333,907 @@ mod tests {
         assert_eq!(trace_i64(body_filter, "body_len_in"), Some(2));
         assert_eq!(trace_i64(body_filter, "body_len_out"), Some(2));
         assert!(spans.iter().all(|span| !span.name.starts_with("body.")));
+    }
+
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn gunzip_reply() -> Reply {
+        let mut reply = Reply::default();
+        reply.gzip.gunzip = true;
+        reply
+    }
+
+    fn encoded_page(status: StatusCode, body: &[u8]) -> Response<RespBody> {
+        let mut response = page(body, "text/plain; charset=utf-8");
+        *response.status_mut() = status;
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        headers.insert(header::ETAG, HeaderValue::from_static("\"strong\""));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert("content-md5", HeaderValue::from_static("deadbeef"));
+        response
+    }
+
+    struct ChunkedBody {
+        chunks: std::collections::VecDeque<Bytes>,
+        fail_at: Option<usize>,
+        delivered: usize,
+    }
+
+    impl ChunkedBody {
+        fn new(chunks: Vec<Bytes>) -> Self {
+            Self {
+                chunks: chunks.into(),
+                fail_at: None,
+                delivered: 0,
+            }
+        }
+
+        fn failing(chunks: Vec<Bytes>, fail_at: usize) -> Self {
+            Self {
+                chunks: chunks.into(),
+                fail_at: Some(fail_at),
+                delivered: 0,
+            }
+        }
+    }
+
+    impl Body for ChunkedBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let this = self.get_mut();
+            if this.fail_at.is_some_and(|at| this.delivered >= at) {
+                this.fail_at = None;
+                return Poll::Ready(Some(Err(std::io::Error::other("boom"))));
+            }
+            match this.chunks.pop_front() {
+                Some(data) => {
+                    this.delivered += 1;
+                    Poll::Ready(Some(Ok(Frame::data(data))))
+                }
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_gunzip(
+        reply: &Reply,
+        method: Method,
+        version: Version,
+        request_headers: HeaderMap,
+        proxied: bool,
+        status: StatusCode,
+        compressed: &[u8],
+        max_body: u64,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let response = encoded_page(status, compressed);
+        let out_meta = OutMeta {
+            method: &method,
+            version,
+            headers: &request_headers,
+            proxied,
+        };
+        let response = polish(response, &out_meta, reply, max_body).await;
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        (parts.status, parts.headers, bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn expect_gunzip(
+        reply: &Reply,
+        method: Method,
+        version: Version,
+        request_headers: HeaderMap,
+        proxied: bool,
+        compressed: &[u8],
+        plain: &[u8],
+        decoded: bool,
+    ) {
+        let (status, headers, body) = run_gunzip(
+            reply,
+            method,
+            version,
+            request_headers,
+            proxied,
+            StatusCode::OK,
+            compressed,
+            4096,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{headers:?}");
+        let want_len = if decoded {
+            plain.len()
+        } else {
+            compressed.len()
+        }
+        .to_string();
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(want_len.as_str()),
+            "{headers:?}"
+        );
+        if decoded {
+            assert!(
+                headers.get(header::CONTENT_ENCODING).is_none(),
+                "{headers:?}"
+            );
+            assert_eq!(body.as_ref(), plain);
+        } else {
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some("gzip"),
+                "{headers:?}"
+            );
+            assert_eq!(body.as_ref(), compressed);
+        }
+    }
+
+    #[test]
+    fn expires_header_math_matches_nginx() {
+        let now = 1_700_000_000;
+        assert_eq!(http_date(now), "Tue, 14 Nov 2023 22:13:20 GMT");
+        assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(-10), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(HTTP_DATE_MAX), "Fri, 31 Dec 9999 23:59:59 GMT");
+        assert_eq!(parse_http_date("Tue, 14 Nov 2023 22:13:20 GMT"), Some(now));
+        assert_eq!(
+            parse_http_date("Tuesday, 14-Nov-23 22:13:20 GMT"),
+            Some(now)
+        );
+        assert_eq!(parse_http_date("Tue Nov 14 22:13:20 2023"), Some(now));
+        assert_eq!(parse_http_date("Tue, 31 Feb 2023 22:13:20 GMT"), None);
+        assert_eq!(parse_http_date("not a date"), None);
+
+        assert_eq!(
+            expires_headers(Expires::Epoch, now, None, 0),
+            Some((EXPIRES_EPOCH.to_string(), "no-cache".to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Max, now, None, 0),
+            Some((EXPIRES_MAX.to_string(), MAX_AGE_TEN_YEARS.to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Access(3_600), now, None, 0),
+            Some((
+                "Tue, 14 Nov 2023 23:13:20 GMT".to_string(),
+                "max-age=3600".to_string()
+            ))
+        );
+        assert_eq!(
+            expires_headers(Expires::Access(-3_600), now, None, 0),
+            Some((
+                "Tue, 14 Nov 2023 21:13:20 GMT".to_string(),
+                "no-cache".to_string()
+            ))
+        );
+        assert_eq!(
+            expires_headers(Expires::Access(0), now, None, 0),
+            Some((http_date(now), "max-age=0".to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Modified(0), now, Some(now - 10_000), 0),
+            Some((http_date(now), "max-age=0".to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Modified(86_400), now, Some(now - 3_600), 0),
+            Some((http_date(now + 82_800), "max-age=82800".to_string()))
+        );
+        // nginx: без Last-Modified modified считается от текущего времени.
+        assert_eq!(
+            expires_headers(Expires::Modified(86_400), now, None, 0),
+            Some((http_date(now + 86_400), "max-age=86400".to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Modified(3_600), now, Some(now - 7_200), 0),
+            Some((http_date(now - 3_600), "no-cache".to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Daily(55_800), now, None, 3_600),
+            Some((http_date(now + 52_200), "max-age=52200".to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Daily(0), now, None, 0),
+            Some((http_date(now + 86_400), "max-age=86400".to_string()))
+        );
+        assert_eq!(
+            expires_headers(Expires::Daily(86_400), now, None, 1),
+            Some((http_date(now + 86_399), "max-age=86399".to_string()))
+        );
+        assert_eq!(expires_headers(Expires::Off, now, None, 0), None);
+    }
+
+    #[tokio::test]
+    async fn expires_uses_safe_statuses_and_replaces_existing_headers() {
+        let cache_values = |response: &Response<RespBody>| -> Vec<String> {
+            response
+                .headers()
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect()
+        };
+        for status in [200u16, 201, 204, 206, 301, 302, 303, 304, 307, 308] {
+            let mut response = Response::new(full_body(Vec::new()));
+            *response.status_mut() = StatusCode::from_u16(status).unwrap();
+            response
+                .headers_mut()
+                .insert(header::EXPIRES, HeaderValue::from_static("old"));
+            response
+                .headers_mut()
+                .append(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+            response.headers_mut().append(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("max-age=99"),
+            );
+            let response = apply_expires(response, Expires::Max);
+            let expires: Vec<&str> = response
+                .headers()
+                .get_all(header::EXPIRES)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            assert_eq!(expires, vec![EXPIRES_MAX], "status {status}");
+            assert_eq!(
+                cache_values(&response),
+                vec![MAX_AGE_TEN_YEARS.to_string()],
+                "status {status}"
+            );
+        }
+        for status in [400u16, 403, 404, 418, 499, 500, 501, 503] {
+            let mut response = Response::new(full_body(Vec::new()));
+            *response.status_mut() = StatusCode::from_u16(status).unwrap();
+            response
+                .headers_mut()
+                .insert(header::EXPIRES, HeaderValue::from_static("old"));
+            response
+                .headers_mut()
+                .append(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+            response.headers_mut().append(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("max-age=99"),
+            );
+            let response = apply_expires(response, Expires::Epoch);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::EXPIRES)
+                    .and_then(|value| value.to_str().ok()),
+                Some("old"),
+                "status {status}"
+            );
+            assert_eq!(
+                cache_values(&response),
+                vec!["public".to_string(), "max-age=99".to_string()],
+                "status {status}"
+            );
+        }
+        let mut response = Response::new(full_body(Vec::new()));
+        response
+            .headers_mut()
+            .append(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+        let response = apply_expires(response, Expires::Off);
+        assert_eq!(cache_values(&response), vec!["public".to_string()]);
+        assert!(response.headers().get(header::EXPIRES).is_none());
+
+        let mut reply = Reply {
+            expires: Expires::Max,
+            ..Reply::default()
+        };
+        reply.headers.push(AddHeader {
+            name: "Cache-Control".to_string(),
+            value: crate::vars::Template::literal("private"),
+            always: false,
+        });
+        let response = rendered(page(b"ok", "text/plain"), &reply, 1024).await;
+        assert_eq!(
+            cache_values(&response),
+            vec![MAX_AGE_TEN_YEARS.to_string(), "private".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn expires_modified_uses_last_modified_or_falls_back_to_now() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let old = now - 10_000;
+        let mut response = page(b"", "text/plain");
+        response.headers_mut().insert(
+            header::LAST_MODIFIED,
+            HeaderValue::from_str(&http_date(old)).unwrap(),
+        );
+        let response = apply_expires(response, Expires::Modified(3_600));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::EXPIRES)
+                .and_then(|value| value.to_str().ok()),
+            Some(http_date(old + 3_600).as_str())
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let mut response = page(b"", "text/plain");
+        response.headers_mut().insert(
+            header::LAST_MODIFIED,
+            HeaderValue::from_str(&http_date(now - 3_600)).unwrap(),
+        );
+        let response = apply_expires(response, Expires::Modified(86_400));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::EXPIRES)
+                .and_then(|value| value.to_str().ok()),
+            Some(http_date(now + 82_800).as_str())
+        );
+        let max_age: i64 = response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("max-age="))
+            .and_then(|value| value.parse().ok())
+            .unwrap();
+        assert!((max_age - 82_800).abs() <= 1, "{max_age}");
+
+        // Без Last-Modified modified считается от now.
+        let response = apply_expires(page(b"", "text/plain"), Expires::Modified(3_600));
+        let expires = response
+            .headers()
+            .get(header::EXPIRES)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_http_date)
+            .unwrap();
+        assert!((expires - (now + 3_600)).abs() <= 1, "{expires} vs {now}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("max-age=3600")
+        );
+    }
+
+    #[tokio::test]
+    async fn gunzip_decodes_and_rewrites_entity_headers() {
+        let plain = b"hello gunzip, this is plain text; hello gunzip".to_vec();
+        let compressed = gzip_bytes(&plain);
+        let reply = gunzip_reply();
+        let (status, headers, body) = run_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            false,
+            StatusCode::OK,
+            &compressed,
+            1024,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(plain.len().to_string().as_str())
+        );
+        assert_eq!(
+            headers
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some("W/\"strong\"")
+        );
+        assert!(headers.get(header::ACCEPT_RANGES).is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        // Как в nginx: Content-MD5 не трогаем.
+        assert_eq!(
+            headers
+                .get("content-md5")
+                .and_then(|value| value.to_str().ok()),
+            Some("deadbeef")
+        );
+        assert_eq!(body.as_ref(), plain.as_slice());
+
+        let mut response = encoded_page(StatusCode::OK, &compressed);
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static("W/\"weak\""));
+        let request = HeaderMap::new();
+        let response = polish(response, &meta(&request), &reply, 1024).await;
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some("W/\"weak\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn gunzip_runs_only_when_client_is_not_gzip_ok() {
+        let plain = b"client capability payload; client capability payload".to_vec();
+        let compressed = gzip_bytes(&plain);
+        let mut gzip_accept = HeaderMap::new();
+        gzip_accept.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let mut refused = HeaderMap::new();
+        refused.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0"),
+        );
+        let mut bad_agent = HeaderMap::new();
+        bad_agent.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        bad_agent.insert(header::USER_AGENT, HeaderValue::from_static("BadBot/1"));
+
+        let reply = gunzip_reply();
+        expect_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            false,
+            &compressed,
+            &plain,
+            true,
+        )
+        .await;
+        expect_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            gzip_accept.clone(),
+            false,
+            &compressed,
+            &plain,
+            false,
+        )
+        .await;
+        expect_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            refused,
+            false,
+            &compressed,
+            &plain,
+            true,
+        )
+        .await;
+        expect_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_10,
+            gzip_accept.clone(),
+            false,
+            &compressed,
+            &plain,
+            true,
+        )
+        .await;
+
+        let mut old_gzip = gunzip_reply();
+        old_gzip.gzip.http_version = 10;
+        expect_gunzip(
+            &old_gzip,
+            Method::GET,
+            Version::HTTP_10,
+            gzip_accept.clone(),
+            false,
+            &compressed,
+            &plain,
+            false,
+        )
+        .await;
+
+        // gzip_proxied off (default) не считает проксированный ответ gzip-ok.
+        expect_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            gzip_accept.clone(),
+            true,
+            &compressed,
+            &plain,
+            true,
+        )
+        .await;
+        let mut proxied = gunzip_reply();
+        proxied.gzip.proxied_any = true;
+        expect_gunzip(
+            &proxied,
+            Method::GET,
+            Version::HTTP_11,
+            gzip_accept.clone(),
+            true,
+            &compressed,
+            &plain,
+            false,
+        )
+        .await;
+
+        let mut disabled = gunzip_reply();
+        disabled
+            .gzip
+            .disable
+            .push(regex::Regex::new("BadBot").unwrap());
+        expect_gunzip(
+            &disabled,
+            Method::GET,
+            Version::HTTP_11,
+            bad_agent,
+            false,
+            &compressed,
+            &plain,
+            true,
+        )
+        .await;
+
+        let mut compress = gunzip_reply();
+        compress.gzip.on = true;
+        compress.gzip.min_length = 0;
+        expect_gunzip(
+            &compress,
+            Method::GET,
+            Version::HTTP_11,
+            gzip_accept.clone(),
+            false,
+            &compressed,
+            &plain,
+            false,
+        )
+        .await;
+
+        let mut vary = gunzip_reply();
+        vary.gzip.vary = true;
+        for request in [gzip_accept.clone(), HeaderMap::new()] {
+            let (_, headers, _) = run_gunzip(
+                &vary,
+                Method::GET,
+                Version::HTTP_11,
+                request,
+                false,
+                StatusCode::OK,
+                &compressed,
+                4096,
+            )
+            .await;
+            let values: Vec<&str> = headers
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            assert!(
+                values.iter().any(|value| value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))),
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gunzip_noops_when_disabled_or_content_encoding_is_not_gzip() {
+        let plain = b"not to be decoded".to_vec();
+        let compressed = gzip_bytes(&plain);
+        expect_gunzip(
+            &Reply::default(),
+            Method::GET,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            false,
+            &compressed,
+            &plain,
+            false,
+        )
+        .await;
+
+        let reply = gunzip_reply();
+        let request = HeaderMap::new();
+        for encoding in ["br", "identity", "gzip, br", "x-gzip", "deflate"] {
+            let mut response = encoded_page(StatusCode::OK, &compressed);
+            response.headers_mut().insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_str(encoding).unwrap(),
+            );
+            let response = polish(response, &meta(&request), &reply, 4096).await;
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some(encoding)
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes.as_ref(), compressed.as_slice(), "encoding {encoding}");
+        }
+
+        let mut response = encoded_page(StatusCode::OK, &compressed);
+        response
+            .headers_mut()
+            .append(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let response = polish(response, &meta(&request), &reply, 4096).await;
+        assert_eq!(
+            response
+                .headers()
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
+                .count(),
+            2
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), compressed.as_slice());
+
+        let mut upper = encoded_page(StatusCode::OK, &compressed);
+        upper
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("GZIP"));
+        let response = polish(upper, &meta(&request), &reply, 4096).await;
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), plain.as_slice());
+    }
+
+    #[tokio::test]
+    async fn gunzip_decodes_chunked_multimember_streams() {
+        let first = b"first gzip member; ".repeat(40);
+        let second = b"second gzip member; ".repeat(40);
+        let mut compressed = gzip_bytes(&first);
+        compressed.extend_from_slice(&gzip_bytes(&second));
+        let mut plain = first.clone();
+        plain.extend_from_slice(&second);
+
+        let mut chunks: Vec<Bytes> = compressed.chunks(5).map(Bytes::copy_from_slice).collect();
+        if chunks.len() > 2 {
+            chunks.insert(2, Bytes::new());
+        }
+        let mut response = Response::new(ChunkedBody::new(chunks).boxed());
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static("\"multi\""));
+        let request = HeaderMap::new();
+        let reply = gunzip_reply();
+        let response = polish(response, &meta(&request), &reply, 4096).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(plain.len().to_string().as_str())
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some("W/\"multi\"")
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), plain.as_slice());
+    }
+
+    #[tokio::test]
+    async fn gunzip_fails_closed_on_malformed_error_and_bomb() {
+        let reply = gunzip_reply();
+        let big = vec![b'a'; 2048];
+        let compressed_big = gzip_bytes(&big);
+        let (status, headers, body) = run_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            false,
+            StatusCode::OK,
+            &compressed_big,
+            1024,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(headers.get(header::CONTENT_ENCODING).is_none());
+        assert_ne!(body.as_ref(), big.as_slice());
+
+        let exact = vec![b'b'; 1024];
+        let compressed_exact = gzip_bytes(&exact);
+        let (status, _, body) = run_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            false,
+            StatusCode::OK,
+            &compressed_exact,
+            1024,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), exact.as_slice());
+
+        let valid = gzip_bytes(b"malformed candidates");
+        let truncated = valid[..valid.len() - 5].to_vec();
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(b"trailing-garbage");
+        for bad in [
+            b"not gzip".to_vec(),
+            truncated,
+            trailing,
+            Vec::new(),
+            b"\x1f\x8b\x08\x00".to_vec(),
+        ] {
+            let (status, headers, _) = run_gunzip(
+                &reply,
+                Method::GET,
+                Version::HTTP_11,
+                HeaderMap::new(),
+                false,
+                StatusCode::OK,
+                &bad,
+                4096,
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{bad:?}");
+            assert!(headers.get(header::CONTENT_ENCODING).is_none());
+            assert!(headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("text/plain")));
+        }
+
+        let valid = gzip_bytes(b"body error path");
+        let mut response =
+            Response::new(ChunkedBody::failing(vec![Bytes::from(valid[..6].to_vec())], 1).boxed());
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let request = HeaderMap::new();
+        let response = polish(response, &meta(&request), &reply, 4096).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+
+        let huge = Bytes::from(vec![0u8; 70 * 1024]);
+        let body = ChunkedBody::new(vec![huge]).boxed();
+        assert!(collect_limited(body, 64 * 1024).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn gunzip_head_and_bodyless_statuses_strip_encoding_headers() {
+        let plain = b"bodyless gzip response payload".to_vec();
+        let compressed = gzip_bytes(&plain);
+        let reply = gunzip_reply();
+        for (method, status) in [
+            (Method::HEAD, StatusCode::OK),
+            (Method::GET, StatusCode::NO_CONTENT),
+            (Method::GET, StatusCode::NOT_MODIFIED),
+        ] {
+            let (got, headers, body) = run_gunzip(
+                &reply,
+                method.clone(),
+                Version::HTTP_11,
+                HeaderMap::new(),
+                false,
+                status,
+                &compressed,
+                4096,
+            )
+            .await;
+            assert_eq!(got, status, "{method}");
+            assert!(headers.get(header::CONTENT_ENCODING).is_none(), "{method}");
+            assert!(headers.get(header::CONTENT_LENGTH).is_none(), "{method}");
+            assert!(headers.get(header::ACCEPT_RANGES).is_none(), "{method}");
+            assert_eq!(
+                headers
+                    .get(header::ETAG)
+                    .and_then(|value| value.to_str().ok()),
+                Some("W/\"strong\""),
+                "{method}"
+            );
+            assert_eq!(
+                headers
+                    .get("content-md5")
+                    .and_then(|value| value.to_str().ok()),
+                Some("deadbeef"),
+                "{method}"
+            );
+            assert!(body.is_empty(), "{method}");
+        }
+
+        let mut accept = HeaderMap::new();
+        accept.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let (status, headers, body) = run_gunzip(
+            &reply,
+            Method::HEAD,
+            Version::HTTP_11,
+            accept,
+            false,
+            StatusCode::OK,
+            &compressed,
+            4096,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(compressed.len().to_string().as_str())
+        );
+        assert_eq!(
+            headers
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some("\"strong\"")
+        );
+        assert_eq!(body.as_ref(), compressed.as_slice());
+    }
+
+    #[tokio::test]
+    async fn gunzip_precedes_sub_filter_and_gzip() {
+        let plain = b"foo foo";
+        let compressed = gzip_bytes(plain);
+        let mut reply = gunzip_reply();
+        reply.body.sub_search = Some("foo".to_string());
+        reply.body.sub_replacement = crate::vars::Template::literal("BAR");
+        reply.body.sub_types = vec!["text/plain".to_string()];
+        let (status, headers, body) = run_gunzip(
+            &reply,
+            Method::GET,
+            Version::HTTP_11,
+            HeaderMap::new(),
+            false,
+            StatusCode::OK,
+            &compressed,
+            4096,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"BAR foo");
+        assert!(headers.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some("7")
+        );
+        assert_eq!(
+            headers
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some("W/\"strong\"")
+        );
     }
 }

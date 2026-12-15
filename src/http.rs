@@ -7920,4 +7920,322 @@ mod tests {
         shutdown.cancel();
         serve.await.unwrap();
     }
+
+    fn gzip_fixture(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    async fn h1_parsed(addr: SocketAddr, request: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(3), read_response(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        split_http1_response(&raw)
+    }
+
+    fn header_values(headers: &HeaderMap, name: header::HeaderName) -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Полный путь конфиг → сервер → HTTP/1.1 и HTTP/2: `expires`, `add_header`,
+    /// `gunzip` и `gzip_static always` на потоковом большом файле.
+    #[tokio::test]
+    async fn expires_and_gunzip_work_over_http1_and_http2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(root.join("off")).unwrap();
+        let plain = stream_pattern(128 * 1024 + 17);
+        let compressed = gzip_fixture(&plain);
+        for base in [&root, &root.join("off")] {
+            std::fs::write(base.join("blob.bin"), &plain).unwrap();
+            std::fs::write(base.join("blob.bin.gz"), &compressed).unwrap();
+        }
+        let root_text = root.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    client_max_body_size 1m;
+                    gzip_static always;
+                    gunzip on;
+                    expires max;
+                    add_header Cache-Control private;
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location / {{ }}
+                        location /off/ {{ gunzip off; expires off; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        // Нет Accept-Encoding: клиент не gzip-ok, статический .gz разжимается.
+        let (status, headers, body) = h1_parsed(
+            addr,
+            "GET /blob.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers.get(header::CONTENT_ENCODING).is_none(),
+            "{headers:?}"
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(plain.len().to_string().as_str())
+        );
+        assert_eq!(
+            headers
+                .get(header::EXPIRES)
+                .and_then(|value| value.to_str().ok()),
+            Some("Thu, 31 Dec 2037 23:55:55 GMT")
+        );
+        assert_eq!(
+            header_values(&headers, header::CACHE_CONTROL),
+            vec!["max-age=315360000".to_string(), "private".to_string()]
+        );
+        assert_eq!(body, plain);
+
+        // Accept-Encoding: gzip и не-проксированный ответ — gunzip не вмешивается.
+        let (status, headers, body) = h1_parsed(
+            addr,
+            "GET /blob.bin HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(compressed.len().to_string().as_str())
+        );
+        assert_eq!(body, compressed);
+
+        // off: gzip_static always отдаёт .gz, но gunzip/expires выключены локально.
+        let (status, headers, body) = h1_parsed(
+            addr,
+            "GET /off/blob.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        assert!(headers.get(header::EXPIRES).is_none());
+        assert_eq!(body, compressed);
+
+        // HEAD: те же заголовки без тела; CE/CL сняты, Expires остался.
+        let (status, headers, body) = h1_parsed(
+            addr,
+            "HEAD /blob.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers.get(header::CONTENT_ENCODING).is_none(),
+            "{headers:?}"
+        );
+        assert!(headers.get(header::CONTENT_LENGTH).is_none(), "{headers:?}");
+        assert_eq!(
+            headers
+                .get(header::EXPIRES)
+                .and_then(|value| value.to_str().ok()),
+            Some("Thu, 31 Dec 2037 23:55:55 GMT")
+        );
+        assert!(body.is_empty());
+
+        // 404 не входит в safe_status для expires/add_header.
+        let (status, headers, _) = h1_parsed(
+            addr,
+            "GET /missing HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(headers.get(header::EXPIRES).is_none());
+        assert!(headers.get(header::CACHE_CONTROL).is_none());
+
+        // HTTP/2: то же соединение, потоковый .gz буферизуется и декодируется.
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(conn);
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/blob.bin")
+            .body(())
+            .unwrap();
+        let (response, _send) = client.send_request(request, true).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(plain.len().to_string().as_str())
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::EXPIRES)
+                .and_then(|value| value.to_str().ok()),
+            Some("Thu, 31 Dec 2037 23:55:55 GMT")
+        );
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        assert_eq!(received, plain);
+        drop(client);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    /// Реальный chunked-ответ upstream через proxy_pass: gunzip собирает тело
+    /// из потока, декодирует и меняет Content-Length/ETag; gzip_proxied any
+    /// делает клиента gzip-ok и оставляет upstream-сжатие как есть.
+    #[tokio::test]
+    async fn gunzip_decodes_chunked_proxy_response_over_http1() {
+        let plain = b"proxied gzip payload; ".repeat(120);
+        let compressed = gzip_fixture(&plain);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let payload = compressed.clone();
+        let upstream_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+                let mut wire = Vec::new();
+                wire.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nETag: \"up\"\r\nAccept-Ranges: bytes\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                for chunk in payload.chunks(7) {
+                    wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                    wire.extend_from_slice(chunk);
+                    wire.extend_from_slice(b"\r\n");
+                }
+                wire.extend_from_slice(b"0\r\n\r\n");
+                let _ = socket.write_all(&wire).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    client_max_body_size 1m;
+                    proxy_connect_timeout 2s;
+                    proxy_read_timeout 2s;
+                    proxy_send_timeout 2s;
+                    server {{
+                        listen 127.0.0.1:0;
+                        location /p/ {{ proxy_pass http://{upstream}; gunzip on; }}
+                        location /gzipok/ {{ proxy_pass http://{upstream}; gunzip on; gzip_proxied any; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        for (request, decoded) in [
+            (
+                "GET /p/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+                true,
+            ),
+            (
+                "GET /p/x HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                true,
+            ),
+            (
+                "GET /gzipok/x HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+        ] {
+            let (status, headers, body) = h1_parsed(addr, request).await;
+            assert_eq!(status, StatusCode::OK, "{request}");
+            assert_eq!(
+                headers
+                    .get(header::ETAG)
+                    .and_then(|value| value.to_str().ok()),
+                Some(if decoded { "W/\"up\"" } else { "\"up\"" }),
+                "{request}"
+            );
+            if decoded {
+                assert!(headers.get(header::CONTENT_ENCODING).is_none(), "{headers:?}");
+                assert!(headers.get(header::ACCEPT_RANGES).is_none(), "{headers:?}");
+                assert_eq!(
+                    headers
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|value| value.to_str().ok()),
+                    Some(plain.len().to_string().as_str()),
+                    "{request}"
+                );
+                assert_eq!(body, plain, "{request}");
+            } else {
+                assert_eq!(
+                    headers
+                        .get(header::CONTENT_ENCODING)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("gzip"),
+                    "{request}"
+                );
+                assert_eq!(body, compressed, "{request}");
+            }
+        }
+        upstream_task.await.unwrap();
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
 }
