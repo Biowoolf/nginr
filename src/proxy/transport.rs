@@ -208,7 +208,7 @@ impl AsyncWrite for SharedIo {
 pub(super) async fn send_once(
     once: Once<'_>,
     carry: &mut Option<Incoming>,
-    replay: Option<Bytes>,
+    replay: Option<Replay>,
     proxy: &Proxy,
     ctx: &Ctx,
 ) -> Attempt {

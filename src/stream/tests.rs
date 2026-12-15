@@ -431,7 +431,9 @@ fn buffer_directive_is_unknown() {
     let err = load_err(&stream_conf(
         "server { listen 127.0.0.1:9; proxy_buffer_size 4k; proxy_pass 127.0.0.1:9; }\n",
     ));
-    assert!(err.contains("неизвестная директива"), "{err}");
+    // proxy_buffer_size теперь известная HTTP-директива (PROXY-04), поэтому
+    // в stream-блоке это «не в этом блоке», а не «неизвестная директива».
+    assert!(err.contains("не в этом блоке"), "{err}");
     assert!(err.contains("proxy_buffer_size"), "{err}");
 }
 

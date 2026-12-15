@@ -1,3 +1,4 @@
+mod buffer;
 mod cache;
 mod protocol;
 mod rewrite;
@@ -6,6 +7,7 @@ mod tests;
 mod transport;
 mod upstream;
 
+pub use buffer::ProxyBuffers;
 pub(crate) use cache::{cache_methods, default_cache_key, CacheStats, CacheStatus};
 pub use cache::{CacheTime, CacheZone};
 pub use rewrite::{
@@ -16,6 +18,7 @@ pub use rewrite::{
 pub(crate) use upstream::{Balance, HashKey, RandomTwo, Sticky};
 pub use upstream::{Group, HeaderVal, HostTarget, Peer, SetHeader, Target};
 
+use buffer::*;
 use cache::*;
 use protocol::*;
 use rewrite::*;
@@ -51,7 +54,8 @@ use crate::http::{text_response, RespBody};
 use crate::trace::{self, Span, SpanKind, TraceContext};
 use crate::vars::Template;
 
-/// Обратный прокси одного location. Тело запроса и ответ идут потоком.
+/// Обратный прокси одного location. Тело запроса и ответ идут потоком либо
+/// буферизуются согласно `proxy_buffering`/`proxy_request_buffering`.
 #[derive(Debug, Clone)]
 pub struct Proxy {
     pub target: Target,
@@ -126,6 +130,9 @@ pub struct Proxy {
     /// отвязанной фоновой задачей.
     pub cache_background_update: bool,
     pub mirror: Option<MirrorTo>,
+    /// Директивы буферизации (`proxy_buffering`, `proxy_request_buffering`,
+    /// размеры буферов, temp-файлы).
+    pub buffers: ProxyBuffers,
     /// Общие на все клоны счётчики фаз обращений к апстриму.
     pub(crate) stats: Arc<ProxyStats>,
 }
@@ -439,7 +446,7 @@ struct Drive {
     raw: String,
     client_path: String,
     carry: Option<Incoming>,
-    replay: Option<Bytes>,
+    replay: Option<Replay>,
     empty: bool,
     client_up: Option<hyper::upgrade::OnUpgrade>,
 }
@@ -491,7 +498,7 @@ async fn drive_inner(
                         Ok(bytes) => {
                             let copy = bytes.clone();
                             input.empty = bytes.is_empty();
-                            input.replay = Some(bytes);
+                            input.replay = Some(Replay::Memory(bytes));
                             copy
                         }
                         Err(FailKind::Limit) => {
@@ -509,6 +516,27 @@ async fn drive_inner(
                 Bytes::new()
             };
             spawn_mirror(&spec, &dest, &input, copy, &ctx);
+        }
+    }
+    // `proxy_request_buffering on` (по умолчанию): тело клиента читается
+    // целиком до обращения к апстриму (и до чтения кэша), чтобы его можно
+    // было повторить по `proxy_next_upstream`. Для `off` тело остаётся
+    // потоковым, кроме chunked-запроса с исходящим HTTP/1.0: в nginx такой
+    // запрос всё равно буферизуется, иначе длину не передать.
+    let force_buffer = !proxy.buffers.request_buffering
+        && !proxy.http_11
+        && input.headers.contains_key(header::TRANSFER_ENCODING);
+    if (proxy.buffers.request_buffering || force_buffer) && input.replay.is_none() && !input.empty {
+        if let Some(incoming) = input.carry.take() {
+            match buffer_request(incoming, ctx.max_body, &proxy.buffers, proxy.send_timeout).await {
+                Ok((replay, len)) => {
+                    input.empty = len == 0;
+                    input.replay = Some(replay);
+                }
+                Err(BufferFail::Limit) => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
+                Err(BufferFail::Timeout) => return text_response(StatusCode::GATEWAY_TIMEOUT),
+                Err(BufferFail::Io) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+            }
         }
     }
     let slice_on = ctx.slice > 0 && input.method == Method::GET;
@@ -604,6 +632,11 @@ async fn drive_inner(
         && input.method == Method::HEAD
         && proxy.cache_convert_head
         && proxy.cache_methods.contains(&Method::HEAD);
+    // Как nginx: при `proxy_buffering off` ответ не сохраняется в кэш (но
+    // чтение уже существующей записи кэша выше остаётся в силе).
+    if !proxy.buffers.buffering {
+        cache_save_ok = false;
+    }
     let upstream_method = if convert_head {
         Method::GET
     } else {
@@ -663,6 +696,10 @@ async fn drive_inner(
         &input.headers
     };
     let allows = allows_retry(proxy, &input.method);
+    // Повтор возможен, если тело пустое либо полностью сохранено (память или
+    // temp-файл). Потоковое тело с `proxy_request_buffering off` повторять
+    // нечем: оно уже ушло в апстрим.
+    let replayable = input.empty || input.replay.is_some();
     // A hostname target resolves once per request (the DNS core coalesces
     // concurrent lookups and caches according to the record TTL). A resolver
     // failure never reaches a plaintext retry: timeout -> 504, other DNS
@@ -791,7 +828,7 @@ async fn drive_inner(
                 mark(&choice, false);
                 last_timeout = true;
                 last_invalid_header = false;
-                if allows && proxy.next_timeout && input.empty {
+                if allows && proxy.next_timeout && replayable {
                     continue;
                 }
                 break;
@@ -800,7 +837,7 @@ async fn drive_inner(
                 mark(&choice, false);
                 last_timeout = false;
                 last_invalid_header = false;
-                if allows && proxy.next_error && input.empty {
+                if allows && proxy.next_error && replayable {
                     continue;
                 }
                 break;
@@ -809,7 +846,7 @@ async fn drive_inner(
                 mark(&choice, false);
                 last_timeout = false;
                 last_invalid_header = true;
-                if allows && proxy.next_error && input.empty {
+                if allows && proxy.next_error && replayable {
                     continue;
                 }
                 break;
@@ -821,7 +858,7 @@ async fn drive_inner(
                 }
                 delivered.guard = guard;
                 let status = delivered.response.status().as_u16();
-                if allows && input.empty && proxy.next_status.contains(&status) {
+                if allows && replayable && proxy.next_status.contains(&status) {
                     mark(&choice, false);
                     last_status = Some(delivered);
                     last_timeout = false;
@@ -1306,7 +1343,7 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
             raw,
             client_path,
             carry: None,
-            replay: Some(replay),
+            replay: Some(Replay::Memory(replay)),
             empty,
             client_up: None,
         };

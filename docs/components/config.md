@@ -17,6 +17,8 @@
 - Выход: `Config` с адресами, лимитами, сайтами, TLS, заданиями ACME, зонами доступа, переменными и отдельными блоками `stream` и `mail`, если они есть.
 - Ошибка: `ConfigError` на stderr у процесса, код выхода 1.
 
+PROXY-04: модель `ProxyBuffers` (в `proxy/buffer.rs`) хранит buffering/request_buffering, buffer_size/buffers/buffer_unit_size, busy_buffers_size, max_temp_file_size/temp_file_write_size, temp_path/temp_levels; parser HTTP/сервер/location проверяет merge-инварианты (buffers≥2, temp_write≥size, max_temp 0 или ≥size, busy ≥size и ≤(n−1)*size).
+
 Обязательные потолки, если директива задана: соединения до 1 048 576, заголовок от 1 КиБ до 1 МиБ, тело от 1 байта до 1 ГиБ, таймаут от 1 секунды до 10 минут. Нет директивы — берётся значение nginx, если оно внутри потолка.
 
 ## Зависимости

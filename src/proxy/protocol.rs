@@ -4,7 +4,7 @@ pub(super) async fn dispatch(
     mut sender: hyper::client::conn::http1::SendRequest<ReqBody>,
     outgoing: Outgoing<'_>,
     carry: &mut Option<Incoming>,
-    replay: Option<Bytes>,
+    replay: Option<Replay>,
     attempt: &mut AttemptTrace,
 ) -> Attempt {
     let headers_started = Instant::now();
@@ -18,22 +18,28 @@ pub(super) async fn dispatch(
         addr,
         group,
     } = outgoing;
-    let (incoming, full) = if let Some(bytes) = replay {
-        (None, Some(bytes))
-    } else {
-        (carry.take(), None)
+    let (incoming, full, file_rx, replay_len) = match replay {
+        Some(Replay::Memory(bytes)) => {
+            let len = bytes.len() as u64;
+            (None, Some(bytes), None, Some(len))
+        }
+        Some(Replay::Temp { file, len }) => {
+            let rx = replay_stream(&file, len, proxy.buffers.temp_file_write_size);
+            (None, None, Some(rx), Some(len))
+        }
+        None => (carry.take(), None, None, None),
     };
-    let (left, exact) = if let Some(bytes) = &full {
-        (bytes.len() as u64, true)
-    } else {
-        match &incoming {
+    let (left, exact) = match replay_len {
+        Some(len) => (len, true),
+        None => match &incoming {
             None => (0, true),
             Some(_) => body_budget(headers, ctx.max_body),
-        }
+        },
     };
     let req_body = ReqBody {
         inner: incoming,
         full,
+        file_rx,
         left,
         exact,
         timeout: proxy.send_timeout,
@@ -227,6 +233,10 @@ pub(super) async fn finish_response(
             body.boxed()
         }
     };
+    // `proxy_buffering on`: тело читает фоновая задача в ограниченную память
+    // с вытеснением в temp-файл; клиенту оно отдаётся после busy-порога,
+    // завершения ответа или заполнения памяти при запрещённых temp-файлах.
+    let body = buffer_response(body, &proxy.buffers);
     let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
@@ -519,6 +529,7 @@ pub(super) fn proxy_host(addr: SocketAddr) -> String {
 pub(super) struct ReqBody {
     pub(super) inner: Option<Incoming>,
     pub(super) full: Option<Bytes>,
+    pub(super) file_rx: Option<tokio::sync::mpsc::Receiver<Result<Bytes, BodyFail>>>,
     pub(super) left: u64,
     pub(super) exact: bool,
     pub(super) timeout: Duration,
@@ -547,6 +558,40 @@ impl Body for ReqBody {
         }
         if this.exact && this.left == 0 {
             return Poll::Ready(None);
+        }
+        if this.file_rx.is_some() {
+            if this.sleep.is_none() {
+                this.sleep = Some(Box::pin(sleep(this.timeout)));
+            }
+            if let Some(sleep) = this.sleep.as_mut() {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err(BodyFail(FailKind::Timeout))));
+                }
+            }
+            let Some(rx) = this.file_rx.as_mut() else {
+                return Poll::Ready(None);
+            };
+            return match rx.poll_recv(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => {
+                    this.file_rx = None;
+                    this.sleep = None;
+                    Poll::Ready(None)
+                }
+                Poll::Ready(Some(Ok(data))) => {
+                    this.sleep = None;
+                    let len = data.len() as u64;
+                    if len > this.left {
+                        return Poll::Ready(Some(Err(BodyFail(FailKind::Limit))));
+                    }
+                    this.left -= len;
+                    Poll::Ready(Some(Ok(Frame::data(data))))
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    this.sleep = None;
+                    Poll::Ready(Some(Err(error)))
+                }
+            };
         }
         let Some(inner) = this.inner.as_mut() else {
             return Poll::Ready(None);
@@ -584,7 +629,10 @@ impl Body for ReqBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.full.is_none() && (self.inner.is_none() || (self.exact && self.left == 0))
+        if self.exact && self.left == 0 {
+            return true;
+        }
+        self.full.is_none() && self.file_rx.is_none() && self.inner.is_none()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {

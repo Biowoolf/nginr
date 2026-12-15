@@ -34,3 +34,4 @@ include!("tests/rewrite.rs");
 include!("tests/cache_policy.rs");
 include!("tests/cache_refresh.rs");
 include!("tests/dns.rs");
+include!("tests/buffering.rs");

@@ -477,11 +477,12 @@ impl Limits {
 /// performance-hint директив, которые принимаются как no-op и не меняют
 /// поведение. Всё остальное (`proxy_buffering`, `aio`, `directio`,
 /// `http2_push`, `output_buffers`, `gunzip_buffers`, ...) сюда не входит и
-/// по-прежнему даёт ошибку загрузки конфига.
+/// по-прежнему даёт ошибку загрузки конфига. `proxy_buffer_size`,
+/// `proxy_buffers` и `proxy_busy_buffers_size` — настоящие директивы
+/// буферизации прокси (PROXY-04), не hints.
 ///
 /// Контексты сверены с `directives.tsv` и исходниками nginx: `sendfile`,
 /// `sendfile_max_chunk`, `tcp_nopush`, `tcp_nodelay`, `gzip_buffers`,
-/// `proxy_buffer_size`, `proxy_buffers`, `proxy_busy_buffers_size`,
 /// `types_hash_max_size`, `types_hash_bucket_size` — http, server, location;
 /// `server_names_hash_max_size`, `server_names_hash_bucket_size` — только http.
 /// Stream-варианты (`tcp_nodelay`, `proxy_buffer_size`, `*_hash_*` в
@@ -520,21 +521,6 @@ const COMPAT_HINTS: &[CompatHint] = &[
     },
     CompatHint {
         name: "gzip_buffers",
-        server: true,
-        location: true,
-    },
-    CompatHint {
-        name: "proxy_buffer_size",
-        server: true,
-        location: true,
-    },
-    CompatHint {
-        name: "proxy_buffers",
-        server: true,
-        location: true,
-    },
-    CompatHint {
-        name: "proxy_busy_buffers_size",
         server: true,
         location: true,
     },
@@ -608,7 +594,7 @@ fn apply_compat_hint(
             }
             on_off(args, placed, hint.name)?;
         }
-        "sendfile_max_chunk" | "proxy_buffer_size" | "proxy_busy_buffers_size" => {
+        "sendfile_max_chunk" => {
             let [value] = args else {
                 return Err(placed.invalid(format!("{}: один размер", hint.name)));
             };
@@ -616,7 +602,7 @@ fn apply_compat_hint(
                 return Err(placed.invalid(format!("{}: не размер ({value})", hint.name)));
             }
         }
-        "gzip_buffers" | "proxy_buffers" => {
+        "gzip_buffers" => {
             let [number, size] = args else {
                 return Err(placed.invalid(format!("{}: число и размер", hint.name)));
             };
@@ -3508,6 +3494,21 @@ struct ProxyDraft {
     background_update_here: bool,
     mirror: Option<String>,
     mirror_body: Option<bool>,
+    /// `proxy_buffering` (по умолчанию on) и `proxy_request_buffering` (on).
+    buffering: Option<bool>,
+    request_buffering: Option<bool>,
+    /// `proxy_buffer_size`, `proxy_buffers number size`,
+    /// `proxy_busy_buffers_size`, `proxy_max_temp_file_size`,
+    /// `proxy_temp_file_write_size`, `proxy_temp_path`.
+    buffer_size: Option<usize>,
+    buffers_count: Option<usize>,
+    buffers_size: Option<usize>,
+    busy_buffers_size: Option<usize>,
+    max_temp_file_size: Option<u64>,
+    temp_file_write_size: Option<usize>,
+    temp_path: Option<(PathBuf, Vec<usize>)>,
+    /// Директивы буферизации, уже заданные на текущем уровне (duplicate).
+    buffer_seen: Vec<String>,
     ssl_server_name: Option<bool>,
     ssl_name: Option<String>,
     ssl_verify: Option<bool>,
@@ -3621,6 +3622,16 @@ fn fresh_draft() -> ProxyDraft {
         background_update_here: false,
         mirror: None,
         mirror_body: None,
+        buffering: None,
+        request_buffering: None,
+        buffer_size: None,
+        buffers_count: None,
+        buffers_size: None,
+        busy_buffers_size: None,
+        max_temp_file_size: None,
+        temp_file_write_size: None,
+        temp_path: None,
+        buffer_seen: Vec::new(),
         ssl_server_name: None,
         ssl_name: None,
         ssl_verify: None,
@@ -3658,6 +3669,7 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.cookie_domains_local = false;
     draft.cookie_paths_local = false;
     draft.cookie_flags_local = false;
+    draft.buffer_seen.clear();
     draft.ssl_seen.clear();
     draft.resolver_here = false;
     draft.resolver_timeout_here = false;
@@ -3734,6 +3746,14 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_ssl_conf_command"
             | "proxy_ssl_certificate_cache"
             | "proxy_ssl_key_log"
+            | "proxy_buffering"
+            | "proxy_request_buffering"
+            | "proxy_buffer_size"
+            | "proxy_buffers"
+            | "proxy_busy_buffers_size"
+            | "proxy_max_temp_file_size"
+            | "proxy_temp_file_write_size"
+            | "proxy_temp_path"
             | "resolver"
             | "resolver_timeout"
     )
@@ -3934,6 +3954,88 @@ fn apply_proxy(
                 "1.0" => false,
                 _ => return Err(placed.invalid("proxy_http_version: 1.0 или 1.1")),
             });
+        }
+        "proxy_buffering" => {
+            buffer_once(draft, name, placed)?;
+            draft.buffering = Some(on_off(args, placed, name)?);
+        }
+        "proxy_request_buffering" => {
+            buffer_once(draft, name, placed)?;
+            draft.request_buffering = Some(on_off(args, placed, name)?);
+        }
+        "proxy_buffer_size" => {
+            buffer_once(draft, name, placed)?;
+            let size = proxy_buffer_size(name, args, placed)?;
+            draft.buffer_size = Some(size);
+        }
+        "proxy_buffers" => {
+            buffer_once(draft, name, placed)?;
+            let [number, size] = args else {
+                return Err(placed.invalid("proxy_buffers: число и размер"));
+            };
+            let number = parse_u32(number).map_err(|_| {
+                placed.invalid(format!("proxy_buffers: неверное число буферов ({number})"))
+            })?;
+            if number == 0 {
+                return Err(placed.invalid("proxy_buffers: число буферов 0"));
+            }
+            let size = parse_size(size)
+                .map_err(|_| placed.invalid(format!("proxy_buffers: не размер буфера ({size})")))?;
+            if size == 0 {
+                return Err(placed.invalid("proxy_buffers: размер буфера 0"));
+            }
+            let count = usize::try_from(number)
+                .map_err(|_| placed.invalid("proxy_buffers: слишком много буферов"))?;
+            let size = usize::try_from(size)
+                .map_err(|_| placed.invalid("proxy_buffers: слишком большой буфер"))?;
+            draft.buffers_count = Some(count);
+            draft.buffers_size = Some(size);
+        }
+        "proxy_busy_buffers_size" => {
+            buffer_once(draft, name, placed)?;
+            let size = proxy_buffer_size(name, args, placed)?;
+            draft.busy_buffers_size = Some(size);
+        }
+        "proxy_max_temp_file_size" => {
+            buffer_once(draft, name, placed)?;
+            let [value] = args else {
+                return Err(placed.invalid("proxy_max_temp_file_size: один размер"));
+            };
+            if value == "off" {
+                return Err(placed.invalid("proxy_max_temp_file_size: не размер (off)"));
+            }
+            let size = parse_size(value).map_err(|_| {
+                placed.invalid(format!("proxy_max_temp_file_size: не размер ({value})"))
+            })?;
+            draft.max_temp_file_size = Some(size);
+        }
+        "proxy_temp_file_write_size" => {
+            buffer_once(draft, name, placed)?;
+            let size = proxy_buffer_size(name, args, placed)?;
+            draft.temp_file_write_size = Some(size);
+        }
+        "proxy_temp_path" => {
+            buffer_once(draft, name, placed)?;
+            if args.is_empty() || args.len() > 4 {
+                return Err(
+                    placed.invalid("proxy_temp_path: путь и до трёх уровней каталогов (1..3)")
+                );
+            }
+            reject_var_path(&args[0], placed, name)?;
+            let path = config_file(base, &args[0], placed, name)?;
+            let mut levels = Vec::new();
+            for level in &args[1..] {
+                let value = parse_u32(level).map_err(|_| {
+                    placed.invalid(format!("proxy_temp_path: неверный уровень ({level})"))
+                })?;
+                if !(1..=3).contains(&value) {
+                    return Err(
+                        placed.invalid(format!("proxy_temp_path: уровень вне 1..3 ({level})"))
+                    );
+                }
+                levels.push(value as usize);
+            }
+            draft.temp_path = Some((path, levels));
         }
         "proxy_next_upstream" => {
             if args.is_empty() {
@@ -4346,6 +4448,33 @@ fn ssl_once(draft: &mut ProxyDraft, name: &str, placed: &Placed) -> Result<(), C
     }
     draft.ssl_seen.push(name.to_string());
     Ok(())
+}
+
+/// Like nginx slot setters: запись одной директивы буферизации на уровне
+/// контекста не допускается (на дочернем уровне — унаследованное значение
+/// свободно перекрывается).
+fn buffer_once(draft: &mut ProxyDraft, name: &str, placed: &Placed) -> Result<(), ConfigError> {
+    if draft.buffer_seen.iter().any(|item| item == name) {
+        return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+    }
+    draft.buffer_seen.push(name.to_string());
+    Ok(())
+}
+
+/// Один положительный размер для директив буферизации.
+fn proxy_buffer_size(name: &str, args: &[String], placed: &Placed) -> Result<usize, ConfigError> {
+    let [value] = args else {
+        return Err(placed.invalid(format!("{name}: один размер")));
+    };
+    if value == "off" {
+        return Err(placed.invalid(format!("{name}: не размер (off)")));
+    }
+    let size =
+        parse_size(value).map_err(|_| placed.invalid(format!("{name}: не размер ({value})")))?;
+    if size == 0 {
+        return Err(placed.invalid(format!("{name}: размер должен быть больше 0")));
+    }
+    usize::try_from(size).map_err(|_| placed.invalid(format!("{name}: слишком большой размер")))
 }
 
 fn parse_proxy_protocols(args: &[String], placed: &Placed) -> Result<(bool, bool), ConfigError> {
@@ -5519,6 +5648,54 @@ fn build_proxy(
         uri,
         pass_body: draft.mirror_body.unwrap_or(true),
     });
+    // nginx `ngx_http_proxy_merge_loc_conf`: значения по умолчанию и проверки
+    // buffer_size / bufs / busy_buffers_size / temp_file_write_size /
+    // max_temp_file_size. Ошибки не зависят от proxy_buffering on|off.
+    let defaults = crate::proxy::ProxyBuffers::default();
+    let buffer_size = draft.buffer_size.unwrap_or(defaults.buffer_size);
+    let buffers_count = draft.buffers_count.unwrap_or(defaults.buffers);
+    let buffers_size = draft.buffers_size.unwrap_or(defaults.buffer_size);
+    if buffers_count < 2 {
+        return Err(ConfigError::Invalid(
+            "there must be at least 2 \"proxy_buffers\"".into(),
+        ));
+    }
+    // Как в nginx: размер «буфера» для проверок — максимум из
+    // proxy_buffer_size и размера одного proxy_buffers.
+    let size = buffer_size.max(buffers_size);
+    let busy_buffers_size = draft
+        .busy_buffers_size
+        .unwrap_or_else(|| size.saturating_mul(2));
+    if busy_buffers_size < size {
+        return Err(ConfigError::Invalid(
+            "\"proxy_busy_buffers_size\" must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"".into(),
+        ));
+    }
+    if busy_buffers_size > buffers_count.saturating_sub(1).saturating_mul(buffers_size) {
+        return Err(ConfigError::Invalid(
+            "\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer".into(),
+        ));
+    }
+    let temp_file_write_size = draft
+        .temp_file_write_size
+        .unwrap_or_else(|| size.saturating_mul(2));
+    if temp_file_write_size < size {
+        return Err(ConfigError::Invalid(
+            "\"proxy_temp_file_write_size\" must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"".into(),
+        ));
+    }
+    let max_temp_file_size = draft
+        .max_temp_file_size
+        .unwrap_or(defaults.max_temp_file_size);
+    if max_temp_file_size != 0 && max_temp_file_size < size as u64 {
+        return Err(ConfigError::Invalid(
+            "\"proxy_max_temp_file_size\" must be equal to zero to disable temporary files usage or must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"".into(),
+        ));
+    }
+    let (temp_path, temp_levels) = draft
+        .temp_path
+        .clone()
+        .unwrap_or_else(|| (defaults.temp_path.clone(), defaults.temp_levels.clone()));
     Ok(Proxy {
         target,
         resolver: draft.resolver.clone(),
@@ -5569,6 +5746,18 @@ fn build_proxy(
         cache_revalidate: draft.cache_revalidate.unwrap_or(false),
         cache_background_update: draft.cache_background_update.unwrap_or(false),
         mirror,
+        buffers: crate::proxy::ProxyBuffers {
+            buffering: draft.buffering.unwrap_or(true),
+            request_buffering: draft.request_buffering.unwrap_or(true),
+            buffer_size,
+            buffers: buffers_count,
+            buffer_unit_size: buffers_size,
+            busy_buffers_size,
+            max_temp_file_size,
+            temp_file_write_size,
+            temp_path,
+            temp_levels,
+        },
         stats: Arc::new(crate::proxy::ProxyStats::default()),
     })
 }
@@ -11755,21 +11944,13 @@ mod tests {
     }
 
     /// Allowlist P0-04: имя, валидная строка, допустимо ли в server/location
-    /// (в http допустимы все двенадцать имён).
-    const COMPAT_HINT_CASES: [(&str, &str, bool, bool); 12] = [
+    /// (в http допустимы все имена).
+    const COMPAT_HINT_CASES: [(&str, &str, bool, bool); 9] = [
         ("sendfile", "sendfile on;", true, true),
         ("sendfile_max_chunk", "sendfile_max_chunk 1m;", true, true),
         ("tcp_nopush", "tcp_nopush on;", true, true),
         ("tcp_nodelay", "tcp_nodelay off;", true, true),
         ("gzip_buffers", "gzip_buffers 4 8k;", true, true),
-        ("proxy_buffer_size", "proxy_buffer_size 4k;", true, true),
-        ("proxy_buffers", "proxy_buffers 8 4k;", true, true),
-        (
-            "proxy_busy_buffers_size",
-            "proxy_busy_buffers_size 8k;",
-            true,
-            true,
-        ),
         (
             "types_hash_max_size",
             "types_hash_max_size 2048;",
@@ -11816,6 +11997,24 @@ mod tests {
         text_config(&text)
     }
 
+    /// Как `hint_in`, но в location есть `proxy_pass` — тогда срабатывает
+    /// `build_proxy` с nginx-проверками размеров буферов.
+    fn buffering_conf(scope: &str, line: &str) -> Result<Config, ConfigError> {
+        let pass = "proxy_pass http://127.0.0.1:1;";
+        match scope {
+            "http" => text_config(&format!(
+                "events {{}} http {{ {line} server {{ listen 127.0.0.1:9; root t; location / {{ {pass} }} }} }}"
+            )),
+            "server" => text_config(&format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; {line} location / {{ {pass} }} }} }}"
+            )),
+            "location" => text_config(&format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; location / {{ {line} {pass} }} }} }}"
+            )),
+            other => hint_in(other, line),
+        }
+    }
+
     #[test]
     fn compat_hint_registry_is_exact_allowlist() {
         let names: Vec<&str> = COMPAT_HINTS.iter().map(|hint| hint.name).collect();
@@ -11827,9 +12026,6 @@ mod tests {
                 "tcp_nopush",
                 "tcp_nodelay",
                 "gzip_buffers",
-                "proxy_buffer_size",
-                "proxy_buffers",
-                "proxy_busy_buffers_size",
                 "types_hash_max_size",
                 "types_hash_bucket_size",
                 "server_names_hash_max_size",
@@ -11845,15 +12041,11 @@ mod tests {
         );
         // Смысловые и иные снятые директивы в allowlist не входят.
         for closed in [
-            "proxy_buffering",
             "aio",
             "directio",
             "http2_push",
             "output_buffers",
             "gunzip_buffers",
-            "proxy_request_buffering",
-            "proxy_temp_file_write_size",
-            "proxy_max_temp_file_size",
             "client_body_buffer_size",
             "ssl_session_cache",
             "log_format",
@@ -11918,9 +12110,6 @@ mod tests {
                 tcp_nopush on;
                 tcp_nodelay on;
                 gzip_buffers 4 8k;
-                proxy_buffer_size 4k;
-                proxy_buffers 8 4k;
-                proxy_busy_buffers_size 8k;
                 types_hash_max_size 2048;
                 types_hash_bucket_size 64;
                 server_names_hash_max_size 512;
@@ -11941,7 +12130,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(config.warnings.len(), 12, "{:?}", config.warnings);
+        assert_eq!(config.warnings.len(), 9, "{:?}", config.warnings);
         for (name, ..) in COMPAT_HINT_CASES {
             let needle = format!("директива {name} ");
             let count = config
@@ -11982,20 +12171,11 @@ mod tests {
             ("http", "sendfile_max_chunk;", "sendfile_max_chunk"),
             ("http", "sendfile_max_chunk off;", "sendfile_max_chunk"),
             ("http", "sendfile_max_chunk 1x;", "sendfile_max_chunk"),
-            ("location", "proxy_buffer_size big;", "proxy_buffer_size"),
-            (
-                "http",
-                "proxy_busy_buffers_size 4k 4k;",
-                "proxy_busy_buffers_size",
-            ),
             ("http", "gzip_buffers 4;", "gzip_buffers"),
             ("http", "gzip_buffers four 8k;", "gzip_buffers"),
             ("http", "gzip_buffers 0 8k;", "gzip_buffers"),
             ("http", "gzip_buffers 4 8x;", "gzip_buffers"),
             ("http", "gzip_buffers 4 8k extra;", "gzip_buffers"),
-            ("location", "proxy_buffers 8;", "proxy_buffers"),
-            ("location", "proxy_buffers 8 4x;", "proxy_buffers"),
-            ("http", "proxy_buffers -1 4k;", "proxy_buffers"),
             ("http", "types_hash_max_size 1k;", "types_hash_max_size"),
             ("http", "types_hash_max_size;", "types_hash_max_size"),
             (
@@ -12033,28 +12213,11 @@ mod tests {
     #[test]
     fn non_allowlisted_performance_directives_stay_errors() {
         let cases = [
-            ("http", "proxy_buffering on;", "proxy_buffering"),
-            ("location", "proxy_buffering off;", "proxy_buffering"),
             ("http", "aio on;", "aio"),
             ("http", "directio 4m;", "directio"),
             ("http", "http2_push /app.js;", "http2_push"),
             ("http", "output_buffers 1 32k;", "output_buffers"),
             ("http", "gunzip_buffers 16 8k;", "gunzip_buffers"),
-            (
-                "http",
-                "proxy_request_buffering off;",
-                "proxy_request_buffering",
-            ),
-            (
-                "http",
-                "proxy_temp_file_write_size 64k;",
-                "proxy_temp_file_write_size",
-            ),
-            (
-                "http",
-                "proxy_max_temp_file_size 1024m;",
-                "proxy_max_temp_file_size",
-            ),
             (
                 "http",
                 "client_body_buffer_size 16k;",
@@ -12095,9 +12258,6 @@ mod tests {
                     keepalive_timeout 65;
                     sendfile_max_chunk 1m;
                     gzip_buffers 4 8k;
-                    proxy_buffer_size 4k;
-                    proxy_buffers 8 4k;
-                    proxy_busy_buffers_size 8k;
                     types_hash_max_size 2048;
                     types_hash_bucket_size 64;
                     server_names_hash_max_size 512;
@@ -12114,7 +12274,7 @@ mod tests {
         )
         .unwrap();
         let config = load(&conf).unwrap();
-        assert_eq!(config.warnings.len(), 12, "{:?}", config.warnings);
+        assert_eq!(config.warnings.len(), 9, "{:?}", config.warnings);
         for (name, ..) in COMPAT_HINT_CASES {
             assert!(
                 config
@@ -12141,6 +12301,228 @@ mod tests {
         assert!(response.contains("FROMSTOCK"), "{response}");
         shutdown.cancel();
         serve.await.unwrap();
+    }
+
+    #[test]
+    fn proxy_buffering_defaults_and_inheritance_follow_nginx() {
+        let defaults = text_config(
+            "events {} http { server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
+        )
+        .unwrap();
+        let buffers = &defaults.sites[0].locations[0]
+            .proxy
+            .as_ref()
+            .unwrap()
+            .buffers;
+        assert!(buffers.buffering);
+        assert!(buffers.request_buffering);
+        assert_eq!(buffers.buffer_size, 4096);
+        assert_eq!(buffers.buffers, 8);
+        assert_eq!(buffers.busy_buffers_size, 8192);
+        assert_eq!(buffers.max_temp_file_size, 1024 * 1024 * 1024);
+        assert_eq!(buffers.temp_file_write_size, 8192);
+        assert_eq!(buffers.temp_levels, vec![1, 2]);
+        assert_eq!(
+            buffers.temp_path,
+            crate::proxy::ProxyBuffers::default().temp_path
+        );
+
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                proxy_buffering off;
+                proxy_request_buffering off;
+                proxy_buffer_size 16k;
+                proxy_buffers 16 8k;
+                proxy_busy_buffers_size 24k;
+                proxy_max_temp_file_size 64m;
+                proxy_temp_file_write_size 16k;
+                proxy_temp_path /spool/proxy 1 2;
+                server {
+                    listen 127.0.0.1:9;
+                    proxy_buffering on;
+                    location /a { proxy_pass http://127.0.0.1:1; }
+                    location /b {
+                        proxy_buffer_size 8k;
+                        proxy_buffers 8 8k;
+                        proxy_busy_buffers_size 16k;
+                        proxy_pass http://127.0.0.1:1;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let site = &config.sites[0];
+        let a = &site.locations[0].proxy.as_ref().unwrap().buffers;
+        assert!(a.buffering, "server overrides http");
+        assert!(!a.request_buffering, "http value inherited by location");
+        assert_eq!(a.buffer_size, 16 * 1024);
+        assert_eq!(a.buffers, 16);
+        assert_eq!(a.busy_buffers_size, 24 * 1024);
+        assert_eq!(a.max_temp_file_size, 64 * 1024 * 1024);
+        assert_eq!(a.temp_file_write_size, 16 * 1024);
+        assert_eq!(a.temp_path, PathBuf::from("/spool/proxy"));
+        assert_eq!(a.temp_levels, vec![1, 2]);
+        let b = &site.locations[1].proxy.as_ref().unwrap().buffers;
+        assert!(b.buffering);
+        assert_eq!(b.buffer_size, 8 * 1024);
+        assert_eq!(b.buffers, 8);
+        assert_eq!(b.busy_buffers_size, 16 * 1024);
+        assert_eq!(b.max_temp_file_size, 64 * 1024 * 1024);
+        assert_eq!(b.temp_file_write_size, 16 * 1024);
+        assert_eq!(b.temp_path, PathBuf::from("/spool/proxy"));
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
+    #[test]
+    fn proxy_buffering_directives_accept_only_own_contexts() {
+        let cases = [
+            "proxy_buffering on;",
+            "proxy_request_buffering off;",
+            "proxy_buffer_size 4k;",
+            "proxy_buffers 8 4k;",
+            "proxy_busy_buffers_size 8k;",
+            "proxy_max_temp_file_size 0;",
+            "proxy_max_temp_file_size 1024m;",
+            "proxy_temp_file_write_size 64k;",
+            "proxy_temp_path /spool 1 2;",
+        ];
+        for line in cases {
+            for scope in ["http", "server", "location"] {
+                let config = hint_in(scope, line).unwrap_or_else(|err| {
+                    panic!("{scope}: {line} -> {err}");
+                });
+                assert!(config.warnings.is_empty(), "{scope}: {line}");
+            }
+            let err = hint_in("events", line).unwrap_err();
+            assert!(
+                err.to_string().contains("не в этом блоке"),
+                "events: {line} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_buffering_directives_reject_duplicates_and_bad_values() {
+        let duplicates = [
+            ("http", "proxy_buffering on; proxy_buffering off;"),
+            (
+                "server",
+                "proxy_request_buffering on; proxy_request_buffering on;",
+            ),
+            ("location", "proxy_buffer_size 4k; proxy_buffer_size 8k;"),
+            ("location", "proxy_buffers 8 4k; proxy_buffers 8 4k;"),
+            (
+                "location",
+                "proxy_busy_buffers_size 8k; proxy_busy_buffers_size 8k;",
+            ),
+            (
+                "http",
+                "proxy_max_temp_file_size 1g; proxy_max_temp_file_size 2g;",
+            ),
+            (
+                "http",
+                "proxy_temp_file_write_size 8k; proxy_temp_file_write_size 16k;",
+            ),
+            (
+                "location",
+                "proxy_temp_path /spool/a; proxy_temp_path /spool/b;",
+            ),
+        ];
+        for (scope, line) in duplicates {
+            let err = buffering_conf(scope, line).unwrap_err();
+            assert!(
+                err.to_string().contains("уже задана"),
+                "{scope}: {line} -> {err}"
+            );
+        }
+
+        let invalid = [
+            ("http", "proxy_buffering 1;", "proxy_buffering"),
+            ("http", "proxy_buffering;", "аргумент"),
+            ("http", "proxy_buffering on off;", "аргумент"),
+            (
+                "http",
+                "proxy_request_buffering no;",
+                "proxy_request_buffering",
+            ),
+            ("location", "proxy_buffer_size big;", "proxy_buffer_size"),
+            ("location", "proxy_buffer_size 0;", "proxy_buffer_size"),
+            ("location", "proxy_buffer_size;", "proxy_buffer_size"),
+            ("location", "proxy_buffers 8;", "proxy_buffers"),
+            ("location", "proxy_buffers 8 4x;", "proxy_buffers"),
+            ("http", "proxy_buffers -1 4k;", "proxy_buffers"),
+            ("http", "proxy_buffers 8 0;", "proxy_buffers"),
+            (
+                "http",
+                "proxy_busy_buffers_size 4k 4k;",
+                "proxy_busy_buffers_size",
+            ),
+            (
+                "http",
+                "proxy_busy_buffers_size 0;",
+                "proxy_busy_buffers_size",
+            ),
+            (
+                "http",
+                "proxy_temp_file_write_size 2k;",
+                "proxy_temp_file_write_size",
+            ),
+            (
+                "http",
+                "proxy_max_temp_file_size 2k;",
+                "proxy_max_temp_file_size",
+            ),
+            (
+                "http",
+                "proxy_max_temp_file_size;",
+                "proxy_max_temp_file_size",
+            ),
+            ("http", "proxy_temp_path;", "proxy_temp_path"),
+            ("http", "proxy_temp_path /spool 1 2 3 4;", "proxy_temp_path"),
+            ("http", "proxy_temp_path /spool 0;", "proxy_temp_path"),
+            ("http", "proxy_temp_path /spool 4;", "proxy_temp_path"),
+            ("http", "proxy_temp_path $temp 1 2;", "proxy_temp_path"),
+        ];
+        for (scope, line, name) in invalid {
+            let err = buffering_conf(scope, line).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(name), "{scope}: {line} -> {message}");
+        }
+
+        // nginx-проверки ngx_http_proxy_merge_loc_conf по размерам.
+        for (line, needle) in [
+            ("proxy_buffers 1 4k;", "at least 2"),
+            (
+                "proxy_buffers 2 4k; proxy_busy_buffers_size 8k;",
+                "minus one buffer",
+            ),
+            ("proxy_busy_buffers_size 2k;", "proxy_busy_buffers_size"),
+            ("proxy_busy_buffers_size 64k;", "minus one buffer"),
+            (
+                "proxy_temp_file_write_size 2k;",
+                "proxy_temp_file_write_size",
+            ),
+            ("proxy_max_temp_file_size 2k;", "proxy_max_temp_file_size"),
+            ("proxy_buffer_size 32k;", "proxy_busy_buffers_size"),
+        ] {
+            let err = buffering_conf("location", line).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(needle), "{line} -> {message}");
+        }
+        // proxy_max_temp_file_size 0 — законное отключение temp-файлов.
+        buffering_conf("location", "proxy_max_temp_file_size 0;").unwrap();
+
+        // Значения наследуются и проверяются в итоговом location: дочерний
+        // proxy_buffers со своим size меняет и размер для busy-проверки.
+        let err = buffering_conf(
+            "location",
+            "proxy_buffers 8 16k; proxy_busy_buffers_size 8k;",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("proxy_busy_buffers_size"), "{err}");
     }
 
     fn log_path(path: &Path) -> String {

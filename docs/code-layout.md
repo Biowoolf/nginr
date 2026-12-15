@@ -17,7 +17,7 @@
 | [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация, лимиты, тело ответа, access log и интеграция с трассировкой. | ~8,3 тыс. строк, ~304 КБ |
 | [reply/mod.rs](../src/reply/mod.rs) | Постобработка ответа: заголовки/expires, диапазоны, правки тела (sub_filter, SSI, charset, add_before/after_body), gzip/gunzip и ограничение скорости отдачи; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
-| [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси; каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests` (тесты — фасад `tests.rs` и тематические файлы `tests/`, см. ниже). | ~10,9 тыс. строк в каталоге |
+| [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси и буферизация запроса/ответа (`buffer.rs`, PROXY-04); каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests` (тесты — фасад `tests.rs` и тематические файлы `tests/`, см. ниже). | ~10,9 тыс. строк в каталоге |
 | [grpc/mod.rs](../src/grpc/mod.rs) | gRPC-апстрим: публичный API/оркестрация, пул HTTP/2-соединений, транспорт/TLS, метаданные, тела/трейлеры, спаны и тесты; каталог уже разбит на подмодули, подробности ниже. | ~4,1 тыс. строк в каталоге |
 | [apps/mod.rs](../src/apps/mod.rs) | Адаптеры FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к прокси; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
 | [extra/mod.rs](../src/extra/mod.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex/stub_status, image/XSLT, secure link, FLV/MP4 и OTel-спаны; каталог уже разбит на подмодули, подробности ниже. | ~4,6 тыс. строк в каталоге |
@@ -288,18 +288,21 @@ TLS-терминации и отдельного TLS-модуля здесь н�
 | [span.rs](../src/extra/span.rs) | OTel-спаны: `SpanNote`, `emit_span`, JSON (`span_json`) и POST на endpoint (`post_span`, `https_client`, `send_post`), общий `trace_len`. | 148 |
 | [tests.rs](../src/extra/tests.rs) | Модульные тесты `extra::tests` (34 теста, сценарии перенесены из монолитного `extra/` без изменений). | 1 908 |
 
+PROXY-04 (`src/proxy/buffer.rs`, 821 строк): `ProxyBuffers` и request/response buffering — parser http/server/location defaults/merge validation, memory `proxy_buffers*size`, temp `proxy_temp_path` levels, request replay memory/file, response withholding/busy threshold/cyclic temp/backpressure, cache store off при `proxy_buffering off`; protocol/mod/transport изменены для buffered stream; parser-тесты +3, buffering +16. `proxy::tests` теперь 162 теста. Limits: busy scheduler approximate; headers hyper parser; request temp ограничен client_max_body_size, не max_temp; client_body_temp_path/client_body_buffer_size unimplemented; temp path canonical/symlink/random16B/mode0600 Unix, TOCTOU trusted-admin; cache store separate/max_temp not applied.
+
 ## Каталог `proxy/tests/`
 
 Тесты `proxy::tests` разнесены по тематическим файлам без изменения сценариев.
 [tests.rs](../src/proxy/tests.rs) остался фасадом: общие `use` и `include!("tests/<group>.rs")`.
 Фрагменты включаются в тот же модуль, поэтому путь `proxy::tests` и полные имена всех
-146 тестов сохранены/добавлены. `common.rs` содержит общие помощники (`Mock`, `Running`, `conf`, `ask`,
+162 теста сохранены/добавлены. `common.rs` содержит общие помощники (`Mock`, `Running`, `conf`, `ask`,
 `read_message`), остальные файлы — тесты и их локальные помощники.
 
 | Файл | Ответственность | Строк | Тестов |
 |---|---|---|---:|---:|
 | [tests.rs](../src/proxy/tests.rs) | Фасад модуля `proxy::tests`: общие импорты и `include!` тематических файлов. | 35 | — |
 | [common.rs](../src/proxy/tests/common.rs) | Общие помощники: `Mock`/`Running`, `conf`, `ask`, `read_message`. | 232 | — |
+| [buffering.rs](../src/proxy/tests/buffering.rs) | PROXY-04: parser defaults/inherit/validation; request buffering/replay/temp/413/chunked/HTTP1.0; response buffering/busy threshold/temp/backpressure/cleanup/off/101/slice. | 938 | 16 |
 | [upstream.rs](../src/proxy/tests/upstream.rs) | Базовое поведение upstream, ретраи, websocket, `https_proxy_pass`; балансировка hash/ip_hash/least_conn/random/least_time/sticky. | 501 | 17 |
 | [cache_basics.rs](../src/proxy/tests/cache_basics.rs) | Базовые хиты кэша и `max_size`; некэшируемые ответы, HEAD из GET, ревалидация без валидаторов. | 269 | 4 |
 | [mirror_slice.rs](../src/proxy/tests/mirror_slice.rs) | Зеркалирование (в том числе drop body) и slice-диапазоны. | 295 | 4 |
