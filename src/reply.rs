@@ -16,6 +16,7 @@ use tokio::time::{sleep, Sleep};
 
 use crate::config::{AddHeader, BodyEdit, BodyJail, FileBase, Gzip, LocationKind, Reply};
 use crate::http::RespBody;
+use crate::trace;
 
 const RATE_CHUNK: usize = 1024;
 
@@ -119,9 +120,6 @@ pub(crate) async fn polish(
     reply: &Reply,
     max_body: u64,
 ) -> Response<RespBody> {
-    if reply.body.charset_utf8 {
-        apply_charset(response.headers_mut());
-    }
     response = edit_body(response, meta, &reply.body, max_body).await;
     apply_add_headers(&mut response, &reply.headers);
     response = maybe_gzip(response, meta, &reply.gzip);
@@ -169,8 +167,41 @@ async fn edit_body(
 ) -> Response<RespBody> {
     let want_sub = edit.sub_search.is_some();
     let want_add = edit.before.is_some() || edit.after.is_some();
-    if !want_sub && !edit.ssi && !want_add {
+    let want_charset = edit.charset_utf8;
+    if !want_sub && !edit.ssi && !want_add && !want_charset {
         return response;
+    }
+    let mut span = trace::start_child("http.body_filter", trace::SpanKind::Internal);
+    if span.is_recording() {
+        span.set_bool("want_sub", want_sub);
+        span.set_bool("want_ssi", edit.ssi);
+        span.set_bool("want_add", want_add);
+        span.set_bool("want_charset", want_charset);
+    }
+    let (response, outcome, bytes_in, bytes_out) =
+        edit_body_inner(response, meta, edit, max_body, &mut span).await;
+    if span.is_recording() {
+        if let Some(len) = bytes_in {
+            span.set_i64("body_len_in", i64::try_from(len).unwrap_or(i64::MAX));
+        }
+        if let Some(len) = bytes_out {
+            span.set_i64("body_len_out", i64::try_from(len).unwrap_or(i64::MAX));
+        }
+    }
+    span.finish_with(outcome);
+    response
+}
+
+async fn edit_body_inner(
+    mut response: Response<RespBody>,
+    meta: &OutMeta<'_>,
+    edit: &BodyEdit,
+    max_body: u64,
+    span: &mut trace::Span,
+) -> (Response<RespBody>, &'static str, Option<u64>, Option<u64>) {
+    let initial_len = content_length(response.headers());
+    if edit.charset_utf8 {
+        apply_charset(response.headers_mut());
     }
     let kind = response
         .headers()
@@ -180,37 +211,84 @@ async fn edit_body(
     let len = content_length(response.headers());
     let small = len.is_some_and(|size| size < max_body);
     let head = *meta.method == Method::HEAD;
+    let want_sub = edit.sub_search.is_some();
     let scan_sub = !head && want_sub && small && media_ok(kind, &edit.sub_types);
     let scan_ssi = !head && edit.ssi && small && media_is_html(kind);
-    let prefix = read_side(edit.before.as_deref(), edit, max_body).await;
-    let suffix = read_side(edit.after.as_deref(), edit, max_body).await;
+    if span.is_recording() {
+        span.set_bool("scan_sub", scan_sub);
+        span.set_bool("scan_ssi", scan_ssi);
+        span.set_bool("head", head);
+    }
+    let prefix = insert_side(edit.before.as_deref(), "prefix", edit, max_body, span).await;
+    let suffix = insert_side(edit.after.as_deref(), "suffix", edit, max_body, span).await;
     if head {
-        return bump_length(response, prefix.len(), suffix.len());
+        span.set_bool("buffered", false);
+        let response = bump_length(response, prefix.len(), suffix.len());
+        let out_len = content_length(response.headers());
+        return (response, "complete", initial_len, out_len);
     }
     if !scan_sub && !scan_ssi {
+        span.set_bool("buffered", false);
         if prefix.is_empty() && suffix.is_empty() {
-            return response;
+            return (response, "complete", initial_len, initial_len);
         }
-        return glue(response, prefix, suffix);
+        let response = glue(response, prefix, suffix);
+        let out_len = content_length(response.headers());
+        return (response, "complete", initial_len, out_len);
+    }
+    if span.is_recording() {
+        span.set_bool("buffered", true);
     }
     let (mut parts, incoming) = response.into_parts();
     let Ok(collected) = incoming.collect().await else {
         set_len(&mut parts.headers, 0);
-        return Response::from_parts(parts, full_body(Vec::new()));
+        span.record_error("body_collect");
+        return (
+            Response::from_parts(parts, full_body(Vec::new())),
+            "error",
+            initial_len,
+            Some(0),
+        );
     };
-    let mut bytes = collected.to_bytes().to_vec();
+    let collected = collected.to_bytes();
+    let in_len = collected.len() as u64;
+    let mut bytes = collected.to_vec();
     if scan_ssi {
-        bytes = ssi_bytes(&bytes, edit, max_body).await;
+        let mut ssi_span = span.start_child("body.ssi", trace::SpanKind::Internal);
+        let before = bytes.len();
+        let (next, stats) = ssi_bytes(&bytes, edit, max_body).await;
+        bytes = next;
+        if ssi_span.is_recording() {
+            ssi_span.set_i64("bytes_in", attr_i64(before));
+            ssi_span.set_i64("bytes_out", attr_i64(bytes.len()));
+            ssi_span.set_i64("directives", attr_i64(stats.directives));
+            ssi_span.set_i64("includes", attr_i64(stats.includes));
+            ssi_span.set_i64("misses", attr_i64(stats.misses));
+        }
+        ssi_span.finish_with("complete");
     }
     if scan_sub {
         if let Some(search) = &edit.sub_search {
             if let Some(replacement) = edit.sub_replacement.as_static() {
-                bytes = substitute(
+                let mut sub_span = span.start_child("body.sub_filter", trace::SpanKind::Internal);
+                let before = bytes.len();
+                let recording = sub_span.is_recording();
+                let (next, replacements, occurrences) = substitute(
                     &bytes,
                     search.as_bytes(),
                     replacement.as_bytes(),
                     edit.sub_once,
+                    recording,
                 );
+                bytes = next;
+                if recording {
+                    sub_span.set_i64("bytes_in", attr_i64(before));
+                    sub_span.set_i64("bytes_out", attr_i64(bytes.len()));
+                    sub_span.set_i64("occurrences", attr_i64(occurrences));
+                    sub_span.set_i64("replacements", attr_i64(replacements));
+                    sub_span.set_bool("once", edit.sub_once);
+                }
+                sub_span.finish_with("complete");
             }
         }
     }
@@ -221,7 +299,17 @@ async fn edit_body(
         bytes = all;
     }
     set_len(&mut parts.headers, bytes.len() as u64);
-    Response::from_parts(parts, full_body(bytes))
+    let out_len = bytes.len() as u64;
+    (
+        Response::from_parts(parts, full_body(bytes)),
+        "complete",
+        Some(in_len),
+        Some(out_len),
+    )
+}
+
+fn attr_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 fn media_ok(header_value: &str, types: &[String]) -> bool {
@@ -288,22 +376,47 @@ fn full_body(bytes: Vec<u8>) -> RespBody {
         .boxed()
 }
 
-fn substitute(body: &[u8], search: &[u8], replacement: &[u8], once: bool) -> Vec<u8> {
+fn substitute(
+    body: &[u8],
+    search: &[u8],
+    replacement: &[u8],
+    once: bool,
+    count_all: bool,
+) -> (Vec<u8>, usize, usize) {
     if search.is_empty() {
-        return body.to_vec();
+        return (body.to_vec(), 0, 0);
     }
     let mut out = Vec::new();
     let mut rest = body;
+    let mut replacements = 0usize;
     while let Some(pos) = find_bytes(rest, search) {
         out.extend_from_slice(&rest[..pos]);
         out.extend_from_slice(replacement);
         rest = &rest[pos + search.len()..];
+        replacements += 1;
         if once {
             break;
         }
     }
     out.extend_from_slice(rest);
-    out
+    let occurrences = if once && count_all {
+        replacements + count_matches(rest, search)
+    } else {
+        replacements
+    };
+    (out, replacements, occurrences)
+}
+
+fn count_matches(mut rest: &[u8], search: &[u8]) -> usize {
+    if search.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    while let Some(pos) = find_bytes(rest, search) {
+        count += 1;
+        rest = &rest[pos + search.len()..];
+    }
+    count
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -314,17 +427,42 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-async fn read_side(uri: Option<&str>, edit: &BodyEdit, max_body: u64) -> Vec<u8> {
+async fn insert_side(
+    uri: Option<&str>,
+    side: &'static str,
+    edit: &BodyEdit,
+    max_body: u64,
+    parent: &trace::Span,
+) -> Vec<u8> {
     let Some(uri) = uri else {
         return Vec::new();
     };
-    let Some(jail) = &edit.jail else {
-        return Vec::new();
-    };
-    let Some(path) = locate_uri(jail, uri).await else {
-        return Vec::new();
-    };
-    read_capped(&path, max_body).await.unwrap_or_default()
+    let mut span = parent.start_child("body.insert_file", trace::SpanKind::Internal);
+    let recording = span.is_recording();
+    if recording {
+        span.set_str("side", side);
+    }
+    let bytes = read_side(uri, edit, max_body).await;
+    if recording {
+        match &bytes {
+            Some(bytes) => {
+                span.set_bool("found", true);
+                span.set_i64("bytes", attr_i64(bytes.len()));
+            }
+            None => {
+                span.set_bool("found", false);
+                span.set_i64("bytes", 0);
+            }
+        }
+    }
+    span.finish_with("complete");
+    bytes.unwrap_or_default()
+}
+
+async fn read_side(uri: &str, edit: &BodyEdit, max_body: u64) -> Option<Vec<u8>> {
+    let jail = edit.jail.as_ref()?;
+    let path = locate_uri(jail, uri).await?;
+    read_capped(&path, max_body).await
 }
 
 async fn read_capped(path: &Path, max_body: u64) -> Option<Vec<u8>> {
@@ -448,7 +586,21 @@ fn hex_digit(byte: u8) -> Result<u8, ()> {
     }
 }
 
-async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> Vec<u8> {
+#[derive(Default)]
+struct SsiStats {
+    directives: usize,
+    includes: usize,
+    misses: usize,
+}
+
+enum SsiInclude {
+    NotInclude,
+    Miss,
+    Hit(Vec<u8>),
+}
+
+async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> (Vec<u8>, SsiStats) {
+    let mut stats = SsiStats::default();
     let mut out = Vec::with_capacity(body.len());
     let mut rest = body;
     while let Some(pos) = find_bytes(rest, b"<!--#") {
@@ -456,42 +608,62 @@ async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> Vec<u8> {
         let after = &rest[pos + 5..];
         let Some(end) = find_bytes(after, b"-->") else {
             out.extend_from_slice(&rest[pos..]);
-            return out;
+            return (out, stats);
         };
-        if let Some(bytes) = ssi_include(&after[..end], edit, max_body).await {
-            out.extend_from_slice(&bytes);
-        }
+        stats.directives += 1;
+        match ssi_include(&after[..end], edit, max_body).await {
+            SsiInclude::Hit(bytes) => {
+                stats.includes += 1;
+                out.extend_from_slice(&bytes);
+            }
+            SsiInclude::Miss => stats.misses += 1,
+            SsiInclude::NotInclude => {}
+        };
         rest = &after[end + 3..];
     }
     out.extend_from_slice(rest);
-    out
+    (out, stats)
 }
 
-async fn ssi_include(inner: &[u8], edit: &BodyEdit, max_body: u64) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(inner).ok()?.trim();
-    let cmd = text.split_whitespace().next()?;
+async fn ssi_include(inner: &[u8], edit: &BodyEdit, max_body: u64) -> SsiInclude {
+    let Some(text) = std::str::from_utf8(inner).ok().map(str::trim) else {
+        return SsiInclude::NotInclude;
+    };
+    let Some(cmd) = text.split_whitespace().next() else {
+        return SsiInclude::NotInclude;
+    };
     if cmd != "include" {
-        return None;
+        return SsiInclude::NotInclude;
     }
     let rest = text[cmd.len()..].trim();
-    let (spec, virtual_path) = if let Some(value) = ssi_attr(rest, "file") {
-        (value, false)
+    let Some((spec, virtual_path)) = (if let Some(value) = ssi_attr(rest, "file") {
+        Some((value, false))
     } else {
-        let value = ssi_attr(rest, "virtual")?;
-        (value, true)
+        ssi_attr(rest, "virtual").map(|value| (value, true))
+    }) else {
+        return SsiInclude::Miss;
     };
-    let jail = edit.jail.as_ref()?;
+    let Some(jail) = edit.jail.as_ref() else {
+        return SsiInclude::Miss;
+    };
     let path = if virtual_path {
-        let uri = if spec.starts_with('/') {
-            spec
-        } else {
-            return None;
-        };
-        locate_uri(jail, &uri).await?
+        if !spec.starts_with('/') {
+            return SsiInclude::Miss;
+        }
+        match locate_uri(jail, &spec).await {
+            Some(path) => path,
+            None => return SsiInclude::Miss,
+        }
     } else {
-        locate_ssi_file(jail, &edit.doc_uri, &spec).await?
+        match locate_ssi_file(jail, &edit.doc_uri, &spec).await {
+            Some(path) => path,
+            None => return SsiInclude::Miss,
+        }
     };
-    read_capped(&path, max_body).await
+    match read_capped(&path, max_body).await {
+        Some(bytes) => SsiInclude::Hit(bytes),
+        None => SsiInclude::Miss,
+    }
 }
 
 fn ssi_attr(rest: &str, name: &str) -> Option<String> {
@@ -615,11 +787,29 @@ fn apply_add_headers(response: &mut Response<RespBody>, headers: &[AddHeader]) {
 struct GzipChoice {
     compress: bool,
     vary: bool,
+    reason: &'static str,
 }
 
 fn maybe_gzip(response: Response<RespBody>, meta: &OutMeta<'_>, gzip: &Gzip) -> Response<RespBody> {
+    let original_len = content_length(response.headers());
     let choice = gzip_choice(response.headers(), meta, gzip);
+    let mut span = trace::start_child("http.gzip", trace::SpanKind::Internal);
+    if span.is_recording() {
+        span.set_bool("gzip.enabled", gzip.on);
+        span.set_i64("gzip.level", i64::from(gzip.level));
+        span.set_str(
+            "gzip.choice",
+            if choice.compress { "compress" } else { "skip" },
+        );
+        span.set_str("gzip.reason", choice.reason);
+        span.set_bool("gzip.vary", choice.vary);
+        if let Some(len) = original_len {
+            span.set_i64("gzip.original_len", i64::try_from(len).unwrap_or(i64::MAX));
+        }
+    }
     if !choice.compress && !choice.vary {
+        span.set_bool("gzip.body_wrapped", false);
+        span.finish_with("complete");
         return response;
     }
     let (mut parts, body) = response.into_parts();
@@ -627,6 +817,8 @@ fn maybe_gzip(response: Response<RespBody>, meta: &OutMeta<'_>, gzip: &Gzip) -> 
         add_vary(&mut parts.headers);
     }
     if !choice.compress {
+        span.set_bool("gzip.body_wrapped", false);
+        span.finish_with("complete");
         return Response::from_parts(parts, body);
     }
     parts
@@ -634,50 +826,66 @@ fn maybe_gzip(response: Response<RespBody>, meta: &OutMeta<'_>, gzip: &Gzip) -> 
         .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     parts.headers.remove(header::CONTENT_LENGTH);
     if *meta.method == Method::HEAD {
+        span.set_bool("gzip.body_wrapped", false);
+        span.finish_with("complete");
         return Response::from_parts(parts, body);
     }
-    let encoded = EncodeGzip::new(body, gzip.level).boxed();
-    Response::from_parts(parts, encoded)
+    if span.is_recording() {
+        span.set_bool("gzip.body_wrapped", true);
+        let encoded = EncodeGzip::new_traced(body, gzip.level, span).boxed();
+        Response::from_parts(parts, encoded)
+    } else {
+        let encoded = EncodeGzip::new(body, gzip.level).boxed();
+        Response::from_parts(parts, encoded)
+    }
 }
 
 fn gzip_choice(headers: &HeaderMap, meta: &OutMeta<'_>, gzip: &Gzip) -> GzipChoice {
-    let skip = GzipChoice {
-        compress: false,
-        vary: false,
+    let skip = |reason: &'static str| -> GzipChoice {
+        GzipChoice {
+            compress: false,
+            vary: false,
+            reason,
+        }
     };
-    if !gzip.on || meta.headers.contains_key(header::RANGE) {
-        return skip;
+    if !gzip.on {
+        return skip("disabled");
+    }
+    if meta.headers.contains_key(header::RANGE) {
+        return skip("range");
     }
     if meta.proxied && !gzip.proxied_any {
-        return skip;
+        return skip("proxied");
     }
     if !version_ok(meta.version, gzip.http_version) {
-        return skip;
+        return skip("http_version");
     }
     if encoded(headers) {
-        return skip;
+        return skip("already_encoded");
     }
     if gzip_disabled(&gzip.disable, meta.headers) {
-        return skip;
+        return skip("user_agent");
     }
     let Some(kind) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
     else {
-        return skip;
+        return skip("no_content_type");
     };
     if !type_matches(kind, &gzip.types) {
-        return skip;
+        return skip("content_type");
     }
     let Some(len) = content_length(headers) else {
-        return skip;
+        return skip("no_content_length");
     };
     if len < gzip.min_length {
-        return skip;
+        return skip("too_short");
     }
+    let compress = accepts_gzip(meta.headers);
     GzipChoice {
-        compress: accepts_gzip(meta.headers),
+        compress,
         vary: gzip.vary,
+        reason: if compress { "accepted" } else { "not_accepted" },
     }
 }
 
@@ -780,11 +988,18 @@ pub(crate) fn add_vary(headers: &mut HeaderMap) {
     }
 }
 
+struct GzipTrace {
+    span: trace::Span,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
 struct EncodeGzip {
     inner: RespBody,
     encoder: Option<GzEncoder<Vec<u8>>>,
     pending: Bytes,
     done: bool,
+    trace: Option<GzipTrace>,
 }
 
 impl EncodeGzip {
@@ -794,6 +1009,62 @@ impl EncodeGzip {
             encoder: Some(GzEncoder::new(Vec::new(), Compression::new(level))),
             pending: Bytes::new(),
             done: false,
+            trace: None,
+        }
+    }
+
+    fn new_traced(inner: RespBody, level: u32, span: trace::Span) -> Self {
+        let mut this = Self::new(inner, level);
+        this.trace = Some(GzipTrace {
+            span,
+            bytes_in: 0,
+            bytes_out: 0,
+        });
+        this
+    }
+
+    fn add_in(&mut self, bytes: usize) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.bytes_in = trace
+                .bytes_in
+                .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        }
+    }
+
+    fn add_out(&mut self, bytes: usize) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.bytes_out = trace
+                .bytes_out
+                .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        }
+    }
+
+    fn finish_trace(&mut self, outcome: &'static str, error: Option<&'static str>) {
+        let Some(mut trace) = self.trace.take() else {
+            return;
+        };
+        if trace.span.is_recording() {
+            trace.span.set_i64(
+                "gzip.bytes_in",
+                i64::try_from(trace.bytes_in).unwrap_or(i64::MAX),
+            );
+            trace.span.set_i64(
+                "gzip.bytes_out",
+                i64::try_from(trace.bytes_out).unwrap_or(i64::MAX),
+            );
+            if let Some(kind) = error {
+                trace.span.record_error(kind);
+            }
+        }
+        trace.span.finish_with(outcome);
+    }
+}
+
+impl Drop for EncodeGzip {
+    fn drop(&mut self) {
+        if self.trace.is_some() {
+            let outcome = if self.done { "complete" } else { "aborted" };
+            self.finish_trace(outcome, None);
         }
     }
 }
@@ -811,12 +1082,16 @@ impl Body for EncodeGzip {
             return Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut this.pending)))));
         }
         if this.done {
+            this.finish_trace("complete", None);
             return Poll::Ready(None);
         }
         loop {
             match Pin::new(&mut this.inner).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err))),
+                Poll::Ready(Some(Err(err))) => {
+                    this.finish_trace("error", Some("body_read"));
+                    return Poll::Ready(Some(Err(err)));
+                }
                 Poll::Ready(Some(Ok(frame))) => {
                     let data = match frame.into_data() {
                         Ok(data) => data,
@@ -825,27 +1100,46 @@ impl Body for EncodeGzip {
                     if data.is_empty() {
                         continue;
                     }
-                    let Some(encoder) = this.encoder.as_mut() else {
-                        return Poll::Ready(Some(Err(io::Error::other("gzip"))));
+                    this.add_in(data.len());
+                    let step = match this.encoder.as_mut() {
+                        Some(encoder) => match encoder.write_all(&data) {
+                            Ok(()) => Ok(encoder.get_mut().split_off(0)),
+                            Err(err) => Err(("gzip_write", err)),
+                        },
+                        None => Err(("gzip_state", io::Error::other("gzip"))),
                     };
-                    if let Err(err) = encoder.write_all(&data) {
-                        return Poll::Ready(Some(Err(err)));
-                    }
-                    let produced = encoder.get_mut().split_off(0);
+                    let produced = match step {
+                        Ok(produced) => produced,
+                        Err((kind, err)) => {
+                            this.finish_trace("error", Some(kind));
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                    };
                     if produced.is_empty() {
                         continue;
                     }
+                    this.add_out(produced.len());
                     return Poll::Ready(Some(Ok(Frame::data(Bytes::from(produced)))));
                 }
                 Poll::Ready(None) => {
                     this.done = true;
                     let Some(encoder) = this.encoder.take() else {
+                        this.finish_trace("complete", None);
                         return Poll::Ready(None);
                     };
                     return match encoder.finish() {
-                        Ok(buf) if buf.is_empty() => Poll::Ready(None),
-                        Ok(buf) => Poll::Ready(Some(Ok(Frame::data(Bytes::from(buf))))),
-                        Err(err) => Poll::Ready(Some(Err(err))),
+                        Ok(buf) if buf.is_empty() => {
+                            this.finish_trace("complete", None);
+                            Poll::Ready(None)
+                        }
+                        Ok(buf) => {
+                            this.add_out(buf.len());
+                            Poll::Ready(Some(Ok(Frame::data(Bytes::from(buf)))))
+                        }
+                        Err(err) => {
+                            this.finish_trace("error", Some("gzip_finish"));
+                            Poll::Ready(Some(Err(err)))
+                        }
                     };
                 }
             }
@@ -1295,5 +1589,440 @@ mod tests {
             .split_once("\r\n\r\n")
             .map(|(_, body)| body)
             .unwrap_or("")
+    }
+
+    fn trace_attr<'a>(span: &'a trace::SpanData, key: &str) -> Option<&'a trace::AttributeValue> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .map(|attribute| &attribute.value)
+    }
+
+    fn trace_i64(span: &trace::SpanData, key: &str) -> Option<i64> {
+        match trace_attr(span, key) {
+            Some(trace::AttributeValue::Int(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn trace_bool(span: &trace::SpanData, key: &str) -> Option<bool> {
+        match trace_attr(span, key) {
+            Some(trace::AttributeValue::Bool(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn trace_str<'a>(span: &'a trace::SpanData, key: &str) -> Option<&'a str> {
+        match trace_attr(span, key) {
+            Some(trace::AttributeValue::Str(value)) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    fn trace_spans(capture: &trace::Capture) -> Vec<trace::SpanData> {
+        capture
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.spans.iter().cloned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn trace_gzip_span_follows_lazy_body_and_counts_bytes() {
+        let body = b"hello gzip trace payload hello gzip trace payload".to_vec();
+        let mut reply = Reply::default();
+        reply.gzip.on = true;
+        reply.gzip.min_length = 0;
+        reply.gzip.vary = true;
+        reply.gzip.level = 6;
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let out_meta = OutMeta {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            headers: &request_headers,
+            proxied: false,
+        };
+        let response = page(&body, "text/html");
+        let (root, capture) = trace::build_test_root("http.request", 501, None, true, 1_000, 16);
+        let context = root.context();
+        let root_id = context.span_id;
+        let response = trace::in_context(context, async move {
+            polish(response, &out_meta, &reply, 1024).await
+        })
+        .await;
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("gzip")
+        );
+        assert!(
+            trace_spans(&capture).is_empty(),
+            "пачки не экспортируются до завершения root"
+        );
+        let compressed = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(compressed.starts_with(&[0x1f, 0x8b]));
+        root.finish_with("complete");
+        let spans = trace_spans(&capture);
+        let gzip = spans.iter().find(|span| span.name == "http.gzip").unwrap();
+        assert_eq!(gzip.parent_span_id, Some(root_id));
+        assert_eq!(gzip.outcome, "complete");
+        assert_eq!(trace_bool(gzip, "gzip.enabled"), Some(true));
+        assert_eq!(trace_str(gzip, "gzip.choice"), Some("compress"));
+        assert_eq!(trace_str(gzip, "gzip.reason"), Some("accepted"));
+        assert_eq!(trace_bool(gzip, "gzip.vary"), Some(true));
+        assert_eq!(trace_bool(gzip, "gzip.body_wrapped"), Some(true));
+        assert_eq!(trace_i64(gzip, "gzip.level"), Some(6));
+        assert_eq!(
+            trace_i64(gzip, "gzip.original_len"),
+            Some(body.len() as i64)
+        );
+        assert_eq!(trace_i64(gzip, "gzip.bytes_in"), Some(body.len() as i64));
+        assert_eq!(
+            trace_i64(gzip, "gzip.bytes_out"),
+            Some(compressed.len() as i64)
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_gzip_span_is_aborted_when_lazy_body_is_dropped() {
+        let mut reply = Reply::default();
+        reply.gzip.on = true;
+        reply.gzip.min_length = 0;
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let out_meta = OutMeta {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            headers: &request_headers,
+            proxied: false,
+        };
+        let response = page(b"body that will never be polled", "text/html");
+        let (root, capture) = trace::build_test_root("http.request", 504, None, true, 1_000, 16);
+        let context = root.context();
+        let response = trace::in_context(context, async move {
+            polish(response, &out_meta, &reply, 1024).await
+        })
+        .await;
+        drop(response);
+        root.finish_with("complete");
+        let spans = trace_spans(&capture);
+        let gzip = spans.iter().find(|span| span.name == "http.gzip").unwrap();
+        assert_eq!(gzip.outcome, "aborted");
+        assert_eq!(trace_bool(gzip, "gzip.body_wrapped"), Some(true));
+        assert_eq!(trace_i64(gzip, "gzip.bytes_in"), Some(0));
+        assert_eq!(trace_i64(gzip, "gzip.bytes_out"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn trace_gzip_span_records_skip_reason() {
+        let mut reply = Reply::default();
+        reply.gzip.on = true;
+        reply.gzip.min_length = 0;
+        reply.gzip.vary = true;
+        let request_headers = HeaderMap::new();
+        let out_meta = OutMeta {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            headers: &request_headers,
+            proxied: false,
+        };
+        let response = page(b"plain body stays as is", "text/html");
+        let (root, capture) = trace::build_test_root("http.request", 505, None, true, 1_000, 16);
+        let context = root.context();
+        let response = trace::in_context(context, async move {
+            polish(response, &out_meta, &reply, 1024).await
+        })
+        .await;
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), b"plain body stays as is");
+        root.finish_with("complete");
+        let spans = trace_spans(&capture);
+        let gzip = spans.iter().find(|span| span.name == "http.gzip").unwrap();
+        assert_eq!(gzip.outcome, "complete");
+        assert_eq!(trace_str(gzip, "gzip.choice"), Some("skip"));
+        assert_eq!(trace_str(gzip, "gzip.reason"), Some("not_accepted"));
+        assert_eq!(trace_bool(gzip, "gzip.vary"), Some(true));
+        assert_eq!(trace_bool(gzip, "gzip.body_wrapped"), Some(false));
+        assert_eq!(trace_i64(gzip, "gzip.bytes_in"), None);
+    }
+
+    #[tokio::test]
+    async fn trace_body_filter_children_record_counts_without_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        std::fs::write(www.join("head.txt"), b"HEADDATA").unwrap();
+        std::fs::write(www.join("tail.txt"), b"TAILDATA").unwrap();
+        std::fs::write(www.join("piece.html"), b"PIECECANARY_XYZ").unwrap();
+        let config = load_location(
+            dir.path(),
+            "ssi on;\nadd_before_body /head.txt;\nadd_after_body /tail.txt;\nsub_filter SEARCHCANARY_XYZ REPLACECANARY_XYZ;\n",
+        )
+        .unwrap();
+        let reply = config.sites[0].locations[0].reply.clone();
+        let body =
+            b"AA SEARCHCANARY_XYZ <!--# include virtual=\"/piece.html\" --><!--# include virtual=\"/missing.html\" --> ZZ"
+                .to_vec();
+        let response = page(&body, "text/html");
+        let request_headers = HeaderMap::new();
+        let out_meta = OutMeta {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            headers: &request_headers,
+            proxied: false,
+        };
+        let (root, capture) = trace::build_test_root("http.request", 502, None, true, 1_000, 32);
+        let context = root.context();
+        let root_id = context.span_id;
+        let response = trace::in_context(context, async move {
+            polish(response, &out_meta, &reply, 1024).await
+        })
+        .await;
+        let out = response.into_body().collect().await.unwrap().to_bytes();
+        let out_text = String::from_utf8_lossy(&out);
+        assert!(out_text.starts_with("HEADDATA"), "{out_text}");
+        assert!(out_text.contains("PIECECANARY_XYZ"), "{out_text}");
+        assert!(out_text.contains("REPLACECANARY_XYZ"), "{out_text}");
+        assert!(!out_text.contains("SEARCHCANARY_XYZ"), "{out_text}");
+        assert!(!out_text.contains("missing.html"), "{out_text}");
+        assert!(out_text.ends_with("TAILDATA"), "{out_text}");
+        root.finish_with("complete");
+        let spans = trace_spans(&capture);
+        let body_filter = spans
+            .iter()
+            .find(|span| span.name == "http.body_filter")
+            .unwrap();
+        assert_eq!(body_filter.parent_span_id, Some(root_id));
+        assert_eq!(body_filter.outcome, "complete");
+        assert_eq!(trace_bool(body_filter, "want_sub"), Some(true));
+        assert_eq!(trace_bool(body_filter, "want_ssi"), Some(true));
+        assert_eq!(trace_bool(body_filter, "want_add"), Some(true));
+        assert_eq!(trace_bool(body_filter, "want_charset"), Some(false));
+        assert_eq!(trace_bool(body_filter, "scan_sub"), Some(true));
+        assert_eq!(trace_bool(body_filter, "scan_ssi"), Some(true));
+        assert_eq!(trace_bool(body_filter, "head"), Some(false));
+        assert_eq!(trace_bool(body_filter, "buffered"), Some(true));
+        assert_eq!(
+            trace_i64(body_filter, "body_len_in"),
+            Some(body.len() as i64)
+        );
+        assert_eq!(
+            trace_i64(body_filter, "body_len_out"),
+            Some(out.len() as i64)
+        );
+        let children: Vec<&trace::SpanData> = spans
+            .iter()
+            .filter(|span| span.name.starts_with("body."))
+            .collect();
+        assert_eq!(children.len(), 4);
+        for child in &children {
+            assert_eq!(child.parent_span_id, Some(body_filter.span_id));
+            assert_eq!(child.outcome, "complete");
+        }
+        let sub = spans
+            .iter()
+            .find(|span| span.name == "body.sub_filter")
+            .unwrap();
+        assert_eq!(trace_i64(sub, "occurrences"), Some(1));
+        assert_eq!(trace_i64(sub, "replacements"), Some(1));
+        assert_eq!(trace_bool(sub, "once"), Some(true));
+        assert!(trace_i64(sub, "bytes_out").unwrap() > trace_i64(sub, "bytes_in").unwrap());
+        let ssi = spans.iter().find(|span| span.name == "body.ssi").unwrap();
+        assert_eq!(trace_i64(ssi, "directives"), Some(2));
+        assert_eq!(trace_i64(ssi, "includes"), Some(1));
+        assert_eq!(trace_i64(ssi, "misses"), Some(1));
+        assert_eq!(trace_i64(ssi, "bytes_in"), Some(body.len() as i64));
+        let inserts: Vec<&trace::SpanData> = spans
+            .iter()
+            .filter(|span| span.name == "body.insert_file")
+            .collect();
+        assert_eq!(inserts.len(), 2);
+        let prefix = inserts
+            .iter()
+            .find(|span| trace_str(span, "side") == Some("prefix"))
+            .unwrap();
+        assert_eq!(trace_bool(prefix, "found"), Some(true));
+        assert_eq!(trace_i64(prefix, "bytes"), Some(8));
+        let suffix = inserts
+            .iter()
+            .find(|span| trace_str(span, "side") == Some("suffix"))
+            .unwrap();
+        assert_eq!(trace_bool(suffix, "found"), Some(true));
+        assert_eq!(trace_i64(suffix, "bytes"), Some(8));
+        let dumped = format!("{spans:?}");
+        for needle in [
+            "SEARCHCANARY_XYZ",
+            "REPLACECANARY_XYZ",
+            "PIECECANARY_XYZ",
+            "head.txt",
+            "tail.txt",
+            "piece.html",
+            "missing.html",
+        ] {
+            assert!(
+                !dumped.contains(needle),
+                "атрибуты спанов утекли {needle}: {dumped}"
+            );
+        }
+        assert!(!dumped.contains(&slash(&www)), "{dumped}");
+    }
+
+    #[tokio::test]
+    async fn trace_insert_file_records_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_location(dir.path(), "add_before_body /missing.txt;\n").unwrap();
+        let reply = config.sites[0].locations[0].reply.clone();
+        let body = b"PAGE".to_vec();
+        let response = page(&body, "text/html");
+        let request_headers = HeaderMap::new();
+        let out_meta = OutMeta {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            headers: &request_headers,
+            proxied: false,
+        };
+        let (root, capture) = trace::build_test_root("http.request", 506, None, true, 1_000, 16);
+        let context = root.context();
+        let response = trace::in_context(context, async move {
+            polish(response, &out_meta, &reply, 1024).await
+        })
+        .await;
+        let out = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(out.as_ref(), b"PAGE");
+        root.finish_with("complete");
+        let spans = trace_spans(&capture);
+        let body_filter = spans
+            .iter()
+            .find(|span| span.name == "http.body_filter")
+            .unwrap();
+        assert_eq!(body_filter.outcome, "complete");
+        assert_eq!(trace_bool(body_filter, "want_add"), Some(true));
+        assert_eq!(trace_bool(body_filter, "scan_sub"), Some(false));
+        assert_eq!(
+            trace_i64(body_filter, "body_len_in"),
+            Some(body.len() as i64)
+        );
+        assert_eq!(
+            trace_i64(body_filter, "body_len_out"),
+            Some(body.len() as i64)
+        );
+        let insert = spans
+            .iter()
+            .find(|span| span.name == "body.insert_file")
+            .unwrap();
+        assert_eq!(insert.parent_span_id, Some(body_filter.span_id));
+        assert_eq!(insert.outcome, "complete");
+        assert_eq!(trace_str(insert, "side"), Some("prefix"));
+        assert_eq!(trace_bool(insert, "found"), Some(false));
+        assert_eq!(trace_i64(insert, "bytes"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn trace_body_filter_records_fail_open_collect_error() {
+        struct FailBody;
+
+        impl Body for FailBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                std::task::Poll::Ready(Some(Err(std::io::Error::other("CANARY_BODY_ERROR"))))
+            }
+        }
+
+        let mut response = Response::new(FailBody.boxed());
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        let reply = edited("foo", "BAR", true, &["text/html"]);
+        let request_headers = HeaderMap::new();
+        let out_meta = OutMeta {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            headers: &request_headers,
+            proxied: false,
+        };
+        let (root, capture) = trace::build_test_root("http.request", 503, None, true, 1_000, 16);
+        let context = root.context();
+        let response = trace::in_context(context, async move {
+            polish(response, &out_meta, &reply, 1024).await
+        })
+        .await;
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        let out = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(out.is_empty());
+        root.finish_with("complete");
+        let spans = trace_spans(&capture);
+        let body_filter = spans
+            .iter()
+            .find(|span| span.name == "http.body_filter")
+            .unwrap();
+        assert_eq!(body_filter.outcome, "error");
+        assert_eq!(trace_bool(body_filter, "error"), Some(true));
+        assert_eq!(trace_str(body_filter, "error.kind"), Some("body_collect"));
+        assert_eq!(trace_i64(body_filter, "body_len_out"), Some(0));
+        assert!(spans.iter().all(|span| span.name != "body.sub_filter"));
+        let dumped = format!("{spans:?}");
+        assert!(!dumped.contains("CANARY_BODY_ERROR"), "{dumped}");
+    }
+
+    #[tokio::test]
+    async fn trace_body_filter_records_charset_only_span() {
+        let mut reply = Reply::default();
+        reply.body.charset_utf8 = true;
+        let body = b"hi".to_vec();
+        let response = page(&body, "text/plain");
+        let request_headers = HeaderMap::new();
+        let out_meta = OutMeta {
+            method: &Method::GET,
+            version: Version::HTTP_11,
+            headers: &request_headers,
+            proxied: false,
+        };
+        let (root, capture) = trace::build_test_root("http.request", 507, None, true, 1_000, 16);
+        let context = root.context();
+        let root_id = context.span_id;
+        let response = trace::in_context(context, async move {
+            polish(response, &out_meta, &reply, 1024).await
+        })
+        .await;
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        let out = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(out.as_ref(), b"hi");
+        root.finish_with("complete");
+        let spans = trace_spans(&capture);
+        let body_filter = spans
+            .iter()
+            .find(|span| span.name == "http.body_filter")
+            .unwrap();
+        assert_eq!(body_filter.parent_span_id, Some(root_id));
+        assert_eq!(body_filter.outcome, "complete");
+        assert_eq!(trace_bool(body_filter, "want_charset"), Some(true));
+        assert_eq!(trace_bool(body_filter, "want_sub"), Some(false));
+        assert_eq!(trace_bool(body_filter, "want_ssi"), Some(false));
+        assert_eq!(trace_bool(body_filter, "want_add"), Some(false));
+        assert_eq!(trace_bool(body_filter, "scan_sub"), Some(false));
+        assert_eq!(trace_bool(body_filter, "scan_ssi"), Some(false));
+        assert_eq!(trace_bool(body_filter, "buffered"), Some(false));
+        assert_eq!(trace_i64(body_filter, "body_len_in"), Some(2));
+        assert_eq!(trace_i64(body_filter, "body_len_out"), Some(2));
+        assert!(spans.iter().all(|span| !span.name.starts_with("body.")));
     }
 }

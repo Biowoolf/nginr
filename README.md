@@ -9,15 +9,15 @@
 - Конфиг nginx: блоки `events`, `http`, `server`, `location`, `upstream`, `stream`, `mail`, `include`; неизвестная директива останавливает запуск.
 - HTTP, TLS и ACME (HTTP-01): статика, gzip и диапазоны, доступ и лимиты, переменные и rewrite, правка тела, WebDAV, FLV/MP4, image filter, XSLT, GeoIP, OpenTelemetry.
 - Прокси: HTTP/1.1, gRPC по HTTP/2 с пулом соединений, FastCGI, SCGI, uwsgi, memcached; кэш с горячим RAM-слоем и диском; stream TCP/UDP и почта.
-- Наблюдаемость: access log по завершении тела для H1/H2/H3, OTel-спаны с длительностью до конца тела, opt-in JSON-метрики (`NGINR_METRICS_INTERVAL_MS`), счётчики фаз upstream, встроенная трассировка TRACE-001 (иерархические спаны, W3C `traceparent`, OTLP/HTTP JSON).
+- Наблюдаемость: access log по завершении тела для H1/H2/H3, OTel-спаны с длительностью до конца тела, opt-in JSON-метрики (`NGINR_METRICS_INTERVAL_MS`), счётчики фаз upstream, встроенная трассировка TRACE-001 (иерархические спаны, W3C `traceparent`, OTLP/HTTP JSON или protobuf).
 
-Последний прогон на Windows: **314 библиотечных тестов и 3 CLI-теста**, Python-тестов стенда — **73**, clippy чистый. Финальный release-образ — `nginr-bench:iter10`. Ключевые результаты: gRPC — 90 981 запрос без ошибок, pooled proxy — около 99–100% nginx, длинная статика — plain HTTP/1.1 около 94%, TLS около 88,5%, HTTP/2 около 101,5% nginx. Условия и ограничения — в [журнале оптимизаций](docs/optimization-log.md), проверки зависимостей и кода — в [отчёте о безопасности](docs/security-report.md).
+Последний прогон на Windows: **345 библиотечных тестов и 3 CLI-теста**, Python-тестов стенда — **73**, fmt и clippy чистые. Финальный release-образ — `nginr-bench:iter10`. Ключевые результаты: gRPC — 90 981 запрос без ошибок, pooled proxy — около 99–100% nginx, длинная статика — plain HTTP/1.1 около 94%, TLS около 88,5%, HTTP/2 около 101,5% nginx. Условия и ограничения — в [журнале оптимизаций](docs/optimization-log.md), проверки зависимостей и кода — в [отчёте о безопасности](docs/security-report.md).
 
 Ссылки: [руководство](docs/user.md), [архитектура](docs/architecture.md), [текущее состояние и правила](docs/context.md), [план](plan.md), [участие в разработке](CONTRIBUTING.md), [безопасность](SECURITY.md).
 
 ### Трассировка
 
-Встроенная трассировка TRACE-001 выключена по умолчанию. Включает её `NGINR_TRACE_SAMPLE_PERCENT` от 1 до 100; `0` полностью выключает сбор, включая tail-сохранение ошибок и медленных запросов. Остальные ручки: `NGINR_TRACE_SLOW_MS` (1000), `NGINR_TRACE_MAX_SPANS_PER_TRACE` (64, включая root), `NGINR_TRACE_QUEUE_CAPACITY` (1024), `NGINR_TRACE_TIMEOUT_MS` (2000), `NGINR_TRACE_SERVICE_NAME` (`nginr`). `NGINR_TRACE_ENDPOINT` — адрес коллектора OTLP/HTTP JSON, не protobuf и не gRPC; поддержаны `http://` и `https://`, без пути используется `/v1/traces`. Без endpoint сеть не используется, последние 64 батча остаются во внутреннем буфере. Переменные читаются один раз при старте; некорректное значение пишет ERROR в target `trace` и оставляет трассировку выключенной. Подробности, список спанов и ограничения — в [docs/tracing-task.md](docs/tracing-task.md).
+Встроенная трассировка TRACE-001 выключена по умолчанию. Включает её `NGINR_TRACE_SAMPLE_PERCENT` от 1 до 100; `0` полностью выключает сбор, включая tail-сохранение ошибок и медленных запросов. Остальные ручки: `NGINR_TRACE_SLOW_MS` (1000), `NGINR_TRACE_MAX_SPANS_PER_TRACE` (64, включая root), `NGINR_TRACE_QUEUE_CAPACITY` (1024), `NGINR_TRACE_TIMEOUT_MS` (2000), `NGINR_TRACE_SERVICE_NAME` (`nginr`), `NGINR_TRACE_PROTOCOL`. `NGINR_TRACE_ENDPOINT` — адрес коллектора OTLP/HTTP (`http://` или `https://`, без пути используется `/v1/traces`). Формат тела выбирает `NGINR_TRACE_PROTOCOL`: `json` (по умолчанию, `application/json`) или `protobuf` (`application/x-protobuf`). Это OTLP/HTTP, а не OTLP/gRPC. Без endpoint сеть не используется, последние 64 батча остаются во внутреннем буфере. Переменные читаются один раз при старте; некорректное значение любой переменной пишет ERROR в target `trace` и оставляет трассировку выключенной. Подробности, список спанов и ограничения — в [docs/tracing-task.md](docs/tracing-task.md).
 
 Пример для PowerShell:
 
@@ -25,6 +25,7 @@
 $env:NGINR_TRACE_SAMPLE_PERCENT = "10"
 $env:NGINR_TRACE_ENDPOINT = "http://127.0.0.1:4318/v1/traces"
 $env:NGINR_TRACE_SERVICE_NAME = "nginr"
+# $env:NGINR_TRACE_PROTOCOL = "protobuf"   # по умолчанию json
 cargo run --release -- config.example.conf
 ```
 

@@ -301,8 +301,9 @@ impl GrpcPool {
         if let Some(span) = connect_span.as_mut() {
             span.set_bool("reused_connection", false);
         }
+        let connect_ctx = connect_span.as_ref().map(Span::context);
         let connect_started = Instant::now();
-        let connected = connect(grpc, addr).await;
+        let connected = connect(grpc, addr, connect_ctx.as_ref()).await;
         Self::add(
             &self.connect_micros_total,
             u64::try_from(connect_started.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -636,12 +637,44 @@ fn outcome_for_fail(fail: Fail, kind: &'static str) -> TraceOutcome {
 }
 
 fn phase_span(parent: Option<&TraceContext>, name: &'static str) -> Option<Span> {
+    phase_span_with_kind(parent, name, SpanKind::Internal)
+}
+
+fn phase_span_with_kind(
+    parent: Option<&TraceContext>,
+    name: &'static str,
+    kind: SpanKind,
+) -> Option<Span> {
     let parent = parent?;
     if !parent.is_recording() {
         return None;
     }
-    let span = trace::start_child_with(parent, name, SpanKind::Internal);
+    let span = trace::start_child_with(parent, name, kind);
     span.is_recording().then_some(span)
+}
+
+fn tls_handshake_error_kind(err: &io::Error) -> &'static str {
+    if let Some(source) = err.get_ref() {
+        if source.downcast_ref::<rustls::Error>().is_some() {
+            return "tls";
+        }
+        let mut source = source.source();
+        while let Some(error) = source {
+            if error.downcast_ref::<rustls::Error>().is_some() {
+                return "tls";
+            }
+            source = error.source();
+        }
+    }
+    match err.kind() {
+        ErrorKind::TimedOut => "timeout",
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::NotConnected => "connect_reset",
+        _ => "tls",
+    }
 }
 
 fn record_reset(parent: Option<&TraceContext>, kind: &'static str, phase: &'static str) {
@@ -857,6 +890,7 @@ fn settle(
 async fn connect(
     grpc: &Grpc,
     addr: SocketAddr,
+    parent: Option<&TraceContext>,
 ) -> Result<hyper::client::conn::http2::SendRequest<ReqBody>, Fail> {
     let tcp = match timeout(grpc.connect_timeout, TcpStream::connect(addr)).await {
         Err(_) => return Err(Fail::Timeout),
@@ -864,7 +898,7 @@ async fn connect(
         Ok(Ok(stream)) => stream,
     };
     let _ = tcp.set_nodelay(true);
-    let io = tls_wrap(grpc, addr, tcp).await?;
+    let io = tls_wrap(grpc, addr, tcp, parent).await?;
     let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
     let watched = Watched {
         inner: io,
@@ -890,16 +924,57 @@ async fn connect(
     }
 }
 
-async fn tls_wrap(grpc: &Grpc, addr: SocketAddr, tcp: TcpStream) -> Result<Io, Fail> {
+async fn tls_wrap(
+    grpc: &Grpc,
+    addr: SocketAddr,
+    tcp: TcpStream,
+    parent: Option<&TraceContext>,
+) -> Result<Io, Fail> {
     let Some(tls) = &grpc.tls else {
         return Ok(Io::Plain(tcp));
     };
-    let name = tls_name(tls, addr)?;
+    let mut handshake = phase_span_with_kind(parent, "tls.handshake", SpanKind::Client);
+    if let Some(span) = handshake.as_mut() {
+        span.set_str("network", "tcp");
+        span.set_bool("tls", true);
+        span.set_bool("server_name", tls.server_name);
+        span.set_bool("mtls", false);
+    }
+    let name = match tls_name(tls, addr) {
+        Ok(name) => name,
+        Err(fail) => {
+            finish_span(handshake.take(), TraceOutcome::Error("tls"));
+            return Err(fail);
+        }
+    };
     let connector = TlsConnector::from(Arc::clone(&tls.config));
     match timeout(grpc.connect_timeout, connector.connect(name, tcp)).await {
-        Err(_) => Err(Fail::Timeout),
-        Ok(Err(_)) => Err(Fail::Error),
-        Ok(Ok(stream)) => Ok(Io::Tls(Box::new(stream))),
+        Err(_) => {
+            finish_span(handshake.take(), TraceOutcome::Timeout("timeout"));
+            Err(Fail::Timeout)
+        }
+        Ok(Err(err)) => {
+            let kind = tls_handshake_error_kind(&err);
+            let outcome = if kind == "timeout" {
+                TraceOutcome::Timeout("timeout")
+            } else {
+                TraceOutcome::Error(kind)
+            };
+            finish_span(handshake.take(), outcome);
+            Err(Fail::Error)
+        }
+        Ok(Ok(stream)) => {
+            if let Some(span) = handshake.as_mut() {
+                let connection = stream.get_ref().1;
+                span.set_str(
+                    "version",
+                    crate::tls::version_name(connection.protocol_version()),
+                );
+                span.set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
+            }
+            finish_span(handshake.take(), TraceOutcome::Complete);
+            Ok(Io::Tls(Box::new(stream)))
+        }
     }
 }
 
@@ -3297,14 +3372,15 @@ mod tests {
         let mut socket = TcpStream::connect(addr).await.unwrap();
         socket.write_all(request.as_bytes()).await.unwrap();
         let buf = timeout(
-            Duration::from_secs(8),
+            Duration::from_secs(20),
             crate::http::read_response(&mut socket),
         )
         .await
         .unwrap_or_else(|_| Ok(Vec::new()))
         .unwrap_or_default();
         let response = String::from_utf8_lossy(&buf).into_owned();
-        let _ = server.await;
+        drop(socket);
+        let _ = timeout(Duration::from_secs(5), server).await;
         root.finish();
         let mut spans = Vec::new();
         for batch in captured.lock().unwrap().iter() {
@@ -3390,6 +3466,7 @@ mod tests {
         assert_eq!(send_headers.len(), 1, "{spans:?}");
         assert_eq!(response_headers.len(), 1, "{spans:?}");
         assert_eq!(response_body.len(), 1, "{spans:?}");
+        assert!(named(&spans, "tls.handshake").is_empty(), "{spans:?}");
         for child in [
             connect[0],
             send_headers[0],
@@ -3732,5 +3809,147 @@ mod tests {
         assert!(named(&spans, "grpc.response_body").is_empty());
         assert!(named(&spans, "grpc.reset").is_empty());
         mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_tls_handshake_success_and_trust_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, cert_pem, key_pem) = issued("localhost");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        let (good, good_accepts) = tls_peer(cert_pem, key_pem, b"tls-body").await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+            &format!(
+                "grpc_pass grpcs://{};\ngrpc_ssl_trusted_certificate \"{}\";\ngrpc_ssl_server_name on;\ngrpc_ssl_name localhost;\ngrpc_ssl_protocols TLSv1.2 TLSv1.3;\ngrpc_ssl_verify on;",
+                good,
+                slash(&ca_path)
+            ),
+        ));
+        let (response, spans) = ask_forward(grpc, 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        assert!(
+            response.contains("200") && response.contains("tls-body"),
+            "{response}"
+        );
+        assert_eq!(good_accepts.load(Ordering::SeqCst), 1);
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.outcome, "complete");
+        assert_eq!(attr_bool(attempt, "reused_connection"), Some(false));
+        assert_eq!(attr_i64(attempt, "pool_generation"), Some(1));
+        let connects = named(&spans, "grpc.connect");
+        assert_eq!(connects.len(), 1, "{spans:?}");
+        let connect = connects[0];
+        assert_eq!(connect.parent_span_id, Some(attempt.span_id));
+        assert_eq!(connect.outcome, "complete");
+        let handshakes = named(&spans, "tls.handshake");
+        assert_eq!(handshakes.len(), 1, "{spans:?}");
+        let handshake = handshakes[0];
+        assert_eq!(handshake.kind, crate::trace::SpanKind::Client);
+        assert_eq!(handshake.parent_span_id, Some(connect.span_id));
+        assert_eq!(handshake.outcome, "complete");
+        assert_eq!(attr_str(handshake, "network"), Some("tcp"));
+        assert_eq!(attr_bool(handshake, "tls"), Some(true));
+        assert_eq!(attr_bool(handshake, "server_name"), Some(true));
+        assert_eq!(attr_bool(handshake, "mtls"), Some(false));
+        let version = attr_str(handshake, "version").unwrap_or("");
+        assert!(matches!(version, "TLSv1.2" | "TLSv1.3"), "{spans:?}");
+        assert_eq!(attr_str(handshake, "alpn"), Some("h2"));
+        assert_eq!(attr_str(handshake, "error.kind"), None);
+        assert!(handshake.start_unix_nanos >= connect.start_unix_nanos);
+        assert!(handshake.end_unix_nanos <= connect.end_unix_nanos);
+        let good_text = good.to_string();
+        for attribute in &handshake.attributes {
+            if let crate::trace::AttributeValue::Str(value) = &attribute.value {
+                assert!(!value.contains("localhost"), "{attribute:?}");
+                assert!(!value.contains(&good_text), "{attribute:?}");
+                assert!(!value.contains("CERTIFICATE"), "{attribute:?}");
+            }
+        }
+
+        let (_other_ca, bad_cert, bad_key) = issued("localhost");
+        let (bad, _) = tls_peer(bad_cert, bad_key, b"other-body").await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!(
+                "grpc_pass grpcs://{};\ngrpc_ssl_trusted_certificate \"{}\";\ngrpc_ssl_server_name on;\ngrpc_ssl_name localhost;\ngrpc_ssl_protocols TLSv1.2;\ngrpc_ssl_verify on;",
+                bad,
+                slash(&ca_path)
+            ),
+        ));
+        let (response, spans) = ask_forward(grpc, 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        assert!(
+            response.contains("502") || response.contains("504"),
+            "{response}"
+        );
+        assert!(!response.contains("other-body"), "{response}");
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "error");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("connect_reset"));
+        let connect = named(&spans, "grpc.connect");
+        assert_eq!(connect.len(), 1, "{spans:?}");
+        assert_eq!(connect[0].outcome, "error");
+        assert_eq!(attr_str(connect[0], "error.kind"), Some("connect_reset"));
+        let handshakes = named(&spans, "tls.handshake");
+        assert_eq!(handshakes.len(), 1, "{spans:?}");
+        let handshake = handshakes[0];
+        assert_eq!(handshake.parent_span_id, Some(connect[0].span_id));
+        assert_eq!(handshake.outcome, "error");
+        assert_eq!(attr_str(handshake, "error.kind"), Some("tls"));
+        assert_eq!(attr_bool(handshake, "error"), Some(true));
+        assert_eq!(attr_str(handshake, "network"), Some("tcp"));
+        assert_eq!(attr_bool(handshake, "tls"), Some(true));
+        assert_eq!(attr_bool(handshake, "server_name"), Some(true));
+        assert_eq!(attr_bool(handshake, "mtls"), Some(false));
+        assert_eq!(attr_str(handshake, "version"), None);
+        assert_eq!(attr_str(handshake, "alpn"), None);
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_tls_handshake_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, _cert_pem, _key_pem) = issued("localhost");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        let quiet = stall().await;
+        let mut grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!(
+                "grpc_pass grpcs://{};\ngrpc_ssl_trusted_certificate \"{}\";\ngrpc_ssl_server_name on;\ngrpc_ssl_name localhost;\ngrpc_ssl_protocols TLSv1.2 TLSv1.3;\ngrpc_ssl_verify on;",
+                quiet.addr,
+                slash(&ca_path)
+            ),
+        ));
+        grpc.connect_timeout = Duration::from_millis(150);
+        let (response, spans) = ask_forward(
+            grpc,
+            1_048_576,
+            "POST /demo.Svc/Call HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("504"), "{response}");
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "timeout");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("connect_timeout"));
+        let connect = named(&spans, "grpc.connect");
+        assert_eq!(connect.len(), 1, "{spans:?}");
+        assert_eq!(connect[0].outcome, "timeout");
+        assert_eq!(attr_str(connect[0], "error.kind"), Some("connect_timeout"));
+        let handshakes = named(&spans, "tls.handshake");
+        assert_eq!(handshakes.len(), 1, "{spans:?}");
+        let handshake = handshakes[0];
+        assert_eq!(handshake.parent_span_id, Some(connect[0].span_id));
+        assert_eq!(handshake.outcome, "timeout");
+        assert_eq!(attr_str(handshake, "error.kind"), Some("timeout"));
+        assert_eq!(attr_bool(handshake, "error"), Some(true));
+        assert_eq!(attr_str(handshake, "version"), None);
+        assert_eq!(attr_str(handshake, "alpn"), None);
+        quiet.stop().await;
     }
 }

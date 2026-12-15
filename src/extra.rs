@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use crate::trace;
 use crate::vars::{self, OtelAttr, OtelUrl, Template};
 
 /// Счётчики приёма. `active` — тот же атом, что читает `Server::active`.
@@ -1715,11 +1716,70 @@ pub(crate) enum ImageFail {
 }
 
 /// Заголовок JPEG, PNG или GIF. Пиксели не читаются. Слишком большой кадр — [`ImageFail::TooBig`].
+#[cfg(test)]
 pub(crate) fn filter_image(
     bytes: &[u8],
     mode: ImageFilter,
     quality: u8,
 ) -> Result<ImageOut, ImageFail> {
+    filter_image_observed(bytes, mode, quality, None)
+}
+
+/// То же для `spawn_blocking`: родитель `CURRENT` захватывается до ухода в
+/// блокирующий поток, иначе task-local контекст там уже не виден.
+pub(crate) async fn filter_image_blocking(
+    bytes: Vec<u8>,
+    mode: ImageFilter,
+    quality: u8,
+) -> Result<Result<ImageOut, ImageFail>, tokio::task::JoinError> {
+    let parent = trace::current();
+    tokio::task::spawn_blocking(move || {
+        filter_image_observed(&bytes, mode, quality, parent.as_ref())
+    })
+    .await
+}
+
+fn filter_image_observed(
+    bytes: &[u8],
+    mode: ImageFilter,
+    quality: u8,
+    parent: Option<&trace::TraceContext>,
+) -> Result<ImageOut, ImageFail> {
+    let mut span = match parent {
+        Some(parent) => {
+            trace::start_child_with(parent, "http.image_filter", trace::SpanKind::Internal)
+        }
+        None => trace::start_child("http.image_filter", trace::SpanKind::Internal),
+    };
+    let recording = span.is_recording();
+    if recording {
+        span.set_str("operation", image_operation(mode));
+        span.set_i64("in_bytes", trace_len(bytes.len()));
+    }
+    let result = filter_image_core(bytes, mode, quality);
+    match &result {
+        Ok(out) => {
+            if recording {
+                let out_len = match out {
+                    ImageOut::Empty => 0,
+                    ImageOut::Bytes { body, .. } => body.len(),
+                };
+                span.set_i64("out_bytes", trace_len(out_len));
+            }
+            span.finish_with("complete");
+        }
+        Err(fail) => {
+            if recording {
+                span.set_i64("out_bytes", 0);
+                span.record_error(image_fail_kind(fail));
+            }
+            span.finish_with("error");
+        }
+    }
+    result
+}
+
+fn filter_image_core(bytes: &[u8], mode: ImageFilter, quality: u8) -> Result<ImageOut, ImageFail> {
     let (width, height) = image_header(bytes)?;
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(ImageFail::TooBig);
@@ -1751,6 +1811,28 @@ pub(crate) fn filter_image(
             jpeg_bytes(image, quality)
         }
     }
+}
+
+fn image_operation(mode: ImageFilter) -> &'static str {
+    match mode {
+        ImageFilter::Off => "off",
+        ImageFilter::Test => "test",
+        ImageFilter::Size => "size",
+        ImageFilter::Rotate(_) => "rotate",
+        ImageFilter::Resize { .. } => "resize",
+        ImageFilter::Crop { .. } => "crop",
+    }
+}
+
+fn image_fail_kind(fail: &ImageFail) -> &'static str {
+    match fail {
+        ImageFail::NotImage => "not_image",
+        ImageFail::TooBig => "too_big",
+    }
+}
+
+fn trace_len(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 fn image_header(bytes: &[u8]) -> Result<(u32, u32), ImageFail> {
@@ -1947,7 +2029,77 @@ pub(crate) fn xslt_values(
 }
 
 /// Преобразование без резолвера: чужой файл и сеть отсюда не открываются.
+#[cfg(test)]
 pub(crate) fn transform_xml(
+    sheet_dir: &Path,
+    sheet: &str,
+    doc: &str,
+    params: &[(String, String)],
+) -> Result<XsltOut, XsltFail> {
+    transform_xml_observed(sheet_dir, sheet, doc, params, None)
+}
+
+/// Вариант для `spawn_blocking` с захватом `CURRENT` до перехода в
+/// блокирующий поток.
+pub(crate) async fn transform_xml_blocking(
+    sheet_dir: PathBuf,
+    sheet: String,
+    doc: String,
+    params: Vec<(String, String)>,
+) -> Result<Result<XsltOut, XsltFail>, tokio::task::JoinError> {
+    let parent = trace::current();
+    tokio::task::spawn_blocking(move || {
+        transform_xml_observed(&sheet_dir, &sheet, &doc, &params, parent.as_ref())
+    })
+    .await
+}
+
+fn transform_xml_observed(
+    sheet_dir: &Path,
+    sheet: &str,
+    doc: &str,
+    params: &[(String, String)],
+    parent: Option<&trace::TraceContext>,
+) -> Result<XsltOut, XsltFail> {
+    let mut span = match parent {
+        Some(parent) => {
+            trace::start_child_with(parent, "http.xslt_transform", trace::SpanKind::Internal)
+        }
+        None => trace::start_child("http.xslt_transform", trace::SpanKind::Internal),
+    };
+    let recording = span.is_recording();
+    if recording {
+        span.set_i64("in_bytes", trace_len(doc.len()));
+        span.set_i64("stylesheet_bytes", trace_len(sheet.len()));
+        span.set_i64("params_count", trace_len(params.len()));
+    }
+    let result = transform_xml_core(sheet_dir, sheet, doc, params);
+    match &result {
+        Ok(out) => {
+            if recording {
+                span.set_i64("out_bytes", trace_len(out.body.len()));
+            }
+            span.finish_with("complete");
+        }
+        Err(fail) => {
+            if recording {
+                span.set_i64("out_bytes", 0);
+                span.record_error(xslt_fail_kind(fail));
+            }
+            span.finish_with("error");
+        }
+    }
+    result
+}
+
+fn xslt_fail_kind(fail: &XsltFail) -> &'static str {
+    match fail {
+        XsltFail::Outside => "outside",
+        XsltFail::Bad => "bad",
+    }
+}
+
+fn transform_xml_core(
     sheet_dir: &Path,
     sheet: &str,
     doc: &str,
@@ -3810,5 +3962,266 @@ mod tests {
         let start = bytes.iter().position(|byte| *byte != 0).unwrap();
         mmdb_size(out, type_id, bytes.len() - start);
         out.extend_from_slice(&bytes[start..]);
+    }
+
+    fn extra_trace_attr<'a>(
+        span: &'a trace::SpanData,
+        key: &str,
+    ) -> Option<&'a trace::AttributeValue> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .map(|attribute| &attribute.value)
+    }
+
+    fn extra_trace_i64(span: &trace::SpanData, key: &str) -> Option<i64> {
+        match extra_trace_attr(span, key) {
+            Some(trace::AttributeValue::Int(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn extra_trace_bool(span: &trace::SpanData, key: &str) -> Option<bool> {
+        match extra_trace_attr(span, key) {
+            Some(trace::AttributeValue::Bool(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn extra_trace_str<'a>(span: &'a trace::SpanData, key: &str) -> Option<&'a str> {
+        match extra_trace_attr(span, key) {
+            Some(trace::AttributeValue::Str(value)) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    fn extra_trace_spans(capture: &trace::Capture) -> Vec<trace::SpanData> {
+        capture
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.spans.iter().cloned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn trace_image_filter_spans_survive_spawn_blocking_and_disabled() {
+        let plain = filter_image_blocking(b"plain".to_vec(), ImageFilter::Test, 75)
+            .await
+            .unwrap();
+        assert!(matches!(plain, Err(ImageFail::NotImage)));
+
+        let png = noisy_png(32, 32);
+        let (root, capture) = trace::build_test_root("http.request", 601, None, true, 1_000, 16);
+        let context = root.context();
+        let root_id = context.span_id;
+        let len = png.len();
+        let outcome = trace::in_context(context, async move {
+            filter_image_blocking(
+                png,
+                ImageFilter::Resize {
+                    width: 8,
+                    height: 8,
+                },
+                75,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let ImageOut::Bytes { body, .. } = outcome else {
+            panic!("ожидался JPEG");
+        };
+        root.finish_with("complete");
+        let spans = extra_trace_spans(&capture);
+        let span = spans
+            .iter()
+            .find(|span| span.name == "http.image_filter")
+            .unwrap();
+        assert_eq!(span.parent_span_id, Some(root_id));
+        assert_eq!(span.outcome, "complete");
+        assert_eq!(extra_trace_str(span, "operation"), Some("resize"));
+        assert_eq!(extra_trace_i64(span, "in_bytes"), Some(len as i64));
+        assert_eq!(extra_trace_i64(span, "out_bytes"), Some(body.len() as i64));
+        assert_eq!(extra_trace_bool(span, "error"), None);
+
+        let (root, capture) = trace::build_test_root("http.request", 603, None, true, 1_000, 16);
+        let context = root.context();
+        let bad = b"CANARY_IMAGE_PAYLOAD_NOT_AN_IMAGE".to_vec();
+        let bad_len = bad.len();
+        let huge = png_claim(10_000, 3_000);
+        let huge_len = huge.len();
+        let (first, second) = trace::in_context(context, async move {
+            let first = filter_image_blocking(bad, ImageFilter::Size, 75)
+                .await
+                .unwrap();
+            let second = filter_image_blocking(
+                huge,
+                ImageFilter::Resize {
+                    width: 8,
+                    height: 8,
+                },
+                75,
+            )
+            .await
+            .unwrap();
+            (first, second)
+        })
+        .await;
+        assert!(matches!(first, Err(ImageFail::NotImage)));
+        assert!(matches!(second, Err(ImageFail::TooBig)));
+        root.finish_with("complete");
+        let spans = extra_trace_spans(&capture);
+        let images: Vec<&trace::SpanData> = spans
+            .iter()
+            .filter(|span| span.name == "http.image_filter")
+            .collect();
+        assert_eq!(images.len(), 2);
+        let not_image = images
+            .iter()
+            .find(|span| extra_trace_str(span, "error.kind") == Some("not_image"))
+            .unwrap();
+        assert_eq!(not_image.outcome, "error");
+        assert_eq!(extra_trace_bool(not_image, "error"), Some(true));
+        assert_eq!(extra_trace_str(not_image, "operation"), Some("size"));
+        assert_eq!(extra_trace_i64(not_image, "in_bytes"), Some(bad_len as i64));
+        assert_eq!(extra_trace_i64(not_image, "out_bytes"), Some(0));
+        let too_big = images
+            .iter()
+            .find(|span| extra_trace_str(span, "error.kind") == Some("too_big"))
+            .unwrap();
+        assert_eq!(too_big.outcome, "error");
+        assert_eq!(extra_trace_bool(too_big, "error"), Some(true));
+        assert_eq!(extra_trace_str(too_big, "operation"), Some("resize"));
+        assert_eq!(extra_trace_i64(too_big, "in_bytes"), Some(huge_len as i64));
+        assert_eq!(extra_trace_i64(too_big, "out_bytes"), Some(0));
+        let dumped = format!("{spans:?}");
+        assert!(!dumped.contains("CANARY_IMAGE_PAYLOAD_NOT_AN_IMAGE"));
+    }
+
+    #[tokio::test]
+    async fn trace_xslt_spans_count_sizes_without_xml_or_param_values() {
+        let plain = transform_xml_blocking(
+            PathBuf::from("styles"),
+            NOTE_SHEET.to_string(),
+            "<?xml version=\"1.0\"?><note>hi</note>".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(plain.body.contains("hi"));
+
+        let doc = "<?xml version=\"1.0\"?><note>SECRET_XML_PAYLOAD</note>".to_string();
+        let params = vec![(
+            "SECRET_PARAM_NAME".to_string(),
+            "SECRET_PARAM_VALUE".to_string(),
+        )];
+        let (root, capture) = trace::build_test_root("http.request", 602, None, true, 1_000, 16);
+        let context = root.context();
+        let root_id = context.span_id;
+        let doc_len = doc.len();
+        let sheet_len = NOTE_SHEET.len();
+        let out = trace::in_context(context, async move {
+            transform_xml_blocking(PathBuf::from("styles"), NOTE_SHEET.to_string(), doc, params)
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let out_len = out.body.len();
+        root.finish_with("complete");
+        let spans = extra_trace_spans(&capture);
+        let span = spans
+            .iter()
+            .find(|span| span.name == "http.xslt_transform")
+            .unwrap();
+        assert_eq!(span.parent_span_id, Some(root_id));
+        assert_eq!(span.outcome, "complete");
+        assert_eq!(extra_trace_i64(span, "in_bytes"), Some(doc_len as i64));
+        assert_eq!(
+            extra_trace_i64(span, "stylesheet_bytes"),
+            Some(sheet_len as i64)
+        );
+        assert_eq!(extra_trace_i64(span, "params_count"), Some(1));
+        assert_eq!(extra_trace_i64(span, "out_bytes"), Some(out_len as i64));
+        let dumped = format!("{spans:?}");
+        for needle in [
+            "SECRET_XML_PAYLOAD",
+            "SECRET_PARAM_NAME",
+            "SECRET_PARAM_VALUE",
+            "styles/",
+            "styles\\",
+        ] {
+            assert!(
+                !dumped.contains(needle),
+                "атрибуты XSLT спана утекли {needle}: {dumped}"
+            );
+        }
+
+        let entity = r#"<?xml version="1.0"?><!DOCTYPE note [<!ENTITY secret SYSTEM "SECRET_PATH_CANARY">]><note>&secret;</note>"#.to_string();
+        let bad_sheet = "<not-a-stylesheet/>".to_string();
+        let (root, capture) = trace::build_test_root("http.request", 604, None, true, 1_000, 16);
+        let context = root.context();
+        let entity_len = entity.len();
+        let (first, second) = trace::in_context(context, async move {
+            let first = transform_xml_blocking(
+                PathBuf::from("SECRET_DIR_CANARY"),
+                NOTE_SHEET.to_string(),
+                entity,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let second = transform_xml_blocking(
+                PathBuf::from("."),
+                bad_sheet,
+                "<?xml version=\"1.0\"?><note>x</note>".to_string(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            (first, second)
+        })
+        .await;
+        assert!(matches!(first, Err(XsltFail::Outside)));
+        assert!(matches!(second, Err(XsltFail::Bad)));
+        root.finish_with("complete");
+        let spans = extra_trace_spans(&capture);
+        let errors: Vec<&trace::SpanData> = spans
+            .iter()
+            .filter(|span| span.name == "http.xslt_transform")
+            .collect();
+        assert_eq!(errors.len(), 2);
+        let outside = errors
+            .iter()
+            .find(|span| extra_trace_str(span, "error.kind") == Some("outside"))
+            .unwrap();
+        assert_eq!(outside.outcome, "error");
+        assert_eq!(extra_trace_bool(outside, "error"), Some(true));
+        assert_eq!(
+            extra_trace_i64(outside, "in_bytes"),
+            Some(entity_len as i64)
+        );
+        assert_eq!(extra_trace_i64(outside, "out_bytes"), Some(0));
+        let bad = errors
+            .iter()
+            .find(|span| extra_trace_str(span, "error.kind") == Some("bad"))
+            .unwrap();
+        assert_eq!(bad.outcome, "error");
+        assert_eq!(extra_trace_i64(bad, "out_bytes"), Some(0));
+        let dumped = format!("{spans:?}");
+        for needle in [
+            "SECRET_PATH_CANARY",
+            "SECRET_DIR_CANARY",
+            "not-a-stylesheet",
+            "<note>",
+        ] {
+            assert!(
+                !dumped.contains(needle),
+                "атрибуты XSLT спана утекли {needle}: {dumped}"
+            );
+        }
     }
 }

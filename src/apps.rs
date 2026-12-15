@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -16,6 +16,7 @@ use tokio::time::{timeout, Instant};
 
 use crate::http::{text_response, RespBody};
 use crate::proxy::{Proxy, Target};
+use crate::trace::{self, Span, SpanKind};
 use crate::vars::{self, Template};
 
 const FCGI_BEGIN: u8 = 1;
@@ -33,6 +34,26 @@ pub(crate) enum Kind {
     Scgi,
     Uwsgi,
     Memcached,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Fastcgi => "fastcgi",
+            Kind::Scgi => "scgi",
+            Kind::Uwsgi => "uwsgi",
+            Kind::Memcached => "memcached",
+        }
+    }
+
+    fn attempt_span(self) -> &'static str {
+        match self {
+            Kind::Fastcgi => "app.fastcgi.attempt",
+            Kind::Scgi => "app.scgi.attempt",
+            Kind::Uwsgi => "app.uwsgi.attempt",
+            Kind::Memcached => "app.memcached.attempt",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -119,6 +140,142 @@ struct Outgoing {
     epilogue: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+enum AppOutcome {
+    Complete,
+    Error(&'static str),
+    Timeout(&'static str),
+    Aborted,
+}
+
+fn apply_outcome(span: &mut Span, outcome: AppOutcome) {
+    match outcome {
+        AppOutcome::Complete => {}
+        AppOutcome::Error(kind) => span.record_error(kind),
+        AppOutcome::Timeout(kind) => {
+            span.record_error(kind);
+            span.set_outcome("timeout");
+        }
+        AppOutcome::Aborted => span.set_outcome("aborted"),
+    }
+}
+
+fn finish_traced(mut span: Span, outcome: AppOutcome) {
+    apply_outcome(&mut span, outcome);
+    span.finish();
+}
+
+fn usize_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn duration_millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn annotate_response(span: &mut Span, status: StatusCode, bytes: usize) {
+    if span.is_recording() {
+        span.set_i64("response.status_code", i64::from(status.as_u16()));
+        span.set_i64("response.bytes", usize_i64(bytes));
+    }
+}
+
+fn outcome_for_failure(fail: Fail, kind: &'static str) -> AppOutcome {
+    match fail {
+        Fail::Timeout => AppOutcome::Timeout(kind),
+        Fail::Error => AppOutcome::Error(kind),
+        Fail::Limit => AppOutcome::Aborted,
+    }
+}
+
+fn outcome_for_io_fail(fail: Fail) -> AppOutcome {
+    let kind = if fail == Fail::Timeout {
+        "timeout"
+    } else {
+        "io"
+    };
+    outcome_for_failure(fail, kind)
+}
+
+/// Спан попытки `app.<kind>.attempt` и его дочерние фазовые спаны.
+///
+/// Соединение всегда новое и закрывается по завершении попытки (в том числе
+/// при отмене future или ошибке), поэтому `app.release_connection` с исходом
+/// `closed` создаётся и в `Drop`.
+struct AttemptTrace {
+    span: Option<Span>,
+    completed: bool,
+}
+
+impl AttemptTrace {
+    fn start(app: &App, index: usize, addrs_count: usize, request_bytes: usize) -> Self {
+        let mut span = trace::start_child(app.kind.attempt_span(), SpanKind::Client);
+        if span.is_recording() {
+            span.set_str("app.kind", app.kind.as_str());
+            span.set_i64(
+                "attempt",
+                i64::try_from(index.saturating_add(1)).unwrap_or(i64::MAX),
+            );
+            span.set_i64("upstream.addrs_count", usize_i64(addrs_count));
+            span.set_i64("upstream.peer.index", usize_i64(index));
+            span.set_i64("request.bytes", usize_i64(request_bytes));
+            span.set_i64(
+                "app.connect_timeout_ms",
+                duration_millis(app.connect_timeout),
+            );
+            span.set_i64("app.send_timeout_ms", duration_millis(app.send_timeout));
+            span.set_i64("app.read_timeout_ms", duration_millis(app.read_timeout));
+        }
+        Self {
+            span: Some(span),
+            completed: false,
+        }
+    }
+
+    fn child(&self, name: &'static str) -> Span {
+        self.span
+            .as_ref()
+            .expect("attempt span is still active")
+            .start_child(name, SpanKind::Client)
+    }
+
+    fn record_response(&mut self, status: StatusCode, bytes: usize) {
+        if let Some(span) = self.span.as_mut() {
+            annotate_response(span, status, bytes);
+        }
+    }
+
+    fn finish(mut self, outcome: AppOutcome) {
+        if self.completed {
+            return;
+        }
+        let release = self.child("app.release_connection");
+        release.finish_with("closed");
+        self.completed = true;
+        if let Some(mut span) = self.span.take() {
+            apply_outcome(&mut span, outcome);
+            span.finish();
+        }
+    }
+}
+
+impl Drop for AttemptTrace {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if let Some(parent) = self.span.as_ref() {
+            let release = parent.start_child("app.release_connection", SpanKind::Client);
+            release.finish_with("closed");
+        }
+        if let Some(mut span) = self.span.take() {
+            span.set_outcome("aborted");
+            span.finish();
+        }
+    }
+}
+
 pub(crate) async fn forward(
     request: Request<Incoming>,
     app: &App,
@@ -143,11 +300,27 @@ pub(crate) async fn forward(
         Err(()) => return text_response(StatusCode::BAD_REQUEST),
     };
     if app.addrs.is_empty() {
+        let mut span = trace::start_child("app.forward", SpanKind::Client);
+        if span.is_recording() {
+            span.set_str("app.kind", app.kind.as_str());
+            span.set_i64(
+                "request.bytes",
+                usize_i64(
+                    outgoing
+                        .prelude
+                        .len()
+                        .saturating_add(outgoing.body.len())
+                        .saturating_add(outgoing.epilogue.len()),
+                ),
+            );
+        }
+        span.record_error("no_upstream");
+        span.finish();
         return text_response(StatusCode::BAD_GATEWAY);
     }
     let mut last = Fail::Error;
     for (index, addr) in app.addrs.iter().copied().enumerate() {
-        let missed = match try_one(app, addr, &outgoing).await {
+        let missed = match try_one(app, addr, &outgoing, index, app.addrs.len()).await {
             Ok(response) => return response,
             Err(missed) => missed,
         };
@@ -508,13 +681,26 @@ async fn try_one(
     app: &App,
     addr: SocketAddr,
     outgoing: &Outgoing,
+    index: usize,
+    addrs_count: usize,
 ) -> Result<Response<RespBody>, Miss> {
+    let request_bytes = outgoing
+        .prelude
+        .len()
+        .saturating_add(outgoing.body.len())
+        .saturating_add(outgoing.epilogue.len());
+    let mut attempt = AttemptTrace::start(app, index, addrs_count, request_bytes);
+
+    let connect = attempt.child("app.connect");
     let mut stream = match timeout(app.connect_timeout, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => {
             crate::http::disable_nagle(&stream);
+            finish_traced(connect, AppOutcome::Complete);
             stream
         }
         Ok(Err(_)) => {
+            finish_traced(connect, AppOutcome::Error("connect"));
+            attempt.finish(AppOutcome::Error("connect"));
             return Err(Miss {
                 fail: Fail::Error,
                 sent: false,
@@ -522,6 +708,8 @@ async fn try_one(
             });
         }
         Err(_) => {
+            finish_traced(connect, AppOutcome::Timeout("timeout"));
+            attempt.finish(AppOutcome::Timeout("timeout"));
             return Err(Miss {
                 fail: Fail::Timeout,
                 sent: false,
@@ -529,8 +717,15 @@ async fn try_one(
             });
         }
     };
+    let mut send = attempt.child("app.send_request");
+    if send.is_recording() {
+        send.set_i64("request.bytes", usize_i64(request_bytes));
+    }
     let send_deadline = Instant::now() + app.send_timeout;
     if let Err(fail) = write_deadline(&mut stream, &outgoing.prelude, send_deadline).await {
+        let outcome = outcome_for_io_fail(fail);
+        finish_traced(send, outcome);
+        attempt.finish(outcome);
         return Err(Miss {
             fail,
             sent: false,
@@ -541,6 +736,9 @@ async fn try_one(
     if !outgoing.body.is_empty() {
         sent = true;
         if let Err(fail) = write_deadline(&mut stream, &outgoing.body, send_deadline).await {
+            let outcome = outcome_for_io_fail(fail);
+            finish_traced(send, outcome);
+            attempt.finish(outcome);
             return Err(Miss {
                 fail,
                 sent,
@@ -549,45 +747,111 @@ async fn try_one(
         }
     }
     if let Err(fail) = write_deadline(&mut stream, &outgoing.epilogue, send_deadline).await {
+        let outcome = outcome_for_io_fail(fail);
+        finish_traced(send, outcome);
+        attempt.finish(outcome);
         return Err(Miss {
             fail,
             sent,
             saw_response: false,
         });
     }
+    finish_traced(send, AppOutcome::Complete);
+    let mut response_span = attempt.child("app.response");
     let read_deadline = Instant::now() + app.read_timeout;
     match app.kind {
         Kind::Fastcgi => match read_fcgi(&mut stream, read_deadline).await {
-            Ok(stdout) => Ok(fastcgi_response(&stdout, &app.hide)),
-            Err((fail, saw_response)) => Err(Miss {
-                fail,
-                sent,
-                saw_response,
-            }),
+            Ok(stdout) => {
+                let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
+                let status = response.status();
+                let bytes = response
+                    .body()
+                    .size_hint()
+                    .exact()
+                    .and_then(|len| usize::try_from(len).ok())
+                    .unwrap_or(0);
+                annotate_response(&mut response_span, status, bytes);
+                attempt.record_response(status, bytes);
+                let outcome = if head_ok {
+                    AppOutcome::Complete
+                } else {
+                    AppOutcome::Error("protocol")
+                };
+                finish_traced(response_span, outcome);
+                attempt.finish(outcome);
+                Ok(response)
+            }
+            Err((error, saw_response)) => {
+                let outcome = outcome_for_failure(error.fail, error.kind);
+                finish_traced(response_span, outcome);
+                attempt.finish(outcome);
+                Err(Miss {
+                    fail: error.fail,
+                    sent,
+                    saw_response,
+                })
+            }
         },
         Kind::Scgi | Kind::Uwsgi => match read_http(&mut stream, read_deadline).await {
             Ok((head, body)) => match parse_response_head(&head, &app.hide) {
-                Ok((status, headers)) => Ok(bytes_response(status, headers, Bytes::from(body))),
-                Err(()) => Err(Miss {
-                    fail: Fail::Error,
-                    sent,
-                    saw_response: true,
-                }),
+                Ok((status, headers)) => {
+                    let bytes = body.len();
+                    annotate_response(&mut response_span, status, bytes);
+                    attempt.record_response(status, bytes);
+                    finish_traced(response_span, AppOutcome::Complete);
+                    attempt.finish(AppOutcome::Complete);
+                    Ok(bytes_response(status, headers, Bytes::from(body)))
+                }
+                Err(()) => {
+                    let outcome = AppOutcome::Error("protocol");
+                    finish_traced(response_span, outcome);
+                    attempt.finish(outcome);
+                    Err(Miss {
+                        fail: Fail::Error,
+                        sent,
+                        saw_response: true,
+                    })
+                }
             },
-            Err((fail, saw_response)) => Err(Miss {
-                fail,
-                sent,
-                saw_response,
-            }),
+            Err((error, saw_response)) => {
+                let outcome = outcome_for_failure(error.fail, error.kind);
+                finish_traced(response_span, outcome);
+                attempt.finish(outcome);
+                Err(Miss {
+                    fail: error.fail,
+                    sent,
+                    saw_response,
+                })
+            }
         },
         Kind::Memcached => match read_memcached(&mut stream, read_deadline).await {
-            Ok(Some(body)) => Ok(bytes_response(StatusCode::OK, HeaderMap::new(), body)),
-            Ok(None) => Ok(text_response(StatusCode::NOT_FOUND)),
-            Err((fail, saw_response)) => Err(Miss {
-                fail,
-                sent,
-                saw_response,
-            }),
+            Ok(Some(body)) => {
+                let status = StatusCode::OK;
+                let bytes = body.len();
+                annotate_response(&mut response_span, status, bytes);
+                attempt.record_response(status, bytes);
+                finish_traced(response_span, AppOutcome::Complete);
+                attempt.finish(AppOutcome::Complete);
+                Ok(bytes_response(status, HeaderMap::new(), body))
+            }
+            Ok(None) => {
+                let status = StatusCode::NOT_FOUND;
+                annotate_response(&mut response_span, status, 0);
+                attempt.record_response(status, 0);
+                finish_traced(response_span, AppOutcome::Complete);
+                attempt.finish(AppOutcome::Complete);
+                Ok(text_response(status))
+            }
+            Err((error, saw_response)) => {
+                let outcome = outcome_for_failure(error.fail, error.kind);
+                finish_traced(response_span, outcome);
+                attempt.finish(outcome);
+                Err(Miss {
+                    fail: error.fail,
+                    sent,
+                    saw_response,
+                })
+            }
         },
     }
 }
@@ -638,91 +902,130 @@ fn io_fail(err: io::Error) -> Fail {
     }
 }
 
-async fn read_fcgi(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, (Fail, bool)> {
+#[derive(Clone, Copy)]
+struct ReadFailure {
+    fail: Fail,
+    kind: &'static str,
+}
+
+impl ReadFailure {
+    fn protocol() -> Self {
+        Self {
+            fail: Fail::Error,
+            kind: "protocol",
+        }
+    }
+}
+
+fn read_failure(fail: Fail) -> ReadFailure {
+    ReadFailure {
+        fail,
+        kind: if fail == Fail::Timeout {
+            "timeout"
+        } else {
+            "io"
+        },
+    }
+}
+
+async fn read_fcgi(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<Vec<u8>, (ReadFailure, bool)> {
     let mut stdout = Vec::new();
     let mut saw = false;
     loop {
         let mut header = [0u8; 8];
         if let Err(fail) = read_exact_deadline(stream, &mut header, deadline).await {
             if !saw && stdout.is_empty() {
-                return Err((fail, false));
+                return Err((read_failure(fail), false));
             }
             if fail == Fail::Timeout {
-                return Err((Fail::Timeout, true));
+                return Err((
+                    ReadFailure {
+                        fail: Fail::Timeout,
+                        kind: "timeout",
+                    },
+                    true,
+                ));
             }
             if !stdout.is_empty() {
                 return Ok(stdout);
             }
-            return Err((Fail::Error, saw));
+            return Err((read_failure(fail), saw));
         }
         saw = true;
         if header[0] != 1 {
-            return Err((Fail::Error, true));
+            return Err((ReadFailure::protocol(), true));
         }
         let kind = header[1];
         let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
         let pad = usize::from(header[6]);
         let mut content = vec![0u8; len];
         if let Err(fail) = read_exact_deadline(stream, &mut content, deadline).await {
-            return Err((fail, true));
+            return Err((read_failure(fail), true));
         }
         if pad > 0 {
             let mut padding = vec![0u8; pad];
             if let Err(fail) = read_exact_deadline(stream, &mut padding, deadline).await {
-                return Err((fail, true));
+                return Err((read_failure(fail), true));
             }
         }
         match kind {
             FCGI_STDOUT => {
                 if stdout.len().saturating_add(content.len()) > MAX_REPLY {
-                    return Err((Fail::Error, true));
+                    return Err((ReadFailure::protocol(), true));
                 }
                 stdout.extend_from_slice(&content);
             }
             FCGI_STDERR => {}
             FCGI_END => return Ok(stdout),
-            _ => return Err((Fail::Error, true)),
+            _ => return Err((ReadFailure::protocol(), true)),
         }
     }
 }
 
-fn fastcgi_response(stdout: &[u8], hide: &[String]) -> Response<RespBody> {
+fn fastcgi_response(stdout: &[u8], hide: &[String]) -> (Response<RespBody>, bool) {
     let Some((head_end, body_at)) = find_split(stdout) else {
-        return bytes_response(
-            StatusCode::OK,
-            HeaderMap::new(),
-            Bytes::copy_from_slice(stdout),
+        return (
+            bytes_response(
+                StatusCode::OK,
+                HeaderMap::new(),
+                Bytes::copy_from_slice(stdout),
+            ),
+            true,
         );
     };
     match parse_response_head(&stdout[..head_end], hide) {
-        Ok((status, headers)) => {
-            bytes_response(status, headers, Bytes::copy_from_slice(&stdout[body_at..]))
-        }
-        Err(()) => text_response(StatusCode::BAD_GATEWAY),
+        Ok((status, headers)) => (
+            bytes_response(status, headers, Bytes::copy_from_slice(&stdout[body_at..])),
+            true,
+        ),
+        Err(()) => (text_response(StatusCode::BAD_GATEWAY), false),
     }
 }
 
 async fn read_http(
     stream: &mut TcpStream,
     deadline: Instant,
-) -> Result<(Vec<u8>, Vec<u8>), (Fail, bool)> {
+) -> Result<(Vec<u8>, Vec<u8>), (ReadFailure, bool)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let (head_end, body_at) = loop {
         if buf.len() > MAX_HEADER {
-            return Err((Fail::Error, true));
+            return Err((ReadFailure::protocol(), true));
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err((Fail::Timeout, !buf.is_empty()));
+            return Err((read_failure(Fail::Timeout), !buf.is_empty()));
         }
         match timeout(left, stream.read(&mut tmp)).await {
             Ok(Ok(0)) => {
-                return Err((Fail::Error, !buf.is_empty()));
+                return Err((read_failure(Fail::Error), !buf.is_empty()));
             }
             Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
-            Ok(Err(_)) => return Err((Fail::Error, !buf.is_empty())),
-            Err(_) => return Err((Fail::Timeout, !buf.is_empty())),
+            Ok(Err(_)) => return Err((read_failure(Fail::Error), !buf.is_empty())),
+            Err(_) => return Err((read_failure(Fail::Timeout), !buf.is_empty())),
         }
         if let Some(split) = find_split(&buf) {
             break split;
@@ -731,21 +1034,21 @@ async fn read_http(
     let head = buf[..head_end].to_vec();
     let mut body = buf[body_at..].to_vec();
     let Some(need) = content_length_header(&head) else {
-        return Err((Fail::Error, true));
+        return Err((ReadFailure::protocol(), true));
     };
     if need > MAX_REPLY {
-        return Err((Fail::Error, true));
+        return Err((ReadFailure::protocol(), true));
     }
     while body.len() < need {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err((Fail::Timeout, true));
+            return Err((read_failure(Fail::Timeout), true));
         }
         match timeout(left, stream.read(&mut tmp)).await {
-            Ok(Ok(0)) => return Err((Fail::Error, true)),
+            Ok(Ok(0)) => return Err((read_failure(Fail::Error), true)),
             Ok(Ok(n)) => body.extend_from_slice(&tmp[..n]),
-            Ok(Err(_)) => return Err((Fail::Error, true)),
-            Err(_) => return Err((Fail::Timeout, true)),
+            Ok(Err(_)) => return Err((read_failure(Fail::Error), true)),
+            Err(_) => return Err((read_failure(Fail::Timeout), true)),
         }
     }
     body.truncate(need);
@@ -761,37 +1064,37 @@ fn content_length_header(head: &[u8]) -> Option<usize> {
 async fn read_memcached(
     stream: &mut TcpStream,
     deadline: Instant,
-) -> Result<Option<Bytes>, (Fail, bool)> {
+) -> Result<Option<Bytes>, (ReadFailure, bool)> {
     let line = match read_line(stream, deadline).await {
         Ok(line) => line,
-        Err(fail) => return Err((fail, false)),
+        Err(error) => return Err((error, false)),
     };
     if line == "END" {
         return Ok(None);
     }
     let Some(size) = value_size(&line) else {
-        return Err((Fail::Error, true));
+        return Err((ReadFailure::protocol(), true));
     };
     if size > MAX_REPLY {
-        return Err((Fail::Error, true));
+        return Err((ReadFailure::protocol(), true));
     }
     let mut data = vec![0u8; size];
     if let Err(fail) = read_exact_deadline(stream, &mut data, deadline).await {
-        return Err((fail, true));
+        return Err((read_failure(fail), true));
     }
     let mut crlf = [0u8; 2];
     if let Err(fail) = read_exact_deadline(stream, &mut crlf, deadline).await {
-        return Err((fail, true));
+        return Err((read_failure(fail), true));
     }
     if &crlf != b"\r\n" {
-        return Err((Fail::Error, true));
+        return Err((ReadFailure::protocol(), true));
     }
     let end = match read_line(stream, deadline).await {
         Ok(line) => line,
-        Err(fail) => return Err((fail, true)),
+        Err(error) => return Err((error, true)),
     };
     if end != "END" {
-        return Err((Fail::Error, true));
+        return Err((ReadFailure::protocol(), true));
     }
     Ok(Some(Bytes::from(data)))
 }
@@ -806,14 +1109,16 @@ fn value_size(line: &str) -> Option<usize> {
     parts.next()?.parse().ok()
 }
 
-async fn read_line(stream: &mut TcpStream, deadline: Instant) -> Result<String, Fail> {
+async fn read_line(stream: &mut TcpStream, deadline: Instant) -> Result<String, ReadFailure> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     loop {
         if buf.len() > MAX_HEADER {
-            return Err(Fail::Error);
+            return Err(ReadFailure::protocol());
         }
-        read_exact_deadline(stream, &mut byte, deadline).await?;
+        if let Err(fail) = read_exact_deadline(stream, &mut byte, deadline).await {
+            return Err(read_failure(fail));
+        }
         if byte[0] == b'\n' {
             break;
         }
@@ -822,7 +1127,7 @@ async fn read_line(stream: &mut TcpStream, deadline: Instant) -> Result<String, 
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    String::from_utf8(buf).map_err(|_| Fail::Error)
+    String::from_utf8(buf).map_err(|_| ReadFailure::protocol())
 }
 
 fn find_split(buf: &[u8]) -> Option<(usize, usize)> {
@@ -954,7 +1259,9 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use super::{build_scgi, build_uwsgi, fcgi_record, FCGI_END, FCGI_STDOUT};
+    use super::{build_scgi, build_uwsgi, fcgi_record, Kind, Param, Spec, FCGI_END, FCGI_STDOUT};
+    use crate::trace::{AttributeValue, SpanData, SpanKind};
+    use crate::vars::Template;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{timeout, Instant};
@@ -1144,6 +1451,164 @@ mod tests {
         let mut out = fcgi_record(FCGI_STDOUT, text.as_bytes()).unwrap();
         out.extend(fcgi_record(FCGI_END, &[0, 0, 0, 0, 0, 0, 0, 0]).unwrap());
         out
+    }
+
+    fn test_parts() -> crate::vars::Parts {
+        crate::vars::Parts {
+            uri: "/app".to_string(),
+            args: String::new(),
+            request_uri: "/app".to_string(),
+            host: "t".to_string(),
+            remote_addr: "127.0.0.1".to_string(),
+            scheme: "http".to_string(),
+            method: "GET".to_string(),
+            server_name: "t".to_string(),
+            content_length: "0".to_string(),
+        }
+    }
+
+    fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
+        super::open(Spec {
+            kind,
+            addrs,
+            params: Vec::new(),
+            hide: Vec::new(),
+            key: None,
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_secs(2),
+            send_timeout: Duration::from_secs(2),
+            next_error: false,
+            next_timeout: false,
+            next_non_idempotent: false,
+        })
+    }
+
+    async fn ask_forward(app: super::App, request: &str) -> (String, Vec<SpanData>) {
+        ask_forward_parts(app, request, test_parts()).await
+    }
+
+    /// Прогоняет `apps::forward` внутри `trace::in_context` под локальным
+    /// HTTP root и возвращает ответ и все записанные спаны.
+    async fn ask_forward_parts(
+        app: super::App,
+        request: &str,
+        parts: crate::vars::Parts,
+    ) -> (String, Vec<SpanData>) {
+        let (root, captured) =
+            crate::trace::build_test_root("http.request", 1, None, true, 1_000, 64);
+        let root_ctx = root.context();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let parts = Arc::new(parts);
+        let server = tokio::spawn(async move {
+            let (socket, _peer) = listener.accept().await.unwrap();
+            let io = hyper_util::rt::TokioIo::new(socket);
+            let service = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let app = app.clone();
+                    let ctx = root_ctx.clone();
+                    let parts = Arc::clone(&parts);
+                    async move {
+                        let response = crate::trace::in_context(ctx, async move {
+                            let http_vars = crate::vars::HttpVars::default();
+                            let mut req = crate::vars::Req::from_parts(
+                                crate::vars::Parts {
+                                    uri: parts.uri.clone(),
+                                    args: parts.args.clone(),
+                                    request_uri: parts.request_uri.clone(),
+                                    host: parts.host.clone(),
+                                    remote_addr: parts.remote_addr.clone(),
+                                    scheme: parts.scheme.clone(),
+                                    method: parts.method.clone(),
+                                    server_name: parts.server_name.clone(),
+                                    content_length: parts.content_length.clone(),
+                                },
+                                hyper::HeaderMap::new(),
+                                &http_vars,
+                            );
+                            super::forward(request, &app, &mut req, 1_048_576).await
+                        })
+                        .await;
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let buf = timeout(
+            Duration::from_secs(8),
+            crate::http::read_response(&mut socket),
+        )
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()))
+        .unwrap_or_default();
+        let response = String::from_utf8_lossy(&buf).into_owned();
+        let _ = server.await;
+        root.finish();
+        let mut spans = Vec::new();
+        for batch in captured
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+        {
+            spans.extend(batch.spans.iter().cloned());
+        }
+        spans.sort_by_key(|span| (span.start_unix_nanos, span.span_id));
+        (response, spans)
+    }
+
+    fn named<'a>(spans: &'a [SpanData], name: &str) -> Vec<&'a SpanData> {
+        spans.iter().filter(|span| span.name == name).collect()
+    }
+
+    fn attr_i64(span: &SpanData, key: &str) -> Option<i64> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .and_then(|attribute| match &attribute.value {
+                AttributeValue::Int(value) => Some(*value),
+                _ => None,
+            })
+    }
+
+    fn attr_bool(span: &SpanData, key: &str) -> Option<bool> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .and_then(|attribute| match &attribute.value {
+                AttributeValue::Bool(value) => Some(*value),
+                _ => None,
+            })
+    }
+
+    fn attr_str<'a>(span: &'a SpanData, key: &str) -> Option<&'a str> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .and_then(|attribute| match &attribute.value {
+                AttributeValue::Str(value) => Some(value.as_str()),
+                _ => None,
+            })
+    }
+
+    fn assert_no_canary(spans: &[SpanData], canaries: &[&str]) {
+        for span in spans {
+            for attribute in &span.attributes {
+                let rendered = format!("{:?}", attribute.value);
+                for canary in canaries {
+                    assert!(
+                        !rendered.contains(canary),
+                        "секрет {canary:?} попал в атрибут {} спана {}: {rendered}",
+                        attribute.key,
+                        span.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1583,5 +2048,532 @@ mod tests {
         let next = load_err(&format!("{base}fastcgi_next_upstream http_500;{tail}"));
         assert!(next.contains("ещё не принимается"), "{next}");
         assert!(next.contains("http_500"), "{next}");
+    }
+
+    #[tokio::test]
+    async fn trace_fastcgi_attempt_phases_and_bytes() {
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let seen_wire = Arc::clone(&wire);
+        let door = accept_loop(move |mut socket: TcpStream| {
+            let seen_wire = Arc::clone(&seen_wire);
+            tokio::spawn(async move {
+                let raw = read_some(&mut socket, Duration::from_millis(100)).await;
+                *seen_wire.lock().unwrap_or_else(|err| err.into_inner()) = raw;
+                let page = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nfast-body";
+                let _ = socket.write_all(&fcgi_stdout(page)).await;
+            });
+        })
+        .await;
+        let app = test_app(Kind::Fastcgi, vec![door.addr]);
+        let body = "ping";
+        let request = format!(
+            "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (response, spans) = ask_forward(app, &request).await;
+        assert!(
+            response.contains("200") && response.contains("fast-body"),
+            "{response}"
+        );
+
+        let roots = named(&spans, "http.request");
+        assert_eq!(roots.len(), 1, "{spans:?}");
+        let attempts = named(&spans, "app.fastcgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.kind, SpanKind::Client);
+        assert_eq!(attempt.parent_span_id, Some(roots[0].span_id));
+        assert_eq!(attr_str(attempt, "app.kind"), Some("fastcgi"));
+        assert_eq!(attr_i64(attempt, "attempt"), Some(1));
+        assert_eq!(attr_i64(attempt, "upstream.addrs_count"), Some(1));
+        assert_eq!(attr_i64(attempt, "upstream.peer.index"), Some(0));
+        let wire_len = wire.lock().unwrap_or_else(|err| err.into_inner()).len();
+        assert!(wire_len > body.len());
+        assert_eq!(attr_i64(attempt, "request.bytes"), Some(wire_len as i64));
+        assert_eq!(attr_i64(attempt, "response.bytes"), Some(9));
+        assert_eq!(attr_i64(attempt, "response.status_code"), Some(200));
+        assert_eq!(attr_i64(attempt, "app.connect_timeout_ms"), Some(2_000));
+        assert_eq!(attempt.outcome, "complete");
+        assert_eq!(attr_str(attempt, "error.kind"), None);
+
+        for (name, outcome) in [
+            ("app.connect", "complete"),
+            ("app.send_request", "complete"),
+            ("app.response", "complete"),
+            ("app.release_connection", "closed"),
+        ] {
+            let children = named(&spans, name);
+            assert_eq!(children.len(), 1, "{name}: {spans:?}");
+            assert_eq!(children[0].parent_span_id, Some(attempt.span_id), "{name}");
+            assert_eq!(children[0].kind, SpanKind::Client, "{name}");
+            assert_eq!(children[0].outcome, outcome, "{name}");
+        }
+        let send = named(&spans, "app.send_request")[0];
+        assert_eq!(attr_i64(send, "request.bytes"), Some(wire_len as i64));
+        let response_span = named(&spans, "app.response")[0];
+        assert_eq!(attr_i64(response_span, "response.bytes"), Some(9));
+        assert_eq!(attr_i64(response_span, "response.status_code"), Some(200));
+        let release = named(&spans, "app.release_connection")[0];
+        assert_eq!(attr_str(release, "error.kind"), None);
+        assert_eq!(attr_bool(release, "error"), None);
+
+        {
+            let raw = wire.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(
+                !raw.windows(11).any(|part| part == b"traceparent"),
+                "FastCGI не должен получать traceparent"
+            );
+        }
+        door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_fastcgi_attributes_do_not_leak_request_data() {
+        let door = accept_loop(|mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let _ = read_some(&mut socket, Duration::from_millis(100)).await;
+                let page = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Secret: RESPONSE-HEADER-CANARY\r\nContent-Length: 20\r\n\r\nresponse-body-canary";
+                let _ = socket.write_all(&fcgi_stdout(page)).await;
+            });
+        })
+        .await;
+        let mut app = test_app(Kind::Fastcgi, vec![door.addr]);
+        app.params.push(Param {
+            name: "PARAM-NAME-CANARY".into(),
+            value: Template::literal("PARAM-VALUE-CANARY"),
+        });
+        let body = "BODY-CANARY";
+        let request = format!(
+            "POST /PATH-CANARY?q=QUERY-CANARY HTTP/1.1\r\nHost: HOST-CANARY\r\nAuthorization: Bearer AUTH-CANARY\r\nCookie: sid=COOKIE-CANARY\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut parts = test_parts();
+        parts.uri = "/PATH-CANARY".into();
+        parts.args = "q=QUERY-CANARY".into();
+        parts.request_uri = "/PATH-CANARY?q=QUERY-CANARY".into();
+        parts.host = "HOST-CANARY".into();
+        parts.method = "POST".into();
+        parts.content_length = body.len().to_string();
+        let (response, spans) = ask_forward_parts(app, &request, parts).await;
+        assert!(
+            response.contains("200") && response.contains("response-body-canary"),
+            "{response}"
+        );
+        assert!(
+            !named(&spans, "app.fastcgi.attempt").is_empty(),
+            "{spans:?}"
+        );
+        assert_no_canary(
+            &spans,
+            &[
+                "PATH-CANARY",
+                "QUERY-CANARY",
+                "HOST-CANARY",
+                "AUTH-CANARY",
+                "COOKIE-CANARY",
+                "BODY-CANARY",
+                "PARAM-NAME-CANARY",
+                "PARAM-VALUE-CANARY",
+                "RESPONSE-HEADER-CANARY",
+                "response-body-canary",
+            ],
+        );
+        door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_scgi_attempt_records_status_and_payload_bytes() {
+        let body = "scgi-body";
+        let door = accept_loop(move |mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let _ = read_some(&mut socket, Duration::from_millis(100)).await;
+                let page = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(page.as_bytes()).await;
+            });
+        })
+        .await;
+        let mut app = test_app(Kind::Scgi, vec![door.addr]);
+        app.params.push(Param {
+            name: "SCGI-PARAM-NAME-CANARY".into(),
+            value: Template::literal("SCGI-PARAM-VALUE-CANARY"),
+        });
+        let mut parts = test_parts();
+        parts.uri = "/SCGI-PATH-CANARY".into();
+        parts.args = "q=SCGI-QUERY-CANARY".into();
+        parts.request_uri = "/SCGI-PATH-CANARY?q=SCGI-QUERY-CANARY".into();
+        let (response, spans) =
+            ask_forward_parts(app, &get("/SCGI-PATH-CANARY?q=SCGI-QUERY-CANARY"), parts).await;
+        assert!(
+            response.contains("201") && response.contains(body),
+            "{response}"
+        );
+        let attempts = named(&spans, "app.scgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.kind, SpanKind::Client);
+        assert_eq!(attr_str(attempt, "app.kind"), Some("scgi"));
+        assert_eq!(attr_i64(attempt, "response.status_code"), Some(201));
+        assert_eq!(attr_i64(attempt, "response.bytes"), Some(body.len() as i64));
+        assert_eq!(attempt.outcome, "complete");
+        for name in [
+            "app.connect",
+            "app.send_request",
+            "app.response",
+            "app.release_connection",
+        ] {
+            let children = named(&spans, name);
+            assert_eq!(children.len(), 1, "{name}: {spans:?}");
+            assert_eq!(children[0].parent_span_id, Some(attempt.span_id), "{name}");
+        }
+        assert_no_canary(
+            &spans,
+            &[
+                "SCGI-PATH-CANARY",
+                "SCGI-QUERY-CANARY",
+                "SCGI-PARAM-NAME-CANARY",
+                "SCGI-PARAM-VALUE-CANARY",
+            ],
+        );
+        door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_uwsgi_attempt_records_status_and_payload_bytes() {
+        let body = "uwsgi-body";
+        let door = accept_loop(move |mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let _ = read_some(&mut socket, Duration::from_millis(100)).await;
+                let page = format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(page.as_bytes()).await;
+            });
+        })
+        .await;
+        let mut app = test_app(Kind::Uwsgi, vec![door.addr]);
+        app.params.push(Param {
+            name: "UWSGI-PARAM-NAME-CANARY".into(),
+            value: Template::literal("UWSGI-PARAM-VALUE-CANARY"),
+        });
+        let mut parts = test_parts();
+        parts.uri = "/UWSGI-PATH-CANARY".into();
+        parts.args = "q=UWSGI-QUERY-CANARY".into();
+        parts.request_uri = "/UWSGI-PATH-CANARY?q=UWSGI-QUERY-CANARY".into();
+        let (response, spans) =
+            ask_forward_parts(app, &get("/UWSGI-PATH-CANARY?q=UWSGI-QUERY-CANARY"), parts).await;
+        assert!(
+            response.contains("202") && response.contains(body),
+            "{response}"
+        );
+        let attempts = named(&spans, "app.uwsgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.kind, SpanKind::Client);
+        assert_eq!(attr_str(attempt, "app.kind"), Some("uwsgi"));
+        assert_eq!(attr_i64(attempt, "response.status_code"), Some(202));
+        assert_eq!(attr_i64(attempt, "response.bytes"), Some(body.len() as i64));
+        assert_eq!(attempt.outcome, "complete");
+        assert_no_canary(
+            &spans,
+            &[
+                "UWSGI-PATH-CANARY",
+                "UWSGI-QUERY-CANARY",
+                "UWSGI-PARAM-NAME-CANARY",
+                "UWSGI-PARAM-VALUE-CANARY",
+            ],
+        );
+        door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_memcached_attempt_is_private_and_reports_size_and_404() {
+        let value = "memcached-value-canary";
+        let door = accept_loop(move |mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let mut line = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    if socket.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&line).into_owned();
+                if text.contains("MEMCACHED-MISSING-KEY") {
+                    let _ = socket.write_all(b"END\r\n").await;
+                } else {
+                    let reply = format!(
+                        "VALUE MEMCACHED-KEY-CANARY 0 {}\r\n{value}\r\nEND\r\n",
+                        value.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            });
+        })
+        .await;
+        let mut parts = test_parts();
+        parts.uri = "MEMCACHED-KEY-CANARY".into();
+        let app = test_app(Kind::Memcached, vec![door.addr]);
+        let (response, spans) = ask_forward_parts(app, &get("/MEMCACHED-KEY-CANARY"), parts).await;
+        assert!(
+            response.contains("200") && response.contains(value),
+            "{response}"
+        );
+        let attempts = named(&spans, "app.memcached.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.kind, SpanKind::Client);
+        assert_eq!(attr_str(attempt, "app.kind"), Some("memcached"));
+        assert_eq!(attr_i64(attempt, "response.status_code"), Some(200));
+        assert_eq!(
+            attr_i64(attempt, "response.bytes"),
+            Some(value.len() as i64)
+        );
+        assert_eq!(
+            attr_i64(attempt, "request.bytes"),
+            Some("get MEMCACHED-KEY-CANARY\r\n".len() as i64)
+        );
+        assert_eq!(attempt.outcome, "complete");
+        assert_no_canary(&spans, &["MEMCACHED-KEY-CANARY", "memcached-value-canary"]);
+        for name in [
+            "app.connect",
+            "app.send_request",
+            "app.response",
+            "app.release_connection",
+        ] {
+            let children = named(&spans, name);
+            assert_eq!(children.len(), 1, "{name}: {spans:?}");
+            assert_eq!(children[0].parent_span_id, Some(attempt.span_id), "{name}");
+        }
+
+        let mut parts = test_parts();
+        parts.uri = "MEMCACHED-MISSING-KEY".into();
+        let app = test_app(Kind::Memcached, vec![door.addr]);
+        let (response, spans) = ask_forward_parts(app, &get("/MEMCACHED-MISSING-KEY"), parts).await;
+        assert!(response.contains("404"), "{response}");
+        let attempts = named(&spans, "app.memcached.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attr_i64(attempts[0], "response.status_code"), Some(404));
+        assert_eq!(attr_i64(attempts[0], "response.bytes"), Some(0));
+        assert_eq!(attempts[0].outcome, "complete");
+        assert_no_canary(&spans, &["MEMCACHED-MISSING-KEY"]);
+        door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_retry_attempts_are_root_siblings_and_connect_error_is_typed() {
+        // Порт 0 отвергает connect сразу и на всех платформах, в отличие от
+        // только что освобождённого эфемерного порта (его может занять другой
+        // listener, а на Windows закрытый loopback-порт может ждать SYN).
+        let dead_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let body = "after-retry";
+        let live = accept_loop(move |mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let _ = read_some(&mut socket, Duration::from_millis(100)).await;
+                let page = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(&fcgi_stdout(&page)).await;
+            });
+        })
+        .await;
+        let mut app = test_app(Kind::Fastcgi, vec![dead_addr, live.addr]);
+        app.next_error = true;
+        let (response, spans) = ask_forward(app, &get("/app")).await;
+        assert!(
+            response.contains("200") && response.contains(body),
+            "{response}"
+        );
+        let roots = named(&spans, "http.request");
+        assert_eq!(roots.len(), 1, "{spans:?}");
+        let root_id = roots[0].span_id;
+        let attempts = named(&spans, "app.fastcgi.attempt");
+        assert_eq!(attempts.len(), 2, "{spans:?}");
+        for (index, attempt) in attempts.iter().enumerate() {
+            assert_eq!(attempt.parent_span_id, Some(root_id));
+            assert_eq!(attr_i64(attempt, "attempt"), Some(index as i64 + 1));
+            assert_eq!(attr_i64(attempt, "upstream.peer.index"), Some(index as i64));
+            assert_eq!(attr_i64(attempt, "upstream.addrs_count"), Some(2));
+        }
+        assert_ne!(attempts[0].span_id, attempts[1].span_id);
+        assert_eq!(attempts[0].outcome, "error");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("connect"));
+        assert_eq!(attr_i64(attempts[0], "response.status_code"), None);
+        assert_eq!(attr_i64(attempts[0], "response.bytes"), None);
+        assert_eq!(attempts[1].outcome, "complete");
+        assert_eq!(attr_str(attempts[1], "error.kind"), None);
+
+        let connects = named(&spans, "app.connect");
+        assert_eq!(connects.len(), 2, "{spans:?}");
+        let first = connects
+            .iter()
+            .find(|span| span.parent_span_id == Some(attempts[0].span_id))
+            .expect("app.connect первой попытки");
+        let second = connects
+            .iter()
+            .find(|span| span.parent_span_id == Some(attempts[1].span_id))
+            .expect("app.connect второй попытки");
+        assert_eq!(first.outcome, "error");
+        assert_eq!(attr_str(first, "error.kind"), Some("connect"));
+        assert_eq!(second.outcome, "complete");
+        assert_eq!(
+            named(&spans, "app.release_connection").len(),
+            2,
+            "{spans:?}"
+        );
+        let failed_responses = named(&spans, "app.response")
+            .iter()
+            .filter(|span| span.parent_span_id == Some(attempts[0].span_id))
+            .count();
+        assert_eq!(failed_responses, 0, "{spans:?}");
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_read_deadline_timeout_has_timeout_error_kind() {
+        let quiet = stall_door().await;
+        let mut app = test_app(Kind::Fastcgi, vec![quiet.addr]);
+        app.read_timeout = Duration::from_millis(100);
+        let (response, spans) = ask_forward(app, &get("/app")).await;
+        assert!(response.contains("504"), "{response}");
+        let attempts = named(&spans, "app.fastcgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.outcome, "timeout");
+        assert_eq!(attr_str(attempt, "error.kind"), Some("timeout"));
+        assert_eq!(attr_bool(attempt, "error"), Some(true));
+        assert_eq!(named(&spans, "app.connect")[0].outcome, "complete");
+        assert_eq!(named(&spans, "app.send_request")[0].outcome, "complete");
+        let response_span = named(&spans, "app.response")[0];
+        assert_eq!(response_span.parent_span_id, Some(attempt.span_id));
+        assert_eq!(response_span.outcome, "timeout");
+        assert_eq!(attr_str(response_span, "error.kind"), Some("timeout"));
+        let release = named(&spans, "app.release_connection");
+        assert_eq!(release.len(), 1, "{spans:?}");
+        assert_eq!(release[0].parent_span_id, Some(attempt.span_id));
+        assert_eq!(release[0].outcome, "closed");
+        quiet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_foreign_fastcgi_record_classifies_as_protocol_error() {
+        let door = accept_loop(|mut socket: TcpStream| {
+            tokio::spawn(async move {
+                let _ = read_some(&mut socket, Duration::from_millis(100)).await;
+                let odd = fcgi_record(9, b"nope").unwrap();
+                let _ = socket.write_all(&odd).await;
+            });
+        })
+        .await;
+        let app = test_app(Kind::Fastcgi, vec![door.addr]);
+        let (response, spans) = ask_forward(app, &get("/app")).await;
+        assert!(response.contains("502"), "{response}");
+        let attempts = named(&spans, "app.fastcgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "error");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("protocol"));
+        let response_span = named(&spans, "app.response")[0];
+        assert_eq!(response_span.outcome, "error");
+        assert_eq!(attr_str(response_span, "error.kind"), Some("protocol"));
+        let release = named(&spans, "app.release_connection");
+        assert_eq!(release.len(), 1, "{spans:?}");
+        assert_eq!(release[0].outcome, "closed");
+        door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_cancelled_attempt_is_aborted_and_releases_connection() {
+        let quiet = stall_door().await;
+        let app = test_app(Kind::Fastcgi, vec![quiet.addr]);
+        let (root, captured) =
+            crate::trace::build_test_root("http.request", 1, None, true, 1_000, 64);
+        let root_ctx = root.context();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _peer) = listener.accept().await.unwrap();
+            let io = hyper_util::rt::TokioIo::new(socket);
+            let service = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let app = app.clone();
+                    let ctx = root_ctx.clone();
+                    async move {
+                        let response = crate::trace::in_context(ctx, async move {
+                            let http_vars = crate::vars::HttpVars::default();
+                            let mut req = crate::vars::Req::from_parts(
+                                test_parts(),
+                                hyper::HeaderMap::new(),
+                                &http_vars,
+                            );
+                            super::forward(request, &app, &mut req, 1_048_576).await
+                        })
+                        .await;
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket.write_all(get("/app").as_bytes()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while quiet.accepts.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "апстрим не получил connect");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        server.abort();
+        let _ = server.await;
+        drop(socket);
+        root.finish();
+
+        let mut spans = Vec::new();
+        {
+            let batches = captured.lock().unwrap_or_else(|err| err.into_inner());
+            for batch in batches.iter() {
+                spans.extend(batch.spans.iter().cloned());
+            }
+        }
+        let attempts = named(&spans, "app.fastcgi.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.outcome, "aborted");
+        assert_eq!(named(&spans, "app.connect")[0].outcome, "complete");
+        assert_eq!(named(&spans, "app.send_request")[0].outcome, "complete");
+        let response_span = named(&spans, "app.response");
+        assert_eq!(response_span.len(), 1, "{spans:?}");
+        assert_eq!(response_span[0].outcome, "aborted");
+        let release = named(&spans, "app.release_connection");
+        assert_eq!(release.len(), 1, "{spans:?}");
+        assert_eq!(release[0].parent_span_id, Some(attempt.span_id));
+        assert_eq!(release[0].outcome, "closed");
+        quiet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_no_upstream_reports_error_kind() {
+        let app = test_app(Kind::Uwsgi, Vec::new());
+        let (response, spans) = ask_forward(app, &get("/app")).await;
+        assert!(response.contains("502"), "{response}");
+        let roots = named(&spans, "http.request");
+        assert_eq!(roots.len(), 1, "{spans:?}");
+        let forwards = named(&spans, "app.forward");
+        assert_eq!(forwards.len(), 1, "{spans:?}");
+        assert_eq!(forwards[0].kind, SpanKind::Client);
+        assert_eq!(forwards[0].parent_span_id, Some(roots[0].span_id));
+        assert_eq!(attr_str(forwards[0], "app.kind"), Some("uwsgi"));
+        assert_eq!(forwards[0].outcome, "error");
+        assert_eq!(attr_str(forwards[0], "error.kind"), Some("no_upstream"));
+        assert!(named(&spans, "app.uwsgi.attempt").is_empty(), "{spans:?}");
     }
 }

@@ -1,4 +1,5 @@
-//! Встроенная трассировка TRACE-001: W3C Trace Context и экспорт OTLP/HTTP JSON.
+//! Встроенная трассировка TRACE-001: W3C Trace Context и экспорт OTLP/HTTP
+//! (JSON или бинарный protobuf).
 //!
 //! Трассировка выключена по умолчанию и не стоит ничего в горячем пути, пока
 //! [`init`] не вызван с `NGINR_TRACE_SAMPLE_PERCENT > 0`: `start_root` в этом
@@ -27,6 +28,7 @@
 //! | `NGINR_TRACE_TIMEOUT_MS` | `2000` | таймаут одного POST, 1..=600000 |
 //! | `NGINR_TRACE_ENDPOINT` | нет | полный URL OTLP/HTTP, например `http://127.0.0.1:4318/v1/traces`; без пути используется `/v1/traces` |
 //! | `NGINR_TRACE_SERVICE_NAME` | `nginr` | `service.name` в resource-атрибутах |
+//! | `NGINR_TRACE_PROTOCOL` | `json` | формат тела запроса: `json` (`application/json`) или `protobuf` (`application/x-protobuf`) |
 //!
 //! Некорректное значение любой переменной пишет ERROR в target `trace` и
 //! оставляет трассировку выключенной. Без `NGINR_TRACE_ENDPOINT` worker не
@@ -268,7 +270,8 @@ impl SpanKind {
     }
 }
 
-/// Значение атрибута спана. Строки экранирует `serde_json` при экспорте.
+/// Значение атрибута спана. В JSON строки экранирует `serde_json`, в protobuf
+/// они передаются как UTF-8 bytes (length-delimited).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttributeValue {
     Str(String),
@@ -957,6 +960,43 @@ impl TraceEndpoint {
     }
 }
 
+/// Формат тела OTLP/HTTP-запроса (`NGINR_TRACE_PROTOCOL`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TraceProtocol {
+    /// OTLP/HTTP JSON (`application/json`) — формат по умолчанию.
+    #[default]
+    Json,
+    /// Бинарный OTLP/HTTP protobuf (`application/x-protobuf`), ручной wire encoder.
+    Protobuf,
+}
+
+impl TraceProtocol {
+    /// Строгое значение переменной окружения: `json` или `protobuf` (нижний регистр).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "json" => Some(TraceProtocol::Json),
+            "protobuf" => Some(TraceProtocol::Protobuf),
+            _ => None,
+        }
+    }
+
+    /// Значение HTTP-заголовка `Content-Type` для OTLP/HTTP.
+    pub fn content_type(self) -> &'static str {
+        match self {
+            TraceProtocol::Json => "application/json",
+            TraceProtocol::Protobuf => "application/x-protobuf",
+        }
+    }
+
+    /// Каноническое имя для логов и документации.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TraceProtocol::Json => "json",
+            TraceProtocol::Protobuf => "protobuf",
+        }
+    }
+}
+
 /// Конфигурация трассировки (читается из окружения в [`init`]).
 #[derive(Clone, Debug)]
 pub struct TraceConfig {
@@ -967,6 +1007,7 @@ pub struct TraceConfig {
     pub timeout: Duration,
     pub endpoint: Option<TraceEndpoint>,
     pub service_name: String,
+    pub protocol: TraceProtocol,
 }
 
 impl Default for TraceConfig {
@@ -979,6 +1020,7 @@ impl Default for TraceConfig {
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             endpoint: None,
             service_name: DEFAULT_SERVICE_NAME.to_string(),
+            protocol: TraceProtocol::Json,
         }
     }
 }
@@ -1023,6 +1065,15 @@ impl TraceConfig {
             .clamp(MIN_QUEUE_CAPACITY, MAX_QUEUE_CAPACITY);
         let timeout_ms = number_env(&get, "NGINR_TRACE_TIMEOUT_MS", DEFAULT_TIMEOUT_MS)?;
         let timeout = Duration::from_millis(timeout_ms.clamp(1, MAX_TIMEOUT_MS));
+        let protocol = match get("NGINR_TRACE_PROTOCOL")? {
+            Some(raw) => TraceProtocol::parse(&raw).ok_or_else(|| {
+                format!(
+                    "NGINR_TRACE_PROTOCOL={:?}: допустимо json или protobuf",
+                    raw.trim()
+                )
+            })?,
+            None => TraceProtocol::Json,
+        };
         let endpoint = match get("NGINR_TRACE_ENDPOINT")? {
             Some(raw) if !raw.trim().is_empty() => Some(TraceEndpoint::parse(&raw)?),
             _ => None,
@@ -1050,6 +1101,7 @@ impl TraceConfig {
             timeout,
             endpoint,
             service_name,
+            protocol,
         })
     }
 }
@@ -1181,6 +1233,7 @@ fn init_once() {
                 endpoint: config.endpoint.clone(),
                 timeout: config.timeout,
                 service_name: config.service_name.clone(),
+                protocol: config.protocol,
                 counters: &COUNTERS,
             };
             let join = handle.spawn(run_worker(receiver, worker));
@@ -1192,6 +1245,7 @@ fn init_once() {
                 slow_ms = config.slow_ms,
                 max_spans_per_trace = config.max_spans_per_trace,
                 queue_capacity = config.queue_capacity,
+                protocol = config.protocol.as_str(),
                 export = config.endpoint.is_some(),
                 "трассировка включена"
             );
@@ -1277,11 +1331,13 @@ struct WorkerConfig {
     endpoint: Option<TraceEndpoint>,
     timeout: Duration,
     service_name: String,
+    protocol: TraceProtocol,
     counters: &'static Counters,
 }
 
 /// Единственный worker экспортёра: копит пачки до 64 спанов или 100 мс,
-/// отправляет OTLP JSON, при закрытии очереди досбрасывает остаток и выходит.
+/// отправляет OTLP (JSON или protobuf), при закрытии очереди досбрасывает
+/// остаток и выходит.
 async fn run_worker(mut rx: mpsc::Receiver<TraceBatch>, cfg: WorkerConfig) {
     let mut pending: Vec<TraceBatch> = Vec::new();
     let mut pending_spans = 0usize;
@@ -1363,8 +1419,17 @@ async fn flush_pending(pending: &mut Vec<TraceBatch>, cfg: &WorkerConfig) {
             .fetch_add(spans, Ordering::Relaxed);
         return;
     };
-    let body = otlp_json(&batches, &cfg.service_name);
-    match tokio::time::timeout(cfg.timeout, post_otlp(endpoint, body)).await {
+    let (content_type, body) = match cfg.protocol {
+        TraceProtocol::Json => (
+            TraceProtocol::Json.content_type(),
+            otlp_json(&batches, &cfg.service_name),
+        ),
+        TraceProtocol::Protobuf => (
+            TraceProtocol::Protobuf.content_type(),
+            otlp_protobuf(&batches, &cfg.service_name),
+        ),
+    };
+    match tokio::time::timeout(cfg.timeout, post_otlp(endpoint, content_type, body)).await {
         Ok(Ok(())) => {
             cfg.counters
                 .exported_traces
@@ -1461,6 +1526,150 @@ fn otlp_span(span: &SpanData) -> serde_json::Value {
     Value::Object(object)
 }
 
+// Protobuf wire types: https://protobuf.dev/programming-guides/encoding/.
+const PB_WIRE_VARINT: u32 = 0;
+const PB_WIRE_FIXED64: u32 = 1;
+const PB_WIRE_LEN: u32 = 2;
+const PB_WIRE_FIXED32: u32 = 5;
+
+/// Base-128 varint (для tag, length и varint-полей).
+fn pb_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn pb_tag(out: &mut Vec<u8>, field: u32, wire: u32) {
+    pb_varint(out, u64::from((field << 3) | wire));
+}
+
+fn pb_varint_field(out: &mut Vec<u8>, field: u32, value: u64) {
+    pb_tag(out, field, PB_WIRE_VARINT);
+    pb_varint(out, value);
+}
+
+fn pb_bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    pb_tag(out, field, PB_WIRE_LEN);
+    pb_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn pb_string_field(out: &mut Vec<u8>, field: u32, value: &str) {
+    pb_bytes_field(out, field, value.as_bytes());
+}
+
+fn pb_fixed64_field(out: &mut Vec<u8>, field: u32, value: u64) {
+    pb_tag(out, field, PB_WIRE_FIXED64);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn pb_fixed32_field(out: &mut Vec<u8>, field: u32, value: u32) {
+    pb_tag(out, field, PB_WIRE_FIXED32);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// `opentelemetry.proto.common.v1.AnyValue`: string_value=1, bool_value=2,
+/// int_value=3. Для oneof скалярных полей нулевое значение (bool false,
+/// int 0) всё равно сериализуется, чтобы значение было задано явно.
+fn pb_any_value(value: &AttributeValue) -> Vec<u8> {
+    let mut out = Vec::new();
+    match value {
+        AttributeValue::Str(text) => pb_string_field(&mut out, 1, text),
+        AttributeValue::Bool(flag) => pb_varint_field(&mut out, 2, u64::from(*flag)),
+        // int64 — varint с дополнением до 64 бит; отрицательные значения
+        // кодируются как 10-байтовый two's complement.
+        AttributeValue::Int(number) => pb_varint_field(&mut out, 3, *number as u64),
+    }
+    out
+}
+
+/// `KeyValue`: key=1, value=2 (AnyValue).
+fn pb_key_value(key: &str, value: &AttributeValue) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_string_field(&mut out, 1, key);
+    pb_bytes_field(&mut out, 2, &pb_any_value(value));
+    out
+}
+
+/// `opentelemetry.proto.trace.v1.Span` (поля по актуальному opentelemetry-proto):
+/// trace_id=1, span_id=2, trace_state=3 (пуст — опускаем), parent_span_id=4,
+/// name=5, kind=6, start_time_unix_nano=7 (fixed64), end_time_unix_nano=8
+/// (fixed64), attributes=9, status=15, flags=16 (fixed32).
+fn pb_span(span: &SpanData) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_bytes_field(&mut out, 1, &span.trace_id);
+    pb_bytes_field(&mut out, 2, &span.span_id);
+    if let Some(parent) = span.parent_span_id {
+        pb_bytes_field(&mut out, 4, &parent);
+    }
+    pb_string_field(&mut out, 5, span.name);
+    pb_varint_field(&mut out, 6, u64::from(span.kind.otlp_code()));
+    pb_fixed64_field(&mut out, 7, span.start_unix_nanos);
+    pb_fixed64_field(&mut out, 8, span.end_unix_nanos);
+    for attribute in &span.attributes {
+        // outcome и duration_ms — канонические, добавляются ядром ниже.
+        if matches!(attribute.key, "outcome" | "duration_ms") {
+            continue;
+        }
+        pb_bytes_field(&mut out, 9, &pb_key_value(attribute.key, &attribute.value));
+    }
+    let outcome = AttributeValue::Str(span.outcome.to_string());
+    pb_bytes_field(&mut out, 9, &pb_key_value("outcome", &outcome));
+    let duration = AttributeValue::Int(i64::try_from(span.duration_ms).unwrap_or(i64::MAX));
+    pb_bytes_field(&mut out, 9, &pb_key_value("duration_ms", &duration));
+    // Status: message=2, code=3 (поле 1 зарезервировано в opentelemetry-proto).
+    let mut status = Vec::new();
+    if outcome_is_error(span.outcome) || has_server_error_status(&span.attributes) {
+        pb_string_field(&mut status, 2, span.outcome);
+        pb_varint_field(&mut status, 3, 2);
+    } else {
+        pb_varint_field(&mut status, 3, 1);
+    }
+    pb_bytes_field(&mut out, 15, &status);
+    pb_fixed32_field(&mut out, 16, u32::from(span.trace_flags));
+    out
+}
+
+/// Кодирование OTLP/HTTP protobuf (`ExportTraceServiceRequest`) вручную, без
+/// внешних зависимостей.
+///
+/// Структура: `ExportTraceServiceRequest.resource_spans=1` (повторяется для
+/// каждой непустой пачки — как `resourceSpans` в JSON);
+/// `ResourceSpans.resource=1/scope_spans=2`; `Resource.attributes=1`;
+/// `ScopeSpans.scope=1/spans=2`; `InstrumentationScope.name=1/version=2`.
+/// Resource содержит `service.name = service_name`, scope — `nginr` и версию
+/// крейта. Для каждого спана, как и в [`otlp_json`], добавляются канонические
+/// атрибуты `outcome` (string) и `duration_ms` (int), а пользовательские
+/// атрибуты с этими ключами игнорируются; `complete` даёт Status.code=1,
+/// остальные исходы или HTTP status >=500 — Status.code=2 с message=outcome.
+/// `TraceBatch.dropped_spans` в провод не кодируется (это диагностический счётчик).
+pub fn otlp_protobuf(batches: &[TraceBatch], service_name: &str) -> Vec<u8> {
+    let mut request = Vec::new();
+    let service = AttributeValue::Str(service_name.to_string());
+    let mut resource = Vec::new();
+    pb_bytes_field(&mut resource, 1, &pb_key_value("service.name", &service));
+    let mut scope = Vec::new();
+    pb_string_field(&mut scope, 1, "nginr");
+    pb_string_field(&mut scope, 2, env!("CARGO_PKG_VERSION"));
+    for batch in batches {
+        if batch.spans.is_empty() {
+            continue;
+        }
+        let mut scope_spans = Vec::new();
+        pb_bytes_field(&mut scope_spans, 1, &scope);
+        for span in &batch.spans {
+            pb_bytes_field(&mut scope_spans, 2, &pb_span(span));
+        }
+        let mut resource_spans = Vec::new();
+        pb_bytes_field(&mut resource_spans, 1, &resource);
+        pb_bytes_field(&mut resource_spans, 2, &scope_spans);
+        pb_bytes_field(&mut request, 1, &resource_spans);
+    }
+    request
+}
+
 #[allow(deprecated)] // ring без post-quantum: как в crate::tls
 fn otlp_tls_client() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -1480,7 +1689,11 @@ fn otlp_tls_client() -> Arc<ClientConfig> {
 }
 
 /// Один OTLP POST; ошибки санитизированы (без тел ответов и URL-путей).
-async fn post_otlp(endpoint: &TraceEndpoint, body: Vec<u8>) -> Result<(), String> {
+async fn post_otlp(
+    endpoint: &TraceEndpoint,
+    content_type: &'static str,
+    body: Vec<u8>,
+) -> Result<(), String> {
     let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
         .await
         .map_err(|_| "DNS: не удалось разрешить хост коллектора".to_string())?
@@ -1504,15 +1717,16 @@ async fn post_otlp(endpoint: &TraceEndpoint, body: Vec<u8>) -> Result<(), String
             .connect(name, tcp)
             .await
             .map_err(|_| "TLS: рукопожатие с коллектором не удалось".to_string())?;
-        post_http(TokioIo::new(tls), endpoint, body).await
+        post_http(TokioIo::new(tls), endpoint, content_type, body).await
     } else {
-        post_http(TokioIo::new(tcp), endpoint, body).await
+        post_http(TokioIo::new(tcp), endpoint, content_type, body).await
     }
 }
 
 async fn post_http<IO>(
     io: TokioIo<IO>,
     endpoint: &TraceEndpoint,
+    content_type: &'static str,
     body: Vec<u8>,
 ) -> Result<(), String>
 where
@@ -1529,7 +1743,7 @@ where
         .method(Method::POST)
         .uri(endpoint.path.as_str())
         .header(header::HOST, endpoint.host_header())
-        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, body.len())
         .header(header::CONNECTION, "close")
         .body(Full::new(Bytes::from(body)))
@@ -2111,6 +2325,418 @@ mod tests {
         assert_eq!(empty["resourceSpans"].as_array().unwrap().len(), 0);
     }
 
+    /// Значение protobuf-поля, декодированное маленьким тестовым декодером.
+    #[derive(Debug, Clone, PartialEq)]
+    enum PB {
+        Varint(u64),
+        Fixed64(u64),
+        Fixed32(u32),
+        Bytes(Vec<u8>),
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum PBValue {
+        Str(String),
+        Bool(bool),
+        Int(i64),
+    }
+
+    fn pb_read_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
+        let mut value = 0u64;
+        for (index, &byte) in bytes.iter().enumerate() {
+            assert!(index < 10, "varint длиннее 10 байт");
+            value |= u64::from(byte & 0x7f) << (7 * index);
+            if byte & 0x80 == 0 {
+                return Some((value, &bytes[index + 1..]));
+            }
+        }
+        None
+    }
+
+    /// Полный wire-decode сообщения в список (field_number, value).
+    fn pb_fields(mut bytes: &[u8]) -> Vec<(u32, PB)> {
+        let mut fields = Vec::new();
+        while !bytes.is_empty() {
+            let (tag, rest) = pb_read_varint(bytes).expect("tag");
+            bytes = rest;
+            let field = (tag >> 3) as u32;
+            let value = match tag & 0x07 {
+                0 => {
+                    let (value, rest) = pb_read_varint(bytes).expect("varint");
+                    bytes = rest;
+                    PB::Varint(value)
+                }
+                1 => {
+                    assert!(bytes.len() >= 8, "усечённое fixed64");
+                    let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                    bytes = &bytes[8..];
+                    PB::Fixed64(value)
+                }
+                2 => {
+                    let (len, rest) = pb_read_varint(bytes).expect("length");
+                    bytes = rest;
+                    let len = usize::try_from(len).expect("длина помещается в usize");
+                    assert!(bytes.len() >= len, "усечённое length-delimited поле");
+                    let value = bytes[..len].to_vec();
+                    bytes = &bytes[len..];
+                    PB::Bytes(value)
+                }
+                5 => {
+                    assert!(bytes.len() >= 4, "усечённое fixed32");
+                    let value = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    bytes = &bytes[4..];
+                    PB::Fixed32(value)
+                }
+                other => panic!("неожиданный wire type {other}"),
+            };
+            fields.push((field, value));
+        }
+        fields
+    }
+
+    fn pb_bytes(fields: &[(u32, PB)], field: u32) -> Vec<&[u8]> {
+        fields
+            .iter()
+            .filter(|(number, _)| *number == field)
+            .filter_map(|(_, value)| match value {
+                PB::Bytes(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pb_first_bytes(fields: &[(u32, PB)], field: u32) -> &[u8] {
+        let all = pb_bytes(fields, field);
+        assert_eq!(all.len(), 1, "ожидалось ровно одно поле {field}");
+        all[0]
+    }
+
+    fn pb_str(fields: &[(u32, PB)], field: u32) -> String {
+        String::from_utf8(pb_first_bytes(fields, field).to_vec()).expect("UTF-8 в строковом поле")
+    }
+
+    fn pb_varint(fields: &[(u32, PB)], field: u32) -> Option<u64> {
+        fields
+            .iter()
+            .find(|(number, _)| *number == field)
+            .and_then(|(_, value)| match value {
+                PB::Varint(number) => Some(*number),
+                _ => None,
+            })
+    }
+
+    fn pb_fixed64(fields: &[(u32, PB)], field: u32) -> Option<u64> {
+        fields
+            .iter()
+            .find(|(number, _)| *number == field)
+            .and_then(|(_, value)| match value {
+                PB::Fixed64(number) => Some(*number),
+                _ => None,
+            })
+    }
+
+    fn pb_fixed32(fields: &[(u32, PB)], field: u32) -> Option<u32> {
+        fields
+            .iter()
+            .find(|(number, _)| *number == field)
+            .and_then(|(_, value)| match value {
+                PB::Fixed32(number) => Some(*number),
+                _ => None,
+            })
+    }
+
+    /// AnyValue: string_value=1, bool_value=2, int_value=3.
+    fn pb_any_value(bytes: &[u8]) -> PBValue {
+        let fields = pb_fields(bytes);
+        if let Some(text) = pb_bytes(&fields, 1).first() {
+            PBValue::Str(String::from_utf8(text.to_vec()).expect("UTF-8 AnyValue.string_value"))
+        } else if let Some(flag) = pb_varint(&fields, 2) {
+            PBValue::Bool(flag != 0)
+        } else if let Some(number) = pb_varint(&fields, 3) {
+            PBValue::Int(number as i64)
+        } else {
+            panic!("неизвестный AnyValue: {fields:?}");
+        }
+    }
+
+    /// Все KeyValue-атрибуты repeated-поля `field` в виде (key, value).
+    fn pb_attrs(fields: &[(u32, PB)], field: u32) -> Vec<(String, PBValue)> {
+        pb_bytes(fields, field)
+            .into_iter()
+            .map(|bytes| {
+                let entry = pb_fields(bytes);
+                (pb_str(&entry, 1), pb_any_value(pb_first_bytes(&entry, 2)))
+            })
+            .collect()
+    }
+
+    fn pb_attr(attrs: &[(String, PBValue)], key: &str) -> Option<PBValue> {
+        attrs
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    }
+
+    #[tokio::test]
+    async fn otlp_protobuf_encodes_resource_scope_and_span_fields() {
+        // ВАЖНО: актуальный opentelemetry-proto: Status.message=2, Status.code=3
+        // (поле 1 зарезервировано), а не code=1.
+        let remote_line = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
+        let (trace_id, remote_span, flags) = parse_traceparent(remote_line).unwrap();
+        let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+        let (mut root, captured) =
+            build_test_root("http.request", 42, Some(remote), false, 1_000, 8);
+        let root_ctx = root.context();
+        root.set_str("http.request.method", "GET");
+        root.set_i64("http.response.status_code", 502);
+        root.set_bool("smoke", true);
+        // Пользовательские outcome/duration_ms должны игнорироваться.
+        root.set_str("outcome", "user-outcome");
+        root.set_i64("duration_ms", 777_777);
+        root.record_error("upstream_reset");
+        let scope = root.context();
+        in_context(scope, async {
+            let mut child = start_child("upstream.proxy.attempt", SpanKind::Client);
+            child.set_str("upstream.peer", "127.0.0.1:9000");
+            child.set_i64("http.response.status_code", 502);
+            child.set_bool("reused_connection", false);
+            child.set_bool("disabled_flag", false);
+            child.set_i64("delta", -5);
+            child.set_str("canary", "a\"b\\c\nline");
+            child.finish_with("timeout");
+        })
+        .await;
+        root.finish();
+        let batches = exported(&captured);
+        assert_eq!(batches.len(), 1);
+        let spans = &batches[0].spans;
+        assert_eq!(spans.len(), 2);
+        let root_data = spans.iter().find(|s| s.name == "http.request").unwrap();
+        let child_data = spans
+            .iter()
+            .find(|s| s.name == "upstream.proxy.attempt")
+            .unwrap();
+
+        let wire = otlp_protobuf(&batches, "my-service");
+        let request = pb_fields(&wire);
+        assert_eq!(request.len(), 1);
+        assert_eq!(request[0].0, 1);
+        let resource_spans = pb_bytes(&request, 1);
+        assert_eq!(resource_spans.len(), 1);
+        let rs = pb_fields(resource_spans[0]);
+        assert!(
+            rs.iter().all(|(field, _)| matches!(field, 1 | 2)),
+            "ResourceSpans содержит только resource и scope_spans: {rs:?}"
+        );
+        // Resource.attributes -> service.name (кастомное имя).
+        let resource = pb_fields(pb_first_bytes(&rs, 1));
+        assert_eq!(
+            pb_attrs(&resource, 1),
+            vec![(
+                "service.name".to_string(),
+                PBValue::Str("my-service".to_string())
+            )]
+        );
+        // ScopeSpans: scope (name/version) + spans.
+        let scope_spans = pb_fields(pb_first_bytes(&rs, 2));
+        assert!(scope_spans.iter().all(|(field, _)| matches!(field, 1 | 2)));
+        let scope_fields = pb_fields(pb_first_bytes(&scope_spans, 1));
+        assert_eq!(pb_str(&scope_fields, 1), "nginr");
+        assert_eq!(pb_str(&scope_fields, 2), env!("CARGO_PKG_VERSION"));
+        assert_eq!(scope_fields.len(), 2);
+        let encoded_spans = pb_bytes(&scope_spans, 2);
+        assert_eq!(encoded_spans.len(), 2);
+        let decoded: Vec<Vec<(u32, PB)>> =
+            encoded_spans.iter().map(|bytes| pb_fields(bytes)).collect();
+        let root_pb = decoded
+            .iter()
+            .find(|fields| pb_str(fields, 5) == "http.request")
+            .unwrap();
+        let child_pb = decoded
+            .iter()
+            .find(|fields| pb_str(fields, 5) == "upstream.proxy.attempt")
+            .unwrap();
+
+        // Сырые байты идентификаторов: trace_id 16, span_id 8, parent 8.
+        assert_eq!(pb_first_bytes(root_pb, 1), &trace_id[..]);
+        assert_eq!(pb_first_bytes(root_pb, 1).len(), 16);
+        assert_eq!(pb_first_bytes(root_pb, 2), &root_ctx.span_id[..]);
+        assert_eq!(pb_first_bytes(root_pb, 2).len(), 8);
+        assert_eq!(pb_first_bytes(root_pb, 4), &remote_span[..]);
+        assert_eq!(pb_first_bytes(root_pb, 4).len(), 8);
+        assert_eq!(pb_first_bytes(child_pb, 1), &trace_id[..]);
+        assert_eq!(pb_first_bytes(child_pb, 4), &root_ctx.span_id[..]);
+        assert_ne!(pb_first_bytes(child_pb, 2), &root_ctx.span_id[..]);
+        assert_eq!(pb_first_bytes(child_pb, 2).len(), 8);
+        // trace_state пуст и не сериализуется.
+        for fields in [root_pb, child_pb] {
+            assert!(pb_bytes(fields, 3).is_empty());
+            assert!(fields.iter().all(|(field, _)| !(10..=14).contains(field)));
+        }
+        // Имена, kind (root Server=2, child Client=3), времена fixed64.
+        assert_eq!(pb_str(root_pb, 5), "http.request");
+        assert_eq!(pb_str(child_pb, 5), "upstream.proxy.attempt");
+        assert_eq!(pb_varint(root_pb, 6), Some(2));
+        assert_eq!(pb_varint(child_pb, 6), Some(3));
+        assert_eq!(pb_fixed64(root_pb, 7), Some(root_data.start_unix_nanos));
+        assert_eq!(pb_fixed64(root_pb, 8), Some(root_data.end_unix_nanos));
+        assert!(root_data.end_unix_nanos >= root_data.start_unix_nanos);
+        assert_eq!(pb_fixed64(child_pb, 7), Some(child_data.start_unix_nanos));
+        assert_eq!(pb_fixed64(child_pb, 8), Some(child_data.end_unix_nanos));
+        assert_ne!(root_data.start_unix_nanos, 0);
+        // trace_flags как fixed32 (unsampled => 0).
+        assert_eq!(pb_fixed32(root_pb, 16), Some(0));
+        assert_eq!(pb_fixed32(child_pb, 16), Some(0));
+        // Status submessage: message=2, code=3.
+        let root_status = pb_fields(pb_first_bytes(root_pb, 15));
+        assert_eq!(pb_varint(&root_status, 3), Some(2));
+        assert_eq!(pb_str(&root_status, 2), "error");
+        assert_eq!(root_status.len(), 2);
+        let child_status = pb_fields(pb_first_bytes(child_pb, 15));
+        assert_eq!(pb_varint(&child_status, 3), Some(2));
+        assert_eq!(pb_str(&child_status, 2), "timeout");
+        assert_eq!(child_status.len(), 2);
+        // Атрибуты спанов: String/Int/Bool + канонические outcome/duration_ms.
+        let root_attrs = pb_attrs(root_pb, 9);
+        assert_eq!(pb_attr(&root_attrs, "request_id"), Some(PBValue::Int(42)));
+        assert_eq!(
+            pb_attr(&root_attrs, "http.request.method"),
+            Some(PBValue::Str("GET".to_string()))
+        );
+        assert_eq!(
+            pb_attr(&root_attrs, "http.response.status_code"),
+            Some(PBValue::Int(502))
+        );
+        assert_eq!(pb_attr(&root_attrs, "smoke"), Some(PBValue::Bool(true)));
+        assert_eq!(pb_attr(&root_attrs, "error"), Some(PBValue::Bool(true)));
+        assert_eq!(
+            pb_attr(&root_attrs, "error.kind"),
+            Some(PBValue::Str("upstream_reset".to_string()))
+        );
+        assert_eq!(
+            pb_attr(&root_attrs, "outcome"),
+            Some(PBValue::Str("error".to_string()))
+        );
+        assert_eq!(
+            pb_attr(&root_attrs, "duration_ms"),
+            Some(PBValue::Int(root_data.duration_ms as i64))
+        );
+        assert_eq!(
+            root_attrs
+                .iter()
+                .filter(|(key, _)| key == "outcome")
+                .count(),
+            1
+        );
+        assert_eq!(
+            root_attrs
+                .iter()
+                .filter(|(key, _)| key == "duration_ms")
+                .count(),
+            1
+        );
+        assert!(!root_attrs
+            .iter()
+            .any(|(_, value)| *value == PBValue::Str("user-outcome".to_string())));
+
+        let child_attrs = pb_attrs(child_pb, 9);
+        assert_eq!(
+            pb_attr(&child_attrs, "upstream.peer"),
+            Some(PBValue::Str("127.0.0.1:9000".to_string()))
+        );
+        assert_eq!(
+            pb_attr(&child_attrs, "http.response.status_code"),
+            Some(PBValue::Int(502))
+        );
+        assert_eq!(
+            pb_attr(&child_attrs, "reused_connection"),
+            Some(PBValue::Bool(false))
+        );
+        assert_eq!(
+            pb_attr(&child_attrs, "disabled_flag"),
+            Some(PBValue::Bool(false))
+        );
+        assert_eq!(pb_attr(&child_attrs, "delta"), Some(PBValue::Int(-5)));
+        assert_eq!(
+            pb_attr(&child_attrs, "canary"),
+            Some(PBValue::Str("a\"b\\c\nline".to_string()))
+        );
+        assert_eq!(
+            pb_attr(&child_attrs, "outcome"),
+            Some(PBValue::Str("timeout".to_string()))
+        );
+        assert_eq!(
+            pb_attr(&child_attrs, "duration_ms"),
+            Some(PBValue::Int(child_data.duration_ms as i64))
+        );
+        assert_eq!(
+            child_attrs
+                .iter()
+                .filter(|(key, _)| key == "outcome")
+                .count(),
+            1
+        );
+
+        // Root без родителя, head-sampled, complete: parentSpanId отсутствует,
+        // flags=1, kind=2, Status.code=1 без message.
+        let (root, captured) = build_test_root("http.request", 43, None, true, 1_000, 8);
+        root.finish();
+        let ok_batches = exported(&captured);
+        let ok_wire = otlp_protobuf(&ok_batches, "svc");
+        let ok_request = pb_fields(&ok_wire);
+        assert_eq!(pb_bytes(&ok_request, 1).len(), 1);
+        let ok_rs = pb_fields(pb_first_bytes(&ok_request, 1));
+        let ok_resource = pb_fields(pb_first_bytes(&ok_rs, 1));
+        assert_eq!(
+            pb_attrs(&ok_resource, 1),
+            vec![("service.name".to_string(), PBValue::Str("svc".to_string()))]
+        );
+        let ok_scope = pb_fields(pb_first_bytes(&ok_rs, 2));
+        let ok_spans = pb_bytes(&ok_scope, 2);
+        assert_eq!(ok_spans.len(), 1);
+        let ok_span = pb_fields(ok_spans[0]);
+        assert!(pb_bytes(&ok_span, 4).is_empty());
+        assert_eq!(pb_fixed32(&ok_span, 16), Some(1));
+        assert_eq!(pb_varint(&ok_span, 6), Some(2));
+        let ok_status = pb_fields(pb_first_bytes(&ok_span, 15));
+        assert_eq!(pb_varint(&ok_status, 3), Some(1));
+        assert!(pb_bytes(&ok_status, 2).is_empty());
+        assert_eq!(pb_str(&ok_span, 5), "http.request");
+        assert_eq!(
+            pb_attr(&pb_attrs(&ok_span, 9), "outcome"),
+            Some(PBValue::Str("complete".to_string()))
+        );
+
+        // Несколько пачек => несколько ResourceSpans верхнего уровня.
+        let mut all = batches.clone();
+        all.extend(ok_batches.clone());
+        let combined = pb_fields(&otlp_protobuf(&all, "svc"));
+        assert_eq!(pb_bytes(&combined, 1).len(), 2);
+        // Пустой вход и пачка без спанов не дают ни одного поля.
+        assert!(otlp_protobuf(&[], "svc").is_empty());
+        assert!(otlp_protobuf(
+            &[TraceBatch {
+                spans: Vec::new(),
+                dropped_spans: 3
+            }],
+            "svc"
+        )
+        .is_empty());
+        // dropped_spans — диагностический счётчик, в провод не кодируется.
+        let mut with_dropped = ok_batches.clone();
+        with_dropped[0].dropped_spans = 99;
+        assert_eq!(otlp_protobuf(&with_dropped, "svc"), ok_wire);
+        // JSON-формат по умолчанию остался прежним и не смешивается с protobuf.
+        let json_bytes = otlp_json(&ok_batches, "svc");
+        assert_eq!(json_bytes.first(), Some(&b'{'));
+        let json_value: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(
+            json_value["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
+            "http.request"
+        );
+        assert_ne!(ok_wire, json_bytes);
+    }
+
     #[test]
     fn config_parses_env_and_clamps_values() {
         fn lookup<'a>(
@@ -2132,7 +2758,9 @@ mod tests {
         assert_eq!(cfg.timeout, Duration::from_millis(2_000));
         assert_eq!(cfg.endpoint, None);
         assert_eq!(cfg.service_name, "nginr");
+        assert_eq!(cfg.protocol, TraceProtocol::Json);
         assert_eq!(TraceConfig::default().endpoint, None);
+        assert_eq!(TraceConfig::default().protocol, TraceProtocol::Json);
 
         let cfg = TraceConfig::parse(lookup(&[
             ("NGINR_TRACE_SAMPLE_PERCENT", "25"),
@@ -2142,6 +2770,7 @@ mod tests {
             ("NGINR_TRACE_TIMEOUT_MS", "0"),
             ("NGINR_TRACE_ENDPOINT", "http://127.0.0.1:4318"),
             ("NGINR_TRACE_SERVICE_NAME", " api "),
+            ("NGINR_TRACE_PROTOCOL", "protobuf"),
         ]))
         .unwrap();
         assert_eq!(cfg.sample_percent, 25);
@@ -2151,6 +2780,7 @@ mod tests {
         assert_eq!(cfg.queue_capacity, 16);
         assert_eq!(cfg.timeout, Duration::from_millis(1));
         assert_eq!(cfg.service_name, "api");
+        assert_eq!(cfg.protocol, TraceProtocol::Protobuf);
         let endpoint = cfg.endpoint.unwrap();
         assert_eq!(
             endpoint,
@@ -2194,6 +2824,24 @@ mod tests {
         let cfg = TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "100")])).unwrap();
         assert_eq!(cfg.sample_percent, 100);
         assert!(cfg.enabled());
+        assert_eq!(
+            TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "json")]))
+                .unwrap()
+                .protocol,
+            TraceProtocol::Json
+        );
+        assert_eq!(TraceProtocol::parse("json"), Some(TraceProtocol::Json));
+        assert_eq!(
+            TraceProtocol::parse(" protobuf "),
+            Some(TraceProtocol::Protobuf)
+        );
+        assert_eq!(TraceProtocol::Json.content_type(), "application/json");
+        assert_eq!(TraceProtocol::Json.as_str(), "json");
+        assert_eq!(
+            TraceProtocol::Protobuf.content_type(),
+            "application/x-protobuf"
+        );
+        assert_eq!(TraceProtocol::Protobuf.as_str(), "protobuf");
 
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "101")])).is_err());
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "abc")])).is_err());
@@ -2204,6 +2852,11 @@ mod tests {
             TraceConfig::parse(lookup(&[("NGINR_TRACE_ENDPOINT", "ftp://example/x")])).is_err()
         );
         assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SERVICE_NAME", "  ")])).is_err());
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "grpc")])).is_err());
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "JSON")])).is_err());
+        assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "")])).is_err());
+        assert_eq!(TraceProtocol::parse("JSON"), None);
+        assert_eq!(TraceProtocol::parse("protobuf2"), None);
         assert!(TraceEndpoint::parse("http://user:pass@example/v1/traces").is_err());
         assert!(TraceEndpoint::parse("http://example:99999/v1/traces").is_err());
         assert!(TraceEndpoint::parse("http://").is_err());
@@ -2358,6 +3011,14 @@ mod tests {
     }
 
     fn worker_config(address: SocketAddr, counters: &'static Counters) -> WorkerConfig {
+        worker_config_with(address, counters, TraceProtocol::Json)
+    }
+
+    fn worker_config_with(
+        address: SocketAddr,
+        counters: &'static Counters,
+        protocol: TraceProtocol,
+    ) -> WorkerConfig {
         WorkerConfig {
             endpoint: Some(TraceEndpoint {
                 https: false,
@@ -2367,6 +3028,7 @@ mod tests {
             }),
             timeout: Duration::from_secs(2),
             service_name: "svc-test".to_string(),
+            protocol,
             counters,
         }
     }
@@ -2448,6 +3110,7 @@ mod tests {
             endpoint: None,
             timeout: Duration::from_millis(50),
             service_name: "svc-test".to_string(),
+            protocol: TraceProtocol::Json,
             counters,
         };
         tokio::time::timeout(Duration::from_secs(5), run_worker(rx, config))
@@ -2458,5 +3121,51 @@ mod tests {
         let buffered = buffered_batches();
         assert!(!buffered.is_empty());
         assert_eq!(buffered.last().unwrap().spans[0].name, "http.request");
+    }
+
+    #[tokio::test]
+    async fn worker_posts_otlp_protobuf_with_content_type() {
+        let (address, server) = spawn_collector("200 OK").await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+        assert!(offer(&tx, counters, single_sample_batch()));
+        drop(tx);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_worker(
+                rx,
+                worker_config_with(address, counters, TraceProtocol::Protobuf),
+            ),
+        )
+        .await
+        .expect("worker не завершился по таймауту");
+        let (head, body) = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("сервер не ответил")
+            .unwrap();
+        assert!(head.starts_with("POST /v1/traces HTTP/1.1"), "head: {head}");
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: application/x-protobuf"),
+            "head: {head}"
+        );
+        assert!(lower.contains("content-length:"), "head: {head}");
+        assert_eq!(body.first(), Some(&0x0a), "ожидался field 1 wire type 2");
+        let request = pb_fields(&body);
+        assert_eq!(request.len(), 1);
+        assert_eq!(request[0].0, 1);
+        let resource_spans = pb_bytes(&request, 1);
+        assert_eq!(resource_spans.len(), 1);
+        let decoded = pb_fields(resource_spans[0]);
+        let scope_spans = pb_fields(pb_first_bytes(&decoded, 2));
+        let spans = pb_bytes(&scope_spans, 2);
+        assert_eq!(spans.len(), 1);
+        let span = pb_fields(spans[0]);
+        assert_eq!(pb_str(&span, 5), "http.request");
+        assert_eq!(pb_varint(&span, 6), Some(2));
+        assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
     }
 }

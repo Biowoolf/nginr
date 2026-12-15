@@ -101,12 +101,13 @@ TLS на `listen ssl`: сертификат из файла, протоколы 
 | `NGINR_TRACE_MAX_SPANS_PER_TRACE` | `64` | максимум спанов трейса, включая корневой, 2…4096 |
 | `NGINR_TRACE_QUEUE_CAPACITY` | `1024` | ёмкость очереди батчей, 16…65536 |
 | `NGINR_TRACE_TIMEOUT_MS` | `2000` | таймаут одного POST, 1…600000 мс |
-| `NGINR_TRACE_ENDPOINT` | нет | URL коллектора OTLP/HTTP JSON (`http://` или `https://`); без пути используется `/v1/traces` |
+| `NGINR_TRACE_ENDPOINT` | нет | URL коллектора OTLP/HTTP (`http://` или `https://`); без пути используется `/v1/traces` |
 | `NGINR_TRACE_SERVICE_NAME` | `nginr` | значение `service.name` |
+| `NGINR_TRACE_PROTOCOL` | `json` | формат тела: `json` (`application/json`) или `protobuf` (`application/x-protobuf`), строго нижний регистр |
 
-Экспорт асинхронный: один worker, ограниченная очередь, батчи до 64 спанов или раз в 100 мс. `NGINR_TRACE_ENDPOINT` — это OTLP/HTTP **JSON**, не OTLP/protobuf и не gRPC. Без endpoint сеть не используется: последние 64 батча остаются во внутреннем буфере для диагностики. При остановке сервер до 2 секунд ждёт сброса очереди. Некорректное значение переменной пишет ERROR в target `trace` и оставляет трассировку выключенной; числовые лимиты вне диапазона ограничиваются границей.
+Экспорт асинхронный: один worker, ограниченная очередь, батчи до 64 спанов или раз в 100 мс. `NGINR_TRACE_ENDPOINT` — коллектор OTLP/HTTP; формат тела задаёт `NGINR_TRACE_PROTOCOL`: `json` (по умолчанию, `Content-Type: application/json`) или `protobuf` (`Content-Type: application/x-protobuf`). Это OTLP/HTTP JSON или бинарный protobuf, **не OTLP/gRPC**; очередь, батчи и таймаут общие. Без endpoint сеть не используется: последние 64 батча остаются во внутреннем буфере для диагностики. При остановке сервер до 2 секунд ждёт сброса очереди. Некорректное значение переменной (включая протокол не `json`/`protobuf`) пишет ERROR в target `trace` и оставляет трассировку выключенной; числовые лимиты вне диапазона ограничиваются границей.
 
-Корневой спан `http.request` создаётся для HTTP/1.1, HTTP/2 и HTTP/3; его `trace_id` и `span_id` попадают в access log. Входящий `traceparent` версии 00 разбирается строго; при записи трейса исходящие proxy и gRPC получают свой `traceparent`. `tracestate` и `baggage` пока не поддерживаются. Список фактических спанов и ограничения — в [tracing-task.md](tracing-task.md).
+Корневой спан `http.request` создаётся для HTTP/1.1, HTTP/2 и HTTP/3; его `trace_id` и `span_id` попадают в access log. Спаны также покрывают доступ и лимиты, фильтры тела (`sub_filter`, SSI, вставка файла, gzip, image, XSLT), proxy/cache, gRPC, FastCGI/SCGI/uwsgi/memcached, TLS/ACME, stream и mail. Входящий `traceparent` версии 00 разбирается строго; при записи трейса исходящие proxy и gRPC получают свой `traceparent`. `tracestate` и `baggage` пока не поддерживаются. Список фактических спанов и ограничения — в [tracing-task.md](tracing-task.md).
 
 Пример для PowerShell:
 
@@ -114,6 +115,7 @@ TLS на `listen ssl`: сертификат из файла, протоколы 
 $env:NGINR_TRACE_SAMPLE_PERCENT = "10"
 $env:NGINR_TRACE_ENDPOINT = "http://127.0.0.1:4318/v1/traces"
 $env:NGINR_TRACE_SERVICE_NAME = "nginr"
+# $env:NGINR_TRACE_PROTOCOL = "protobuf"   # по умолчанию json
 cargo run --release -- config.example.conf
 ```
 

@@ -1545,17 +1545,34 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                     let reply = bake_reply(&site.reply, &mut req);
                     return finish(text_response(StatusCode::NOT_FOUND), reply, false, guard);
                 };
-                if next != index
-                    && access::rules_allow(&site.locations[next].access.rules, client)
-                        == Some(false)
-                {
-                    let reply = bake_reply(&site.locations[next].reply, &mut req);
-                    return finish(
-                        deny_response(StatusCode::FORBIDDEN, None),
-                        reply,
-                        false,
-                        guard,
-                    );
+                if next != index {
+                    let rules = access::rules_allow(&site.locations[next].access.rules, client);
+                    let mut span = trace::start_child("access.check", trace::SpanKind::Internal);
+                    if span.is_recording() {
+                        span.set_str(
+                            "decision",
+                            if rules == Some(false) {
+                                "deny"
+                            } else {
+                                "allow"
+                            },
+                        );
+                        span.set_str("reason", if rules.is_some() { "ip_rules" } else { "none" });
+                        span.set_i64("wait_ms", 0);
+                        if rules == Some(false) {
+                            span.set_i64("http.response.status_code", 403);
+                        }
+                    }
+                    span.finish();
+                    if rules == Some(false) {
+                        let reply = bake_reply(&site.locations[next].reply, &mut req);
+                        return finish(
+                            deny_response(StatusCode::FORBIDDEN, None),
+                            reply,
+                            false,
+                            guard,
+                        );
+                    }
                 }
                 index = next;
             }
@@ -1771,6 +1788,75 @@ struct Gate<'a> {
     https: bool,
 }
 
+/// Итоговое решение `access.check` (статический allowlist значений).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessDecision {
+    Allow,
+    Deny,
+    Challenge,
+}
+
+impl AccessDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Challenge => "challenge",
+        }
+    }
+}
+
+/// Причина итогового решения `access.check` (статический allowlist значений).
+/// `satisfy` — только для агрегата `satisfy all|any` из нескольких проверок.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessReason {
+    IpRules,
+    Basic,
+    AuthRequest,
+    LimitConn,
+    LimitReq,
+    Satisfy,
+    None,
+}
+
+impl AccessReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IpRules => "ip_rules",
+            Self::Basic => "basic",
+            Self::AuthRequest => "auth_request",
+            Self::LimitConn => "limit_conn",
+            Self::LimitReq => "limit_req",
+            Self::Satisfy => "satisfy",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Отказ с причиной для `access.check`; наружу отдаются только статус и realm.
+struct Denial {
+    status: StatusCode,
+    realm: Option<String>,
+    reason: AccessReason,
+    error_kind: Option<&'static str>,
+}
+
+struct Satisfied {
+    stop: Option<Denial>,
+    reason: AccessReason,
+    error_kind: Option<&'static str>,
+}
+
+struct ScreenOutcome {
+    screened: Screened,
+    reason: AccessReason,
+    error_kind: Option<&'static str>,
+    wait_ms: i64,
+}
+
+/// Проверка доступа location. Один `access.check` на вызов; лимиты и
+/// `auth_request` — его дочерние фазы. При выключенной трассировке
+/// `start_child` возвращает no-op, а IP и заголовки в атрибуты не попадают.
 async fn screen(
     access: &crate::access::Access,
     peer: SocketAddr,
@@ -1778,35 +1864,165 @@ async fn screen(
     gate: Gate<'_>,
     run_auth: bool,
 ) -> Screened {
+    let mut span = trace::start_child("access.check", trace::SpanKind::Internal);
+    let context = span.context();
+    let outcome = trace::in_context(
+        context,
+        screen_scoped(access, peer, headers, gate, run_auth),
+    )
+    .await;
+    if span.is_recording() {
+        let decision = match &outcome.screened.stop {
+            None => AccessDecision::Allow,
+            Some((StatusCode::UNAUTHORIZED, _)) => AccessDecision::Challenge,
+            Some(_) => AccessDecision::Deny,
+        };
+        span.set_str("decision", decision.as_str());
+        span.set_str("reason", outcome.reason.as_str());
+        span.set_i64("wait_ms", outcome.wait_ms);
+        if let Some((status, _)) = &outcome.screened.stop {
+            span.set_i64("http.response.status_code", i64::from(status.as_u16()));
+        }
+        span.set_str(
+            "access.satisfy",
+            match access.satisfy {
+                Satisfy::All => "all",
+                Satisfy::Any => "any",
+            },
+        );
+        if let Some(kind) = outcome.error_kind {
+            span.record_error(kind);
+        }
+    }
+    span.finish();
+    outcome.screened
+}
+
+async fn screen_scoped(
+    access: &crate::access::Access,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    gate: Gate<'_>,
+    run_auth: bool,
+) -> ScreenOutcome {
     let client = access::client_ip(peer.ip(), &access.real_ip, headers);
-    let guard = match access::acquire_conn(access, client) {
+
+    let mut limit_conn = (!access.conn.is_empty())
+        .then(|| trace::start_child("access.limit_conn", trace::SpanKind::Internal));
+    let acquired = access::acquire_conn(access, client);
+    if let Some(mut span) = limit_conn.take() {
+        if span.is_recording() {
+            span.set_bool("acquired", acquired.is_ok());
+            span.set_i64("wait_ms", 0);
+            span.set_i64(
+                "limit.zones",
+                i64::try_from(access.conn.len()).unwrap_or(i64::MAX),
+            );
+            if let [only] = access.conn.as_slice() {
+                span.set_i64("limit.max", i64::try_from(only.limit).unwrap_or(i64::MAX));
+                span.set_i64(
+                    "limit.declared",
+                    i64::try_from(only.zone.declared()).unwrap_or(i64::MAX),
+                );
+            }
+            span.set_bool("limit.dry_run", access.conn_dry_run);
+            if acquired.is_err() {
+                span.set_i64("http.response.status_code", i64::from(access.conn_status));
+                span.record_error("limit");
+            }
+        }
+        span.finish();
+    }
+    let guard = match acquired {
         Ok(guard) => guard,
         Err(()) => {
-            return Screened {
-                client,
-                guard: SlotGuard::default(),
-                stop: Some((status_code(access.conn_status), None)),
+            return ScreenOutcome {
+                screened: Screened {
+                    client,
+                    guard: SlotGuard::default(),
+                    stop: Some((status_code(access.conn_status), None)),
+                },
+                reason: AccessReason::LimitConn,
+                error_kind: Some("limit"),
+                wait_ms: 0,
             };
         }
     };
-    let waits = match access::charge_req(access, client) {
+
+    let mut limit_req = (!access.req.is_empty())
+        .then(|| trace::start_child("access.limit_req", trace::SpanKind::Internal));
+    let charged = access::charge_req(access, client);
+    if let Some(span) = limit_req.as_mut() {
+        if span.is_recording() {
+            span.set_i64(
+                "limit.zones",
+                i64::try_from(access.req.len()).unwrap_or(i64::MAX),
+            );
+            if let [only] = access.req.as_slice() {
+                span.set_i64("limit.burst", i64::from(only.burst));
+                span.set_bool("limit.nodelay", only.nodelay);
+                span.set_i64(
+                    "limit.declared",
+                    i64::try_from(only.zone.declared()).unwrap_or(i64::MAX),
+                );
+            }
+        }
+    }
+    let waits = match charged {
         Ok(waits) => waits,
         Err(()) => {
-            return Screened {
-                client,
-                guard,
-                stop: Some((status_code(access.req_status), None)),
+            if let Some(mut span) = limit_req.take() {
+                if span.is_recording() {
+                    span.set_bool("allowed", false);
+                    span.set_bool("delayed", false);
+                    span.set_bool("excess", true);
+                    span.set_i64("wait_ms", 0);
+                    span.set_i64("http.response.status_code", i64::from(access.req_status));
+                    span.record_error("limit");
+                }
+                span.finish();
+            }
+            return ScreenOutcome {
+                screened: Screened {
+                    client,
+                    guard,
+                    stop: Some((status_code(access.req_status), None)),
+                },
+                reason: AccessReason::LimitReq,
+                error_kind: Some("limit"),
+                wait_ms: 0,
             };
         }
     };
+    let wait_ms = waits.iter().fold(0i64, |total, pause| {
+        total.saturating_add(i64::try_from(pause.as_millis()).unwrap_or(i64::MAX))
+    });
+    let delayed = !waits.is_empty();
+    if let Some(span) = limit_req.as_mut() {
+        if span.is_recording() {
+            span.set_bool("allowed", true);
+            span.set_bool("delayed", delayed);
+            span.set_bool("excess", false);
+            span.set_i64("wait_ms", wait_ms);
+        }
+    }
     for pause in waits {
         tokio::time::sleep(pause).await;
     }
-    let stop = satisfy(access, client, headers, peer, gate, run_auth).await;
-    Screened {
-        client,
-        guard,
-        stop,
+    if let Some(span) = limit_req.take() {
+        span.finish();
+    }
+
+    let verdict = satisfy(access, client, headers, peer, gate, run_auth).await;
+    ScreenOutcome {
+        screened: Screened {
+            client,
+            guard,
+            stop: verdict.stop.map(|denial| (denial.status, denial.realm)),
+        },
+        reason: verdict.reason,
+        error_kind: verdict.error_kind,
+        wait_ms,
     }
 }
 
@@ -1827,47 +2043,135 @@ async fn satisfy(
     peer: SocketAddr,
     gate: Gate<'_>,
     run_auth: bool,
-) -> Option<(StatusCode, Option<String>)> {
-    let mut denial = None;
+) -> Satisfied {
+    let mut denial: Option<Denial> = None;
+    let mut effective = 0u32;
+    let mut last_reason = AccessReason::None;
+
     let rules = match access::rules_allow(&access.rules, client) {
         None => Check::Off,
         Some(true) => Check::Pass,
         Some(false) => Check::Deny(StatusCode::FORBIDDEN, None),
     };
-    if let Some(stop) = fold(access.satisfy, &mut denial, rules) {
-        return stop;
+    if !matches!(rules, Check::Off) {
+        effective = effective.saturating_add(1);
+        last_reason = AccessReason::IpRules;
     }
+    if let Some(stop) = fold(
+        access.satisfy,
+        &mut denial,
+        rules,
+        AccessReason::IpRules,
+        None,
+    ) {
+        return Satisfied {
+            stop,
+            reason: AccessReason::IpRules,
+            error_kind: None,
+        };
+    }
+
     let basic = match &access.basic {
         None => Check::Off,
         Some(auth) if access::basic_ok(auth, headers) => Check::Pass,
         Some(auth) => Check::Deny(StatusCode::UNAUTHORIZED, Some(auth.realm.clone())),
     };
-    if let Some(stop) = fold(access.satisfy, &mut denial, basic) {
-        return stop;
+    if !matches!(basic, Check::Off) {
+        effective = effective.saturating_add(1);
+        last_reason = AccessReason::Basic;
     }
+    if let Some(stop) = fold(
+        access.satisfy,
+        &mut denial,
+        basic,
+        AccessReason::Basic,
+        None,
+    ) {
+        return Satisfied {
+            stop,
+            reason: AccessReason::Basic,
+            error_kind: None,
+        };
+    }
+
+    let mut sub_error = None;
     let sub = if !run_auth {
         Check::Off
     } else if let Some(uri) = &access.auth_request {
-        match Box::pin(auth_sub(uri, peer, headers, gate)).await {
-            status if (200..300).contains(&status) => Check::Pass,
-            401 => Check::Deny(StatusCode::UNAUTHORIZED, None),
-            403 => Check::Deny(StatusCode::FORBIDDEN, None),
-            _ => Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
+        let mut auth = trace::start_child("access.auth_request", trace::SpanKind::Client);
+        let status =
+            trace::in_context(auth.context(), Box::pin(auth_sub(uri, peer, headers, gate))).await;
+        let (check, error_kind) = match status {
+            200..300 => (Check::Pass, None),
+            401 => (Check::Deny(StatusCode::UNAUTHORIZED, None), None),
+            403 => (Check::Deny(StatusCode::FORBIDDEN, None), None),
+            504 => (
+                Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
+                Some("timeout"),
+            ),
+            502 => (
+                Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
+                Some("connect"),
+            ),
+            _ => (
+                Check::Deny(StatusCode::INTERNAL_SERVER_ERROR, None),
+                Some("status"),
+            ),
+        };
+        if auth.is_recording() {
+            auth.set_i64("http.response.status_code", i64::from(status));
+            if let Some(kind) = error_kind {
+                auth.record_error(kind);
+            }
         }
+        if error_kind.is_some() {
+            auth.finish_with("error");
+        } else {
+            auth.finish_with("complete");
+        }
+        sub_error = error_kind;
+        check
     } else {
         Check::Off
     };
-    if let Some(stop) = fold(access.satisfy, &mut denial, sub) {
-        return stop;
+    if !matches!(sub, Check::Off) {
+        effective = effective.saturating_add(1);
+        last_reason = AccessReason::AuthRequest;
     }
-    denial
+    if let Some(stop) = fold(
+        access.satisfy,
+        &mut denial,
+        sub,
+        AccessReason::AuthRequest,
+        sub_error,
+    ) {
+        return Satisfied {
+            stop,
+            reason: AccessReason::AuthRequest,
+            error_kind: sub_error,
+        };
+    }
+
+    let error_kind = denial.as_ref().and_then(|denial| denial.error_kind);
+    let reason = match effective {
+        0 => AccessReason::None,
+        1 => last_reason,
+        _ => AccessReason::Satisfy,
+    };
+    Satisfied {
+        stop: denial,
+        reason,
+        error_kind,
+    }
 }
 
 fn fold(
     satisfy: Satisfy,
-    denial: &mut Option<(StatusCode, Option<String>)>,
+    denial: &mut Option<Denial>,
     check: Check,
-) -> Option<Option<(StatusCode, Option<String>)>> {
+    reason: AccessReason,
+    error_kind: Option<&'static str>,
+) -> Option<Option<Denial>> {
     match check {
         Check::Off => None,
         Check::Pass => match satisfy {
@@ -1875,23 +2179,39 @@ fn fold(
             Satisfy::All => None,
         },
         Check::Deny(status, realm) => match satisfy {
-            Satisfy::All => Some(Some((status, realm))),
+            Satisfy::All => Some(Some(Denial {
+                status,
+                realm,
+                reason,
+                error_kind,
+            })),
             Satisfy::Any => {
-                *denial = Some(prefer_unauthorized(denial.take(), status, realm));
+                *denial = Some(prefer_unauthorized(
+                    denial.take(),
+                    Denial {
+                        status,
+                        realm,
+                        reason,
+                        error_kind,
+                    },
+                ));
                 None
             }
         },
     }
 }
 
-fn prefer_unauthorized(
-    previous: Option<(StatusCode, Option<String>)>,
-    status: StatusCode,
-    realm: Option<String>,
-) -> (StatusCode, Option<String>) {
+fn prefer_unauthorized(previous: Option<Denial>, current: Denial) -> Denial {
     match previous {
-        Some((StatusCode::UNAUTHORIZED, old)) => (StatusCode::UNAUTHORIZED, old.or(realm)),
-        _ => (status, realm),
+        Some(mut old) if old.status == StatusCode::UNAUTHORIZED => {
+            if old.realm.is_none() && current.realm.is_some() {
+                old.realm = current.realm;
+                old.reason = current.reason;
+                old.error_kind = current.error_kind;
+            }
+            old
+        }
+        _ => current,
     }
 }
 
@@ -2968,8 +3288,7 @@ async fn filtered_file(
     };
     let mode = spec.image;
     let quality = spec.jpeg_quality;
-    let outcome =
-        tokio::task::spawn_blocking(move || extra::filter_image(&bytes, mode, quality)).await;
+    let outcome = extra::filter_image_blocking(bytes, mode, quality).await;
     match outcome {
         Ok(Ok(extra::ImageOut::Empty)) => empty_status(StatusCode::NO_CONTENT),
         Ok(Ok(extra::ImageOut::Bytes { content_type, body })) => {
@@ -3009,9 +3328,7 @@ async fn transformed_file(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let params = params.to_vec();
-    let outcome =
-        tokio::task::spawn_blocking(move || extra::transform_xml(&dir, &sheet, &doc, &params))
-            .await;
+    let outcome = extra::transform_xml_blocking(dir, sheet, doc, params).await;
     match outcome {
         Ok(Ok(out)) => bytes_response(
             StatusCode::OK,
@@ -5562,5 +5879,596 @@ mod tests {
         assert_eq!(spans.len(), 1, "unsampled 5xx должен сохраняться tail");
         assert_eq!(spans[0].outcome, "complete");
         assert_eq!(trace_i64(&spans[0], "http.response.status_code"), Some(502));
+    }
+
+    fn trace_text<'a>(span: &'a trace::SpanData, key: &str) -> Option<&'a str> {
+        span.attributes.iter().find_map(|attribute| {
+            match (attribute.key == key, &attribute.value) {
+                (true, trace::AttributeValue::Str(value)) => Some(value.as_str()),
+                _ => None,
+            }
+        })
+    }
+
+    fn trace_flag(span: &trace::SpanData, key: &str) -> Option<bool> {
+        span.attributes.iter().find_map(|attribute| {
+            match (attribute.key == key, &attribute.value) {
+                (true, trace::AttributeValue::Bool(value)) => Some(*value),
+                _ => None,
+            }
+        })
+    }
+
+    fn span_by_name<'a>(spans: &'a [trace::SpanData], name: &str) -> Option<&'a trace::SpanData> {
+        spans.iter().find(|span| span.name == name)
+    }
+
+    fn access_check_under_root(spans: &[trace::SpanData]) -> &trace::SpanData {
+        let root = spans
+            .iter()
+            .find(|span| span.name == "http.request")
+            .expect("http.request root");
+        spans
+            .iter()
+            .find(|span| span.name == "access.check" && span.parent_span_id == Some(root.span_id))
+            .expect("access.check под http.request")
+    }
+
+    fn span_text_contains(spans: &[trace::SpanData], needle: &str) -> bool {
+        spans.iter().any(|span| {
+            span.attributes
+                .iter()
+                .any(|attribute| match &attribute.value {
+                    trace::AttributeValue::Str(value) => value.contains(needle),
+                    _ => false,
+                })
+        })
+    }
+
+    async fn trace_screen(
+        access: &crate::access::Access,
+        sites: &[Site],
+        peer: SocketAddr,
+        headers: &HeaderMap,
+    ) -> (Option<(StatusCode, Option<String>)>, Vec<trace::SpanData>) {
+        let (root, capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 64);
+        let context = root.context();
+        let live = extra::Live::new();
+        let gate = Gate {
+            sites,
+            max_body: 1 << 20,
+            max_header: 64 * 1024,
+            live: &live,
+            https: false,
+        };
+        let screened = trace::in_context(context, screen(access, peer, headers, gate, true)).await;
+        let Screened { guard, stop, .. } = screened;
+        drop(guard);
+        root.finish();
+        (stop, trace_spans(&capture))
+    }
+
+    fn basic_auth_fixture(realm: &str, user: &str, password: &str) -> crate::access::BasicAuth {
+        let digest =
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
+        let mut hash = [0u8; 20];
+        hash.copy_from_slice(digest.as_ref());
+        crate::access::BasicAuth {
+            realm: realm.to_string(),
+            users: Arc::new(vec![crate::access::BasicUser {
+                name: user.to_string(),
+                hash,
+            }]),
+        }
+    }
+
+    fn req_limit_access(
+        rate: i64,
+        burst: u32,
+        nodelay: bool,
+        status: u16,
+    ) -> crate::access::Access {
+        let mut zones = crate::access::Zones::default();
+        zones.insert_req(
+            "requests".to_string(),
+            crate::access::KeyKind::Binary,
+            1024,
+            rate,
+        );
+        let zone = zones.req("requests").unwrap();
+        crate::access::Access {
+            req: vec![crate::access::ReqLimit {
+                zone,
+                burst,
+                nodelay,
+            }],
+            req_status: status,
+            ..crate::access::Access::default()
+        }
+    }
+
+    fn auth_request_config(backend: SocketAddr) -> String {
+        format!(
+            "events {{ worker_connections 64; }}\n\
+             http {{\n\
+             proxy_connect_timeout 1s;\n\
+             proxy_read_timeout 1s;\n\
+             proxy_send_timeout 1s;\n\
+             server {{\n\
+             listen 127.0.0.1:0;\n\
+             server_name app.test;\n\
+             location / {{\n\
+             root .;\n\
+             auth_request /auth?canary=auth-request-uri-canary;\n\
+             }}\n\
+             location = /auth {{\n\
+             proxy_pass http://{backend};\n\
+             }}\n\
+             }}\n\
+             }}\n"
+        )
+    }
+
+    fn auth_request_fixture(
+        backend: SocketAddr,
+    ) -> (
+        tempfile::TempDir,
+        crate::config::Config,
+        crate::access::Access,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, auth_request_config(backend)).unwrap();
+        let config = crate::config::load(&path).unwrap();
+        let access = config.sites[0]
+            .locations
+            .iter()
+            .find(|location| location.access.auth_request.is_some())
+            .expect("location с auth_request")
+            .access
+            .clone();
+        (dir, config, access)
+    }
+
+    fn auth_request_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, header::HeaderValue::from_static("app.test"));
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Basic Y2FuYXJ5LWF1dGgtaGVhZGVy"),
+        );
+        headers.insert(
+            header::COOKIE,
+            header::HeaderValue::from_static("session=auth-cookie-canary"),
+        );
+        headers
+    }
+
+    async fn auth_backend(reply: &'static str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn access_check_traces_ip_rule_allow_and_deny_without_client_data() {
+        let headers = HeaderMap::new();
+        let peer: SocketAddr = "203.0.113.9:4242".parse().unwrap();
+
+        let allow = crate::access::Access {
+            rules: vec![crate::access::Rule {
+                allow: true,
+                target: crate::access::Target::All,
+            }],
+            ..crate::access::Access::default()
+        };
+        let (stop, spans) = trace_screen(&allow, &[], peer, &headers).await;
+        assert!(stop.is_none());
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("allow"));
+        assert_eq!(trace_text(check, "reason"), Some("ip_rules"));
+        assert_eq!(check.outcome, "complete");
+        assert_eq!(trace_i64(check, "wait_ms"), Some(0));
+        assert_eq!(trace_i64(check, "http.response.status_code"), None);
+        assert_eq!(trace_flag(check, "error"), None);
+        assert!(span_by_name(&spans, "access.limit_conn").is_none());
+        assert!(span_by_name(&spans, "access.limit_req").is_none());
+        assert!(span_by_name(&spans, "access.auth_request").is_none());
+
+        let deny = crate::access::Access {
+            rules: vec![crate::access::Rule {
+                allow: false,
+                target: crate::access::Target::All,
+            }],
+            ..crate::access::Access::default()
+        };
+        let (stop, spans) = trace_screen(&deny, &[], peer, &headers).await;
+        let (status, realm) = stop.expect("deny all должен остановить доступ");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(realm.is_none());
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("deny"));
+        assert_eq!(trace_text(check, "reason"), Some("ip_rules"));
+        assert_eq!(trace_i64(check, "http.response.status_code"), Some(403));
+        assert_eq!(check.outcome, "complete", "403 — решение deny, не ошибка");
+        assert_eq!(trace_flag(check, "error"), None);
+        assert_eq!(trace_text(check, "error.kind"), None);
+        assert!(!span_text_contains(&spans, "203.0.113.9"));
+    }
+
+    #[tokio::test]
+    async fn access_check_basic_challenge_and_pass_hide_credentials() {
+        let access = crate::access::Access {
+            basic: Some(basic_auth_fixture(
+                "Restricted Realm",
+                "canary-user",
+                "canary-pass",
+            )),
+            ..crate::access::Access::default()
+        };
+        let peer: SocketAddr = "198.51.100.7:5555".parse().unwrap();
+        let token = "Y2FuYXJ5LXVzZXI6Y2FuYXJ5LXBhc3M=";
+        let cookie = "session=basic-cookie-canary";
+        let with_headers = |authorization: Option<String>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = authorization {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    header::HeaderValue::from_str(&value).unwrap(),
+                );
+            }
+            headers.insert(header::COOKIE, header::HeaderValue::from_static(cookie));
+            headers
+        };
+
+        let headers = with_headers(None);
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        let (status, realm) = stop.expect("без Authorization должен быть challenge");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(realm.as_deref(), Some("Restricted Realm"));
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("challenge"));
+        assert_eq!(trace_text(check, "reason"), Some("basic"));
+        assert_eq!(trace_i64(check, "http.response.status_code"), Some(401));
+        assert_eq!(check.outcome, "complete");
+        assert_eq!(trace_flag(check, "error"), None);
+        for secret in [
+            "canary-user",
+            "canary-pass",
+            token,
+            cookie,
+            "Restricted Realm",
+        ] {
+            assert!(
+                !span_text_contains(&spans, secret),
+                "секрет в атрибутах: {secret}"
+            );
+        }
+
+        let headers = with_headers(Some(format!("Basic {token}")));
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_none(), "верный Basic должен пропустить");
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("allow"));
+        assert_eq!(trace_text(check, "reason"), Some("basic"));
+        assert_eq!(check.outcome, "complete");
+        assert_eq!(trace_flag(check, "error"), None);
+        for secret in [
+            "canary-user",
+            "canary-pass",
+            token,
+            cookie,
+            "Authorization",
+            "Basic ",
+        ] {
+            assert!(
+                !span_text_contains(&spans, secret),
+                "секрет в атрибутах: {secret}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn access_check_conn_limit_reports_limit_decision_and_recovers() {
+        let peer: SocketAddr = "192.0.2.10:1234".parse().unwrap();
+        let headers = HeaderMap::new();
+        let mut zones = crate::access::Zones::default();
+        zones.insert_conn(
+            "conn_zone".to_string(),
+            crate::access::KeyKind::Binary,
+            1024,
+        );
+        let zone = zones.conn("conn_zone").unwrap();
+        let access = crate::access::Access {
+            conn: vec![crate::access::ConnLimit { zone, limit: 1 }],
+            ..crate::access::Access::default()
+        };
+        let held = crate::access::acquire_conn(&access, peer.ip()).unwrap();
+        assert!(!held.is_empty());
+
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        let (status, realm) = stop.expect("лимит соединений должен остановить");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(realm.is_none());
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("deny"));
+        assert_eq!(trace_text(check, "reason"), Some("limit_conn"));
+        assert_eq!(trace_i64(check, "http.response.status_code"), Some(503));
+        assert_eq!(check.outcome, "error");
+        assert_eq!(trace_flag(check, "error"), Some(true));
+        assert_eq!(trace_text(check, "error.kind"), Some("limit"));
+        assert_eq!(trace_i64(check, "wait_ms"), Some(0));
+
+        let limit = span_by_name(&spans, "access.limit_conn").expect("access.limit_conn");
+        assert_eq!(limit.parent_span_id, Some(check.span_id));
+        assert_eq!(trace_flag(limit, "acquired"), Some(false));
+        assert_eq!(trace_i64(limit, "wait_ms"), Some(0));
+        assert_eq!(trace_i64(limit, "limit.zones"), Some(1));
+        assert_eq!(trace_i64(limit, "limit.max"), Some(1));
+        assert_eq!(limit.outcome, "error");
+        assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
+        assert_eq!(trace_i64(limit, "http.response.status_code"), Some(503));
+        assert!(span_by_name(&spans, "access.limit_req").is_none());
+        assert!(!span_text_contains(&spans, "192.0.2.10"));
+        assert!(!span_text_contains(&spans, "conn_zone"));
+
+        drop(held);
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(
+            stop.is_none(),
+            "после освобождения слота доступ должен вернуться"
+        );
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("allow"));
+        assert_eq!(trace_text(check, "reason"), Some("none"));
+        assert_eq!(check.outcome, "complete");
+        assert_eq!(trace_flag(check, "error"), None);
+        let limit = span_by_name(&spans, "access.limit_conn").unwrap();
+        assert_eq!(trace_flag(limit, "acquired"), Some(true));
+        assert_eq!(limit.outcome, "complete");
+        assert_eq!(trace_text(limit, "error.kind"), None);
+    }
+
+    #[tokio::test]
+    async fn access_check_req_limit_allows_delays_and_reports_excess() {
+        let peer: SocketAddr = "192.0.2.20:1234".parse().unwrap();
+        let client = peer.ip();
+        let headers = HeaderMap::new();
+
+        let access = req_limit_access(10_000, 1, false, 429);
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_none(), "первый запрос проходит без задержки");
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("allow"));
+        assert_eq!(trace_text(check, "reason"), Some("none"));
+        assert_eq!(trace_i64(check, "wait_ms"), Some(0));
+        let limit = span_by_name(&spans, "access.limit_req").expect("access.limit_req");
+        assert_eq!(limit.parent_span_id, Some(check.span_id));
+        assert_eq!(trace_flag(limit, "allowed"), Some(true));
+        assert_eq!(trace_flag(limit, "delayed"), Some(false));
+        assert_eq!(trace_flag(limit, "excess"), Some(false));
+        assert_eq!(trace_i64(limit, "wait_ms"), Some(0));
+        assert_eq!(limit.outcome, "complete");
+        assert_eq!(trace_i64(limit, "limit.burst"), Some(1));
+        assert_eq!(trace_i64(limit, "limit.zones"), Some(1));
+
+        // charge_req планирует паузу; screen обязан дождаться её и только потом allow.
+        let access = req_limit_access(10_000, 1, false, 429);
+        let charged = crate::access::charge_req(&access, client).unwrap();
+        assert!(charged.is_empty(), "первый вызов создаёт слот без паузы");
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_none());
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("allow"));
+        let waited = trace_i64(check, "wait_ms").unwrap();
+        assert!(waited > 0, "ожидание должно попасть в wait_ms");
+        let limit = span_by_name(&spans, "access.limit_req").unwrap();
+        assert_eq!(trace_flag(limit, "allowed"), Some(true));
+        assert_eq!(trace_flag(limit, "delayed"), Some(true));
+        assert_eq!(trace_flag(limit, "excess"), Some(false));
+        assert_eq!(trace_i64(limit, "wait_ms"), Some(waited));
+        assert_eq!(limit.outcome, "complete");
+        assert!(limit.duration_ms >= u64::try_from(waited).unwrap());
+
+        // Превышение burst: decision deny/limit + error.kind limit на обоих спанах.
+        let access = req_limit_access(1_000, 0, false, 429);
+        let (stop, _spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_none(), "первый запрос без задержки");
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        let (status, realm) = stop.expect("превышение limit_req должно остановить");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(realm.is_none());
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("deny"));
+        assert_eq!(trace_text(check, "reason"), Some("limit_req"));
+        assert_eq!(trace_i64(check, "http.response.status_code"), Some(429));
+        assert_eq!(check.outcome, "error");
+        assert_eq!(trace_flag(check, "error"), Some(true));
+        assert_eq!(trace_text(check, "error.kind"), Some("limit"));
+        let limit = span_by_name(&spans, "access.limit_req").unwrap();
+        assert_eq!(limit.parent_span_id, Some(check.span_id));
+        assert_eq!(trace_flag(limit, "allowed"), Some(false));
+        assert_eq!(trace_flag(limit, "delayed"), Some(false));
+        assert_eq!(trace_flag(limit, "excess"), Some(true));
+        assert_eq!(limit.outcome, "error");
+        assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
+        assert_eq!(trace_i64(limit, "http.response.status_code"), Some(429));
+        assert!(span_by_name(&spans, "access.limit_conn").is_none());
+        assert!(!span_text_contains(&spans, "192.0.2.20"));
+    }
+
+    #[tokio::test]
+    async fn access_check_and_req_limit_are_aborted_when_wait_is_cancelled() {
+        let peer: SocketAddr = "192.0.2.40:1234".parse().unwrap();
+        let headers = HeaderMap::new();
+        let access = req_limit_access(1_000, 1, false, 429);
+        let charged = crate::access::charge_req(&access, peer.ip()).unwrap();
+        assert!(charged.is_empty());
+
+        let (root, capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 64);
+        let context = root.context();
+        let live = extra::Live::new();
+        let gate = Gate {
+            sites: &[],
+            max_body: 1 << 20,
+            max_header: 64 * 1024,
+            live: &live,
+            https: false,
+        };
+        let mut fut = Box::pin(trace::in_context(
+            context,
+            screen(&access, peer, &headers, gate, true),
+        ));
+        let timed = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+        assert!(timed.is_err(), "screen должен ещё спать по limit_req");
+        drop(fut);
+        root.finish();
+
+        let spans = trace_spans(&capture);
+        let check = access_check_under_root(&spans);
+        assert_eq!(check.outcome, "aborted");
+        let limit = span_by_name(&spans, "access.limit_req").expect("access.limit_req");
+        assert_eq!(limit.outcome, "aborted");
+        assert_eq!(limit.parent_span_id, Some(check.span_id));
+        assert_eq!(trace_flag(limit, "delayed"), Some(true));
+        assert!(trace_i64(limit, "wait_ms").unwrap() >= 900);
+        assert_eq!(
+            trace_text(check, "decision"),
+            None,
+            "решение не принято до отмены"
+        );
+    }
+
+    #[tokio::test]
+    async fn access_check_auth_request_status_is_traced_without_uri_or_headers() {
+        let (addr, backend) = auth_backend(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (dir, config, access) = auth_request_fixture(addr);
+        let headers = auth_request_headers();
+        let peer: SocketAddr = "192.0.2.30:4321".parse().unwrap();
+        let (stop, spans) = trace_screen(&access, &config.sites, peer, &headers).await;
+        backend.await.unwrap();
+        drop(dir);
+
+        let (status, realm) = stop.expect("403 auth backend должен запретить");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(realm.is_none());
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("deny"));
+        assert_eq!(trace_text(check, "reason"), Some("auth_request"));
+        assert_eq!(trace_i64(check, "http.response.status_code"), Some(403));
+        assert_eq!(check.outcome, "complete");
+        assert_eq!(trace_flag(check, "error"), None);
+
+        let auth = span_by_name(&spans, "access.auth_request").expect("access.auth_request");
+        assert_eq!(auth.parent_span_id, Some(check.span_id));
+        assert_eq!(auth.trace_id, check.trace_id);
+        assert_eq!(trace_i64(auth, "http.response.status_code"), Some(403));
+        assert_eq!(auth.outcome, "complete");
+        assert_eq!(trace_flag(auth, "error"), None);
+        let nested = spans
+            .iter()
+            .find(|span| span.name == "access.check" && span.parent_span_id == Some(auth.span_id))
+            .expect("вложенный access.check для location auth_request");
+        assert_eq!(trace_text(nested, "decision"), Some("allow"));
+        assert_eq!(trace_text(nested, "reason"), Some("none"));
+        for secret in [
+            "auth-request-uri-canary",
+            "auth-cookie-canary",
+            "Y2FuYXJ5LWF1dGgtaGVhZGVy",
+            "192.0.2.30",
+            "/auth",
+        ] {
+            assert!(
+                !span_text_contains(&spans, secret),
+                "секрет в атрибутах: {secret}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn access_check_auth_request_timeout_is_classified_as_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slow = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let (dir, mut config, access) = auth_request_fixture(addr);
+        for location in &mut config.sites[0].locations {
+            if let Some(proxy) = location.proxy.as_mut() {
+                proxy.read_timeout = Duration::from_millis(100);
+            }
+        }
+        let headers = auth_request_headers();
+        let peer: SocketAddr = "192.0.2.31:4321".parse().unwrap();
+        let started = Instant::now();
+        let (stop, spans) = trace_screen(&access, &config.sites, peer, &headers).await;
+        let elapsed = started.elapsed();
+        slow.abort();
+        drop(dir);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "таймаут должен сработать раньше 5s: {elapsed:?}"
+        );
+
+        let (status, realm) = stop.expect("таймаут auth backend должен запретить");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(realm.is_none());
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("deny"));
+        assert_eq!(trace_text(check, "reason"), Some("auth_request"));
+        assert_eq!(trace_i64(check, "http.response.status_code"), Some(500));
+        assert_eq!(check.outcome, "error");
+        assert_eq!(trace_flag(check, "error"), Some(true));
+        assert_eq!(trace_text(check, "error.kind"), Some("timeout"));
+
+        let auth = span_by_name(&spans, "access.auth_request").expect("access.auth_request");
+        assert_eq!(trace_i64(auth, "http.response.status_code"), Some(504));
+        assert_eq!(auth.outcome, "error");
+        assert_eq!(trace_flag(auth, "error"), Some(true));
+        assert_eq!(trace_text(auth, "error.kind"), Some("timeout"));
+    }
+
+    #[tokio::test]
+    async fn access_check_auth_request_backend_reset_reports_connect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reset = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+            }
+        });
+        let (dir, config, access) = auth_request_fixture(addr);
+        let headers = auth_request_headers();
+        let peer: SocketAddr = "192.0.2.32:4321".parse().unwrap();
+        let (stop, spans) = trace_screen(&access, &config.sites, peer, &headers).await;
+        reset.await.unwrap();
+        drop(dir);
+
+        let (status, _) = stop.expect("reserved auth backend должен запретить");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let check = access_check_under_root(&spans);
+        assert_eq!(trace_text(check, "decision"), Some("deny"));
+        assert_eq!(trace_text(check, "reason"), Some("auth_request"));
+        assert_eq!(trace_text(check, "error.kind"), Some("connect"));
+        assert_eq!(check.outcome, "error");
+        let auth = span_by_name(&spans, "access.auth_request").expect("access.auth_request");
+        assert_eq!(trace_i64(auth, "http.response.status_code"), Some(502));
+        assert_eq!(trace_text(auth, "error.kind"), Some("connect"));
+        assert_eq!(auth.outcome, "error");
     }
 }
