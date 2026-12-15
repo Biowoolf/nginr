@@ -14,7 +14,7 @@
 | [`main.rs`](main.rs) | Интеграционный тест `cargo test --test compat` (9 тестов). |
 | [`inventory.tsv`](inventory.tsv) | Авторитетный список: `fixture<TAB>directive`, по строке на каждую ожидаемую директиву принятой фикстуры (блоки и `include` считаются). Сейчас 183 строки, 102 уникальных имени. |
 | [`fixtures/accepted/`](fixtures/accepted) | 6 принятых шаблонов; вход — `nginx.conf` в каталоге фикстуры. |
-| [`fixtures/rejected/`](fixtures/rejected) | 12 отвергаемых шаблонов; [`cases.tsv`](fixtures/rejected/cases.tsv) задаёт `case<TAB>expected_error_contains`. |
+| [`fixtures/rejected/`](fixtures/rejected) | 11 отвергаемых шаблонов; [`cases.tsv`](fixtures/rejected/cases.tsv) задаёт `case<TAB>expected_error_contains`. |
 | [`fixtures/pki/`](fixtures/pki) | Тестовый self-signed CA + серверный сертификат/ключ (`example.test`, `localhost`). Сгенерированы `rcgen` только для этих тестов; **не секрет и не для повторного использования**. |
 | [`scripts/compat/`](../../scripts/compat) | Обёртки `run.ps1` / `run.sh` вокруг `cargo test --offline --locked --test compat`. |
 
@@ -27,7 +27,7 @@
 | `static-mime` | `include mime.types` с полным блоком `types { ... }`; `default_type`, `root`/`index`, `try_files`, `location` exact/prefix/regex, `error_page`, `expires`, `add_header ... always`, `access_log off`, `log_format`, `gzip*`, `large_client_header_buffers`, таймауты и P0-04 hints (`sendfile`, `tcp_nopush`, `tcp_nodelay`, `types_hash_max_size`, `server_names_hash_bucket_size`). |
 | `tls-https` | Два `listen ... ssl`: TLS 1.2/1.3, allowlist `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_ecdh_curve`, `ssl_session_cache`/`_timeout`/`_tickets`, `ssl_certificate*`, `http2 on` + `http2_*`; отдельный listener с `ssl_verify_client optional`, `ssl_client_certificate`, `ssl_trusted_certificate`. |
 | `reverse-proxy` | `upstream` с `keepalive`, weight/`max_fails`/`fail_timeout`/`backup`; `proxy_pass`, `proxy_http_version 1.1`, разрешённые формы `proxy_set_header` (включая пустой `Connection`), `proxy_hide_header`, `proxy_redirect off`, таймауты/`proxy_next_upstream`; `proxy_cache_path` + зона и `proxy_cache_*` (key/valid/methods/min_uses/lock/bypass/no_cache/stale/revalidate/background_update). Относительные include: `conf.d/http/*.conf`, `conf.d/api/*.conf` и вложенный `../common/proxy-headers.conf` относительно включающего файла. |
-| `fastcgi-php` | PHP-FPM-подобный `location ~ \.php$`: `fastcgi_pass` на upstream с `keepalive`, `fastcgi_index`, `fastcgi_split_path_info`, параметры через относительный `include fastcgi_params.conf` (подмножество stock-файла), `fastcgi_connect/read/send_timeout`, `fastcgi_next_upstream`, `fastcgi_hide_header`, `deny all` для dotfiles. |
+| `fastcgi-php` | PHP-FPM-подобный `location ~ \.php$`: `fastcgi_pass` на upstream с `keepalive`, `fastcgi_index`, `fastcgi_split_path_info`, параметры через относительный `include fastcgi_params.conf` (подмножество stock-файла), `fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name` и `$request_filename` (ROUTE-01), `fastcgi_connect/read/send_timeout`, `fastcgi_next_upstream`, `fastcgi_hide_header`, `deny all` для dotfiles. |
 | `stream-tcp` | Блок `stream`: `upstream` с `least_conn`/weight/backup, TCP-listen, `proxy_pass`, `allow`/`deny`, таймауты/`proxy_next_upstream`, отдельный listener с `ssl_preread on` (passthrough без терминации TLS). |
 | `mail-submission` | Блок `mail`: `auth_http`, `auth_http_timeout`, `timeout`, `proxy_timeout`, `max_errors`, `starttls on`, `ssl_certificate*`, `ssl_protocols`; SMTP/IMAP/POP3 listeners. |
 
@@ -40,7 +40,6 @@ stderr `nginr --test`; CLI обязан вернуть код 1 и ничего 
 |---|---|---|
 | `brotli` | Сторонняя модульная директива; неизвестная директива. | `brotli` |
 | `fastcgi-cache` | Кэш FastCGI вне текущего профиля (P2-03). | `fastcgi_cache` |
-| `fastcgi-document-root-variable` | `fastcgi_param` поддержан, но stock-переменной `$document_root` ещё нет; отказ, чтобы не отдать пустой `SCRIPT_FILENAME`. | `$document_root` |
 | `hint-invalid-value` | Compatibility hint `sendfile` с неверным значением: no-op всё равно валидируется строго. | `sendfile` |
 | `http2-push` | `http2_push on` намеренно не поддержан (принимается только `off`). | `http2_push` |
 | `included-unknown` | Неподдерживаемая директива лежит во включаемом файле: include не обходит gate, ошибка указывает на включённый файл. | `client_body_buffer_size` |

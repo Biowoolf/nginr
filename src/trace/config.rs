@@ -1,6 +1,12 @@
 //! Конфигурация трассировки из окружения, её пределы и типы режимов.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
+use rustls::RootCertStore;
 
 const DEFAULT_SLOW_MS: u64 = 1_000;
 const DEFAULT_MAX_SPANS_PER_TRACE: usize = 64;
@@ -18,6 +24,39 @@ const MAX_BATCH_INTERVAL_MS: u64 = 60_000;
 const MIN_SPANS_PER_TRACE: usize = 2;
 const MAX_SPANS_PER_TRACE: usize = 4_096;
 const MAX_TIMEOUT_MS: u64 = 600_000;
+/// Число повторных попыток экспорта по умолчанию: поведение без ретраев.
+const DEFAULT_EXPORT_RETRIES: u64 = 0;
+pub(super) const MAX_EXPORT_RETRIES: u32 = 10;
+/// Базовая задержка перед первой повторной попыткой, мс.
+const DEFAULT_EXPORT_BACKOFF_MS: u64 = 100;
+const MIN_EXPORT_BACKOFF_MS: u64 = 1;
+pub(super) const MAX_EXPORT_BACKOFF_MS: u64 = 60_000;
+/// Предел размера PEM-файла корней (как у TLS/gRPC).
+const MAX_CA_BYTES: u64 = 1024 * 1024;
+
+/// Провалидированные корневые сертификаты `NGINR_TRACE_CA_CERTIFICATE`.
+///
+/// Хранятся отдельно от `TraceConfig`: так конфигурация остаётся `Clone +
+/// Debug`, а транспорт получает уже разобранный и проверенный набор корней.
+#[derive(Clone)]
+pub(crate) struct TraceCa {
+    roots: Arc<RootCertStore>,
+}
+
+impl TraceCa {
+    pub(crate) fn roots(&self) -> &RootCertStore {
+        &self.roots
+    }
+}
+
+impl std::fmt::Debug for TraceCa {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TraceCa")
+            .field("roots", &self.roots.roots.len())
+            .finish()
+    }
+}
 
 /// Разобранный адрес OTLP/HTTP-коллектора.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,6 +271,17 @@ pub struct TraceConfig {
     pub service_name: String,
     pub protocol: TraceProtocol,
     pub tail: TraceTail,
+    /// Число повторных попыток экспорта батча после первой неудачи, 0..=10.
+    /// По умолчанию 0 — ровно одна попытка, как до TRACE-EXPORT-01.
+    pub export_retries: u32,
+    /// Базовая задержка перед первой повторной попыткой (1..=60000 мс).
+    /// Последующие задержки удваиваются; каждая отдельная задержка не больше
+    /// 60000 мс.
+    pub export_backoff: Duration,
+    /// Путь из `NGINR_TRACE_CA_CERTIFICATE` (PEM), если переменная задана.
+    pub ca_certificate: Option<PathBuf>,
+    /// Разобранные корни из `ca_certificate`; `None` — встроенные webpki-roots.
+    pub(crate) custom_ca: Option<TraceCa>,
 }
 
 impl Default for TraceConfig {
@@ -248,6 +298,10 @@ impl Default for TraceConfig {
             service_name: DEFAULT_SERVICE_NAME.to_string(),
             protocol: TraceProtocol::Json,
             tail: TraceTail::Errors,
+            export_retries: 0,
+            export_backoff: Duration::from_millis(DEFAULT_EXPORT_BACKOFF_MS),
+            ca_certificate: None,
+            custom_ca: None,
         }
     }
 }
@@ -304,6 +358,35 @@ impl TraceConfig {
         );
         let timeout_ms = number_env(&get, "NGINR_TRACE_TIMEOUT_MS", DEFAULT_TIMEOUT_MS)?;
         let timeout = Duration::from_millis(timeout_ms.clamp(1, MAX_TIMEOUT_MS));
+        let export_retries =
+            number_env(&get, "NGINR_TRACE_EXPORT_RETRIES", DEFAULT_EXPORT_RETRIES)?;
+        let export_retries = u32::try_from(export_retries)
+            .unwrap_or(u32::MAX)
+            .min(MAX_EXPORT_RETRIES);
+        let backoff_ms = number_env(
+            &get,
+            "NGINR_TRACE_EXPORT_BACKOFF_MS",
+            DEFAULT_EXPORT_BACKOFF_MS,
+        )?;
+        let export_backoff =
+            Duration::from_millis(backoff_ms.clamp(MIN_EXPORT_BACKOFF_MS, MAX_EXPORT_BACKOFF_MS));
+        let (ca_certificate, custom_ca) = match get("NGINR_TRACE_CA_CERTIFICATE")? {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("NGINR_TRACE_CA_CERTIFICATE: пустое значение".to_string());
+                }
+                let path = PathBuf::from(trimmed);
+                let roots = load_ca_roots(&path)?;
+                (
+                    Some(path),
+                    Some(TraceCa {
+                        roots: Arc::new(roots),
+                    }),
+                )
+            }
+            None => (None, None),
+        };
         let protocol = match get("NGINR_TRACE_PROTOCOL")? {
             Some(raw) => TraceProtocol::parse(&raw).ok_or_else(|| {
                 format!(
@@ -353,8 +436,68 @@ impl TraceConfig {
             service_name,
             protocol,
             tail,
+            export_retries,
+            export_backoff,
+            ca_certificate,
+            custom_ca,
         })
     }
+}
+
+/// Прочитать PEM-корни из файла. Ошибка означает некорректную конфигурацию:
+/// `init()` в этом случае оставляет трассировку выключенной. Поддерживаются
+/// только PEM-сертификаты; файл больше 1 МиБ отклоняется.
+fn load_ca_roots(path: &Path) -> Result<RootCertStore, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| format!("NGINR_TRACE_CA_CERTIFICATE: нет файла {}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "NGINR_TRACE_CA_CERTIFICATE: не обычный файл: {}",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_CA_BYTES {
+        return Err(format!(
+            "NGINR_TRACE_CA_CERTIFICATE: файл больше 1 МиБ: {}",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|_| {
+        format!(
+            "NGINR_TRACE_CA_CERTIFICATE: не удалось прочитать {}",
+            path.display()
+        )
+    })?;
+    let certs = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            format!(
+                "NGINR_TRACE_CA_CERTIFICATE: PEM не разобран: {}",
+                path.display()
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(format!(
+            "NGINR_TRACE_CA_CERTIFICATE: нет PEM-сертификатов: {}",
+            path.display()
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        roots.add(cert).map_err(|_| {
+            format!(
+                "NGINR_TRACE_CA_CERTIFICATE: сертификат не принят: {}",
+                path.display()
+            )
+        })?;
+    }
+    if roots.is_empty() {
+        return Err(format!(
+            "NGINR_TRACE_CA_CERTIFICATE: нет корневых сертификатов: {}",
+            path.display()
+        ));
+    }
+    Ok(roots)
 }
 
 fn env_value(name: &str) -> Result<Option<String>, String> {

@@ -40,15 +40,15 @@
 
 | Файл | Ответственность | Строк |
 |---|---|---|
-| [mod.rs](../src/trace/mod.rs) | Документация, объявления подмодулей, реэкспорт прежнего API (`trace::Span`, `start_*`, `RemoteState`, `init`, `stats`, OTLP-функции и др.). | 81 |
-| [config.rs](../src/trace/config.rs) | Переменные `NGINR_TRACE_*`, значения по умолчанию/пределы, `TraceConfig`, `TraceEndpoint`, `TraceProtocol`, `TraceTail`. | 358 |
+| [mod.rs](../src/trace/mod.rs) | Документация, объявления подмодулей, реэкспорт прежнего API (`trace::Span`, `start_*`, `RemoteState`, `init`, `stats`, OTLP-функции и др.); TRACE-EXPORT-01 re-export. | 123 |
+| [config.rs](../src/trace/config.rs) | Переменные `NGINR_TRACE_*`, значения по умолчанию/пределы, `TraceConfig`, `TraceEndpoint`, `TraceProtocol`, `TraceTail`; `NGINR_TRACE_CA_CERTIFICATE`, `EXPORT_RETRIES`/`BACKOFF_MS`. | 527 |
 | [propagation.rs](../src/trace/propagation.rs) | Строгий разбор и валидация W3C `traceparent`, `tracestate`, `baggage`; `RemoteState`. | 279 |
 | [model.rs](../src/trace/model.rs) | `TraceContext`, атрибуты, `SpanKind`, `SpanData`, `TraceBatch`, `Recorder`, жизненный цикл `Span`, task-local `in_context`/`current`, `start_*` и сэмплирование. | 797 |
 | [otlp.rs](../src/trace/otlp.rs) | Чистые кодировщики OTLP: JSON и ручной protobuf wire-encoder. | 227 |
-| [transport.rs](../src/trace/transport.rs) | Сетевой слой OTLP: TCP/TLS, HTTP/1.1 POST, gRPC поверх HTTP/2. | 226 |
-| [export.rs](../src/trace/export.rs) | Счётчики/`TraceStats`, очередь, worker и батчинг, `init`/`shutdown`, внутренний буфер, тестовые конструкторы root-спанов. | 460 |
+| [transport.rs](../src/trace/transport.rs) | Сетевой слой OTLP: custom CA PEM для HTTPS/gRPC h2, TCP/TLS, HTTP/1.1 POST, gRPC поверх HTTP/2. | 329 |
+| [export.rs](../src/trace/export.rs) | Счётчики/`TraceStats`, очередь, worker и батчинг, bounded retry/backoff с per-attempt timeout и `export_retries`/`export_retry_exhausted`, `init`/`shutdown`, внутренний буфер. | 715 |
 | [util.rs](../src/trace/util.rs) | Внутренние помощники: мьютекс без паники, hex/разбор идентификаторов. | 44 |
-| [tests.rs](../src/trace/tests.rs) | Модульные тесты трассировки (перенесены из старого файла без изменения сценариев). | 1 967 |
+| [tests.rs](../src/trace/tests.rs) | Модульные тесты трассировки (46 тестов; +18 TRACE-EXPORT-01, включая rcgen CA TLS collectors HTTP JSON/protobuf/gRPC h2 и retry-сценарии). | 3 032 |
 
 ## Каталог `metrics/`
 
@@ -59,10 +59,10 @@
 |---|---|---|
 | [mod.rs](../src/metrics/mod.rs) | Документация, реэкспорты, периодический снимок в `tracing` (`run_periodic`, `emit`). | 72 |
 | [config.rs](../src/metrics/config.rs) | Переменные `NGINR_METRICS_*`, разбор интервала и `EndpointConfig` (адрес/токен). | 152 |
-| [snapshot.rs](../src/metrics/snapshot.rs) | `HistogramKind`, реестр гистограмм, `observe_*`, `PhaseTimer`, модель `Snapshot` и `snapshot_json`. | 302 |
-| [prometheus.rs](../src/metrics/prometheus.rs) | Только рендер Prometheus 0.0.4: HELP/TYPE, метки, гистограммы и приближённые перцентили. | 612 |
+| [snapshot.rs](../src/metrics/snapshot.rs) | `HistogramKind`, реестр гистограмм, `observe_*`, `PhaseTimer`, модель `Snapshot` (включая `export_retries`/`export_retry_exhausted`) и `snapshot_json`. | 328 |
+| [prometheus.rs](../src/metrics/prometheus.rs) | Рендер Prometheus 0.0.4: HELP/TYPE, метки, гистограммы и приближённые перцентили; `nginr_trace_export_retries_total`/`nginr_trace_export_retry_exhausted_total`. | 685 |
 | [endpoint.rs](../src/metrics/endpoint.rs) | Loopback/TCP HTTP-эндпоинт: чтение заголовков, bearer-auth, маршруты `/metrics`, `/metrics/prometheus`, `/healthz`. | 401 |
-| [tests.rs](../src/metrics/tests.rs) | Модульные тесты метрик; пути `include_str!` указывают на `configs/monitoring` из нового места. | 1 384 |
+| [tests.rs](../src/metrics/tests.rs) | Модульные тесты метрик (23 теста); пути `include_str!` указывают на `configs/monitoring`. | 1 491 |
 
 ## Каталог `server/`
 

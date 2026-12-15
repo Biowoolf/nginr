@@ -401,13 +401,15 @@ fn snapshot_json_includes_histogram_shapes_and_trace_fields() {
         }
     }
     let trace = value["trace"].as_object().expect("trace — объект");
-    assert_eq!(trace.len(), 18);
+    assert_eq!(trace.len(), 20);
     assert!(trace["enabled"].is_boolean(), "{trace:?}");
     for field in [
         "enqueued_traces",
         "exported_traces",
         "dropped_traces",
         "failed_exports",
+        "export_retries",
+        "export_retry_exhausted",
         "dropped_spans",
         "exported_spans",
         "queued_traces",
@@ -447,6 +449,8 @@ fn trace_metrics_maps_every_trace_stats_field() {
         batch_spans_total: 25,
         max_batch_spans: 26,
         batch_spans_last: 27,
+        export_retries: 28,
+        export_retry_exhausted: 29,
     };
     let value = serde_json::to_value(TraceMetrics::from(source)).unwrap();
     assert_eq!(value["enabled"], true);
@@ -467,7 +471,9 @@ fn trace_metrics_maps_every_trace_stats_field() {
     assert_eq!(value["batch_spans_total"], 25);
     assert_eq!(value["max_batch_spans"], 26);
     assert_eq!(value["batch_spans_last"], 27);
-    assert_eq!(value.as_object().unwrap().len(), 18);
+    assert_eq!(value["export_retries"], 28);
+    assert_eq!(value["export_retry_exhausted"], 29);
+    assert_eq!(value.as_object().unwrap().len(), 20);
 }
 
 #[test]
@@ -728,6 +734,8 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
         "exported_traces",
         "dropped_traces",
         "failed_exports",
+        "export_retries",
+        "export_retry_exhausted",
         "dropped_spans",
         "exported_spans",
         "queued_traces",
@@ -942,6 +950,8 @@ fn prometheus_text_has_help_types_all_histograms_and_valid_names() {
         ("nginr_trace_enabled", "gauge"),
         ("nginr_trace_dropped_traces", "counter"),
         ("nginr_trace_failed_exports", "counter"),
+        ("nginr_trace_export_retries_total", "counter"),
+        ("nginr_trace_export_retry_exhausted_total", "counter"),
         ("nginr_trace_queue_depth", "gauge"),
         ("nginr_trace_queue_spans", "gauge"),
         ("nginr_trace_queue_high_water", "gauge"),
@@ -1205,6 +1215,19 @@ fn prometheus_values_match_json_snapshot() {
         let metric = format!("nginr_trace_{field}");
         assert!(
             prometheus_u64(&text, &metric, "") >= trace[field].as_u64().unwrap(),
+            "{metric}"
+        );
+    }
+    for (metric, field) in [
+        ("nginr_trace_export_retries_total", "export_retries"),
+        (
+            "nginr_trace_export_retry_exhausted_total",
+            "export_retry_exhausted",
+        ),
+    ] {
+        assert_eq!(
+            prometheus_u64(&text, metric, ""),
+            trace[field].as_u64().unwrap(),
             "{metric}"
         );
     }

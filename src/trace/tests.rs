@@ -6,7 +6,8 @@ use super::util::{hex, lock};
 use super::*;
 use serde_json::Value;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -1531,7 +1532,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+async fn read_http_request<S>(stream: &mut S) -> (String, Vec<u8>)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
     let mut head_end: Option<usize> = None;
@@ -1599,6 +1603,9 @@ fn worker_config_with(
         protocol,
         batch_spans: 64,
         batch_interval: Duration::from_millis(100),
+        export_retries: 0,
+        export_backoff: Duration::from_millis(100),
+        custom_ca: None,
         counters,
     }
 }
@@ -1615,6 +1622,9 @@ fn buffering_worker_config(
         protocol: TraceProtocol::Json,
         batch_spans,
         batch_interval,
+        export_retries: 0,
+        export_backoff: Duration::from_millis(100),
+        custom_ca: None,
         counters,
     }
 }
@@ -1714,6 +1724,9 @@ async fn worker_without_endpoint_buffers_internally() {
         protocol: TraceProtocol::Json,
         batch_spans: 64,
         batch_interval: Duration::from_millis(100),
+        export_retries: 0,
+        export_backoff: Duration::from_millis(100),
+        custom_ca: None,
         counters,
     };
     tokio::time::timeout(Duration::from_secs(5), run_worker(rx, config))
@@ -1901,108 +1914,117 @@ struct GrpcCapture {
     te: Option<String>,
     grpc_encoding: Option<String>,
     body: Vec<u8>,
+    alpn: Option<String>,
 }
 
 /// Локальный h2-мок OTLP/gRPC коллектора: принимает один поток, читает
 /// тело (gRPC-фрейм) и отвечает согласно режиму. Соединение драйвится
 /// циклом `accept`, поэтому тело читается в отдельной задаче.
+async fn serve_grpc_connection<S>(socket: S, mode: GrpcMock) -> GrpcCapture
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut connection = h2::server::handshake(socket).await.unwrap();
+    let (capture_tx, capture_rx) = tokio::sync::oneshot::channel();
+    let mut capture_tx = Some(capture_tx);
+    let mut first = true;
+    while let Some(next) = connection.accept().await {
+        let Ok((request, mut respond)) = next else {
+            break;
+        };
+        if !first {
+            respond.send_reset(h2::Reason::CANCEL);
+            continue;
+        }
+        first = false;
+        let capture_tx = capture_tx.take().expect("один запрос в моке");
+        tokio::spawn(async move {
+            let (parts, mut body) = request.into_parts();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let Ok(chunk) = chunk else { break };
+                bytes.extend_from_slice(&chunk);
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            let capture = GrpcCapture {
+                method: parts.method.to_string(),
+                path: parts.uri.path().to_string(),
+                content_type: parts
+                    .headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string),
+                te: parts
+                    .headers
+                    .get("te")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string),
+                grpc_encoding: parts
+                    .headers
+                    .get("grpc-encoding")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string),
+                body: bytes,
+                alpn: None,
+            };
+            if let GrpcMock::Hang = mode {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return;
+            }
+            match mode {
+                GrpcMock::Ok | GrpcMock::Status(_) => {
+                    let response = hyper::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+                    let code = match mode {
+                        GrpcMock::Ok => "0",
+                        GrpcMock::Status(code) => code,
+                        _ => unreachable!(),
+                    };
+                    let mut trailers = hyper::HeaderMap::new();
+                    trailers.insert("grpc-status", code.parse().unwrap());
+                    send.send_trailers(trailers).unwrap();
+                }
+                GrpcMock::TrailersOnly => {
+                    let response = hyper::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .unwrap();
+                    respond.send_response(response, true).unwrap();
+                }
+                GrpcMock::MissingStatus => {
+                    let response = hyper::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap();
+                    respond.send_response(response, true).unwrap();
+                }
+                GrpcMock::HttpResponse(status) => {
+                    let response = hyper::Response::builder().status(status).body(()).unwrap();
+                    respond.send_response(response, true).unwrap();
+                }
+                GrpcMock::Hang => unreachable!(),
+            }
+            let _ = capture_tx.send(capture);
+        });
+    }
+    capture_rx
+        .await
+        .unwrap_or_else(|_| panic!("gRPC-мок не получил запрос"))
+}
+
 async fn spawn_grpc_collector(mode: GrpcMock) -> (SocketAddr, JoinHandle<GrpcCapture>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        let mut connection = h2::server::handshake(socket).await.unwrap();
-        let (capture_tx, capture_rx) = tokio::sync::oneshot::channel();
-        let mut capture_tx = Some(capture_tx);
-        let mut first = true;
-        while let Some(next) = connection.accept().await {
-            let Ok((request, mut respond)) = next else {
-                break;
-            };
-            if !first {
-                respond.send_reset(h2::Reason::CANCEL);
-                continue;
-            }
-            first = false;
-            let capture_tx = capture_tx.take().expect("один запрос в моке");
-            tokio::spawn(async move {
-                let (parts, mut body) = request.into_parts();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let Ok(chunk) = chunk else { break };
-                    bytes.extend_from_slice(&chunk);
-                    let _ = body.flow_control().release_capacity(chunk.len());
-                }
-                let capture = GrpcCapture {
-                    method: parts.method.to_string(),
-                    path: parts.uri.path().to_string(),
-                    content_type: parts
-                        .headers
-                        .get("content-type")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_string),
-                    te: parts
-                        .headers
-                        .get("te")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_string),
-                    grpc_encoding: parts
-                        .headers
-                        .get("grpc-encoding")
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_string),
-                    body: bytes,
-                };
-                if let GrpcMock::Hang = mode {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    return;
-                }
-                match mode {
-                    GrpcMock::Ok | GrpcMock::Status(_) => {
-                        let response = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .unwrap();
-                        let mut send = respond.send_response(response, false).unwrap();
-                        let code = match mode {
-                            GrpcMock::Ok => "0",
-                            GrpcMock::Status(code) => code,
-                            _ => unreachable!(),
-                        };
-                        let mut trailers = hyper::HeaderMap::new();
-                        trailers.insert("grpc-status", code.parse().unwrap());
-                        send.send_trailers(trailers).unwrap();
-                    }
-                    GrpcMock::TrailersOnly => {
-                        let response = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/grpc")
-                            .header("grpc-status", "0")
-                            .body(())
-                            .unwrap();
-                        respond.send_response(response, true).unwrap();
-                    }
-                    GrpcMock::MissingStatus => {
-                        let response = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .unwrap();
-                        respond.send_response(response, true).unwrap();
-                    }
-                    GrpcMock::HttpResponse(status) => {
-                        let response = hyper::Response::builder().status(status).body(()).unwrap();
-                        respond.send_response(response, true).unwrap();
-                    }
-                    GrpcMock::Hang => unreachable!(),
-                }
-                let _ = capture_tx.send(capture);
-            });
-        }
-        capture_rx
-            .await
-            .unwrap_or_else(|_| panic!("gRPC-мок не получил запрос"))
+        serve_grpc_connection(socket, mode).await
     });
     (address, task)
 }
@@ -2148,5 +2170,863 @@ async fn worker_grpc_timeout_counts_failed_export() {
     assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
     assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
     assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+    server.abort();
+}
+
+// ---------- TRACE-EXPORT-01: пользовательский CA и ограниченные повторы ----------
+
+fn trace_config_from_env(pairs: &[(&str, &str)]) -> Result<TraceConfig, String> {
+    let pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    TraceConfig::parse(|name| {
+        Ok(pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone()))
+    })
+}
+
+#[test]
+fn config_parses_and_clamps_retry_env() {
+    let cfg = TraceConfig::parse(|_| Ok(None)).unwrap();
+    assert_eq!(cfg.export_retries, 0);
+    assert_eq!(cfg.export_backoff, Duration::from_millis(100));
+    assert_eq!(cfg.ca_certificate, None);
+    assert!(cfg.custom_ca.is_none());
+
+    let cfg = trace_config_from_env(&[
+        ("NGINR_TRACE_EXPORT_RETRIES", "3"),
+        ("NGINR_TRACE_EXPORT_BACKOFF_MS", "250"),
+    ])
+    .unwrap();
+    assert_eq!(cfg.export_retries, 3);
+    assert_eq!(cfg.export_backoff, Duration::from_millis(250));
+
+    let cfg = trace_config_from_env(&[
+        ("NGINR_TRACE_EXPORT_RETRIES", "999999"),
+        ("NGINR_TRACE_EXPORT_BACKOFF_MS", "999999999"),
+    ])
+    .unwrap();
+    assert_eq!(cfg.export_retries, 10);
+    assert_eq!(cfg.export_backoff, Duration::from_millis(60_000));
+
+    let cfg = trace_config_from_env(&[("NGINR_TRACE_EXPORT_BACKOFF_MS", "0")]).unwrap();
+    assert_eq!(cfg.export_backoff, Duration::from_millis(1));
+    let cfg = trace_config_from_env(&[("NGINR_TRACE_EXPORT_RETRIES", "0")]).unwrap();
+    assert_eq!(cfg.export_retries, 0);
+
+    for (name, raw) in [
+        ("NGINR_TRACE_EXPORT_RETRIES", ""),
+        ("NGINR_TRACE_EXPORT_RETRIES", "abc"),
+        ("NGINR_TRACE_EXPORT_RETRIES", "-1"),
+        ("NGINR_TRACE_EXPORT_RETRIES", "1.5"),
+        ("NGINR_TRACE_EXPORT_BACKOFF_MS", ""),
+        ("NGINR_TRACE_EXPORT_BACKOFF_MS", "abc"),
+        ("NGINR_TRACE_EXPORT_BACKOFF_MS", "-1"),
+        ("NGINR_TRACE_EXPORT_BACKOFF_MS", "1.5"),
+    ] {
+        assert!(
+            trace_config_from_env(&[(name, raw)]).is_err(),
+            "{name}={raw:?} должен отклоняться"
+        );
+    }
+}
+
+#[test]
+fn retry_delay_is_exponential_and_capped() {
+    let base = Duration::from_millis(100);
+    assert_eq!(
+        super::export::retry_delay(base, 0),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        super::export::retry_delay(base, 1),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        super::export::retry_delay(base, 2),
+        Duration::from_millis(400)
+    );
+    assert_eq!(
+        super::export::retry_delay(Duration::from_millis(10_000), 4),
+        Duration::from_millis(60_000)
+    );
+    assert_eq!(
+        super::export::retry_delay(Duration::from_secs(60), 10),
+        Duration::from_millis(60_000)
+    );
+}
+
+#[derive(Clone)]
+struct TestPki {
+    ca_pem: String,
+    cert_pem: String,
+    key_pem: String,
+}
+
+impl TestPki {
+    fn new(name: &str) -> Self {
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["trace-test-ca".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyEncipherment,
+        ];
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        Self {
+            ca_pem: ca_cert.pem(),
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+}
+
+#[test]
+fn config_validates_ca_certificate_and_disables_invalid_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::new("localhost");
+    let good = dir.path().join("ca.pem");
+    std::fs::write(&good, &pki.ca_pem).unwrap();
+    let cfg =
+        trace_config_from_env(&[("NGINR_TRACE_CA_CERTIFICATE", good.to_str().unwrap())]).unwrap();
+    assert_eq!(cfg.ca_certificate.as_deref(), Some(good.as_path()));
+    assert!(cfg.custom_ca.is_some());
+
+    let missing = dir.path().join("missing.pem");
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, "").unwrap();
+    let garbage = dir.path().join("garbage.pem");
+    std::fs::write(&garbage, "not a certificate\n").unwrap();
+    let oversized = dir.path().join("oversized.pem");
+    std::fs::write(&oversized, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    for path in [&missing, &empty, &garbage, &oversized] {
+        assert!(
+            trace_config_from_env(&[("NGINR_TRACE_CA_CERTIFICATE", path.to_str().unwrap())])
+                .is_err(),
+            "некорректный CA {} должен давать ошибку конфигурации",
+            path.display()
+        );
+    }
+    assert!(
+        trace_config_from_env(&[("NGINR_TRACE_CA_CERTIFICATE", "")]).is_err(),
+        "пустой путь CA должен отклоняться"
+    );
+    assert!(
+        trace_config_from_env(&[("NGINR_TRACE_CA_CERTIFICATE", dir.path().to_str().unwrap())])
+            .is_err(),
+        "каталог вместо PEM-файла должен отклоняться"
+    );
+}
+
+fn load_trace_ca(path: &std::path::Path) -> super::config::TraceCa {
+    trace_config_from_env(&[("NGINR_TRACE_CA_CERTIFICATE", path.to_str().unwrap())])
+        .unwrap()
+        .custom_ca
+        .expect("CA должен быть загружен")
+}
+
+#[derive(Clone, Copy)]
+enum HttpMock {
+    Status(&'static str),
+    Hang,
+}
+
+/// Локальный HTTP-мок: на каждое принятое TCP-соединение отвечает по
+/// сценарию. Каждая попытка `post_otlp` открывает новое соединение.
+async fn spawn_http_script(
+    replies: Vec<HttpMock>,
+) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    let task = tokio::spawn(async move {
+        for reply in replies {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut stream).await;
+                match reply {
+                    HttpMock::Status(status_line) => {
+                        let response = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                    HttpMock::Hang => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            });
+        }
+    });
+    (address, attempts, task)
+}
+
+async fn spawn_grpc_script(modes: Vec<GrpcMock>) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    let task = tokio::spawn(async move {
+        for mode in modes {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = serve_grpc_connection(socket, mode).await;
+            });
+        }
+    });
+    (address, attempts, task)
+}
+
+async fn run_one_batch_worker(config: WorkerConfig) {
+    let counters = config.counters;
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), run_worker(rx, config))
+        .await
+        .expect("worker не завершился по таймауту");
+}
+
+fn retry_worker_config(
+    address: SocketAddr,
+    counters: &'static Counters,
+    protocol: TraceProtocol,
+    retries: u32,
+    backoff: Duration,
+) -> WorkerConfig {
+    let mut config = worker_config_with(address, counters, protocol);
+    config.export_retries = retries;
+    config.export_backoff = backoff;
+    config
+}
+
+#[tokio::test]
+async fn worker_http_retries_503_and_429_until_success() {
+    for protocol in [TraceProtocol::Json, TraceProtocol::Protobuf] {
+        let (address, attempts, server) = spawn_http_script(vec![
+            HttpMock::Status("503 Service Unavailable"),
+            HttpMock::Status("429 Too Many Requests"),
+            HttpMock::Status("200 OK"),
+        ])
+        .await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        run_one_batch_worker(retry_worker_config(
+            address,
+            counters,
+            protocol,
+            2,
+            Duration::from_millis(2),
+        ))
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "{protocol:?}");
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.export_retries.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.batches.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn worker_http_retry_exhaustion_counts_failed_once() {
+    for protocol in [TraceProtocol::Json, TraceProtocol::Protobuf] {
+        let (address, attempts, server) = spawn_http_script(vec![
+            HttpMock::Status("500 Internal Server Error"),
+            HttpMock::Status("503 Service Unavailable"),
+            HttpMock::Status("500 Internal Server Error"),
+        ])
+        .await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        run_one_batch_worker(retry_worker_config(
+            address,
+            counters,
+            protocol,
+            2,
+            Duration::from_millis(2),
+        ))
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "{protocol:?}");
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.export_retries.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.batches.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn worker_http_4xx_is_not_retried() {
+    for protocol in [TraceProtocol::Json, TraceProtocol::Protobuf] {
+        let (address, attempts, server) = spawn_http_script(vec![
+            HttpMock::Status("400 Bad Request"),
+            HttpMock::Status("200 OK"),
+        ])
+        .await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        run_one_batch_worker(retry_worker_config(
+            address,
+            counters,
+            protocol,
+            3,
+            Duration::from_millis(1),
+        ))
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "{protocol:?}");
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn worker_http_timeout_is_retried() {
+    for protocol in [TraceProtocol::Json, TraceProtocol::Protobuf] {
+        let (address, attempts, server) =
+            spawn_http_script(vec![HttpMock::Hang, HttpMock::Status("200 OK")]).await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        let mut config =
+            retry_worker_config(address, counters, protocol, 1, Duration::from_millis(2));
+        config.timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        run_one_batch_worker(config).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "{protocol:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.export_retries.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn worker_default_retries_zero_makes_single_attempt() {
+    for protocol in [TraceProtocol::Json, TraceProtocol::Protobuf] {
+        let (address, attempts, server) = spawn_http_script(vec![
+            HttpMock::Status("503 Service Unavailable"),
+            HttpMock::Status("200 OK"),
+        ])
+        .await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        let config = worker_config_with(address, counters, protocol);
+        assert_eq!(config.export_retries, 0);
+        run_one_batch_worker(config).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "{protocol:?}");
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn retry_backoff_does_not_block_queue_offers() {
+    let (address, attempts, server) = spawn_http_script(vec![
+        HttpMock::Hang,
+        HttpMock::Status("200 OK"),
+        HttpMock::Status("200 OK"),
+    ])
+    .await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(1);
+    let mut config = worker_config(address, counters);
+    config.timeout = Duration::from_millis(400);
+    config.batch_interval = Duration::from_millis(10);
+    config.export_retries = 1;
+    config.export_backoff = Duration::from_millis(20);
+    let worker = tokio::spawn(run_worker(rx, config));
+    assert!(offer(&tx, counters, single_sample_batch()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while attempts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "worker не начал первую попытку экспорта"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Worker ждёт таймаута первой попытки; очередь (ёмкость 1) не блокирует
+    // вызывающего: второй батч помещается, третий сразу отбрасывается.
+    let started = Instant::now();
+    assert!(offer(&tx, counters, single_sample_batch()));
+    assert!(!offer(&tx, counters, single_sample_batch()));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "offer заблокировался на повторе: {:?}",
+        started.elapsed()
+    );
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker не завершился по таймауту")
+        .expect("worker завершился с ошибкой");
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn worker_grpc_retries_unavailable_and_deadline_exceeded() {
+    let (address, attempts, server) = spawn_grpc_script(vec![
+        GrpcMock::Status("14"),
+        GrpcMock::Status("4"),
+        GrpcMock::Ok,
+    ])
+    .await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    run_one_batch_worker(retry_worker_config(
+        address,
+        counters,
+        TraceProtocol::Grpc,
+        2,
+        Duration::from_millis(2),
+    ))
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn worker_grpc_retry_exhaustion_counts_failed_once() {
+    let (address, attempts, server) = spawn_grpc_script(vec![
+        GrpcMock::Status("14"),
+        GrpcMock::Status("4"),
+        GrpcMock::Status("14"),
+    ])
+    .await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    run_one_batch_worker(retry_worker_config(
+        address,
+        counters,
+        TraceProtocol::Grpc,
+        2,
+        Duration::from_millis(2),
+    ))
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.batches.load(Ordering::Relaxed), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn worker_grpc_does_not_retry_permanent_statuses() {
+    for mode in [
+        GrpcMock::Status("3"),
+        GrpcMock::Status("13"),
+        GrpcMock::HttpResponse(400),
+        GrpcMock::MissingStatus,
+    ] {
+        let (address, attempts, server) = spawn_grpc_script(vec![mode, GrpcMock::Ok]).await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        run_one_batch_worker(retry_worker_config(
+            address,
+            counters,
+            TraceProtocol::Grpc,
+            3,
+            Duration::from_millis(1),
+        ))
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn worker_grpc_timeout_is_retried() {
+    let (address, attempts, server) = spawn_grpc_script(vec![GrpcMock::Hang, GrpcMock::Ok]).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let mut config = retry_worker_config(
+        address,
+        counters,
+        TraceProtocol::Grpc,
+        1,
+        Duration::from_millis(2),
+    );
+    config.timeout = Duration::from_millis(100);
+    let started = Instant::now();
+    run_one_batch_worker(config).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn worker_grpc_default_retries_zero_makes_single_attempt() {
+    let (address, attempts, server) =
+        spawn_grpc_script(vec![GrpcMock::Status("14"), GrpcMock::Ok]).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let config = worker_config_with(address, counters, TraceProtocol::Grpc);
+    assert_eq!(config.export_retries, 0);
+    run_one_batch_worker(config).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn worker_cancellation_during_retry_backoff_is_prompt() {
+    let (address, attempts, server) = spawn_http_script(vec![
+        HttpMock::Status("503 Service Unavailable"),
+        HttpMock::Status("200 OK"),
+    ])
+    .await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    let mut config = retry_worker_config(
+        address,
+        counters,
+        TraceProtocol::Json,
+        10,
+        Duration::from_millis(60_000),
+    );
+    config.timeout = Duration::from_secs(2);
+    let worker = tokio::spawn(run_worker(rx, config));
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while attempts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "worker не начал первую попытку экспорта"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Worker уже получил 503 и спит в backoff; повтор ещё не начался.
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+    let started = Instant::now();
+    worker.abort();
+    let joined = tokio::time::timeout(Duration::from_millis(500), worker)
+        .await
+        .expect("abort не завершил worker вовремя")
+        .expect_err("worker должен быть отменён");
+    assert!(joined.is_cancelled());
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "после отмены worker не должен начинать повтор"
+    );
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+fn tls_server_config(pki: &TestPki, alpn: &[&str]) -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
+    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(pki.cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(pki.key_pem.as_bytes()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::ring_provider())
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    config.alpn_protocols = alpn.iter().map(|item| item.as_bytes().to_vec()).collect();
+    Arc::new(config)
+}
+
+async fn spawn_tls_http_collector(
+    pki: TestPki,
+    status_line: &'static str,
+) -> (SocketAddr, JoinHandle<Option<(String, Vec<u8>)>>) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_server_config(&pki, &[]));
+    let task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.ok()?;
+        let mut stream = acceptor.accept(tcp).await.ok()?;
+        let (head, body) = read_http_request(&mut stream).await;
+        let response =
+            format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        stream.write_all(response.as_bytes()).await.ok()?;
+        stream.flush().await.ok()?;
+        Some((head, body))
+    });
+    (address, task)
+}
+
+async fn spawn_tls_grpc_collector(
+    pki: TestPki,
+    mode: GrpcMock,
+) -> (SocketAddr, JoinHandle<Option<GrpcCapture>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_server_config(&pki, &["h2"]));
+    let task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.ok()?;
+        let stream = acceptor.accept(tcp).await.ok()?;
+        let alpn = stream
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        let mut capture = serve_grpc_connection(stream, mode).await;
+        capture.alpn = alpn;
+        Some(capture)
+    });
+    (address, task)
+}
+
+fn worker_config_tls(
+    address: SocketAddr,
+    host: &str,
+    counters: &'static Counters,
+    protocol: TraceProtocol,
+    custom_ca: Option<super::config::TraceCa>,
+) -> WorkerConfig {
+    let mut config = worker_config_with(address, counters, protocol);
+    config.endpoint = Some(TraceEndpoint {
+        https: true,
+        host: host.to_string(),
+        port: address.port(),
+        path: "/v1/traces".to_string(),
+    });
+    config.custom_ca = custom_ca;
+    config
+}
+
+#[tokio::test]
+async fn tls_custom_ca_allows_http_json_and_protobuf() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::new("localhost");
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &pki.ca_pem).unwrap();
+    let wrong_pki = TestPki::new("localhost");
+    let wrong_path = dir.path().join("wrong-ca.pem");
+    std::fs::write(&wrong_path, &wrong_pki.ca_pem).unwrap();
+
+    for protocol in [TraceProtocol::Json, TraceProtocol::Protobuf] {
+        // Без пользовательского CA самоподписанный локальный CA не доверен.
+        let (address, server) = spawn_tls_http_collector(pki.clone(), "200 OK").await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        run_one_batch_worker(worker_config_tls(
+            address,
+            "localhost",
+            counters,
+            protocol,
+            None,
+        ))
+        .await;
+        let capture = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("TLS-сервер не завершился")
+            .unwrap();
+        assert!(
+            capture.is_none(),
+            "{protocol:?}: без CA TLS не должен установиться"
+        );
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+
+        // Чужой CA не подходит.
+        let (address, server) = spawn_tls_http_collector(pki.clone(), "200 OK").await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        run_one_batch_worker(worker_config_tls(
+            address,
+            "localhost",
+            counters,
+            protocol,
+            Some(load_trace_ca(&wrong_path)),
+        ))
+        .await;
+        let capture = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("TLS-сервер не завершился")
+            .unwrap();
+        assert!(
+            capture.is_none(),
+            "{protocol:?}: чужой CA не должен доверяться"
+        );
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+
+        // Свой CA из NGINR_TRACE_CA_CERTIFICATE разрешает HTTPS.
+        let (address, server) = spawn_tls_http_collector(pki.clone(), "200 OK").await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        run_one_batch_worker(worker_config_tls(
+            address,
+            "localhost",
+            counters,
+            protocol,
+            Some(load_trace_ca(&ca_path)),
+        ))
+        .await;
+        let (head, body) = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("TLS-сервер не ответил")
+            .unwrap()
+            .expect("с пользовательским CA TLS должен установиться");
+        assert!(head.starts_with("POST /v1/traces HTTP/1.1"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("content-type: {}", protocol.content_type())),
+            "{protocol:?}: {head}"
+        );
+        assert!(!body.is_empty());
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn tls_custom_ca_allows_grpc_over_h2() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::new("localhost");
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &pki.ca_pem).unwrap();
+    let wrong_pki = TestPki::new("localhost");
+    let wrong_path = dir.path().join("wrong-ca.pem");
+    std::fs::write(&wrong_path, &wrong_pki.ca_pem).unwrap();
+
+    // Без CA gRPC TLS терпит неудачу.
+    let (address, server) = spawn_tls_grpc_collector(pki.clone(), GrpcMock::Ok).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    run_one_batch_worker(worker_config_tls(
+        address,
+        "localhost",
+        counters,
+        TraceProtocol::Grpc,
+        None,
+    ))
+    .await;
+    let capture = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("TLS gRPC-сервер не завершился")
+        .unwrap();
+    assert!(capture.is_none(), "без CA gRPC TLS не должен установиться");
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+
+    // Чужой CA не подходит.
+    let (address, server) = spawn_tls_grpc_collector(pki.clone(), GrpcMock::Ok).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    run_one_batch_worker(worker_config_tls(
+        address,
+        "localhost",
+        counters,
+        TraceProtocol::Grpc,
+        Some(load_trace_ca(&wrong_path)),
+    ))
+    .await;
+    let capture = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("TLS gRPC-сервер не завершился")
+        .unwrap();
+    assert!(
+        capture.is_none(),
+        "чужой CA не должен доверяться в gRPC TLS"
+    );
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+
+    // Свой CA разрешает gRPC TLS; согласованный ALPN — h2.
+    let (address, server) = spawn_tls_grpc_collector(pki.clone(), GrpcMock::Ok).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    run_one_batch_worker(worker_config_tls(
+        address,
+        "localhost",
+        counters,
+        TraceProtocol::Grpc,
+        Some(load_trace_ca(&ca_path)),
+    ))
+    .await;
+    let capture = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("TLS gRPC-сервер не ответил")
+        .unwrap()
+        .expect("с пользовательским CA gRPC TLS должен установиться");
+    assert_eq!(capture.alpn.as_deref(), Some("h2"));
+    assert_eq!(capture.method, "POST");
+    assert_eq!(
+        capture.path,
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+    );
+    assert_eq!(capture.content_type.as_deref(), Some("application/grpc"));
+    assert!(!capture.body.is_empty());
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn worker_grpc_retries_http_503_and_429() {
+    let (address, attempts, server) = spawn_grpc_script(vec![
+        GrpcMock::HttpResponse(503),
+        GrpcMock::HttpResponse(429),
+        GrpcMock::Ok,
+    ])
+    .await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    run_one_batch_worker(retry_worker_config(
+        address,
+        counters,
+        TraceProtocol::Grpc,
+        2,
+        Duration::from_millis(2),
+    ))
+    .await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.export_retries.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.export_retry_exhausted.load(Ordering::Relaxed), 0);
     server.abort();
 }

@@ -7,15 +7,20 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import tomllib
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -28,8 +33,52 @@ if str(SCRIPTS) not in sys.path:
 import release_checksums  # noqa: E402
 import sbom  # noqa: E402
 
+_BUILD_ARCHIVES_SPEC = importlib.util.spec_from_file_location(
+    "nginr_build_archives", SCRIPTS / "build-archives.py"
+)
+assert _BUILD_ARCHIVES_SPEC is not None and _BUILD_ARCHIVES_SPEC.loader is not None
+build_archives = importlib.util.module_from_spec(_BUILD_ARCHIVES_SPEC)
+sys.modules[_BUILD_ARCHIVES_SPEC.name] = build_archives
+_BUILD_ARCHIVES_SPEC.loader.exec_module(build_archives)
+
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+LINUX_TARGET = "x86_64-unknown-linux-gnu"
+WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+# 2023-11-14T22:13:20Z; even seconds so the DOS zip timestamp round-trips.
+ARCHIVE_EPOCH = 1700000000
+ARCHIVE_DOCS = (
+    "README.md",
+    "docs/user.md",
+    "docs/man/nginr.5",
+    "docs/man/nginr.8",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md",
+    "config.example.conf",
+)
+
+
+def _write_build_repo(
+    root: Path,
+    *,
+    license_text: str | None = "MIT License\n",
+    notice: bool = True,
+    changelog: bool = True,
+) -> None:
+    """Create the minimal repository layout that build-archives.py reads."""
+    (root / "docs" / "man").mkdir(parents=True, exist_ok=True)
+    (root / "README.md").write_bytes(b"# nginr\n")
+    (root / "docs" / "user.md").write_bytes(b"# nginr user guide\n")
+    (root / "docs" / "man" / "nginr.5").write_bytes(b".TH NGINR 5\n")
+    (root / "docs" / "man" / "nginr.8").write_bytes(b".TH NGINR 8\n")
+    (root / "config.example.conf").write_bytes(b"events {}\n")
+    if license_text is not None:
+        (root / "LICENSE").write_text(license_text, encoding="utf-8")
+    if notice:
+        (root / "NOTICE").write_bytes(b"third-party notices\n")
+    if changelog:
+        (root / "CHANGELOG.md").write_bytes(b"## Unreleased\n")
 
 
 def _checksum(name: str) -> str:
@@ -546,6 +595,498 @@ class ReleaseChecksumsTests(unittest.TestCase):
             rendered = release_checksums.generate_checksums(root)
             listed = [line.split("  ", 1)[1] for line in rendered.splitlines()]
             self.assertEqual(listed, ["a.txt"])
+
+
+class BuildArchivesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        self.repo = self.tmp / "repo"
+        _write_build_repo(self.repo)
+        self.binary = self.tmp / "nginr"
+        self.binary.write_bytes(b"\x7fELF" + bytes(range(64)))
+        self.windows_binary = self.tmp / "nginr.exe"
+        self.windows_binary.write_bytes(b"MZ" + bytes(range(64)))
+        self.out = self.tmp / "dist"
+
+    def _linux_archive(self, **overrides):
+        options = {
+            "binary": self.binary,
+            "version": "1.2.3",
+            "target": LINUX_TARGET,
+            "out_dir": self.out,
+            "commit_epoch": ARCHIVE_EPOCH,
+            "repo_root": self.repo,
+        }
+        options.update(overrides)
+        return build_archives.build_archive(**options)
+
+    def test_tar_gz_is_byte_identical_across_wall_clock_source_mtimes_and_output_dirs(self) -> None:
+        first = self._linux_archive()
+        self.assertEqual(first.name, "nginr-v1.2.3-x86_64-unknown-linux-gnu.tar.gz")
+        first_bytes = first.read_bytes()
+        self.assertEqual(
+            hashlib.sha256(first_bytes).hexdigest(),
+            build_archives.sha256_file(first),
+        )
+
+        for source in (
+            self.binary,
+            self.repo / "README.md",
+            self.repo / "LICENSE",
+            self.repo / "docs" / "user.md",
+            self.repo / "docs" / "man" / "nginr.8",
+        ):
+            os.utime(source, (1111111111, 2222222222))
+        with mock.patch("time.time", return_value=4000000000):
+            elsewhere = self._linux_archive(out_dir=self.tmp / "another-output-dir")
+        self.assertNotEqual(elsewhere.parent, first.parent)
+        self.assertEqual(elsewhere.read_bytes(), first_bytes)
+
+        with mock.patch("time.time", return_value=1000000000):
+            again = self._linux_archive()
+        self.assertEqual(again.read_bytes(), first_bytes)
+
+    def test_tar_gz_layout_modes_owners_and_mtime(self) -> None:
+        path = self._linux_archive()
+        prefix = "nginr-v1.2.3-x86_64-unknown-linux-gnu"
+        with tarfile.open(path, "r:gz") as archive:
+            members = archive.getmembers()
+            prepared = archive.extractfile(prefix + "/bin/nginr")
+            self.assertIsNotNone(prepared)
+            self.assertEqual(prepared.read(), self.binary.read_bytes())
+
+        names = [member.name for member in members]
+        self.assertEqual(names, sorted(names))
+        self.assertEqual(len(names), len(set(names)))
+        for member in members:
+            self.assertEqual(member.mtime, ARCHIVE_EPOCH, member.name)
+            self.assertEqual(member.uid, 0, member.name)
+            self.assertEqual(member.gid, 0, member.name)
+            self.assertEqual(member.uname, "root", member.name)
+            self.assertEqual(member.gname, "root", member.name)
+            self.assertNotIn("\\", member.name)
+            self.assertFalse(member.name.startswith("/"))
+            self.assertNotIn("..", member.name.split("/"))
+            self.assertTrue(
+                member.name == prefix or member.name.startswith(prefix + "/"),
+                member.name,
+            )
+
+        regulars = {member.name: member for member in members if member.isfile()}
+        self.assertEqual(
+            set(regulars),
+            {prefix + "/bin/nginr"}
+            | {prefix + "/" + relative for relative in ARCHIVE_DOCS},
+        )
+        self.assertEqual(regulars[prefix + "/bin/nginr"].mode, 0o755)
+        for relative in ARCHIVE_DOCS:
+            self.assertEqual(regulars[prefix + "/" + relative].mode, 0o644, relative)
+
+        directories = [member for member in members if member.isdir()]
+        self.assertIn(prefix, {member.name for member in directories})
+        self.assertTrue(all(member.mode == 0o755 for member in directories))
+
+    def test_gzip_header_has_no_filename_or_timestamp(self) -> None:
+        path = self._linux_archive()
+        raw = path.read_bytes()
+        self.assertEqual(raw[0], 0x1F)
+        self.assertEqual(raw[1], 0x8B)
+        self.assertEqual(raw[2], 0x08)  # deflate
+        self.assertEqual(raw[3] & 0x1F, 0)  # no FNAME/FEXTRA/FCOMMENT/FHCRC
+        self.assertEqual(raw[4:8], b"\x00\x00\x00\x00")  # gzip mtime == 0
+        payload = gzip.decompress(raw)
+        self.assertTrue(payload.startswith(b"nginr-v1.2.3-x86_64-unknown-linux-gnu"))
+
+    def test_windows_zip_is_deterministic_with_posix_paths_modes_and_fixed_timestamps(self) -> None:
+        options = {
+            "binary": self.windows_binary,
+            "version": "1.2.3",
+            "target": WINDOWS_TARGET,
+            "out_dir": self.out,
+            "commit_epoch": ARCHIVE_EPOCH,
+            "repo_root": self.repo,
+        }
+        first = build_archives.build_archive(**options)
+        self.assertEqual(first.name, "nginr-v1.2.3-x86_64-pc-windows-msvc.zip")
+        first_bytes = first.read_bytes()
+        prefix = "nginr-v1.2.3-x86_64-pc-windows-msvc"
+
+        with zipfile.ZipFile(first) as archive:
+            self.assertIsNone(archive.testzip())
+            infos = archive.infolist()
+            names = [info.filename for info in infos]
+            self.assertEqual(names, sorted(names))
+            self.assertEqual(len(names), len(set(names)))
+            for info in infos:
+                self.assertEqual(info.date_time, (2023, 11, 14, 22, 13, 20), info.filename)
+                self.assertEqual(info.create_system, 3, info.filename)
+                self.assertEqual(info.extra, b"", info.filename)
+                self.assertEqual(info.comment, b"", info.filename)
+                self.assertNotIn("\\", info.filename)
+                self.assertTrue(info.filename.startswith(prefix + "/"), info.filename)
+                if info.is_dir():
+                    self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual(info.external_attr >> 16, 0o040755)
+                else:
+                    self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+
+            regulars = {info.filename: info for info in infos if not info.is_dir()}
+            self.assertEqual(
+                set(regulars),
+                {prefix + "/bin/nginr.exe"}
+                | {prefix + "/" + relative for relative in ARCHIVE_DOCS},
+            )
+            self.assertEqual(
+                regulars[prefix + "/bin/nginr.exe"].external_attr >> 16, 0o100755
+            )
+            for relative in ARCHIVE_DOCS:
+                self.assertEqual(
+                    regulars[prefix + "/" + relative].external_attr >> 16,
+                    0o100644,
+                    relative,
+                )
+            self.assertEqual(
+                archive.read(prefix + "/bin/nginr.exe"), self.windows_binary.read_bytes()
+            )
+
+        os.utime(self.windows_binary, (1234567890, 1234567890))
+        os.utime(self.repo / "README.md", (2222222222, 2222222222))
+        with mock.patch("time.time", return_value=1234567890):
+            second = build_archives.build_archive(
+                **{**options, "out_dir": self.tmp / "windows-again"}
+            )
+        self.assertEqual(second.read_bytes(), first_bytes)
+
+    def test_missing_license_fails_by_default_and_prototype_flag_never_invents_one(self) -> None:
+        no_license = self.tmp / "no-license-repo"
+        _write_build_repo(no_license, license_text=None)
+        out = self.tmp / "no-license-out"
+        with self.assertRaises(build_archives.MissingLicenseError) as caught:
+            self._linux_archive(repo_root=no_license, out_dir=out)
+        self.assertIsInstance(caught.exception, build_archives.ArchiveError)
+        self.assertIn("LICENSE", str(caught.exception))
+        self.assertIn("--allow-missing-license", str(caught.exception))
+        self.assertFalse(out.exists())
+
+        path = self._linux_archive(
+            repo_root=no_license, out_dir=out, allow_missing_license=True
+        )
+        prefix = "nginr-v1.2.3-x86_64-unknown-linux-gnu"
+        with tarfile.open(path, "r:gz") as archive:
+            regulars = {m.name for m in archive.getmembers() if m.isfile()}
+        self.assertNotIn(prefix + "/LICENSE", regulars)
+        self.assertIn(prefix + "/NOTICE", regulars)
+        self.assertIn(prefix + "/CHANGELOG.md", regulars)
+
+        license_only = self.tmp / "license-only-repo"
+        _write_build_repo(license_only, notice=False, changelog=False)
+        path = self._linux_archive(
+            repo_root=license_only, out_dir=self.tmp / "license-only-out"
+        )
+        with tarfile.open(path, "r:gz") as archive:
+            regulars = {m.name for m in archive.getmembers() if m.isfile()}
+        self.assertIn(prefix + "/LICENSE", regulars)
+        self.assertNotIn(prefix + "/NOTICE", regulars)
+        self.assertNotIn(prefix + "/CHANGELOG.md", regulars)
+
+    def test_version_target_commit_format_and_epoch_validation(self) -> None:
+        for value, normalized in (
+            ("1.2.3", "1.2.3"),
+            ("0.1.0-rc.1", "0.1.0-rc.1"),
+            ("2.0.0+build.5", "2.0.0+build.5"),
+            ("v1.2.3", "1.2.3"),
+        ):
+            self.assertEqual(build_archives.validate_version(value), normalized)
+        for value in (
+            "",
+            " ",
+            "1.2",
+            "1.2.3.4",
+            "01.2.3",
+            "1.2.3-",
+            "1.2.3 ",
+            "1.2.3\n",
+            "1.2.3/../../x",
+            "v",
+            "latest",
+        ):
+            with self.subTest(version=value):
+                with self.assertRaises(build_archives.ArchiveError):
+                    build_archives.validate_version(value)
+
+        for target in build_archives.TARGET_FORMATS:
+            self.assertEqual(build_archives.validate_target(target), target)
+        for target in (
+            "",
+            "x86_64-unknown-linux",
+            "x86_64-unknown-freebsd",
+            "../x86_64-unknown-linux-gnu",
+            "X86_64-UNKNOWN-LINUX-GNU",
+            "x86_64-unknown-linux-gnu/../x",
+        ):
+            with self.subTest(target=target):
+                with self.assertRaises(build_archives.ArchiveError):
+                    build_archives.validate_target(target)
+
+        self.assertIsNone(build_archives.validate_commit(None))
+        self.assertEqual(build_archives.validate_commit("ABCDEF1"), "abcdef1")
+        self.assertEqual(build_archives.validate_commit("a" * 64), "a" * 64)
+        for value in ("", "abc123", "abcdefg", "a" * 65, "1234567 ", "HEAD"):
+            with self.subTest(commit=value):
+                with self.assertRaises(build_archives.ArchiveError):
+                    build_archives.validate_commit(value)
+
+        self.assertEqual(build_archives.resolve_format(LINUX_TARGET, None), "tar.gz")
+        self.assertEqual(build_archives.resolve_format(WINDOWS_TARGET, None), "zip")
+        self.assertEqual(build_archives.resolve_format(LINUX_TARGET, "zip"), "zip")
+        with self.assertRaises(build_archives.ArchiveError):
+            build_archives.resolve_format(LINUX_TARGET, "tar")
+
+        self.assertEqual(build_archives.parse_epoch("1700000000"), ARCHIVE_EPOCH)
+        for value in (-1, "abc", "", "1.5", build_archives.MAX_EPOCH + 1):
+            with self.subTest(epoch=value):
+                with self.assertRaises(build_archives.ArchiveError):
+                    build_archives.parse_epoch(value)
+        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": str(ARCHIVE_EPOCH)}):
+            self.assertEqual(build_archives.resolve_epoch(None), ARCHIVE_EPOCH)
+            self.assertEqual(build_archives.resolve_epoch(1234567890), 1234567890)
+        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "not-a-number"}):
+            with self.assertRaises(build_archives.ArchiveError):
+                build_archives.resolve_epoch(None)
+            self.assertEqual(build_archives.resolve_epoch(1234567890), 1234567890)
+        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": ""}):
+            self.assertEqual(build_archives.resolve_epoch(None), build_archives.DEFAULT_EPOCH)
+
+        for invalid in (
+            {"version": "1.2"},
+            {"target": "not-a-target"},
+            {"commit": "not-hex"},
+            {"archive_format": "tar"},
+            {"commit_epoch": -1},
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(build_archives.ArchiveError):
+                    self._linux_archive(**invalid)
+
+    def test_format_override_and_output_names(self) -> None:
+        musl = self._linux_archive(
+            version="0.1.0",
+            target="aarch64-unknown-linux-musl",
+            out_dir=self.tmp / "musl",
+        )
+        self.assertEqual(musl.name, "nginr-v0.1.0-aarch64-unknown-linux-musl.tar.gz")
+        with tarfile.open(musl, "r:gz") as archive:
+            self.assertIn(
+                "nginr-v0.1.0-aarch64-unknown-linux-musl/bin/nginr",
+                archive.getnames(),
+            )
+
+        linux_zip = self._linux_archive(
+            version="0.1.0",
+            out_dir=self.tmp / "linux-zip",
+            archive_format="zip",
+        )
+        self.assertEqual(linux_zip.name, "nginr-v0.1.0-x86_64-unknown-linux-gnu.zip")
+        with zipfile.ZipFile(linux_zip) as archive:
+            self.assertIn(
+                "nginr-v0.1.0-x86_64-unknown-linux-gnu/bin/nginr",
+                archive.namelist(),
+            )
+            self.assertNotIn(
+                "nginr-v0.1.0-x86_64-unknown-linux-gnu/bin/nginr.exe",
+                archive.namelist(),
+            )
+
+        windows_tar = self._linux_archive(
+            binary=self.windows_binary,
+            version="0.1.0",
+            target=WINDOWS_TARGET,
+            out_dir=self.tmp / "windows-tar",
+            archive_format="tar.gz",
+        )
+        self.assertEqual(
+            windows_tar.name, "nginr-v0.1.0-x86_64-pc-windows-msvc.tar.gz"
+        )
+        with tarfile.open(windows_tar, "r:gz") as archive:
+            self.assertIn(
+                "nginr-v0.1.0-x86_64-pc-windows-msvc/bin/nginr.exe",
+                archive.getnames(),
+            )
+
+    def test_missing_binary_or_required_docs_is_an_error(self) -> None:
+        with self.assertRaises(build_archives.ArchiveError):
+            self._linux_archive(binary=self.tmp / "missing-binary")
+        incomplete = self.tmp / "incomplete-repo"
+        _write_build_repo(incomplete)
+        (incomplete / "docs" / "user.md").unlink()
+        with self.assertRaises(build_archives.ArchiveError) as caught:
+            self._linux_archive(repo_root=incomplete)
+        self.assertIn("docs", str(caught.exception).replace("\\", "/"))
+        incomplete_readme = self.tmp / "no-readme-repo"
+        _write_build_repo(incomplete_readme)
+        (incomplete_readme / "README.md").unlink()
+        with self.assertRaises(build_archives.ArchiveError):
+            self._linux_archive(repo_root=incomplete_readme)
+
+
+class BuildArchivesCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        self.repo = self.tmp / "repo"
+        _write_build_repo(self.repo)
+        self.binary = self.tmp / "nginr"
+        self.binary.write_bytes(b"\x7fELF" + bytes(range(64)))
+        self.windows_binary = self.tmp / "nginr.exe"
+        self.windows_binary.write_bytes(b"MZ" + bytes(range(64)))
+        self.out = self.tmp / "dist"
+
+    def _base_args(self, repo: Path | None = None) -> list[str]:
+        return [
+            "--binary",
+            str(self.binary),
+            "--version",
+            "1.2.3",
+            "--target",
+            LINUX_TARGET,
+            "--out",
+            str(self.out),
+            "--repo-root",
+            str(self.repo if repo is None else repo),
+            "--commit-epoch",
+            str(ARCHIVE_EPOCH),
+        ]
+
+    def _run(self, *arguments: str, env: dict[str, str] | None = None):
+        environment = os.environ.copy()
+        environment["SOURCE_DATE_EPOCH"] = str(ARCHIVE_EPOCH)
+        if env:
+            environment.update(env)
+        return subprocess.run(
+            [sys.executable, str(SCRIPTS / "build-archives.py"), *arguments],
+            cwd=str(self.tmp),
+            capture_output=True,
+            text=True,
+            check=False,
+            env=environment,
+        )
+
+    def test_cli_summary_print_sha256_and_quiet_are_consistent_and_repeatable(self) -> None:
+        arguments = self._base_args() + [
+            "--commit",
+            "ABCDEF1234567",
+        ]
+        first = self._run(*arguments)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stderr, "")
+        archive = self.out / "nginr-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+        self.assertTrue(archive.is_file())
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        summary = {}
+        for line in first.stdout.splitlines():
+            key, separator, value = line.partition(": ")
+            self.assertEqual(separator, ": ", line)
+            summary[key] = value
+        self.assertEqual(summary["archive"], str(archive))
+        self.assertEqual(summary["sha256"], digest)
+        self.assertEqual(summary["format"], "tar.gz")
+        self.assertEqual(summary["version"], "1.2.3")
+        self.assertEqual(summary["target"], LINUX_TARGET)
+        self.assertEqual(summary["epoch"], str(ARCHIVE_EPOCH))
+        self.assertEqual(summary["commit"], "abcdef1234567")
+
+        first_bytes = archive.read_bytes()
+        second = self._run(*arguments)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(second.stdout, first.stdout)
+        self.assertEqual(archive.read_bytes(), first_bytes)
+
+        digest_run = self._run(*arguments, "--print-sha256")
+        self.assertEqual(digest_run.returncode, 0, digest_run.stderr)
+        self.assertEqual(digest_run.stdout, digest + "\n")
+        quiet = self._run(*arguments, "--quiet")
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        self.assertEqual(quiet.stdout, "")
+        self.assertEqual(quiet.stderr, "")
+
+    def test_cli_requires_license_by_default_and_allows_prototype_only_explicitly(self) -> None:
+        no_license = self.tmp / "no-license-repo"
+        _write_build_repo(no_license, license_text=None)
+        arguments = self._base_args(no_license)
+        failed = self._run(*arguments)
+        self.assertEqual(failed.returncode, 2)
+        self.assertEqual(failed.stdout, "")
+        self.assertIn("LICENSE", failed.stderr)
+        self.assertIn("--allow-missing-license", failed.stderr)
+        self.assertIn("build-archives.py: error:", failed.stderr)
+        self.assertFalse(self.out.exists())
+
+        prototype = self._run(*arguments, "--allow-missing-license", "--print-sha256")
+        self.assertEqual(prototype.returncode, 0, prototype.stderr)
+        self.assertRegex(prototype.stdout.strip(), r"^[0-9a-f]{64}$")
+        self.assertIn("warning", prototype.stderr.lower())
+        self.assertIn("LICENSE", prototype.stderr)
+        archive = self.out / "nginr-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+        self.assertEqual(
+            prototype.stdout.strip(),
+            hashlib.sha256(archive.read_bytes()).hexdigest(),
+        )
+        prefix = "nginr-v1.2.3-x86_64-unknown-linux-gnu"
+        with tarfile.open(archive, "r:gz") as handle:
+            regulars = {m.name for m in handle.getmembers() if m.isfile()}
+        self.assertNotIn(prefix + "/LICENSE", regulars)
+        self.assertIn(prefix + "/NOTICE", regulars)
+
+    def test_cli_reports_validation_errors_with_exit_2(self) -> None:
+        cases = (
+            (("--version", "1.2"), "invalid version"),
+            (("--target", "x86_64-unknown-linux"), "unsupported target"),
+            (("--commit", "xyz1234"), "invalid commit"),
+            (("--commit-epoch", "-1"), "invalid epoch"),
+            (("--commit-epoch", "not-a-number"), "invalid epoch"),
+            (("--format", "tar"), "invalid choice"),
+        )
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                result = self._run(*self._base_args(), *extra)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(expected, result.stderr)
+                self.assertFalse(self.out.exists())
+        help_result = self._run("--help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("--allow-missing-license", help_result.stdout)
+
+    def test_cli_windows_target_defaults_to_zip_and_prints_digest(self) -> None:
+        result = self._run(
+            "--binary",
+            str(self.windows_binary),
+            "--version",
+            "1.2.3",
+            "--target",
+            WINDOWS_TARGET,
+            "--out",
+            str(self.out),
+            "--repo-root",
+            str(self.repo),
+            "--commit-epoch",
+            str(ARCHIVE_EPOCH),
+            "--print-sha256",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = self.out / "nginr-v1.2.3-x86_64-pc-windows-msvc.zip"
+        self.assertTrue(archive.is_file())
+        self.assertEqual(
+            result.stdout.strip(), hashlib.sha256(archive.read_bytes()).hexdigest()
+        )
+        with zipfile.ZipFile(archive) as handle:
+            self.assertIn(
+                "nginr-v1.2.3-x86_64-pc-windows-msvc/bin/nginr.exe",
+                handle.namelist(),
+            )
 
 
 if __name__ == "__main__":

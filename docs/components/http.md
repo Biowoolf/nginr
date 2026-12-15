@@ -18,6 +18,7 @@
 - Заголовок длиннее лимита обрывается до чтения тела. `Content-Length` больше лимита — 413 до соединения с апстримом.
 - У location один путь: файлы, `proxy_pass`, `grpc_pass` или один pass приложения.
 - Методы файлового location — GET и HEAD. Остальное — 405. `CONNECT` на `proxy_pass` открывает туннель к этому апстриму. Без `proxy_pass` метод остаётся 405.
+- ROUTE-01/02: `if` с сравнениями/truthy/файловыми stat-проверками и захватами `$1…$9`; тело только `set`/`rewrite`/`return`/`break`. `last` перезапускает поиск location, `break` остаётся в текущем; server-level `last`/`break` обновляют URI до location; лимит 10 внутренних переходов, 11-й → 500 + tracing error `rewrite` cycle. `last` без location → 404; внутренняя замена обязана начинаться с `/`; method/body/args сохраняются; query/redirect semantics и `rewrite_log` — [user.md](../user.md). `$document_root`/`$request_filename` — динамические builtins.
 
 ## Зависимости
 

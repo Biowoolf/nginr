@@ -594,8 +594,18 @@ fn write_prometheus(out: &mut String, snapshot: &Snapshot) {
         ),
         (
             "nginr_trace_failed_exports",
-            "Failed trace export attempts (network, timeout or non-2xx).",
+            "Trace batches whose export ultimately failed after all allowed attempts.",
             trace.failed_exports,
+        ),
+        (
+            "nginr_trace_export_retries_total",
+            "Retry trace export attempts started after an unsuccessful attempt.",
+            trace.export_retries,
+        ),
+        (
+            "nginr_trace_export_retry_exhausted_total",
+            "Failed trace batches that used the entire configured retry budget.",
+            trace.export_retry_exhausted,
         ),
         (
             "nginr_trace_dropped_spans",

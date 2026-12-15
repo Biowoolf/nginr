@@ -2,7 +2,6 @@
 # The substring must occur in both the nginr::load error and `nginr --test` stderr.
 brotli	brotli
 fastcgi-cache	fastcgi_cache
-fastcgi-document-root-variable	$document_root
 hint-invalid-value	sendfile
 http2-push	http2_push
 included-unknown	client_body_buffer_size

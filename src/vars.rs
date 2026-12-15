@@ -9,6 +9,7 @@ use hyper::HeaderMap;
 use serde::Deserialize;
 
 use crate::access::Net;
+use crate::config::{FileBase, LocationKind};
 use crate::extra::SecureLink;
 
 const MAX_EXPAND: usize = 1024 * 1024;
@@ -104,6 +105,12 @@ pub enum Op {
         pattern: regex::Regex,
         replacement: Template,
         flag: RewriteFlag,
+        /// Литеральный `?` в конце replacement: старые аргументы не
+        /// дописываются (nginx снимает этот `?` при разборе конфига).
+        drop_args: bool,
+        /// replacement начинается с `http://`, `https://` или `$scheme`:
+        /// nginx сам превращает такой rewrite в 302 без флага.
+        auto_redirect: bool,
     },
     Return(ReturnTo),
     Break,
@@ -129,17 +136,35 @@ pub enum RewriteFlag {
 pub enum Cond {
     Eq {
         name: String,
-        text: String,
+        value: Template,
     },
     Ne {
         name: String,
-        text: String,
+        value: Template,
     },
     Re {
         name: String,
         pattern: regex::Regex,
         negate: bool,
     },
+    /// Условие-истинность `if ($var)`: значение не пустое и не "0".
+    Truthy {
+        name: String,
+    },
+    /// Файловые проверки `-f/-d/-e/-x` и их отрицания `!-f/...`.
+    File {
+        op: FileTest,
+        path: Template,
+        negate: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTest {
+    File,
+    Dir,
+    Exists,
+    Exec,
 }
 
 #[derive(Debug, Clone)]
@@ -492,6 +517,9 @@ pub struct Req<'a> {
     /// подзапросы auth_request/mirror, которые не создают `Req`) вправе попасть
     /// в location с `internal;`.
     pub internal_request: bool,
+    /// Корень (root/alias) текущего location для `$document_root` и
+    /// `$request_filename`. Меняется при внутреннем переходе.
+    document_root: Option<(FileBase, LocationKind)>,
     access: Option<AccessValues>,
     /// `$upstream_http_*` отвечает auth-подзапроса; только у подзапроса.
     upstream_headers: Option<HeaderMap>,
@@ -533,6 +561,7 @@ impl<'a> Req<'a> {
             redirect_location: String::new(),
             body_text: String::new(),
             internal_request: false,
+            document_root: None,
             access: None,
             upstream_headers: None,
             upstream_status: None,
@@ -619,6 +648,7 @@ impl<'a> Req<'a> {
             redirect_location: String::new(),
             body_text: String::new(),
             internal_request: true,
+            document_root: None,
             access: Some(AccessValues {
                 status,
                 sent_headers: sent_headers.clone(),
@@ -645,6 +675,13 @@ impl<'a> Req<'a> {
     /// Задать `fastcgi_index`/`fastcgi_split_path_info` текущей локации.
     pub fn set_fastcgi(&mut self, policy: Option<FastcgiPolicy>) {
         self.fastcgi = policy;
+    }
+
+    /// Задать действующий root/alias location. Вызывается перед rewrite-фазой
+    /// каждого location (и server rewrite), чтобы `$document_root` и
+    /// `$request_filename` следовали за внутренними переходами.
+    pub fn set_document_root(&mut self, root: Option<(FileBase, LocationKind)>) {
+        self.document_root = root;
     }
 
     pub fn get(&mut self, name: &str) -> String {
@@ -855,6 +892,16 @@ impl<'a> Req<'a> {
                 .unwrap_or_default(),
             "geoip_country_code" => self.http.geoip.country_code(&self.remote_addr),
             "geoip_city" => self.http.geoip.city_name(&self.remote_addr),
+            "document_root" => self
+                .document_root
+                .as_ref()
+                .map(|(base, _)| base.path().to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "request_filename" => self
+                .document_root
+                .as_ref()
+                .map(|(base, kind)| request_filename(base, kind, &self.uri))
+                .unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -978,6 +1025,101 @@ impl<'a> Req<'a> {
         }
         Ok(out)
     }
+
+    /// Безопасное для лога представление раскрытой замены rewrite: значения
+    /// переменных, которые могут нести пользовательские секреты (args,
+    /// заголовки, cookie, set/auth-переменные), заменяются заглушкой, а
+    /// query-часть итогового значения отрезается.
+    fn expand_for_log(&mut self, template: &Template) -> String {
+        let mut raw = String::new();
+        for piece in &template.pieces {
+            let part = match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::Capture(index) => self
+                    .captures
+                    .get(usize::from(*index) - 1)
+                    .cloned()
+                    .unwrap_or_default(),
+                Piece::Var(name) if log_safe_var(name) => self.get(name),
+                Piece::Var(_) => "<redacted>".to_string(),
+            };
+            if raw.len().saturating_add(part.len()) > MAX_EXPAND {
+                break;
+            }
+            raw.push_str(&part);
+        }
+        sanitize_log_path(&raw)
+    }
+}
+
+fn log_safe_var(name: &str) -> bool {
+    matches!(
+        name,
+        "uri"
+            | "document_uri"
+            | "request_uri"
+            | "scheme"
+            | "host"
+            | "request_method"
+            | "server_name"
+            | "server_port"
+            | "is_args"
+    )
+}
+
+/// Отрезать query-строку и экранировать управляющие символы, ограничив
+/// длину. Используется диагностикой rewrite_log и сообщением о цикле.
+pub fn sanitize_log_path(value: &str) -> String {
+    const LIMIT: usize = 256;
+    let path = value.split('?').next().unwrap_or("");
+    let mut out = String::new();
+    for ch in path.chars() {
+        if out.len() >= LIMIT {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_prefix_remainder<'a>(prefix: &str, uri: &'a str) -> &'a str {
+    if uri.len() < prefix.len() || !uri.starts_with(prefix) {
+        return "";
+    }
+    &uri[prefix.len()..]
+}
+
+/// `$request_filename`: root + uri целиком либо alias + остаток URI после
+/// префикса location. Как и файловый runtime, не выпускает `..`/`:`, чтобы
+/// URI с dot-segment не превращался в stat за пределами каталога.
+fn request_filename(base: &FileBase, kind: &LocationKind, uri: &str) -> String {
+    if uri.is_empty()
+        || uri
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.contains(':') || part.contains('\0'))
+    {
+        return String::new();
+    }
+    let base_text = base.path().to_string_lossy();
+    match base {
+        FileBase::Root(_) => {
+            let root = base_text.trim_end_matches(['/', '\\']);
+            format!("{root}{uri}")
+        }
+        FileBase::Alias(_) => {
+            let remainder = match kind {
+                LocationKind::Exact(_) => "",
+                LocationKind::Prefix { path, .. } => strip_prefix_remainder(path, uri),
+                LocationKind::Regex { .. } => return String::new(),
+            };
+            format!("{base_text}{remainder}")
+        }
+    }
 }
 
 pub fn run_ops(ops: &[Op], req: &mut Req<'_>, rewrite_log: bool) -> Effect {
@@ -997,7 +1139,11 @@ pub fn run_ops(ops: &[Op], req: &mut Req<'_>, rewrite_log: bool) -> Effect {
             Op::AddHeader(header) => req.extra.push(header.clone()),
             Op::Return(target) => return finish_return(target, req),
             Op::If { cond, body } => {
-                if cond_holds(cond, req) {
+                let holds = match cond_holds(cond, req) {
+                    Ok(holds) => holds,
+                    Err(()) => return Effect::BadRequest,
+                };
+                if holds {
                     let effect = run_ops(body, req, rewrite_log);
                     if effect != Effect::Fallthrough {
                         return effect;
@@ -1008,41 +1154,75 @@ pub fn run_ops(ops: &[Op], req: &mut Req<'_>, rewrite_log: bool) -> Effect {
                 pattern,
                 replacement,
                 flag,
+                drop_args,
+                auto_redirect,
             } => {
                 let Some(caps) = pattern.captures(&req.uri) else {
+                    if rewrite_log {
+                        let pattern = sanitize_log_path(pattern.as_str());
+                        let uri = sanitize_log_path(&req.uri);
+                        tracing::debug!(
+                            target: "rewrite",
+                            "rewrite \"{pattern}\" does not match \"{uri}\""
+                        );
+                    }
+                    clear_captures(&mut req.captures);
                     continue;
                 };
-                if rewrite_log {
-                    tracing::debug!(target: "rewrite", "rewrite");
-                }
                 write_captures(&mut req.captures, &caps);
                 let Ok(raw) = req.expand(replacement) else {
                     return Effect::BadRequest;
                 };
-                match flag {
-                    RewriteFlag::Redirect => {
-                        return finish_redirect(302, &raw, req);
-                    }
-                    RewriteFlag::Permanent => {
-                        return finish_redirect(301, &raw, req);
-                    }
-                    RewriteFlag::Last | RewriteFlag::Break => {
-                        let Ok((uri, args)) = accept_rewritten(&raw) else {
-                            return Effect::BadRequest;
-                        };
-                        req.uri = uri;
-                        req.args = args;
-                        // Как ngx_http_script_regex_end_code: любая подмена URI
-                        // (last или break) делает запрос внутренним. Маркер не
-                        // зависит от заголовков/метода и не может быть подделан.
-                        req.internal_request = true;
-                        return if *flag == RewriteFlag::Last {
-                            Effect::Last
+                let redirect = *auto_redirect
+                    || matches!(flag, RewriteFlag::Redirect | RewriteFlag::Permanent);
+                if rewrite_log {
+                    // В лог уходит только путь: query-строка исходного
+                    // запроса отрезается, а значения не-безопасных
+                    // переменных в цели заменяются заглушкой, чтобы не
+                    // утекали токены/заголовки/параметры.
+                    let from = sanitize_log_path(&req.uri);
+                    let to = req.expand_for_log(replacement);
+                    let kind = if redirect {
+                        if *flag == RewriteFlag::Permanent {
+                            "permanent"
                         } else {
-                            Effect::Break
-                        };
-                    }
+                            "redirect"
+                        }
+                    } else if *flag == RewriteFlag::Break {
+                        "break"
+                    } else {
+                        "last"
+                    };
+                    tracing::debug!(
+                        target: "rewrite",
+                        "rewrite \"{from}\" -> \"{to}\" ({kind})"
+                    );
                 }
+                if redirect {
+                    let status = if *flag == RewriteFlag::Permanent {
+                        301
+                    } else {
+                        302
+                    };
+                    let Some(location) = redirect_target(&raw, &req.args, *drop_args) else {
+                        return Effect::BadRequest;
+                    };
+                    return finish_redirect(status, &location, req);
+                }
+                let Ok((uri, args)) = accept_rewritten(&raw, &req.args, *drop_args) else {
+                    return Effect::BadRequest;
+                };
+                req.uri = uri;
+                req.args = args;
+                // Как ngx_http_script_regex_end_code: любая подмена URI
+                // (last или break) делает запрос внутренним. Маркер не
+                // зависит от заголовков/метода и не может быть подделан.
+                req.internal_request = true;
+                return if *flag == RewriteFlag::Last {
+                    Effect::Last
+                } else {
+                    Effect::Break
+                };
             }
         }
     }
@@ -1084,19 +1264,92 @@ fn finish_redirect(status: u16, location: &str, req: &mut Req<'_>) -> Effect {
     Effect::Redirect { status }
 }
 
-fn cond_holds(cond: &Cond, req: &mut Req<'_>) -> bool {
-    match cond {
-        Cond::Eq { name, text } => req.get(name) == *text,
-        Cond::Ne { name, text } => req.get(name) != *text,
+fn cond_holds(cond: &Cond, req: &mut Req<'_>) -> Result<bool, ()> {
+    Ok(match cond {
+        Cond::Eq { name, value } => {
+            let right = req.expand(value)?;
+            req.get(name) == right
+        }
+        Cond::Ne { name, value } => {
+            let right = req.expand(value)?;
+            req.get(name) != right
+        }
         Cond::Re {
             name,
             pattern,
             negate,
         } => {
             let value = req.get(name);
-            let hit = pattern.is_match(&value);
+            let hit = if let Some(caps) = pattern.captures(&value) {
+                // nginx сохраняет захваты успешного regex-условия; в теле
+                // `if` они доступны как `$1..$9` (set/return/rewrite).
+                write_captures(&mut req.captures, &caps);
+                true
+            } else {
+                clear_captures(&mut req.captures);
+                false
+            };
             hit != *negate
         }
+        Cond::Truthy { name } => {
+            let value = req.get(name);
+            !value.is_empty() && value != "0"
+        }
+        Cond::File { op, path, negate } => {
+            let path = req.expand(path)?;
+            file_test(*op, &path) != *negate
+        }
+    })
+}
+
+fn file_test(op: FileTest, path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    match op {
+        FileTest::File => std::fs::metadata(path)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false),
+        FileTest::Dir => std::fs::metadata(path)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false),
+        // -e истинно и для висячей символической ссылки: nginx проверяет
+        // is_file || is_dir || is_link.
+        FileTest::Exists => {
+            std::fs::metadata(path).is_ok() || std::fs::symlink_metadata(path).is_ok()
+        }
+        FileTest::Exec => std::fs::metadata(path)
+            .map(|meta| is_executable(&meta, path))
+            .unwrap_or(false),
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata, _path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(windows)]
+fn is_executable(meta: &std::fs::Metadata, path: &str) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(extension.as_deref(), Some("exe" | "com" | "bat" | "cmd"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_executable(meta: &std::fs::Metadata, _path: &str) -> bool {
+    meta.is_file()
+}
+
+fn clear_captures(slots: &mut [String; 9]) {
+    for slot in slots {
+        slot.clear();
     }
 }
 
@@ -1109,11 +1362,32 @@ fn write_captures(slots: &mut [String; 9], caps: &regex::Captures<'_>) {
     }
 }
 
-pub fn accept_rewritten(raw: &str) -> Result<(String, String), ()> {
+pub fn accept_rewritten(
+    raw: &str,
+    old_args: &str,
+    drop_args: bool,
+) -> Result<(String, String), ()> {
     if raw.len() > MAX_URI || raw.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
         return Err(());
     }
-    let (path, args) = raw.split_once('?').unwrap_or((raw, ""));
+    let (path, args) = match raw.split_once('?') {
+        Some((path, new_args)) => {
+            let mut args = String::from(new_args);
+            if !drop_args && !old_args.is_empty() {
+                args.push('&');
+                args.push_str(old_args);
+            }
+            (path, args)
+        }
+        None => (
+            raw,
+            if drop_args {
+                String::new()
+            } else {
+                old_args.to_string()
+            },
+        ),
+    };
     if path.is_empty() || !path.starts_with('/') || args.len() > MAX_URI {
         return Err(());
     }
@@ -1127,6 +1401,24 @@ pub fn accept_rewritten(raw: &str) -> Result<(String, String), ()> {
         }
     }
     Ok((decoded, args.to_string()))
+}
+
+/// Location для `rewrite ... redirect|permanent` (и авто-redirect на
+/// абсолютный URL). nginx не разбирает query у внешнего redirect: `?`
+/// остаётся частью URL, а старые аргументы дописываются через `?` или `&`.
+pub fn redirect_target(raw: &str, old_args: &str, drop_args: bool) -> Option<String> {
+    if raw.len() > MAX_URI || raw.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+        return None;
+    }
+    let mut location = raw.to_string();
+    if !drop_args && !old_args.is_empty() {
+        location.push(if location.contains('?') { '&' } else { '?' });
+        location.push_str(old_args);
+    }
+    if location.len() > MAX_URI {
+        return None;
+    }
+    Some(location)
 }
 
 pub fn parse_template(
@@ -1264,6 +1556,8 @@ pub fn is_builtin(name: &str) -> bool {
             | "fastcgi_script_name"
             | "fastcgi_path_info"
             | "upstream_cache_status"
+            | "document_root"
+            | "request_filename"
     ) || name.starts_with("arg_")
         || name.starts_with("http_")
         || name.starts_with("cookie_")
@@ -1669,11 +1963,11 @@ mod tests {
 
     #[test]
     fn encoded_dots_and_dotdot_stay_inside() {
-        assert!(accept_rewritten("/../secret").is_err());
-        assert!(accept_rewritten("/%2e%2e/secret").is_err());
-        assert!(accept_rewritten("/%2E%2E%2Fsecret").is_err());
-        assert!(accept_rewritten("/foo/%2e%2e/secret").is_err());
-        let (path, _) = accept_rewritten("/etc/passwd").unwrap();
+        assert!(accept_rewritten("/../secret", "", false).is_err());
+        assert!(accept_rewritten("/%2e%2e/secret", "", false).is_err());
+        assert!(accept_rewritten("/%2E%2E%2Fsecret", "", false).is_err());
+        assert!(accept_rewritten("/foo/%2e%2e/secret", "", false).is_err());
+        let (path, _) = accept_rewritten("/etc/passwd", "", false).unwrap();
         assert_eq!(path, "/etc/passwd");
         assert!(!path.starts_with("/../"));
     }
@@ -1990,5 +2284,387 @@ mod tests {
         req.set_fastcgi(None);
         assert_eq!(req.get("fastcgi_script_name"), "");
         assert_eq!(req.get("fastcgi_path_info"), "");
+    }
+
+    fn simple_status() -> ReturnTo {
+        ReturnTo {
+            status: 200,
+            text: Template::literal("hit"),
+            body: true,
+        }
+    }
+
+    #[test]
+    fn rewrite_query_rules_follow_nginx() {
+        assert_eq!(
+            accept_rewritten("/new", "a=1", false).unwrap(),
+            ("/new".to_string(), "a=1".to_string())
+        );
+        assert_eq!(
+            accept_rewritten("/new?x=1", "a=1", false).unwrap(),
+            ("/new".to_string(), "x=1&a=1".to_string())
+        );
+        assert_eq!(
+            accept_rewritten("/new?x=1", "a=1", true).unwrap(),
+            ("/new".to_string(), "x=1".to_string())
+        );
+        assert_eq!(
+            accept_rewritten("/new", "a=1", true).unwrap(),
+            ("/new".to_string(), String::new())
+        );
+        assert_eq!(redirect_target("/new", "a=1", false).unwrap(), "/new?a=1");
+        assert_eq!(
+            redirect_target("/new?x=1", "a=1", false).unwrap(),
+            "/new?x=1&a=1"
+        );
+        assert_eq!(
+            redirect_target("/new?x=1", "a=1", true).unwrap(),
+            "/new?x=1"
+        );
+        assert_eq!(redirect_target("/new", "a=1", true).unwrap(), "/new");
+    }
+
+    #[test]
+    fn document_root_and_request_filename_follow_root_and_alias() {
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, false);
+        let root = |path: &str| {
+            Some((
+                FileBase::Root(std::path::PathBuf::from(path)),
+                LocationKind::Prefix {
+                    path: "/".into(),
+                    skip_regex: false,
+                },
+            ))
+        };
+        req.set_document_root(root("/srv/www"));
+        assert_eq!(req.get("document_root"), "/srv/www");
+        assert_eq!(req.get("request_filename"), "/srv/www/path");
+
+        let alias_prefix = |base: &str, prefix: &str| {
+            Some((
+                FileBase::Alias(std::path::PathBuf::from(base)),
+                LocationKind::Prefix {
+                    path: prefix.into(),
+                    skip_regex: false,
+                },
+            ))
+        };
+        req.uri = "/i/x".into();
+        req.set_document_root(alias_prefix("/data/w3/", "/i/"));
+        assert_eq!(req.get("document_root"), "/data/w3/");
+        assert_eq!(req.get("request_filename"), "/data/w3/x");
+        req.set_document_root(alias_prefix("/data/w3", "/i"));
+        assert_eq!(req.get("request_filename"), "/data/w3/x");
+        req.uri = "/exact".into();
+        req.set_document_root(Some((
+            FileBase::Alias(std::path::PathBuf::from("/data/file")),
+            LocationKind::Exact("/exact".into()),
+        )));
+        assert_eq!(req.get("request_filename"), "/data/file");
+
+        // dot-segment/двоеточие в URI не должны давать stat за пределами root
+        req.set_document_root(root("/srv/www"));
+        for uri in ["/../secret", "/a/../secret", "/a\\..\\secret", "/C:/secret"] {
+            req.uri = uri.into();
+            assert_eq!(req.get("request_filename"), "", "{uri}");
+        }
+        req.set_document_root(None);
+        assert_eq!(req.get("document_root"), "");
+        assert_eq!(req.get("request_filename"), "");
+    }
+
+    #[test]
+    fn rewrite_flags_captures_and_query_rules_runtime() {
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, false);
+        let op = Op::Rewrite {
+            pattern: compile_pattern("^/pa(th)$", false).unwrap(),
+            replacement: parse_template("/new?x=$1", true, &known()).unwrap(),
+            flag: RewriteFlag::Last,
+            drop_args: false,
+            auto_redirect: false,
+        };
+        assert!(matches!(
+            run_ops(std::slice::from_ref(&op), &mut req, false),
+            Effect::Last
+        ));
+        assert_eq!(req.uri, "/new");
+        assert_eq!(req.args, "x=th&a=1&b=2");
+        assert_eq!(req.request_uri, "/path?a=1&b=2");
+        assert!(req.internal_request);
+        assert_eq!(req.get("uri"), "/new");
+        assert_eq!(req.get("args"), "x=th&a=1&b=2");
+        assert_eq!(req.get("is_args"), "?");
+
+        // trailing '?' снимается при разборе: старые args отбрасываются
+        let mut req = phase_req(&http, false);
+        let op = Op::Rewrite {
+            pattern: compile_pattern("^/pa(th)$", false).unwrap(),
+            replacement: parse_template("/throw?y=$1", true, &known()).unwrap(),
+            flag: RewriteFlag::Break,
+            drop_args: true,
+            auto_redirect: false,
+        };
+        assert!(matches!(run_ops(&[op], &mut req, false), Effect::Break));
+        assert_eq!((req.uri.as_str(), req.args.as_str()), ("/throw", "y=th"));
+
+        // redirect: ? остаётся в URL, старые args дописываются через &/?
+        let mut req = phase_req(&http, false);
+        let op = Op::Rewrite {
+            pattern: compile_pattern("^/pa(th)$", false).unwrap(),
+            replacement: parse_template("/show?user=$1", true, &known()).unwrap(),
+            flag: RewriteFlag::Redirect,
+            drop_args: false,
+            auto_redirect: false,
+        };
+        assert!(matches!(
+            run_ops(&[op], &mut req, false),
+            Effect::Redirect { status: 302 }
+        ));
+        assert_eq!(req.redirect_location, "/show?user=th&a=1&b=2");
+
+        // автоматический redirect для абсолютного URL без флага
+        let mut req = phase_req(&http, false);
+        let op = Op::Rewrite {
+            pattern: compile_pattern("^/pa(th)$", false).unwrap(),
+            replacement: parse_template("https://example.test/$1", true, &known()).unwrap(),
+            flag: RewriteFlag::Last,
+            drop_args: false,
+            auto_redirect: true,
+        };
+        assert!(matches!(
+            run_ops(&[op], &mut req, false),
+            Effect::Redirect { status: 302 }
+        ));
+        assert_eq!(req.redirect_location, "https://example.test/th?a=1&b=2");
+    }
+
+    #[test]
+    fn condition_truthiness_regex_captures_and_file_tests() {
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, false);
+        let body = vec![Op::Return(simple_status())];
+        let truthy = Op::If {
+            cond: Cond::Truthy {
+                name: "arg_a".into(),
+            },
+            body: body.clone(),
+        };
+        assert!(matches!(
+            run_ops(std::slice::from_ref(&truthy), &mut req, false),
+            Effect::Body { status: 200 }
+        ));
+        req.args = "a=0&b=2".into();
+        assert!(matches!(
+            run_ops(std::slice::from_ref(&truthy), &mut req, false),
+            Effect::Fallthrough
+        ));
+        req.args = "b=2".into();
+        assert!(matches!(
+            run_ops(std::slice::from_ref(&truthy), &mut req, false),
+            Effect::Fallthrough
+        ));
+        req.args = "a=value&b=value".into();
+
+        // "=" and "!=": правая часть — шаблон с переменными
+        let eq = Cond::Eq {
+            name: "arg_a".into(),
+            value: parse_template("$arg_b", true, &known()).unwrap(),
+        };
+        assert!(cond_holds(&eq, &mut req).unwrap());
+        let ne = Cond::Ne {
+            name: "arg_a".into(),
+            value: parse_template("$arg_b", true, &known()).unwrap(),
+        };
+        assert!(!cond_holds(&ne, &mut req).unwrap());
+        req.args = "a=value&b=other".into();
+        assert!(cond_holds(&ne, &mut req).unwrap());
+        assert!(!cond_holds(&eq, &mut req).unwrap());
+
+        // ~ vs ~* и отрицания с сохранением регистра
+        let re = |pattern: &str, icase: bool, negate: bool| Cond::Re {
+            name: "uri".into(),
+            pattern: compile_pattern(pattern, icase).unwrap(),
+            negate,
+        };
+        req.uri = "/path".into();
+        assert!(cond_holds(&re("^/pa(th)$", false, false), &mut req).unwrap());
+        assert!(!cond_holds(&re("^/PA(TH)$", false, false), &mut req).unwrap());
+        assert!(cond_holds(&re("^/PA(TH)$", true, false), &mut req).unwrap());
+        // !~ case-sensitive: /path не совпадает с ^/PA, значит истинно
+        assert!(cond_holds(&re("^/PA", false, true), &mut req).unwrap());
+        // !~* case-insensitive: /path совпадает с ^/PA, значит ложно
+        assert!(!cond_holds(&re("^/PA", true, true), &mut req).unwrap());
+
+        // захваты regex-условия доступны в теле if через $1
+        let mut req = phase_req(&http, false);
+        req.uri = "/cap/abc-42".into();
+        let cond = Cond::Re {
+            name: "uri".into(),
+            pattern: compile_pattern("^/cap/([a-z]+)-([0-9]+)$", false).unwrap(),
+            negate: false,
+        };
+        let ops = vec![Op::If {
+            cond,
+            body: vec![
+                Op::Set {
+                    name: "cap_a".into(),
+                    value: parse_template("$1", true, &known()).unwrap(),
+                },
+                Op::Set {
+                    name: "cap_b".into(),
+                    value: parse_template("$2", true, &known()).unwrap(),
+                },
+            ],
+        }];
+        assert!(matches!(
+            run_ops(&ops, &mut req, false),
+            Effect::Fallthrough
+        ));
+        assert_eq!(req.get("cap_a"), "abc");
+        assert_eq!(req.get("cap_b"), "42");
+
+        // файловые проверки: file/dir/exists/exec и отрицания
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        let sub = dir.path().join("sub");
+        let missing = dir.path().join("missing");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        let file = file.display().to_string();
+        let sub_text = sub.display().to_string();
+        let missing_text = missing.display().to_string();
+        let path_cond = |op: FileTest, path: &str, negate: bool| Cond::File {
+            op,
+            path: Template::literal(path),
+            negate,
+        };
+        assert!(cond_holds(&path_cond(FileTest::File, &file, false), &mut req).unwrap());
+        assert!(!cond_holds(&path_cond(FileTest::Dir, &file, false), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::Dir, &sub_text, false), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::Exists, &sub_text, false), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::Exists, &file, false), &mut req).unwrap());
+        assert!(!cond_holds(&path_cond(FileTest::Exists, &missing_text, false), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::File, &missing_text, true), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::Dir, &missing_text, true), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::Exists, &missing_text, true), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::Exec, &missing_text, true), &mut req).unwrap());
+        assert!(!cond_holds(&path_cond(FileTest::File, "", false), &mut req).unwrap());
+        assert!(cond_holds(&path_cond(FileTest::File, "", true), &mut req).unwrap());
+
+        // шаблон в пути файлового условия раскрывается
+        req.set_document_root(Some((
+            FileBase::Root(dir.path().to_path_buf()),
+            LocationKind::Prefix {
+                path: "/".into(),
+                skip_regex: false,
+            },
+        )));
+        req.uri = "/file.txt".into();
+        let cond = Cond::File {
+            op: FileTest::File,
+            path: parse_template("$request_filename", true, &known()).unwrap(),
+            negate: false,
+        };
+        assert!(cond_holds(&cond, &mut req).unwrap());
+        req.uri = "/../file.txt".into();
+        assert!(!cond_holds(&cond, &mut req).unwrap());
+    }
+
+    #[test]
+    fn rewrite_log_emits_sanitized_diagnostic_only_when_enabled() {
+        use std::io;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<Mutex<Vec<u8>>>);
+        struct Writer<'a>(std::sync::MutexGuard<'a, Vec<u8>>);
+        impl io::Write for Writer<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Writer<'a>;
+            fn make_writer(&'a self) -> Self::Writer {
+                Writer(self.0.lock().unwrap())
+            }
+        }
+
+        let http = HttpVars::default();
+        let make = || {
+            let mut req = phase_req(&http, false);
+            req.args = "token=supersecret&b=2".into();
+            let op = Op::Rewrite {
+                pattern: compile_pattern("^/path$", false).unwrap(),
+                replacement: parse_template("/out?token=$arg_token", true, &known()).unwrap(),
+                flag: RewriteFlag::Last,
+                drop_args: false,
+                auto_redirect: false,
+            };
+            (req, op)
+        };
+
+        // rewrite_log off (false): ни одного события
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let (mut req, op) = make();
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = run_ops(&[op], &mut req, false);
+        });
+        assert!(capture.0.lock().unwrap().is_empty());
+
+        // rewrite_log on: диагностика с путём, но без query/секрета
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let (mut req, op) = make();
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = run_ops(&[op], &mut req, true);
+        });
+        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("rewrite"), "{text}");
+        assert!(text.contains("rewrite:"), "{text}");
+        assert!(text.contains("/path"), "{text}");
+        assert!(text.contains("/out"), "{text}");
+        assert!(text.contains("last"), "{text}");
+        assert!(!text.contains("supersecret"), "{text}");
+        assert!(!text.contains("b=2"), "{text}");
+        assert!(!text.contains("token="), "{text}");
+
+        // не-безопасная переменная в PATH цели тоже не раскрывается в лог
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let mut req = phase_req(&http, false);
+        req.args = "token=supersecret".into();
+        let op = Op::Rewrite {
+            pattern: compile_pattern("^/path$", false).unwrap(),
+            replacement: parse_template("/out/$arg_token", true, &known()).unwrap(),
+            flag: RewriteFlag::Break,
+            drop_args: false,
+            auto_redirect: false,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = run_ops(&[op], &mut req, true);
+        });
+        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("supersecret"), "{text}");
     }
 }

@@ -173,6 +173,8 @@ gauge `nginr_grpc_pool_addrs`.
 | `nginr_trace_exported_traces` | counter | `exported_traces` |
 | `nginr_trace_dropped_traces` | counter | `dropped_traces` |
 | `nginr_trace_failed_exports` | counter | `failed_exports` |
+| `nginr_trace_export_retries_total` | counter | `export_retries` |
+| `nginr_trace_export_retry_exhausted_total` | counter | `export_retry_exhausted` |
 | `nginr_trace_dropped_spans` | counter | `dropped_spans` |
 | `nginr_trace_exported_spans` | counter | `exported_spans` |
 | `nginr_trace_queue_depth` | gauge | `queued_traces` |
@@ -185,7 +187,7 @@ gauge `nginr_grpc_pool_addrs`.
 | `nginr_trace_batch_spans_total` | counter | `batch_spans_total` |
 | `nginr_trace_batch_flushes_total{reason="size\|interval\|shutdown"}` | counter | `batches_size`, `batches_interval`, `batches_shutdown` |
 
-`queued_*` — только `mpsc` (не pending worker), уменьшается на `recv` и сбрасывается на выходе, high-water сохраняется. `batches*` считает непустые попытки сброса, включая failed/internal; трейс больше `NGINR_TRACE_BATCH_SPANS` не дробится, поэтому `max_batch_spans` может превысить лимит. Env: `NGINR_TRACE_BATCH_SPANS` default 64 (clamp 1…256), `NGINR_TRACE_BATCH_INTERVAL_MS` default 100 (clamp 10…60000); invalid/empty отключает tracing. Старые trace-метрики сохранены.
+`queued_*` — только `mpsc` (не pending worker), уменьшается на `recv` и сбрасывается на выходе, high-water сохраняется. `batches*` считает непустые попытки сброса, включая failed/internal; трейс больше `NGINR_TRACE_BATCH_SPANS` не дробится, поэтому `max_batch_spans` может превысить лимит. Env: `NGINR_TRACE_BATCH_SPANS` default 64 (clamp 1…256), `NGINR_TRACE_BATCH_INTERVAL_MS` default 100 (clamp 10…60000); invalid/empty отключает tracing. `export_retries` — число retry-попыток, `export_retry_exhausted` — исчерпание лимита; `failed_exports` растёт один раз на батч. `NGINR_TRACE_EXPORT_RETRIES` default 0 (clamp 0…10), `NGINR_TRACE_EXPORT_BACKOFF_MS` default 100 (clamp 1…60000, exponential cap60s), `NGINR_TRACE_CA_CERTIFICATE` — PEM-путь custom CA (заменяет webpki-roots; invalid → tracing off). Старые trace-метрики сохранены.
 
 ### Гистограммы
 

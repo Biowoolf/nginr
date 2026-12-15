@@ -7,9 +7,9 @@ use std::time::Duration;
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
     AccessLogSink, AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes, ErrorLog,
-    ErrorLogTarget, Expires, Files, GzipStatic, Location, LocationKind, LogFile, LogFormat,
-    LogLevel, Reply, Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES,
-    MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
+    ErrorLogTarget, Expires, FileBase, Files, GzipStatic, Location, LocationKind, LogFile,
+    LogFormat, LogLevel, Reply, Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS,
+    MAX_HEADER_BYTES, MAX_TIMEOUT_SECS, MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
     self, Access, AuthSet, BasicAuth, ConnLimit, KeyKind, LimitExcept, RealHeader, RealIp,
@@ -28,8 +28,8 @@ use crate::proxy::{
 };
 use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, Virt};
 use crate::vars::{
-    self, Cond, Geo, HeaderAdd, HttpVars, LogEscape, Map, MapRegex, Op, OtelAttr, OtelExport,
-    OtelUrl, RewriteFlag, Split, SplitArm,
+    self, Cond, Geo, HttpVars, LogEscape, Map, MapRegex, Op, OtelAttr, OtelExport, OtelUrl,
+    RewriteFlag, Split, SplitArm,
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -2671,10 +2671,20 @@ fn finish_server(
                 // root совместим с *_pass (в том числе в типовом PHP-FPM
                 // location); он нужен для SCRIPT_FILENAME/DOCUMENT_ROOT.
                 let app_root = location.root.clone().or_else(|| server.root.clone());
+                // Сохраняем root и в Files, чтобы `$document_root` и
+                // `$request_filename` (в том числе в `if (-f ...)`) видели
+                // тот же каталог, что и приложение. Runtime выбирает
+                // app-ветку раньше статики, поэтому это только метаданные.
+                let app_files = app_root.as_ref().map(|root| Files {
+                    base: FileBase::Root(std::path::PathBuf::from(root)),
+                    index: Vec::new(),
+                    try_files: Vec::new(),
+                    error_page: BTreeMap::new(),
+                });
                 let app = build_app(parsed, &location.app_draft, upstreams, app_root)?;
                 locations.push(Location {
                     kind: location.kind,
-                    files: None,
+                    files: app_files,
                     proxy: None,
                     grpc: None,
                     app: Some(app),
@@ -3205,7 +3215,7 @@ fn parse_return(
     {
         return Err(placed.invalid("return: перевод строки"));
     }
-    let template = vars::parse_template(&text, false, known)
+    let template = vars::parse_template(&text, true, known)
         .map_err(|err| placed.invalid(format!("return: {err}")))?;
     if redirect && !template.redirect_shape_ok() {
         return Err(placed.invalid("return: адрес"));
@@ -9899,8 +9909,13 @@ fn parse_set(
     let Some(name) = vars::def_name(name) else {
         return Err(placed.invalid("set: имя"));
     };
+    // nginx не даёт set переопределить неизменяемые встроенные переменные
+    // (включая document_root/request_filename и динамические http_/arg_/...).
+    if vars::is_builtin(&name) || name.starts_with("upstream_") {
+        return Err(placed.invalid(format!("set: встроенная переменная {name} повторяется")));
+    }
     claim_var(owners, &name, "set", placed)?;
-    let value = vars::parse_template(value, false, known)
+    let value = vars::parse_template(value, true, known)
         .map_err(|err| placed.invalid(format!("set: {err}")))?;
     Ok(Op::Set { name, value })
 }
@@ -9952,12 +9967,28 @@ fn parse_rewrite(
     }
     let pattern = vars::compile_pattern(pattern, false)
         .map_err(|err| placed.invalid(format!("rewrite: {err}")))?;
+    // nginx снимает литеральный `?` в конце replacement при разборе
+    // конфига: он означает «не дописывать старые аргументы».
+    let (replacement, drop_args) = match replacement.strip_suffix('?') {
+        Some(stripped) => (stripped, true),
+        None => (replacement.as_str(), false),
+    };
+    if replacement.is_empty() {
+        return Err(placed.invalid("rewrite: пустая замена"));
+    }
+    // nginx сам считает rewrite на абсолютный URL внешним redirect (302),
+    // даже если флаг last|break не указан.
+    let auto_redirect = replacement.starts_with("http://")
+        || replacement.starts_with("https://")
+        || replacement.starts_with("$scheme");
     let replacement = vars::parse_template(replacement, true, known)
         .map_err(|err| placed.invalid(format!("rewrite: {err}")))?;
     Ok(Op::Rewrite {
         pattern,
         replacement,
         flag,
+        drop_args,
+        auto_redirect,
     })
 }
 
@@ -9983,36 +10014,90 @@ fn parse_if(
     for stmt in body {
         let placed = place_of(stmt);
         match stmt {
-            Stmt::Dir { name, args, .. }
-                if matches!(
-                    name.as_str(),
-                    "root"
-                        | "alias"
-                        | "proxy_pass"
-                        | "grpc_pass"
-                        | "fastcgi_pass"
-                        | "scgi_pass"
-                        | "uwsgi_pass"
-                        | "memcached_pass"
-                ) =>
-            {
-                return Err(placed.invalid(format!("{name} ещё не принимается")));
-            }
             Stmt::Dir { name, args, .. } if is_script_directive(name) => {
                 ops.push(parse_script_dir(name, args, &placed, known, owners)?);
             }
-            Stmt::Dir { name, args, .. } if name == "add_header" => {
-                let header = parse_add_header(args, &placed, known)?;
-                ops.push(Op::AddHeader(HeaderAdd {
-                    name: header.name,
-                    value: header.value,
-                    always: header.always,
-                }));
+            // nginx допускает внутри if только директивы rewrite-модуля:
+            // set, rewrite, return, break. Вложенный if, add_header, root,
+            // proxy_pass и т.п. — явная ошибка конфигурации.
+            _ => {
+                let name = match stmt {
+                    Stmt::Dir { name, .. } | Stmt::Block { name, .. } => name.as_str(),
+                };
+                return Err(placed.invalid(format!(
+                    "if: директива {name} ещё не принимается (разрешены set, rewrite, return, break)"
+                )));
             }
-            _ => return Err(placed.invalid("if ещё не принимается")),
         }
     }
     Ok(Op::If { cond, body: ops })
+}
+
+/// Снять внешние скобки `if (...)`. Токенайзер конфига не отделяет `(`/`)`
+/// от слов, поэтому скобки могут быть как отдельными аргументами, так и
+/// приклеены к первому/последнему операнду. Снимаем ровно одну пару.
+fn cond_parts(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
+    let mut parts = args.to_vec();
+    let Some(first) = parts.first().cloned() else {
+        return Err(placed.invalid("if: пустое условие"));
+    };
+    let Some(rest) = first.strip_prefix('(') else {
+        return Err(placed.invalid("if: условие должно быть в скобках"));
+    };
+    if rest.is_empty() {
+        parts.remove(0);
+    } else {
+        parts[0] = rest.to_string();
+    }
+    let Some(last) = parts.last_mut() else {
+        return Err(placed.invalid("if: пустое условие"));
+    };
+    if last == ")" {
+        parts.pop();
+    } else if let Some(stripped) = last.strip_suffix(')') {
+        let stripped = stripped.to_string();
+        *last = stripped;
+    } else {
+        return Err(placed.invalid("if: не закрыта скобка условия"));
+    }
+    if parts.is_empty() {
+        return Err(placed.invalid("if: пустое условие"));
+    }
+    Ok(parts)
+}
+
+fn cond_variable(
+    raw: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<String, ConfigError> {
+    let Some(name) = raw.strip_prefix('$') else {
+        return Err(placed.invalid("if: слева должна быть переменная $name"));
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        || !vars::var_known(name, known)
+    {
+        return Err(placed.invalid("if: эта переменная ещё не принимается"));
+    }
+    Ok(name.to_string())
+}
+
+fn cond_file_operator(text: &str) -> Option<(vars::FileTest, bool)> {
+    let (negate, op) = match text.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let op = match op {
+        "-f" => vars::FileTest::File,
+        "-d" => vars::FileTest::Dir,
+        "-e" => vars::FileTest::Exists,
+        "-x" => vars::FileTest::Exec,
+        _ => return None,
+    };
+    Some((op, negate))
 }
 
 fn parse_cond(
@@ -10020,76 +10105,44 @@ fn parse_cond(
     placed: &Placed,
     known: &HashSet<String>,
 ) -> Result<Cond, ConfigError> {
-    let mut parts = Vec::new();
-    for arg in args {
-        let mut text = arg.as_str();
-        if text == "(" || text == ")" {
-            continue;
+    let parts = cond_parts(args, placed)?;
+    match parts.as_slice() {
+        [one] => Ok(Cond::Truthy {
+            name: cond_variable(one, placed, known)?,
+        }),
+        [op, operand] if cond_file_operator(op).is_some() => {
+            let (op, negate) = cond_file_operator(op).expect("оператор проверен");
+            let path = vars::parse_template(operand, true, known)
+                .map_err(|err| placed.invalid(format!("if: {err}")))?;
+            Ok(Cond::File { op, path, negate })
         }
-        if let Some(rest) = text.strip_prefix('(') {
-            text = rest;
+        [op, _] if op.starts_with('-') || op.starts_with("!-") => {
+            Err(placed.invalid(format!("if: неизвестный файловый оператор {op}")))
         }
-        if let Some(rest) = text.strip_suffix(')') {
-            text = rest;
-        }
-        if text.is_empty() {
-            // `""` — пустой операнд, а не скобка: nginx часто сравнивает
-            // `$secure_link` с пустой строкой.
-            if arg.is_empty() {
-                parts.push(String::new());
+        [left, op, right] => {
+            let name = cond_variable(left, placed, known)?;
+            match op.as_str() {
+                "=" | "!=" => {
+                    let value = vars::parse_template(right, true, known)
+                        .map_err(|err| placed.invalid(format!("if: {err}")))?;
+                    if op == "=" {
+                        Ok(Cond::Eq { name, value })
+                    } else {
+                        Ok(Cond::Ne { name, value })
+                    }
+                }
+                "~" | "~*" | "!~" | "!~*" => Ok(Cond::Re {
+                    name,
+                    pattern: vars::compile_pattern(right, op.ends_with('*'))
+                        .map_err(|err| placed.invalid(format!("if: {err}")))?,
+                    negate: op.starts_with('!'),
+                }),
+                _ => Err(placed.invalid(format!("if: неизвестный оператор {op}"))),
             }
-            continue;
         }
-        if matches!(
-            text,
-            "-f" | "-d" | "-e" | "-x" | "!-f" | "!-d" | "!-e" | "!-x"
-        ) {
-            return Err(placed.invalid("if ещё не принимается"));
+        _ => {
+            Err(placed.invalid("if: условие должно быть $var, $var op value или -f/-d/-e/-x path"))
         }
-        parts.push(text.to_string());
-    }
-    let [left, op, right] = parts.as_slice() else {
-        return Err(placed.invalid("if ещё не принимается"));
-    };
-    let Some(name) = left.strip_prefix('$') else {
-        return Err(placed.invalid("if ещё не принимается"));
-    };
-    if !vars::var_known(name, known)
-        || !name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(placed.invalid("if: эта переменная ещё не принимается"));
-    }
-    let name = name.to_string();
-    match op.as_str() {
-        "=" => Ok(Cond::Eq {
-            name,
-            text: right.clone(),
-        }),
-        "!=" => Ok(Cond::Ne {
-            name,
-            text: right.clone(),
-        }),
-        "~" => Ok(Cond::Re {
-            name,
-            pattern: vars::compile_pattern(right, false)
-                .map_err(|err| placed.invalid(format!("if: {err}")))?,
-            negate: false,
-        }),
-        "!~" => Ok(Cond::Re {
-            name,
-            pattern: vars::compile_pattern(right, false)
-                .map_err(|err| placed.invalid(format!("if: {err}")))?,
-            negate: true,
-        }),
-        "~*" => Ok(Cond::Re {
-            name,
-            pattern: vars::compile_pattern(right, true)
-                .map_err(|err| placed.invalid(format!("if: {err}")))?,
-            negate: false,
-        }),
-        _ => Err(placed.invalid("if ещё не принимается")),
     }
 }
 
@@ -10427,7 +10480,7 @@ mod tests {
 
     #[test]
     fn rejects_if_unknown_directive_and_backref() {
-        let broken = text_config("http { server { if ($uri) { return 200; } } }").unwrap_err();
+        let broken = text_config("http { server { if ($hostname) { return 200; } } }").unwrap_err();
         assert!(
             broken.to_string().contains("ещё не принимается"),
             "{broken}"
@@ -10693,7 +10746,7 @@ mod tests {
                 "ещё не принимается",
             ),
             (
-                "http { server { listen 127.0.0.1:9; if (-f /tmp) { return 200 x; } } }",
+                "http { server { listen 127.0.0.1:9; if ($hostname = x) { return 200 x; } } }",
                 "ещё не принимается",
             ),
             (
@@ -13570,5 +13623,248 @@ mod tests {
                 "127.0.0.1:10".parse().unwrap(),
             ]
         );
+    }
+
+    fn if_config(if_text: &str) -> String {
+        format!(
+            "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; location / {{ {if_text} }} }} }}"
+        )
+    }
+
+    #[test]
+    fn route01_if_conditions_parse_all_operators_and_file_tests() {
+        let body = r#"
+            if ($uri) { set $a 1; }
+            if ($arg_x = "$arg_y") { return 200; }
+            if ($arg_x != "lit") { rewrite ^ /x last; }
+            if ($uri ~ "^/(foo)$") { set $cap $1; }
+            if ($uri ~* "BAR") { break; }
+            if ($uri !~ "Foo") { return 204; }
+            if ($uri !~* "Foo") { return 204; }
+            if (-f $request_filename) { return 200; }
+            if (-d $document_root) { return 200; }
+            if (-e "/tmp/a b") { return 200; }
+            if (-x $request_filename) { return 200; }
+            if (!-f $request_filename) { return 200; }
+            if (!-d $document_root) { return 200; }
+            if (!-e /nope) { return 200; }
+            if (!-x /nope) { return 200; }
+        "#;
+        let config = text_config(&if_config(body)).unwrap();
+        let script = &config.sites[0].locations[0].script;
+        assert_eq!(script.len(), 15, "{script:?}");
+        assert!(matches!(
+            &script[0],
+            Op::If {
+                cond: Cond::Truthy { name },
+                ..
+            } if name == "uri"
+        ));
+        assert!(matches!(
+            &script[1],
+            Op::If {
+                cond: Cond::Eq { name, .. },
+                ..
+            } if name == "arg_x"
+        ));
+        assert!(matches!(
+            &script[2],
+            Op::If {
+                cond: Cond::Ne { name, .. },
+                ..
+            } if name == "arg_x"
+        ));
+        assert!(matches!(
+            &script[3],
+            Op::If {
+                cond: Cond::Re { negate: false, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &script[5],
+            Op::If {
+                cond: Cond::Re { negate: true, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &script[7],
+            Op::If {
+                cond: Cond::File {
+                    op: vars::FileTest::File,
+                    negate: false,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &script[14],
+            Op::If {
+                cond: Cond::File {
+                    op: vars::FileTest::Exec,
+                    negate: true,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // `~` и `!~` компилируются без caseless, `~*`/`!~*` — с caseless.
+        let cases = [
+            ("if ($uri ~ \"^/Foo$\") { return 200; }", false, false),
+            ("if ($uri !~ \"^/Foo$\") { return 200; }", false, true),
+            ("if ($uri ~* \"^/foo$\") { return 200; }", true, false),
+            ("if ($uri !~* \"^/foo$\") { return 200; }", true, true),
+        ];
+        for (text, ignore_case, negate) in cases {
+            let config = text_config(&if_config(text)).unwrap();
+            let Op::If {
+                cond:
+                    Cond::Re {
+                        pattern,
+                        negate: got_negate,
+                        ..
+                    },
+                ..
+            } = &config.sites[0].locations[0].script[0]
+            else {
+                panic!("not regex condition: {text}");
+            };
+            assert_eq!(*got_negate, negate, "{text}");
+            assert_eq!(pattern.is_match("/FOO"), ignore_case, "{text}");
+        }
+    }
+
+    #[test]
+    fn route01_if_rejects_invalid_arity_operators_bodies_and_names() {
+        let cases = [
+            ("if ($uri == /x) { return 200; }", "неизвестный оператор"),
+            ("if ($uri =) { return 200; }", "условие"),
+            ("if ($uri = /x extra) { return 200; }", "условие"),
+            (
+                "if (-z /tmp) { return 200; }",
+                "неизвестный файловый оператор",
+            ),
+            (
+                "if (!-z /tmp) { return 200; }",
+                "неизвестный файловый оператор",
+            ),
+            ("if (/tmp) { return 200; }", "слева должна быть переменная"),
+            ("if (! $uri) { return 200; }", "условие"),
+            ("if () { return 200; }", "пустое условие"),
+            ("if $uri = /x { return 200; }", "скобках"),
+            ("if ($hostname) { return 200; }", "ещё не принимается"),
+            (
+                "if ($uri) { add_header X-A 1; }",
+                "директива add_header ещё не принимается",
+            ),
+            (
+                "if ($uri) { root /elsewhere; }",
+                "директива root ещё не принимается",
+            ),
+            (
+                "if ($uri) { proxy_pass http://127.0.0.1:9; }",
+                "директива proxy_pass ещё не принимается",
+            ),
+            (
+                "if ($uri) { if ($arg_a) { return 200; } }",
+                "директива if ещё не принимается",
+            ),
+        ];
+        for (text, needle) in cases {
+            let err = text_config(&if_config(text)).unwrap_err();
+            assert!(err.to_string().contains(needle), "{text} -> {err}");
+        }
+
+        // Ошибки компиляции regex и неизменяемые встроенные имена.
+        let bad_regex =
+            text_config(&if_config("if ($uri ~ '(a)\\1') { return 200; }")).unwrap_err();
+        assert!(
+            bad_regex.to_string().contains("обратная ссылка"),
+            "{bad_regex}"
+        );
+        let bad_regex =
+            text_config(&if_config("if ($uri ~ '[unclosed') { return 200; }")).unwrap_err();
+        assert!(
+            bad_regex.to_string().contains("выражение не разобрано"),
+            "{bad_regex}"
+        );
+        let bad_set = text_config(&if_config("set $uri x;")).unwrap_err();
+        assert!(
+            bad_set.to_string().contains("встроенная переменная"),
+            "{bad_set}"
+        );
+        let bad_set = text_config(&if_config("set $document_root x;")).unwrap_err();
+        assert!(
+            bad_set.to_string().contains("встроенная переменная"),
+            "{bad_set}"
+        );
+    }
+
+    #[test]
+    fn route02_rewrite_parse_handles_flags_query_suffix_and_rejects_bad_forms() {
+        let config = text_config(&if_config(
+            "rewrite ^/a$ /b? last; \
+             rewrite ^/b$ /c?x=1? redirect; \
+             rewrite ^/c$ /d break; \
+             rewrite ^/d$ https://example.test/e permanent;",
+        ))
+        .unwrap();
+        let script = &config.sites[0].locations[0].script;
+        let flags: Vec<_> = script
+            .iter()
+            .map(|op| match op {
+                Op::Rewrite {
+                    flag,
+                    drop_args,
+                    auto_redirect,
+                    ..
+                } => (*flag, *drop_args, *auto_redirect),
+                other => panic!("not rewrite: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                (RewriteFlag::Last, true, false),
+                (RewriteFlag::Redirect, true, false),
+                (RewriteFlag::Break, false, false),
+                (RewriteFlag::Permanent, false, true),
+            ]
+        );
+        // авто-redirect по абсолютному URL и по $scheme, даже без флага
+        let config = text_config(&if_config(
+            "rewrite ^/abs$ http://example.test/x; \
+             rewrite ^/sch$ $scheme://$host/y;",
+        ))
+        .unwrap();
+        for op in &config.sites[0].locations[0].script {
+            match op {
+                Op::Rewrite {
+                    flag,
+                    auto_redirect,
+                    ..
+                } => {
+                    assert_eq!(*flag, RewriteFlag::Last);
+                    assert!(*auto_redirect);
+                }
+                other => panic!("not rewrite: {other:?}"),
+            }
+        }
+
+        let cases = [
+            ("rewrite ^/x$;", "выражение, замена и флаг"),
+            ("rewrite ^/x$ /y bogus;", "rewrite: флаг"),
+            ("rewrite ^/x$ ? last;", "пустая замена"),
+            ("rewrite ^/x$ /y extra extra2;", "выражение, замена и флаг"),
+            ("rewrite (a)\\1 /x break;", "обратная ссылка"),
+            ("rewrite ^/x$ \"a\\r\\nb\" last;", "перевод строки"),
+        ];
+        for (text, needle) in cases {
+            let err = text_config(&if_config(text)).unwrap_err();
+            assert!(err.to_string().contains(needle), "{text} -> {err}");
+        }
     }
 }

@@ -14,12 +14,63 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-use super::config::TraceEndpoint;
+use super::config::{TraceCa, TraceEndpoint};
+
+/// Классификация ошибки одной попытки экспорта. Повторяются только
+/// `Transient`; `Permanent` завершает батч сразу.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExportFailureKind {
+    /// Сеть, TLS/HTTP-рукопожатие, обрыв, таймаут, HTTP 5xx/429,
+    /// gRPC UNAVAILABLE(14) или DEADLINE_EXCEEDED(4).
+    Transient,
+    /// HTTP 4xx (кроме 429), прочие gRPC-статусы, ответ без grpc-status,
+    /// неверный запрос/слишком большое сообщение.
+    Permanent,
+}
+
+/// Санитизированная ошибка экспорта: без тел ответов, URL-путей и payload.
+#[derive(Debug)]
+pub(super) struct ExportFailure {
+    kind: ExportFailureKind,
+    reason: String,
+}
+
+impl ExportFailure {
+    pub(super) fn transient(reason: impl Into<String>) -> Self {
+        Self {
+            kind: ExportFailureKind::Transient,
+            reason: reason.into(),
+        }
+    }
+
+    pub(super) fn permanent(reason: impl Into<String>) -> Self {
+        Self {
+            kind: ExportFailureKind::Permanent,
+            reason: reason.into(),
+        }
+    }
+
+    pub(super) fn is_transient(&self) -> bool {
+        self.kind == ExportFailureKind::Transient
+    }
+
+    pub(super) fn reason(&self) -> &str {
+        &self.reason
+    }
+}
 
 #[allow(deprecated)] // ring без post-quantum: как в crate::tls
-fn tls_client_config(alpn: &[&[u8]]) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+fn tls_client_config(alpn: &[&[u8]], custom_ca: Option<&TraceCa>) -> Arc<ClientConfig> {
+    // Пользовательский CA заменяет встроенные webpki-roots: доверяем только
+    // явно переданным корням, без неявного добавления системных/публичных CA.
+    let roots = match custom_ca {
+        Some(ca) => ca.roots().clone(),
+        None => {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            roots
+        }
+    };
     let versions: &[&SupportedProtocolVersion] =
         &[&rustls::version::TLS12, &rustls::version::TLS13];
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -33,15 +84,27 @@ fn tls_client_config(alpn: &[&[u8]]) -> Arc<ClientConfig> {
 }
 
 /// TLS-конфиг для OTLP/HTTP: без ALPN, чтобы не форсировать h2 для HTTP/1.1.
-fn otlp_tls_client() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| tls_client_config(&[])))
+/// Без пользовательского CA используется общий кэшированный набор webpki-roots.
+fn otlp_tls_client(custom_ca: Option<&TraceCa>) -> Arc<ClientConfig> {
+    match custom_ca {
+        None => {
+            static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+            Arc::clone(CONFIG.get_or_init(|| tls_client_config(&[], None)))
+        }
+        Some(ca) => tls_client_config(&[], Some(ca)),
+    }
 }
 
 /// TLS-конфиг для OTLP/gRPC: ALPN только h2 (gRPC требует HTTP/2).
-fn grpc_tls_client() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| tls_client_config(&[b"h2"])))
+/// Пользовательский CA применяется и к gRPC TLS, сохраняя ALPN h2.
+fn grpc_tls_client(custom_ca: Option<&TraceCa>) -> Arc<ClientConfig> {
+    match custom_ca {
+        None => {
+            static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+            Arc::clone(CONFIG.get_or_init(|| tls_client_config(&[b"h2"], None)))
+        }
+        Some(ca) => tls_client_config(&[b"h2"], Some(ca)),
+    }
 }
 
 /// TCP-соединение с коллектором (DNS + перебор адресов).
@@ -68,24 +131,35 @@ async fn otlp_tls(
     endpoint: &TraceEndpoint,
     tcp: TcpStream,
     config: Arc<ClientConfig>,
-) -> Result<TlsStream<TcpStream>, String> {
+) -> Result<TlsStream<TcpStream>, ExportFailure> {
     let name = ServerName::try_from(endpoint.host.clone())
-        .map_err(|_| "TLS: некорректное имя сервера".to_string())?;
+        .map_err(|_| ExportFailure::permanent("TLS: некорректное имя сервера"))?;
     TlsConnector::from(config)
         .connect(name, tcp)
         .await
-        .map_err(|_| "TLS: рукопожатие с коллектором не удалось".to_string())
+        .map_err(|_| ExportFailure::transient("TLS: рукопожатие с коллектором не удалось"))
+}
+
+fn http_status_is_transient(status: hyper::StatusCode) -> bool {
+    status.is_server_error() || status.as_u16() == 429
+}
+
+fn grpc_status_is_transient(code: u32) -> bool {
+    // 4 = DEADLINE_EXCEEDED, 14 = UNAVAILABLE (opentelemetry-proto / gRPC).
+    matches!(code, 4 | 14)
 }
 
 /// Один OTLP POST; ошибки санитизированы (без тел ответов и URL-путей).
+/// `custom_ca` заменяет webpki-roots для HTTPS; для HTTP не используется.
 pub(super) async fn post_otlp(
     endpoint: &TraceEndpoint,
     content_type: &'static str,
     body: Vec<u8>,
-) -> Result<(), String> {
-    let tcp = otlp_tcp(endpoint).await?;
+    custom_ca: Option<&TraceCa>,
+) -> Result<(), ExportFailure> {
+    let tcp = otlp_tcp(endpoint).await.map_err(ExportFailure::transient)?;
     if endpoint.https {
-        let tls = otlp_tls(endpoint, tcp, otlp_tls_client()).await?;
+        let tls = otlp_tls(endpoint, tcp, otlp_tls_client(custom_ca)).await?;
         post_http(TokioIo::new(tls), endpoint, content_type, body).await
     } else {
         post_http(TokioIo::new(tcp), endpoint, content_type, body).await
@@ -97,14 +171,14 @@ async fn post_http<IO>(
     endpoint: &TraceEndpoint,
     content_type: &'static str,
     body: Vec<u8>,
-) -> Result<(), String>
+) -> Result<(), ExportFailure>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, connection) = http1::Builder::new()
         .handshake(io)
         .await
-        .map_err(|_| "HTTP: рукопожатие с коллектором не удалось".to_string())?;
+        .map_err(|_| ExportFailure::transient("HTTP: рукопожатие с коллектором не удалось"))?;
     let connection_task = tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -116,18 +190,27 @@ where
         .header(header::CONTENT_LENGTH, body.len())
         .header(header::CONNECTION, "close")
         .body(Full::new(Bytes::from(body)))
-        .map_err(|_| "HTTP: некорректный запрос к коллектору".to_string())?;
+        .map_err(|_| ExportFailure::permanent("HTTP: некорректный запрос к коллектору"))?;
     let result = match sender.send_request(request).await {
         Ok(response) => {
             let status = response.status();
+            // Тело ответа OTLP/HTTP не используется; его обрыв не меняет
+            // классификацию уже полученного HTTP-статуса.
             let _ = response.into_body().collect().await;
             if status.is_success() {
                 Ok(())
             } else {
-                Err(format!("HTTP: коллектор ответил {status}"))
+                let message = format!("HTTP: коллектор ответил {status}");
+                if http_status_is_transient(status) {
+                    Err(ExportFailure::transient(message))
+                } else {
+                    Err(ExportFailure::permanent(message))
+                }
             }
         }
-        Err(_) => Err("HTTP: запрос к коллектору не выполнен".to_string()),
+        Err(_) => Err(ExportFailure::transient(
+            "HTTP: запрос к коллектору не выполнен",
+        )),
     };
     connection_task.abort();
     result
@@ -140,11 +223,16 @@ const GRPC_TRACE_EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.Tr
 /// gRPC-фрейм `[compressed=0][u32 BE length][message]`. Одно соединение на
 /// POST. Успех — только HTTP 200 и `grpc-status: 0` (trailers или
 /// trailers-only initial headers). Ошибки/статусы санитизированы, тело ответа
-/// и payload не логируются.
-pub(super) async fn post_grpc(endpoint: &TraceEndpoint, message: Vec<u8>) -> Result<(), String> {
-    let tcp = otlp_tcp(endpoint).await?;
+/// и payload не логируются. `custom_ca` заменяет webpki-roots для HTTPS и
+/// сохраняет ALPN h2.
+pub(super) async fn post_grpc(
+    endpoint: &TraceEndpoint,
+    message: Vec<u8>,
+    custom_ca: Option<&TraceCa>,
+) -> Result<(), ExportFailure> {
+    let tcp = otlp_tcp(endpoint).await.map_err(ExportFailure::transient)?;
     if endpoint.https {
-        let tls = otlp_tls(endpoint, tcp, grpc_tls_client()).await?;
+        let tls = otlp_tls(endpoint, tcp, grpc_tls_client(custom_ca)).await?;
         grpc_rpc(TokioIo::new(tls), endpoint, message).await
     } else {
         grpc_rpc(TokioIo::new(tcp), endpoint, message).await
@@ -155,12 +243,12 @@ async fn grpc_rpc<IO>(
     io: TokioIo<IO>,
     endpoint: &TraceEndpoint,
     message: Vec<u8>,
-) -> Result<(), String>
+) -> Result<(), ExportFailure>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let len =
-        u32::try_from(message.len()).map_err(|_| "gRPC: сообщение слишком велико".to_string())?;
+    let len = u32::try_from(message.len())
+        .map_err(|_| ExportFailure::permanent("gRPC: сообщение слишком велико"))?;
     let mut framed = Vec::with_capacity(5 + message.len());
     framed.push(0); // gRPC compressed flag: identity (без сжатия)
     framed.extend_from_slice(&len.to_be_bytes());
@@ -168,10 +256,9 @@ where
 
     let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
     builder.timer(TokioTimer::new());
-    let (mut sender, connection) = builder
-        .handshake(io)
-        .await
-        .map_err(|_| "gRPC: HTTP/2 рукопожатие с коллектором не удалось".to_string())?;
+    let (mut sender, connection) = builder.handshake(io).await.map_err(|_| {
+        ExportFailure::transient("gRPC: HTTP/2 рукопожатие с коллектором не удалось")
+    })?;
     let connection_task = tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -192,15 +279,20 @@ where
             concat!("nginr/", env!("CARGO_PKG_VERSION")),
         )
         .body(Full::new(Bytes::from(framed)))
-        .map_err(|_| "gRPC: некорректный запрос к коллектору".to_string())?;
+        .map_err(|_| ExportFailure::permanent("gRPC: некорректный запрос к коллектору"))?;
     let result = match sender.send_request(request).await {
         Ok(response) => {
             let status = response.status();
             let (parts, body) = response.into_parts();
             match body.collect().await {
-                Err(_) => Err("gRPC: обрыв ответа коллектора".to_string()),
+                Err(_) => Err(ExportFailure::transient("gRPC: обрыв ответа коллектора")),
                 Ok(_) if status != hyper::StatusCode::OK => {
-                    Err(format!("gRPC: коллектор ответил HTTP {status}"))
+                    let message = format!("gRPC: коллектор ответил HTTP {status}");
+                    if http_status_is_transient(status) {
+                        Err(ExportFailure::transient(message))
+                    } else {
+                        Err(ExportFailure::permanent(message))
+                    }
                 }
                 Ok(collected) => {
                     // grpc-status приходит в trailers обычного ответа или в
@@ -213,13 +305,24 @@ where
                         .and_then(|text| text.trim().parse::<u32>().ok());
                     match code {
                         Some(0) => Ok(()),
-                        Some(code) => Err(format!("gRPC: коллектор вернул grpc-status {code}")),
-                        None => Err("gRPC: ответ коллектора без grpc-status".to_string()),
+                        Some(code) if grpc_status_is_transient(code) => {
+                            Err(ExportFailure::transient(format!(
+                                "gRPC: коллектор вернул grpc-status {code}"
+                            )))
+                        }
+                        Some(code) => Err(ExportFailure::permanent(format!(
+                            "gRPC: коллектор вернул grpc-status {code}"
+                        ))),
+                        None => Err(ExportFailure::permanent(
+                            "gRPC: ответ коллектора без grpc-status",
+                        )),
                     }
                 }
             }
         }
-        Err(_) => Err("gRPC: запрос к коллектору не выполнен".to_string()),
+        Err(_) => Err(ExportFailure::transient(
+            "gRPC: запрос к коллектору не выполнен",
+        )),
     };
     connection_task.abort();
     result

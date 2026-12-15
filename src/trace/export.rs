@@ -13,14 +13,16 @@ use tokio::task::JoinHandle;
 
 #[cfg(test)]
 use super::config::TraceTail;
-use super::config::{TraceConfig, TraceEndpoint, TraceProtocol};
+use super::config::{
+    TraceCa, TraceConfig, TraceEndpoint, TraceProtocol, MAX_EXPORT_BACKOFF_MS, MAX_EXPORT_RETRIES,
+};
 use super::model::{enabled, TraceBatch};
 #[cfg(test)]
 use super::model::{root_span, Emit, Span, TraceContext};
 use super::otlp::{otlp_json, otlp_protobuf};
 #[cfg(test)]
 use super::propagation::RemoteState;
-use super::transport::{post_grpc, post_otlp};
+use super::transport::{post_grpc, post_otlp, ExportFailure};
 use super::util::lock;
 
 /// Ёмкость внутреннего буфера, когда endpoint не задан.
@@ -32,6 +34,8 @@ pub(crate) struct Counters {
     pub(crate) exported_traces: AtomicU64,
     pub(crate) dropped_traces: AtomicU64,
     pub(crate) failed_exports: AtomicU64,
+    pub(crate) export_retries: AtomicU64,
+    pub(crate) export_retry_exhausted: AtomicU64,
     pub(crate) dropped_spans: AtomicU64,
     pub(crate) exported_spans: AtomicU64,
     /// Пачек, принятых в `mpsc` и ещё не забранных worker-ом.
@@ -55,6 +59,8 @@ pub(super) static COUNTERS: Counters = Counters {
     exported_traces: AtomicU64::new(0),
     dropped_traces: AtomicU64::new(0),
     failed_exports: AtomicU64::new(0),
+    export_retries: AtomicU64::new(0),
+    export_retry_exhausted: AtomicU64::new(0),
     dropped_spans: AtomicU64::new(0),
     exported_spans: AtomicU64::new(0),
     queued_traces: AtomicUsize::new(0),
@@ -81,8 +87,15 @@ pub struct TraceStats {
     pub exported_traces: u64,
     /// Пачек отброшено из-за переполнения/закрытия очереди.
     pub dropped_traces: u64,
-    /// Неудачных POST (сеть, таймаут, не-2xx).
+    /// Пачек, экспорт которых окончательно не удался после всех разрешённых
+    /// попыток (сеть, таймаут, не-2xx). Растёт один раз на батч.
     pub failed_exports: u64,
+    /// Всего дополнительных (повторных) попыток экспорта, начатых после
+    /// неудачной первой/предыдущей попытки.
+    pub export_retries: u64,
+    /// Неудачных батчей, исчерпавших весь бюджет повторов: сделаны все
+    /// `1 + NGINR_TRACE_EXPORT_RETRIES` попытки. При retries=0 не растёт.
+    pub export_retry_exhausted: u64,
     /// Спанов отброшено из-за лимита спанов на трейс.
     pub dropped_spans: u64,
     /// Спанов в успешно экспортированных пачках.
@@ -124,6 +137,8 @@ pub fn stats() -> TraceStats {
         exported_traces: COUNTERS.exported_traces.load(Ordering::Relaxed),
         dropped_traces: COUNTERS.dropped_traces.load(Ordering::Relaxed),
         failed_exports: COUNTERS.failed_exports.load(Ordering::Relaxed),
+        export_retries: COUNTERS.export_retries.load(Ordering::Relaxed),
+        export_retry_exhausted: COUNTERS.export_retry_exhausted.load(Ordering::Relaxed),
         dropped_spans: COUNTERS.dropped_spans.load(Ordering::Relaxed),
         exported_spans: COUNTERS.exported_spans.load(Ordering::Relaxed),
         queued_traces: COUNTERS.queued_traces.load(Ordering::Relaxed) as u64,
@@ -193,6 +208,9 @@ fn init_once() {
                 protocol: config.protocol,
                 batch_spans: config.batch_spans,
                 batch_interval: config.batch_interval,
+                export_retries: config.export_retries,
+                export_backoff: config.export_backoff,
+                custom_ca: config.custom_ca.clone(),
                 counters: &COUNTERS,
             };
             let join = handle.spawn(run_worker(receiver, worker));
@@ -339,6 +357,12 @@ pub(crate) struct WorkerConfig {
     pub(crate) batch_spans: usize,
     /// Максимальная задержка сброса неполного батча.
     pub(crate) batch_interval: Duration,
+    /// Число повторов после первой неудачной попытки (0..=10).
+    pub(crate) export_retries: u32,
+    /// Базовая задержка перед первым повтором; далее удваивается.
+    pub(crate) export_backoff: Duration,
+    /// Пользовательские корни TLS (заменяют webpki-roots), если заданы.
+    pub(crate) custom_ca: Option<TraceCa>,
     pub(crate) counters: &'static Counters,
 }
 
@@ -478,42 +502,117 @@ async fn flush_pending(pending: &mut Vec<TraceBatch>, cfg: &WorkerConfig, reason
             .fetch_add(spans, Ordering::Relaxed);
         return;
     };
-    // Общий внешний таймаут вокруг всего RPC/HTTP-запроса.
-    let result = match cfg.protocol {
-        TraceProtocol::Json => {
-            let body = otlp_json(&batches, &cfg.service_name);
-            let content_type = TraceProtocol::Json.content_type();
-            tokio::time::timeout(cfg.timeout, post_otlp(endpoint, content_type, body)).await
-        }
-        TraceProtocol::Protobuf => {
-            let body = otlp_protobuf(&batches, &cfg.service_name);
-            let content_type = TraceProtocol::Protobuf.content_type();
-            tokio::time::timeout(cfg.timeout, post_otlp(endpoint, content_type, body)).await
-        }
-        TraceProtocol::Grpc => {
-            let message = otlp_protobuf(&batches, &cfg.service_name);
-            tokio::time::timeout(cfg.timeout, post_grpc(endpoint, message)).await
-        }
+    // Один раз кодируем тело батча; повторные попытки отправляют те же байты.
+    let content_type = cfg.protocol.content_type();
+    let payload = match cfg.protocol {
+        TraceProtocol::Json => otlp_json(&batches, &cfg.service_name),
+        TraceProtocol::Protobuf | TraceProtocol::Grpc => otlp_protobuf(&batches, &cfg.service_name),
     };
-    match result {
-        Ok(Ok(())) => {
-            cfg.counters
-                .exported_traces
-                .fetch_add(traces, Ordering::Relaxed);
-            cfg.counters
-                .exported_spans
-                .fetch_add(spans, Ordering::Relaxed);
-        }
-        Ok(Err(reason)) => {
-            cfg.counters.failed_exports.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(target: "trace", reason = %reason, "OTLP: экспорт не удался");
-        }
-        Err(_) => {
-            cfg.counters.failed_exports.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(target: "trace", "OTLP: экспорт превысил таймаут");
+    let max_attempts = 1 + cfg.export_retries.min(MAX_EXPORT_RETRIES);
+    // Число уже сделанных повторов: 0 — первая попытка.
+    let mut attempt = 0u32;
+    loop {
+        // NGINR_TRACE_TIMEOUT_MS ограничивает каждую отдельную попытку, а не
+        // весь батч: иначе после таймаута первой попытки на повтор не осталось
+        // бы времени. Общая граница обеспечивается числом повторов, задержками
+        // и внешним shutdown(timeout).
+        let outcome = match cfg.protocol {
+            TraceProtocol::Grpc => {
+                match tokio::time::timeout(
+                    cfg.timeout,
+                    post_grpc(endpoint, payload.clone(), cfg.custom_ca.as_ref()),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(|failure| (failure, false)),
+                    Err(_) => Err((ExportFailure::transient("timeout"), true)),
+                }
+            }
+            TraceProtocol::Json | TraceProtocol::Protobuf => {
+                match tokio::time::timeout(
+                    cfg.timeout,
+                    post_otlp(
+                        endpoint,
+                        content_type,
+                        payload.clone(),
+                        cfg.custom_ca.as_ref(),
+                    ),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(|failure| (failure, false)),
+                    Err(_) => Err((ExportFailure::transient("timeout"), true)),
+                }
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                cfg.counters
+                    .exported_traces
+                    .fetch_add(traces, Ordering::Relaxed);
+                cfg.counters
+                    .exported_spans
+                    .fetch_add(spans, Ordering::Relaxed);
+                return;
+            }
+            Err((failure, timed_out)) => {
+                let can_retry = failure.is_transient() && attempt + 1 < max_attempts;
+                if can_retry {
+                    let delay = retry_delay(cfg.export_backoff, attempt);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    attempt += 1;
+                    // Счётчик растёт только при фактически начатом повторе:
+                    // отмена worker-а во время backoff не завышает статистику.
+                    cfg.counters.export_retries.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        target: "trace",
+                        attempt = attempt + 1,
+                        max_attempts,
+                        "OTLP: повторная попытка экспорта"
+                    );
+                    continue;
+                }
+                // Одна неудача батча после всех попыток = один failed_exports.
+                cfg.counters.failed_exports.fetch_add(1, Ordering::Relaxed);
+                if cfg.export_retries.min(MAX_EXPORT_RETRIES) > 0 && attempt + 1 >= max_attempts {
+                    cfg.counters
+                        .export_retry_exhausted
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if timed_out {
+                    tracing::debug!(
+                        target: "trace",
+                        attempts = attempt + 1,
+                        "OTLP: экспорт превысил таймаут"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "trace",
+                        reason = %failure.reason(),
+                        attempts = attempt + 1,
+                        "OTLP: экспорт не удался"
+                    );
+                }
+                return;
+            }
         }
     }
 }
+
+/// Экспоненциальная задержка перед следующей попыткой: `base * 2^retry_index`,
+/// каждая отдельная задержка ограничена `MAX_EXPORT_BACKOFF_MS` (60 с), как
+/// и значение из окружения. `retry_index = 0` — задержка перед первым повтором.
+pub(super) fn retry_delay(base: Duration, retry_index: u32) -> Duration {
+    let base_ms = u64::try_from(base.as_millis())
+        .unwrap_or(MAX_EXPORT_BACKOFF_MS)
+        .min(MAX_EXPORT_BACKOFF_MS);
+    let factor = 1u64 << retry_index.min(31);
+    let delay_ms = base_ms.saturating_mul(factor).min(MAX_EXPORT_BACKOFF_MS);
+    Duration::from_millis(delay_ms)
+}
+
 #[cfg(test)]
 pub(crate) type Capture = Arc<Mutex<Vec<TraceBatch>>>;
 

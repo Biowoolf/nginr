@@ -1777,6 +1777,16 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         local,
         request_id,
     );
+    // Server rewrite phase in nginx runs with the server-level loc_conf; для
+    // `$document_root`/`$request_filename` это root/alias сервера (если он
+    // задан). Внутри location ниже корень перепривязывается на каждом hop.
+    req.set_document_root(
+        site.reply
+            .body
+            .jail
+            .as_ref()
+            .map(|jail| (jail.base.clone(), jail.kind.clone())),
+    );
     if let Some(target) = &site.redirect {
         // `return` на уровне server выполняется в rewrite-фазе до access:
         // auth-подзапрос и лимиты для него ещё не запускаются.
@@ -1848,10 +1858,31 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
     );
     req.set_remote(initial_client.to_string());
     let server_headers = req.extra.len();
-    let mut hops = 0u8;
+    // nginx: r->uri_changes стартует с 11; server rewrite с `last` тоже
+    // считается внутренним переходом (uri_changed), поэтому сразу занимает
+    // один слот из десяти.
+    let mut hops: u8 = if matches!(server_effect, Effect::Last) {
+        1
+    } else {
+        0
+    };
     loop {
         req.extra.truncate(server_headers);
         let location = &site.locations[index];
+        // Свой root/alias location — приоритетно; location без файлов
+        // (proxy/grpc/stub_status) наследует root сервера, как в nginx.
+        let document_root = location
+            .files
+            .as_ref()
+            .map(|files| (files.base.clone(), location.kind.clone()))
+            .or_else(|| {
+                site.reply
+                    .body
+                    .jail
+                    .as_ref()
+                    .map(|jail| (jail.base.clone(), jail.kind.clone()))
+            });
+        req.set_document_root(document_root);
         req.set_secure(location.extra.secure_link.clone());
         req.set_fastcgi(
             location
@@ -1871,11 +1902,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 );
             }
         }
-        let effect = vars::run_ops(
-            &location.script,
-            &mut req,
-            location.rewrite_log || site.rewrite_log,
-        );
+        let effect = vars::run_ops(&location.script, &mut req, location.rewrite_log);
         if let Some(mut span) = rewrite.take() {
             if span.is_recording() {
                 span.set_str("rewrite.effect", effect_kind(&effect).to_string());
@@ -1886,6 +1913,11 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             Effect::Last => {
                 hops = hops.saturating_add(1);
                 if hops > 10 {
+                    tracing::error!(
+                        target: "rewrite",
+                        "rewrite or internal redirection cycle while processing \"{}\"",
+                        vars::sanitize_log_path(&req.uri)
+                    );
                     let reply = bake_reply(&location.reply, &mut req);
                     return finish(
                         text_response(StatusCode::INTERNAL_SERVER_ERROR),
@@ -9264,5 +9296,730 @@ mod tests {
         shutdown.cancel();
         serve.await.unwrap();
         backend_task.abort();
+    }
+
+    fn slash_text(path: &std::path::Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
+    async fn bind_conf_server(
+        config: crate::config::Config,
+    ) -> (
+        SocketAddr,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+        (addr, shutdown, serve)
+    }
+
+    #[tokio::test]
+    async fn route01_if_operators_truthiness_file_tests_and_captures_h1_h2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for sub in ["ft", "fx", "fn", "fe", "fp", "al"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let alias = dir.path().join("aliased");
+        std::fs::create_dir_all(alias.join("data.txt").parent().unwrap()).unwrap();
+        std::fs::write(root.join("ft").join("file.txt"), b"file").unwrap();
+        std::fs::create_dir_all(root.join("ft").join("sub")).unwrap();
+        std::fs::write(root.join("fx").join("plain.txt"), b"plain").unwrap();
+        let exec_name = if cfg!(windows) { "tool.exe" } else { "tool.sh" };
+        let exec_path = root.join("fx").join(exec_name);
+        std::fs::write(&exec_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exec_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exec_path, perms).unwrap();
+        }
+        std::fs::write(root.join("fn").join("file"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("fe").join("dir")).unwrap();
+        std::fs::write(root.join("fe").join("file"), b"x").unwrap();
+        std::fs::write(root.join("fp").join("file.txt"), b"x").unwrap();
+        std::fs::write(root.join("al").join("data.txt"), b"x").unwrap();
+        std::fs::write(alias.join("data.txt"), b"x").unwrap();
+        let literal = root.join("literal file.txt");
+        std::fs::write(&literal, b"x").unwrap();
+
+        let root_text = slash_text(&root);
+        let alias_text = slash_text(&alias);
+        let literal_text = slash_text(&literal);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        location = /truthy {{
+                            if ($arg_x) {{ return 200 "truthy:$arg_x"; }}
+                            return 200 falsy;
+                        }}
+                        location = /eq {{
+                            if ($arg_a = $arg_b) {{ return 200 equal; }}
+                            if ($arg_a != $arg_b) {{ return 200 different; }}
+                            return 200 none;
+                        }}
+                        location = /re {{
+                            if ($arg_s ~ "^/Foo/(.*)$") {{ return 200 "cs:$1"; }}
+                            if ($arg_s ~* "^/foo/(.*)$") {{ return 200 "ci:$1"; }}
+                            return 200 no;
+                        }}
+                        location = /negative {{
+                            if ($arg_s !~* "^abc") {{ return 200 "not-ci"; }}
+                            if ($arg_s !~ "^ABC") {{ return 200 "not-cs"; }}
+                            return 200 matched;
+                        }}
+                        location = /cap {{
+                            if ($arg_s ~ "^([a-z]+)-([0-9]+)$") {{
+                                set $a $1;
+                                set $b $2;
+                                return 200 "$a|$b|$1";
+                            }}
+                            return 200 nobody;
+                        }}
+                        location = /capneg {{
+                            if ($arg_s ~ "^(x)$") {{ set $dummy $1; }}
+                            if ($arg_s !~ "^(x)$") {{ return 200 "[$1]"; }}
+                            return 200 matched;
+                        }}
+                        location /ft/ {{
+                            if (-f $request_filename) {{ return 200 "file"; }}
+                            if (-d $request_filename) {{ return 200 "dir"; }}
+                            if (-e $request_filename) {{ return 200 "exists"; }}
+                            return 200 none;
+                        }}
+                        location /fx/ {{
+                            if (-x $request_filename) {{ return 200 exec; }}
+                            if (!-x $request_filename) {{ return 200 noexec; }}
+                            return 200 weird;
+                        }}
+                        location /fn/ {{
+                            if (!-f $request_filename) {{ return 200 notfile; }}
+                            return 200 isfile;
+                        }}
+                        location /fe/ {{
+                            if (-d $request_filename) {{ return 200 dir; }}
+                            if (-e $request_filename) {{ return 200 exists; }}
+                            return 200 none;
+                        }}
+                        location /fp/ {{
+                            set $probe "$document_root/fp/file.txt";
+                            if (-f $probe) {{ return 200 templated; }}
+                            return 200 no;
+                        }}
+                        location = /literal {{
+                            if (-f "{literal_text}") {{ return 200 literal-yes; }}
+                            return 200 literal-no;
+                        }}
+                        location /al/ {{
+                            alias "{alias_text}/";
+                            if (-f $request_filename) {{ return 200 "alias-file"; }}
+                            if (!-f $request_filename) {{ return 200 "alias-no"; }}
+                            return 200 alias-other;
+                        }}
+                        location / {{
+                            if (-e $request_filename) {{ return 200 "root-exists"; }}
+                            return 200 "root-missing";
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let get = |target: &'static str| h1_request("GET", target, "");
+        let (status, _, body) = h1_parsed(addr, &get("/truthy?x=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"truthy:1");
+        for target in ["/truthy", "/truthy?x=0", "/truthy?x="] {
+            let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert_eq!(status, StatusCode::OK, "{target}");
+            assert_eq!(body, b"falsy", "{target}");
+        }
+        let (_, _, body) = h1_parsed(addr, &get("/eq?a=one&b=one")).await;
+        assert_eq!(body, b"equal");
+        let (_, _, body) = h1_parsed(addr, &get("/eq?a=one&b=two")).await;
+        assert_eq!(body, b"different");
+        let (_, _, body) = h1_parsed(addr, &get("/eq?a=one")).await;
+        assert_eq!(body, b"different");
+        let (_, _, body) = h1_parsed(addr, &get("/re?s=/Foo/abc")).await;
+        assert_eq!(body, b"cs:abc");
+        let (_, _, body) = h1_parsed(addr, &get("/re?s=/foo/abc")).await;
+        assert_eq!(body, b"ci:abc");
+        let (_, _, body) = h1_parsed(addr, &get("/re?s=/bar/abc")).await;
+        assert_eq!(body, b"no");
+        let (_, _, body) = h1_parsed(addr, &get("/negative?s=ABC")).await;
+        assert_eq!(body, b"matched");
+        let (_, _, body) = h1_parsed(addr, &get("/negative?s=abc")).await;
+        assert_eq!(body, b"not-cs");
+        let (_, _, body) = h1_parsed(addr, &get("/negative?s=xyz")).await;
+        assert_eq!(body, b"not-ci");
+        let (_, _, body) = h1_parsed(addr, &get("/cap?s=abc-42")).await;
+        assert_eq!(body, b"abc|42|abc");
+        let (_, _, body) = h1_parsed(addr, &get("/capneg?s=y")).await;
+        assert_eq!(body, b"[]");
+
+        let (_, _, body) = h1_parsed(addr, &get("/ft/file.txt")).await;
+        assert_eq!(body, b"file");
+        let (_, _, body) = h1_parsed(addr, &get("/ft/sub")).await;
+        assert_eq!(body, b"dir");
+        let (_, _, body) = h1_parsed(addr, &get("/ft/missing")).await;
+        assert_eq!(body, b"none");
+        let (_, _, body) = h1_parsed(addr, &get("/fx/plain.txt")).await;
+        assert_eq!(body, b"noexec");
+        let exec_request = format!("/fx/{exec_name}");
+        let (_, _, body) = h1_parsed(addr, &h1_request("GET", &exec_request, "")).await;
+        assert_eq!(body, b"exec", "{exec_request}");
+        let (_, _, body) = h1_parsed(addr, &get("/fn/file")).await;
+        assert_eq!(body, b"isfile");
+        let (_, _, body) = h1_parsed(addr, &get("/fn/missing")).await;
+        assert_eq!(body, b"notfile");
+        let (_, _, body) = h1_parsed(addr, &get("/fe/dir")).await;
+        assert_eq!(body, b"dir");
+        let (_, _, body) = h1_parsed(addr, &get("/fe/file")).await;
+        assert_eq!(body, b"exists");
+        let (_, _, body) = h1_parsed(addr, &get("/fe/missing")).await;
+        assert_eq!(body, b"none");
+        let (_, _, body) = h1_parsed(addr, &get("/fp/anything")).await;
+        assert_eq!(body, b"templated");
+        let (_, _, body) = h1_parsed(addr, &get("/literal")).await;
+        assert_eq!(body, b"literal-yes");
+        let (_, _, body) = h1_parsed(addr, &get("/al/data.txt")).await;
+        assert_eq!(body, b"alias-file");
+        let (_, _, body) = h1_parsed(addr, &get("/al/missing.txt")).await;
+        assert_eq!(body, b"alias-no");
+        let (_, _, body) = h1_parsed(addr, &get("/nope")).await;
+        assert_eq!(body, b"root-missing");
+
+        // HTTP/2 использует тот же rewrite/if runtime.
+        let (status, body) = h2_call(addr, Method::GET, "/truthy?x=h2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"truthy:h2");
+        let (status, body) = h2_call(addr, Method::GET, "/ft/file.txt").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"file");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route02_rewrite_flags_query_redirects_and_if_interactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("plain.txt"), b"PLAIN").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        rewrite ^/srvlast$ /echo/server-last last;
+                        rewrite ^/srvbreak$ /echo/server-break break;
+                        rewrite ^/srvstop$ /echo/srv-stop last;
+                        rewrite ^/srvstop$ /echo/second-server last;
+                        rewrite ^/srvbreak$ /echo/second-break last;
+                        location /echo {{
+                            return 200 "$uri|$args|$request_uri|$is_args";
+                        }}
+                        location = /flag {{ return 200 "$flag"; }}
+                        location = /r1 {{ rewrite ^/r1$ /echo last; }}
+                        location = /r2 {{ rewrite ^/r2$ /echo?c=3 last; }}
+                        location = /r3 {{ rewrite ^/r3$ /echo?c=3? last; }}
+                        location = /r4 {{ rewrite ^/r4$ /echo? last; }}
+                        location = /r5 {{ rewrite ^/r5$ /echo?c=3&d=4 last; }}
+                        location /r6/ {{
+                            rewrite ^/r6/([a-z]+)$ /echo/$1-$arg_x last;
+                        }}
+                        location = /only {{ rewrite ^/only$ /echo/only last; }}
+                        location = /rno {{
+                            rewrite ^/only$ /echo/bad last;
+                            return 200 nomatch;
+                        }}
+                        location = /nomatch {{
+                            rewrite ^/never$ /echo/bad last;
+                            return 200 stayed;
+                        }}
+                        location = /brk {{
+                            rewrite ^/brk$ /plain.txt break;
+                            rewrite ^ /echo/notlast last;
+                            add_header X-Final-Uri $uri always;
+                        }}
+                        location = /brkif {{
+                            if ($arg_stop = 1) {{ break; }}
+                            return 200 "after";
+                        }}
+                        location = /laststop {{
+                            rewrite ^/laststop$ /echo/first last;
+                            rewrite ^ /echo/second last;
+                        }}
+                        location = /red1 {{ rewrite ^/red1$ /target redirect; }}
+                        location = /red2 {{ rewrite ^/red2$ /target?x=5 redirect; }}
+                        location = /red3 {{ rewrite ^/red3$ /target?x=5? redirect; }}
+                        location = /red4 {{ rewrite ^/red4$ /target? redirect; }}
+                        location = /red5 {{ rewrite ^/red5$ /target permanent; }}
+                        location = /red6 {{
+                            rewrite ^/red6$ "https://example.test/p?q=1" redirect;
+                        }}
+                        location = /red7 {{ rewrite ^/red7$ http://example.test/auto; }}
+                        location = /red8 {{ rewrite ^/red8$ $scheme://$host/auto2; }}
+                        location = /red9 {{ rewrite ^/red9$ //example.test/proto redirect; }}
+                        location = /ifrw {{
+                            if ($arg_go = 1) {{ rewrite ^/ifrw$ /echo/ifgo last; }}
+                            return 200 "no-if";
+                        }}
+                        location = /ifset {{
+                            set $flag base;
+                            if ($arg_go = 1) {{ set $flag changed; }}
+                            return 200 "$flag";
+                        }}
+                        location = /ifsetlast {{
+                            set $flag before;
+                            if ($arg_go = 1) {{
+                                set $flag after;
+                                rewrite ^/ifsetlast$ /flag last;
+                            }}
+                            return 200 "$flag";
+                        }}
+                        location / {{ return 200 fallback; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let ask_text = |target: &str| {
+            let request = h1_request("GET", target, "");
+            async move {
+                let (status, headers, body) = h1_parsed(addr, &request).await;
+                (status, headers, String::from_utf8(body).unwrap())
+            }
+        };
+
+        let (status, _, body) = ask_text("/r1?a=1&b=2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "/echo|a=1&b=2|/r1?a=1&b=2|?");
+        let (_, _, body) = ask_text("/r1").await;
+        assert_eq!(body, "/echo||/r1|");
+        let (_, _, body) = ask_text("/r2?a=1").await;
+        assert_eq!(body, "/echo|c=3&a=1|/r2?a=1|?");
+        let (_, _, body) = ask_text("/r3?a=1").await;
+        assert_eq!(body, "/echo|c=3|/r3?a=1|?");
+        let (_, _, body) = ask_text("/r4?a=1").await;
+        assert_eq!(body, "/echo||/r4?a=1|");
+        let (_, _, body) = ask_text("/r5?a=1").await;
+        assert_eq!(body, "/echo|c=3&d=4&a=1|/r5?a=1|?");
+        let (_, _, body) = ask_text("/r6/foo?x=7&y=8").await;
+        assert_eq!(body, "/echo/foo-7|x=7&y=8|/r6/foo?x=7&y=8|?");
+        // regex видит только URI (не args), args не влияют на match
+        let (_, _, body) = ask_text("/only?x=/other").await;
+        assert_eq!(body, "/echo/only|x=/other|/only?x=/other|?");
+        let (_, _, body) = ask_text("/rno?x=/only").await;
+        assert_eq!(body, "nomatch");
+        let (_, _, body) = ask_text("/nomatch").await;
+        assert_eq!(body, "stayed");
+        let (_, _, body) = ask_text("/laststop").await;
+        assert_eq!(body, "/echo/first||/laststop|");
+
+        // break: последующие rewrite не выполняются, location не меняется,
+        // но URI и add_header видят новый путь.
+        let (status, headers, body) = ask_text("/brk").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "PLAIN");
+        assert_eq!(
+            headers.get("x-final-uri").and_then(|v| v.to_str().ok()),
+            Some("/plain.txt")
+        );
+        // break внутри if останавливает весь script location (дальше return не идёт)
+        let (status, _, body) = ask_text("/brkif?stop=1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_ne!(body, "after");
+        let (_, _, body) = ask_text("/brkif").await;
+        assert_eq!(body, "after");
+
+        // server-level rewrite: last/break меняют URI до выбора location,
+        // первый сработавший останавливает остальные server-rewrite.
+        let (_, _, body) = ask_text("/srvlast").await;
+        assert_eq!(body, "/echo/server-last||/srvlast|");
+        let (_, _, body) = ask_text("/srvbreak").await;
+        assert_eq!(body, "/echo/server-break||/srvbreak|");
+        let (_, _, body) = ask_text("/srvstop").await;
+        assert_eq!(body, "/echo/srv-stop||/srvstop|");
+
+        // redirect 302/301, query-правила и абсолютные/схемо-относительные URL
+        let redirect = |target: &str| {
+            let request = h1_request("GET", target, "");
+            async move {
+                let (status, headers, _) = h1_parsed(addr, &request).await;
+                (
+                    status,
+                    headers
+                        .get(header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string),
+                )
+            }
+        };
+        assert_eq!(
+            redirect("/red1?a=1").await,
+            (StatusCode::FOUND, Some("/target?a=1".to_string()))
+        );
+        assert_eq!(
+            redirect("/red2?a=1").await,
+            (StatusCode::FOUND, Some("/target?x=5&a=1".to_string()))
+        );
+        assert_eq!(
+            redirect("/red3?a=1").await,
+            (StatusCode::FOUND, Some("/target?x=5".to_string()))
+        );
+        assert_eq!(
+            redirect("/red4?a=1").await,
+            (StatusCode::FOUND, Some("/target".to_string()))
+        );
+        assert_eq!(
+            redirect("/red5?a=1").await,
+            (
+                StatusCode::MOVED_PERMANENTLY,
+                Some("/target?a=1".to_string())
+            )
+        );
+        assert_eq!(
+            redirect("/red6?a=1").await,
+            (
+                StatusCode::FOUND,
+                Some("https://example.test/p?q=1&a=1".to_string())
+            )
+        );
+        assert_eq!(
+            redirect("/red7?z=9").await,
+            (
+                StatusCode::FOUND,
+                Some("http://example.test/auto?z=9".to_string())
+            )
+        );
+        assert_eq!(
+            redirect("/red8").await,
+            (StatusCode::FOUND, Some("http://t/auto2".to_string()))
+        );
+        assert_eq!(
+            redirect("/red9").await,
+            (StatusCode::FOUND, Some("//example.test/proto".to_string()))
+        );
+
+        // if + rewrite/return/set/break
+        let (_, _, body) = ask_text("/ifrw?go=1").await;
+        assert_eq!(body, "/echo/ifgo|go=1|/ifrw?go=1|?");
+        let (_, _, body) = ask_text("/ifrw").await;
+        assert_eq!(body, "no-if");
+        let (_, _, body) = ask_text("/ifset").await;
+        assert_eq!(body, "base");
+        let (_, _, body) = ask_text("/ifset?go=1").await;
+        assert_eq!(body, "changed");
+        let (_, _, body) = ask_text("/ifsetlast?go=1").await;
+        assert_eq!(body, "after");
+        let (_, _, body) = ask_text("/ifsetlast").await;
+        assert_eq!(body, "before");
+
+        // HTTP/2: rewrite last + query handling
+        let (status, body) = h2_call(addr, Method::GET, "/r2?a=1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"/echo|c=3&a=1|/r2?a=1|?");
+        let (status, body) = h2_call(addr, Method::GET, "/brk").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"PLAIN");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route02_rewrite_cycle_limit_break_and_server_hop_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("loopbreak"), b"BROKEN").unwrap();
+        let root_text = slash_text(&root);
+        let mut locations = String::new();
+        for step in 0..11 {
+            locations.push_str(&format!(
+                "location = /c{step} {{ rewrite ^/c{step}$ /c{} last; }}\n",
+                step + 1
+            ));
+        }
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0 http2;
+                        root "{root_text}";
+                        rewrite ^/srv-hop$ /c1 last;
+                        rewrite ^/srv-short$ /c2 last;
+                        {locations}
+                        location = /c11 {{ return 200 chain-done; }}
+                        location = /loop {{ rewrite ^ /loop last; }}
+                        location = /loop2 {{ rewrite ^ /loop3 last; }}
+                        location = /loop3 {{ rewrite ^ /loop2 last; }}
+                        location = /loopbreak {{ rewrite ^/loopbreak$ /loopbreak break; }}
+                        location = /gonematch {{ rewrite ^/gonematch$ /missing-location last; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // 10 внутренних переходов разрешены, 11-й — 500 (nginx uri_changes).
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/c1", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"chain-done");
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/c0", "")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/srv-short", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"chain-done");
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/srv-hop", "")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        // Циклы (включая взаимный) ограничены и возвращают 500, не зависая.
+        for target in ["/loop", "/loop2"] {
+            let (status, _, _) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{target}");
+        }
+        // break не перезапускает поиск location: тот же location отдаёт файл.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/loopbreak", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"BROKEN");
+        // last в несуществующий location — 404.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/gonematch", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // HTTP/2 на том же лимите
+        let (status, _) = h2_call(addr, Method::GET, "/loop").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route02_rewrite_log_writes_sanitized_debug_and_cycle_error_to_error_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let error_log = dir.path().join("error.log");
+        let root_text = slash_text(&root);
+        let log_text = slash_text(&error_log);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                error_log "{log_text}" debug;
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        rewrite_log on;
+                        location = /old {{
+                            rewrite ^/old$ /echo?token=$arg_token last;
+                        }}
+                        location = /leak {{
+                            rewrite ^/leak$ /echo/$arg_token last;
+                        }}
+                        location = /off {{
+                            rewrite_log off;
+                            rewrite ^/off$ /echo/off last;
+                        }}
+                        location = /loop {{ rewrite ^ /loop last; }}
+                        location /echo {{ return 200 "$uri|$args"; }}
+                        location / {{ return 200 root; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let subscriber = tracing_subscriber::registry().with(config.error_log_layer());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/old?token=topsecret", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"/echo|token=topsecret&token=topsecret");
+        let after_old = std::fs::read_to_string(&error_log).unwrap();
+        assert!(after_old.contains("rewrite"), "{after_old}");
+        assert!(after_old.contains("/old"), "{after_old}");
+        assert!(!after_old.contains("topsecret"), "{after_old}");
+        let rewrite_lines = |text: &str| {
+            text.lines()
+                .filter(|line| line.contains("rewrite \""))
+                .count()
+        };
+        let before_off = rewrite_lines(&after_old);
+        assert!(before_off >= 1, "{after_old}");
+
+        // rewrite_log off в location перекрывает server on: новых rewrite-строк нет.
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/off", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"/echo/off|");
+        let after_off = std::fs::read_to_string(&error_log).unwrap();
+        assert_eq!(rewrite_lines(&after_off), before_off, "{after_off}");
+
+        // Секрет из args не попадает в лог, даже если он попал в URI.
+        let (status, _, body) =
+            h1_parsed(addr, &h1_request("GET", "/leak?token=topsecret", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"/echo/topsecret|token=topsecret");
+        let after_leak = std::fs::read_to_string(&error_log).unwrap();
+        let text = after_leak.clone();
+        assert!(text.contains("<redacted>"), "{after_leak}");
+        assert!(!text.contains("topsecret"), "{after_leak}");
+
+        // Цикл пишет nginx-подобную ошибку в error_log и отвечает 500.
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/loop", "")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let after_loop = std::fs::read_to_string(&error_log).unwrap();
+        assert!(
+            after_loop.contains("rewrite or internal redirection cycle"),
+            "{after_loop}"
+        );
+        assert!(!after_loop.contains("topsecret"), "{after_loop}");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route02_internal_redirect_preserves_post_method_body_and_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_text = slash_text(&root);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        type Seen = Option<(String, String, Vec<u8>)>;
+        let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(None));
+        let seen_task = Arc::clone(&seen);
+        let upstream_task = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break pos;
+                }
+                let n = socket.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut lines = head.split("\r\n");
+            let request_line = lines.next().unwrap_or("");
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            let len = lines
+                .filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .next()
+                .unwrap_or(0);
+            while buf.len() < header_end + 4 + len {
+                let n = socket.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = buf[header_end + 4..header_end + 4 + len].to_vec();
+            *seen_task.lock().unwrap() = Some((method, target, body.clone()));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location = /go-post {{ rewrite ^/go-post$ /echo last; }}
+                        location = /echo {{ proxy_pass http://{upstream}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let payload = "payload-123";
+        let request = format!(
+            "POST /go-post?x=1 HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (status, _, body) = h1_parsed(addr, &request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, payload.as_bytes());
+        let seen = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upstream не получил запрос");
+        assert_eq!(seen.0, "POST");
+        assert_eq!(seen.1, "/echo?x=1");
+        assert_eq!(seen.2, payload.as_bytes());
+
+        upstream_task.await.unwrap();
+        shutdown.cancel();
+        serve.await.unwrap();
     }
 }

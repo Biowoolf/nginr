@@ -1,7 +1,7 @@
-# Сборка пакетов и OCI-образа nginr (deb/rpm/OCI)
+# Сборка пакетов, архивов и OCI-образа nginr (deb/rpm/OCI/tar.gz/zip)
 
 Статус: **шаблоны, инструменты и проверенные локальные прототипы; не готовый
-релиз, D1/D2 не приняты**. Это практический шаг по D0/D1 из
+релиз, D1/D2/D3 не приняты**. Это практический шаг по D0/D1 из
 [docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие D1.
 Публичный релиз по-прежнему заблокирован выбором лицензии владельцем
 (`LICENSE`/`NOTICE`/copyright), отсутствием реальной подписи релизным ключом и
@@ -18,6 +18,13 @@ deb/rpm, SBOM и SHA256SUMS. Подписей релизных артефакт�
 `.gitlab-ci.yml` в этом изменении не менялся; CI-задания для упаковки и OCI
 ещё не подключены.
 
+Добавлен `scripts/build-archives.py` (только stdlib): детерминированные
+`tar.gz` для Linux и `zip` для Windows (см. раздел «tar.gz и zip» ниже). D1 и
+D3 это не закрывает: `LICENSE` в репозитории по-прежнему отсутствует (сборка
+без `--allow-missing-license` отказывает), подписи и публикации архивов нет,
+реальные `aarch64`/musl-бинарники не собирались, Windows MSI/winget и
+установка zip на чистой Windows-машине не проверялись.
+
 ## Состав
 
 | Файл | Что делает / куда устанавливается |
@@ -31,7 +38,9 @@ deb/rpm, SBOM и SHA256SUMS. Подписей релизных артефакт�
 | `packaging/rpm/*.sh` | RPM `%pre`, `%post`, `%preun`, `%postun`, `%posttrans` (подключаются через `overrides.rpm.scripts` и `rpm.scripts.posttrans`). |
 | `scripts/sbom.py` | Детерминированный CycloneDX 1.5 SBOM из `Cargo.lock`/`Cargo.toml`, только stdlib, Python ≥ 3.11 (`tomllib`). |
 | `scripts/release_checksums.py` | Детерминированные SHA-256 checksums для каталога артефактов, только stdlib. |
-| `scripts/test_release_tools.py` | `unittest` для обоих инструментов; внешних зависимостей нет. |
+| `scripts/build-archives.py` | Детерминированные release-архивы, только stdlib: Linux `tar.gz`, Windows `zip`. Бинарник → `bin/nginr`/`bin/nginr.exe`, рядом README, `docs/user.md`, `docs/man/**`, примеры конфига, `LICENSE` (обязателен), `NOTICE` и `CHANGELOG*` при наличии. `--allow-missing-license` — только для непубликуемого прототипа. |
+| `packaging/tar/README.md` | Короткие примеры команд и раскладка tar.gz/zip; полное описание, доказательство и ограничения — в разделе «tar.gz и zip» ниже. |
+| `scripts/test_release_tools.py` | `unittest` для sbom, checksums и build-archives; внешних зависимостей нет. |
 | `Dockerfile.release` (корень) | Отдельный multi-stage release-образ: `rust:1.100.1-bookworm` → `debian:bookworm-slim`, только runtime-бинарник и CA-сертификаты, UID/GID `10001`, конфиг `/etc/nginr/nginr.conf`, volume `/var/lib/nginr`. |
 | `packaging/oci/*` | Default-конфиг и стартовая страница контейнера, `compose.yaml`, подробный [README OCI](oci/README.md) с командами и результатами проверки. |
 | `scripts/build-oci.ps1`, `scripts/build-oci.sh` | Обёртки `docker buildx build` для Windows PowerShell и POSIX sh: `--load` по умолчанию, multiarch/push/attest по явным флагам. |
@@ -330,7 +339,7 @@ NGINR_COSIGN_KEY_REF=/secure/cosign.key \
 
 ```sh
 python3 -m unittest scripts.test_release_tools -v
-python3 -m py_compile scripts/sbom.py scripts/release_checksums.py scripts/test_release_tools.py
+python3 -m py_compile scripts/sbom.py scripts/release_checksums.py scripts/build-archives.py scripts/test_release_tools.py
 
 # PyYAML не является зависимостью проекта; если он есть в окружении:
 python3 -c 'import yaml; yaml.safe_load(open("packaging/nfpm.yaml", encoding="utf-8")); print("nfpm.yaml: YAML OK")'
@@ -349,26 +358,125 @@ python3 -c 'import yaml; yaml.safe_load(open("packaging/ci/release.gitlab-ci.yml
 `packaging/ci/release.gitlab-ci.yml` — отдельный шаблон, не подключённый к
 нему; подключение остаётся задачей отдельного изменения.
 
-## tar.gz — позже, не реализовано
+## tar.gz и zip — детерминированные архивы (реализовано; D1/D3 не приняты)
 
-Сборщика tar.gz в репозитории нет; команда ниже — **план, а не проверенная
-часть этого изменения**.
+`scripts/build-archives.py` (только stdlib) собирает архивы релиза для
+allowlist целей:
 
-- tar.gz (после выбора `LICENSE`/`NOTICE`, чтобы архив не нарушал требования
-  плана; пример для `x86_64`):
+- Linux `tar.gz`: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+  `i686-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`;
+- Windows `zip`: `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`,
+  `i686-pc-windows-msvc`.
 
-  ```sh
-  # черновик, не автоматизирован:
-  stage="$(mktemp -d)"
-  install -D -m 0755 target/release/nginr "$stage/bin/nginr"
-  install -D -m 0644 README.md "$stage/README.md"
-  install -D -m 0644 docs/user.md "$stage/docs/user.md"
-  install -D -m 0644 config.example.conf "$stage/config.example.conf"
-  # install -D -m 0644 LICENSE NOTICE "$stage/"   # после решения владельца
-  tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
-      --numeric-owner -C "$stage" -czf \
-      "dist/nginr-v${NGINR_VERSION}-linux-x86_64-gnu.tar.gz" .
-  ```
+Формат по умолчанию выбирается по target; `--format tar.gz|zip` переопределяет
+его. Имя результата — `nginr-v<version>-<target>.tar.gz` или `.zip`; `--version`
+принимает SemVer `X.Y.Z` с `-prerelease`/`+build` и необязательной ведущей `v`,
+остальные значения отклоняются. Неизвестные target отклоняются (exit 2).
+
+В архиве один корневой каталог `nginr-v<version>-<target>/`:
+
+- `bin/nginr` (0755) или `bin/nginr.exe` (0755) для Windows-целей — имя в
+  архиве определяется target, а не именем исходного файла;
+- `README.md`, `docs/user.md`, `docs/man/**` (0644);
+- `config.example.conf`, `config.example.toml` — если есть в корне;
+- `LICENSE` — обязателен; `NOTICE`, `CHANGELOG.md`/`CHANGELOG`/`CHANGELOG.txt`
+  — если есть в корне.
+
+`LICENSE` в корне репозитория требуется по умолчанию: без него скрипт печатает
+`build-archives.py: error: LICENSE not found ...` и выходит с кодом 2, ничего не
+создавая. `--allow-missing-license` — только явный флаг для **непубликуемого
+прототипа/репетиции**: он разрешает архив без `LICENSE` и печатает
+предупреждение в stderr, но не создаёт и не подменяет лицензию; `NOTICE`, если
+он есть, всё равно включается. В текущем репозитории `LICENSE` нет, поэтому
+архивы ниже — прототипы, а не релиз.
+
+Детерминизм:
+
+- tar (PAX): отдельные записи для каталогов (0755) и файлов, всё отсортировано
+  по POSIX-имени; у всех `uid=gid=0`, `uname=gname=root`, одна и та же
+  `mtime = --commit-epoch` (иначе `SOURCE_DATE_EPOCH`; если нет ни того, ни
+  другого — фиксированный fallback `315532800`, 1980-01-01T00:00:00Z, а не
+  текущее время); бинарник 0755, документы 0644;
+- gzip-обёртка: `gzip.GzipFile(filename="", mtime=0, compresslevel=9)`;
+  FNAME не записывается (`flags=0`), mtime в заголовке нулевой; путь/имя
+  выходного файла на байты не влияет;
+- zip: все записи получают одинаковое DOS-время из того же epoch (UTC, чётные
+  секунды, ограничение формата 1980–2107), Unix-режимы (`create_system=3`,
+  `external_attr` = `0100755`/`0100644`/`040755`), только прямые слэши,
+  файлы — `ZIP_DEFLATED` уровня 9, каталоги — `ZIP_STORED` 0755;
+- mtime исходных файлов, wall-clock и каталог вывода не влияют на байты.
+
+`--commit HEX` (7–64 hex) проверяется и печатается в сводке, но в архив не
+встраивается и байты не меняет. `--print-sha256`/`--sha256` печатает только
+SHA-256 архива, `--quiet` — ничего; по умолчанию печатается сводка с
+`archive:`, `sha256:`, `format:`, `version:`, `target:`, `epoch:` (и `commit:`).
+`--repo-root DIR` позволяет читать документацию/`LICENSE` из другого снимка
+репозитория.
+
+Пример для Linux (подставить epoch коммита; `LICENSE` пока нет, поэтому только
+прототип):
+
+```sh
+python3 scripts/build-archives.py \
+    --binary target/release/nginr --version 0.1.0 \
+    --target x86_64-unknown-linux-gnu --out dist \
+    --commit "$(git rev-parse HEAD)" \
+    --commit-epoch "$(git show -s --format=%ct HEAD)"
+# пока LICENSE отсутствует, добавить --allow-missing-license
+tar -tzf dist/nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+Для Windows: `--binary target\release\nginr.exe --version 0.1.0 --target
+x86_64-pc-windows-msvc --out dist` — формат `zip` выбирается по target.
+
+### Проверено 2026-12-15
+
+- `python -m unittest scripts.test_release_tools -v` (Windows-хост, Python
+  3.12.5): **28 tests OK, 1 skipped** (тот же symlink-тест checksums без прав
+  Windows). 16 старых тестов не изменены; новые проверяют побайтную
+  повторяемость при разных `time.time`, mtime исходников и каталоге вывода,
+  раскладку/режимы/uid/gid/uname/gname/mtime tar, отсутствие filename/mtime в
+  gzip-заголовке, zip-префикс `.exe`, POSIX-пути, режимы, фиксированные
+  timestamp и deflate, обязательность `LICENSE`, `--allow-missing-license` и
+  `NOTICE`, валидацию version/target/commit/format/epoch. `py_compile` — OK.
+- **Windows zip (реальный PE):** существующий `target/debug/nginr.exe`
+  (`--version` → `nginr 0.1.0`), документация и `--repo-root` — из
+  `git archive HEAD` снимка, `--allow-missing-license`, `--commit-epoch
+  1797348521` (`git show -s --format=%ct HEAD`), commit `437c8b8…`. Две
+  сборки в разные каталоги с интервалом дали один SHA-256
+  `cd60a1206fc10132cb53387691ef5302ce8ae7e42a9a6c566ac8726fa93520e4`
+  (11 709 687 bytes). `zipfile.testzip()` → `None`; внутри
+  `.../bin/nginr.exe` (37 294 080 bytes) — распакованный exe отвечает
+  `nginr 0.1.0`; документация/примеры/`docs/man` на месте; записи имеют
+  `0755`/`0100755`/`0100644`, время `(2026, 12, 15, 15, 28, 40)`.
+- **Linux tar.gz (реальный ELF из HEAD):** из `git archive HEAD` в контейнере
+  `rust:1.100.1-bookworm` с `NGINR_BUILD_COMMIT=437c8b8b908c6077a0864d4666e5109ec5b59df8`
+  выполнен `cargo build --locked --release --bin nginr` (55,57 s; ELF
+  29 561 960 bytes, SHA-256 `4ba5fa6e…e16d6b`, `--version` →
+  `nginr 0.1.0 (commit 437c8b8…)`). Сборщик: `--repo-root` = тот же снимок,
+  `--allow-missing-license`, `--commit-epoch 1797348521`. Две сборки → один
+  SHA-256
+  `f1a77ea34809d1ad9ec79703d867ae8503efe732cb795b8ec9f101a1bb32ada7`
+  (10 047 357 bytes). `tar -tzf` (bsdtar) показывает только
+  `nginr-v0.1.0-x86_64-unknown-linux-gnu/{,README.md,bin/nginr,config.example.conf,config.example.toml,docs/user.md,docs/man/nginr.5,docs/man/nginr.8}`;
+  gzip-заголовок `1f8b08000000000002ff` (flags=0, mtime=0); у всех членов
+  tar `uid=gid=0`, `root/root`, `mtime=1797348521`, каталоги 0755, бинарник
+  0755, документы 0644; извлечённый бинарник побайтно равен собранному ELF и
+  в `debian:bookworm-slim` печатает `nginr 0.1.0 (commit 437c8b8…)`.
+  `LICENSE` внутри нет — это prototype-архив.
+
+**Ограничения проверки:** побайтная воспроизводимость доказана для одинаковых
+входных файлов и одного окружения (Python 3.12.5/zlib хоста); gzip/deflate-поток
+зависит от версии zlib/Python, кросс-хост и кросс-версийная воспроизводимость не
+проверялась. Скрипт включает байты документов как есть и не пересобирает
+бинарник: Windows-чекаут с CRLF даёт другие байты, чем `git archive HEAD` с LF,
+а реальный Linux-архив собран только для `x86_64-unknown-linux-gnu`;
+`aarch64`/musl/i686/armv7 и Windows `aarch64`/`i686` проверены только
+валидацией/юнит-тестами на синтетике, не реальными бинарниками. Нет подписи
+архивов, SBOM/checksums рядом с ними, публикации, CI-задания, MSI/winget,
+установки/запуска сервиса на чистой Windows-машине и проверки glibc floor.
+**D1 и D3 не приняты.**
 
 ## OCI — практическая часть D2 (частично проверено)
 
@@ -518,9 +626,10 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 `cargo-generate-rpm`, `rpmbuild`, `dpkg`, `rpm`, `promtool`,
 `systemd-analyze`, `gpg`):
 
-- `python -m unittest scripts.test_release_tools -v`: **16 tests OK** в
-  `python:3.12-slim` (Linux) и на Windows (там 1 symlink-тест пропущен без
-  прав на symlink); `py_compile` — OK; `yaml.safe_load(nfpm.yaml)` — OK.
+- `python -m unittest scripts.test_release_tools -v`: **28 tests OK** в
+  `python:3.12-slim` (Linux, без пропусков) и на Windows (там 1 symlink-тест
+  checksums пропущен без прав на symlink); `py_compile` — OK;
+  `yaml.safe_load(nfpm.yaml)` — OK.
 - `cargo build --locked --release` в контейнере `rust:1.100.1-bookworm` —
   OK (собран Linux ELF `target/release/nginr`, ~29 МБ); ранее smoke-бинарник
   собирался без `NGINR_BUILD_COMMIT`, поэтому `--version` печатал
@@ -557,6 +666,11 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   официальной CycloneDX 1.5 JSON Schema без ошибок; повторный вывод
   побайтно совпал. Checksums: повторный запуск совпал, `sha256sum -c`
   подтвердил deb/rpm/SBOM.
+- Архивы: см. раздел «tar.gz и zip» выше — реальный Windows zip из
+  `target/debug/nginr.exe` и Linux tar.gz из ELF, собранного в Docker из
+  `git archive HEAD`, дважды дали одинаковый SHA-256; извлечённые бинарники
+  работают (`--version`). Оба архива собраны с `--allow-missing-license`
+  (прототипы, без `LICENSE`).
 - OCI `linux/amd64`: release-образ, non-root/read-only/tmpfs/volume,
   HTTP, SIGTERM, битый конфиг, `/healthz` и token-protected metrics,
   compose-пример, локальные BuildKit SPDX/SLSA attestations — подробности
@@ -585,10 +699,18 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   (фиксация digest базовых образов и rustup/cargo-кэша), diffoscope-разбор
   deb/rpm, `--remap-path-prefix`; побайтная воспроизводимость выше доказана
   только для одного окружения `amd64`.
-- tar.gz, OCI `arm64`/публикация/digest pin/cosign-подпись OCI, реальный
+- Архивы (D1/D3): нет `LICENSE`/`NOTICE` в репозитории — сборка по умолчанию
+  отказывает, реальные архивы собраны только с `--allow-missing-license`.
+  Нет подписи архивов (GPG/minisign/cosign), SBOM/checksums рядом с ними,
+  публикации и CI-задания. Нет реальных сборок и smoke для
+  `aarch64`/`aarch64-musl`/`i686`/`armv7` и Windows `aarch64`/`i686`; Windows
+  MSI/winget/service wrapper, установка и запуск на чистой Windows-машине не
+  проверялись. Кросс-хост/кросс-zlib побайтная воспроизводимость и glibc
+  baseline не доказаны.
+- OCI `arm64`/публикация/digest pin/cosign-подпись OCI, реальный
   запуск шаблона `packaging/ci/release.gitlab-ci.yml` в CI и CI-матрица,
   публикация, release notes.
 
-До закрытия этих пунктов D1 и D2 не считать принятыми; документация и
+До закрытия этих пунктов D1, D2 и D3 не считать принятыми; документация и
 шаблоны выше дают воспроизводимую отправную точку, но не заменяют приёмку
 на подписанном Linux-релизе.
