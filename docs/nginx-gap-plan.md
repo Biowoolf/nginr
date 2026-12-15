@@ -1,6 +1,6 @@
 # NGINX gap plan: чего ещё нет в nginr
 
-> **Обновление статуса (2026-12-15):** реализованы P0-01 (`types`/`default_type`), P0-02 (переменные), P0-03 (`log_format`/`access_log`/`error_log`), P0-04 (12 no-op compatibility hints) и P1 quick wins `expires`/`gunzip`; см. [optimization-log.md](optimization-log.md). **P0-05/P0-06 не реализованы** — есть только ADR [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). Количественные числа ниже — исходный аудит-срез; после этих реализаций он не пересчитывался. Остальные пункты — прежний backlog.
+> **Обновление статуса (2026-12-15):** реализованы P0-01 (`types`/`default_type`), P0-02 (переменные), P0-03 (`log_format`/`access_log`/`error_log`), P0-04 (12 no-op compatibility hints) и P1 quick wins `expires`/`gunzip`; см. [optimization-log.md](optimization-log.md). **P0-05-0 (QUIC mTLS verifier) реализован; остальные P0-05/P0-06 не реализованы** — есть только ADR [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). Количественные числа ниже — исходный аудит-срез; после этих реализаций он не пересчитывался. Остальные пункты — прежний backlog.
 
 **Срез:** 2026-12-15. **Статус:** исследование и backlog, не обязательство реализовать всё перечисленное. Это не этап из [plan.md](../plan.md) и не разрешение начинать Plus. Документ отвечает на два вопроса: какие возможности открытого nginx отсутствуют в фактическом парсере и исполнении nginr и в каком порядке их разумно добавлять.
 
@@ -226,7 +226,7 @@ njs (`ngx_http_js_module`, `ngx_stream_js_module`; 57 строк `js_*`) и Perl
 
 **Статус P0-01, P0-02, P0-03 и P0-04: реализовано (2026-12-15).** Детали, замеры и тесты — [optimization-log.md](optimization-log.md); пользовательское описание — [user.md](user.md), [README.md](../README.md).
 
-**P0-05/P0-06 не реализованы (статус на 2026-12-15).** Есть только ADR и план [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md): матрица ENFORCED/SHIM+WARN/REJECT, `proxy_ssl_verify on` по умолчанию (осознанно отличается от nginx `off`), SNI/имя/Host раздельно, пул по TLS-профилю. **Критичная находка:** QUIC-конфиг в `tls.rs` использует `with_no_client_auth()`, поэтому при `ssl_verify_client on` HTTP/3 обходил бы обязательную mTLS; до P0-05 нужно закрыть это общим verifier TCP/QUIC или reject комбинации. Код TLS не менялся.
+**P0-05-0 (QUIC mTLS verifier) реализован; остальные P0-05/P0-06 не реализованы (статус на 2026-12-15).** Есть только ADR и план [nginx-tls-compat-plan.md](nginx-tls-compat-plan.md): матрица ENFORCED/SHIM+WARN/REJECT, `proxy_ssl_verify on` по умолчанию (осознанно отличается от nginx `off`), SNI/имя/Host раздельно, пул по TLS-профилю. **Критичная находка:** QUIC-конфиг в `tls.rs` использует `with_no_client_auth()`, поэтому при `ssl_verify_client on` HTTP/3 обходил бы обязательную mTLS; до P0-05 нужно закрыть это общим verifier TCP/QUIC или reject комбинации. Код TLS не менялся.
 
 ### P1 — высокая ценность после P0
 

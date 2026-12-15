@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
@@ -16,6 +17,9 @@ pub struct TlsSetup {
     pub(crate) slots: Arc<CertSlots>,
     /// Для этого listener настроена проверка клиентского сертификата.
     pub(crate) client_auth: bool,
+    /// Один verifier на TCP и QUIC: оба протокола запрашивают и проверяют
+    /// клиентский сертификат одинаково.
+    pub(crate) client_verifier: Option<Arc<dyn ClientCertVerifier>>,
 }
 
 impl std::fmt::Debug for TlsSetup {
@@ -106,11 +110,13 @@ pub(crate) fn quic_rustls(setup: &TlsSetup) -> Result<ServerConfig, String> {
     let builder = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|_| "HTTP/3 требует TLSv1.3".to_string())?;
-    let mut config = builder
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(NamedCerts {
-            slots: Arc::clone(&setup.slots),
-        }));
+    let builder = match &setup.client_verifier {
+        Some(verifier) => builder.with_client_cert_verifier(Arc::clone(verifier)),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(Arc::new(NamedCerts {
+        slots: Arc::clone(&setup.slots),
+    }));
     config.alpn_protocols = vec![b"h3".to_vec()];
     config.max_early_data_size = 0;
     Ok(config)
@@ -155,14 +161,18 @@ fn finish(
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .map_err(|_| "ssl_protocols не поддерживаются".to_string())?;
-    let builder = if let Some(path) = client_ca {
+    let client_verifier = if let Some(path) = client_ca {
         let roots = client_roots(path)?;
         let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .map_err(|_| "ssl_client_certificate не принят".to_string())?;
-        builder.with_client_cert_verifier(verifier)
+        Some(verifier)
     } else {
-        builder.with_no_client_auth()
+        None
+    };
+    let builder = match &client_verifier {
+        Some(verifier) => builder.with_client_cert_verifier(Arc::clone(verifier)),
+        None => builder.with_no_client_auth(),
     };
     let mut config = builder.with_cert_resolver(Arc::new(NamedCerts {
         slots: Arc::clone(&slots),
@@ -175,7 +185,8 @@ fn finish(
     Ok(TlsSetup {
         config: Arc::new(config),
         slots,
-        client_auth: client_ca.is_some(),
+        client_auth: client_verifier.is_some(),
+        client_verifier,
     })
 }
 
@@ -545,6 +556,54 @@ mod tests {
         let missing = tls_get(client(roots, &[&TLS12, &TLS13], &[b"http/1.1"], None), addr).await;
         assert!(missing.is_err(), "{missing:?}");
         running.stop().await;
+    }
+
+    #[test]
+    fn quic_builds_with_the_configured_client_verifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem, _) = localhost_material();
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, cert_pem).unwrap();
+        std::fs::write(&key, key_pem).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["ca.example".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let identity = || crate::tls::Identity {
+            names: vec!["localhost".to_string()],
+            default: true,
+            cert: cert.clone(),
+            key: key.clone(),
+        };
+        let verified = crate::tls::build(crate::tls::TlsRequest {
+            identities: vec![identity()],
+            tls12: true,
+            tls13: true,
+            client_ca: Some(ca_path),
+            http2: true,
+        })
+        .unwrap();
+        assert!(verified.client_auth);
+        assert!(verified.client_verifier.is_some());
+        let quic = super::quic_rustls(&verified).unwrap();
+        assert_eq!(quic.alpn_protocols, vec![b"h3".to_vec()]);
+        assert_eq!(quic.max_early_data_size, 0);
+
+        let plain = crate::tls::build(crate::tls::TlsRequest {
+            identities: vec![identity()],
+            tls12: true,
+            tls13: true,
+            client_ca: None,
+            http2: false,
+        })
+        .unwrap();
+        assert!(!plain.client_auth);
+        assert!(plain.client_verifier.is_none());
+        assert!(super::quic_rustls(&plain).is_ok());
     }
 
     #[test]

@@ -313,7 +313,7 @@ PROPFIND с Depth 0 и Depth 1 отдаёт короткий XML с именам
 
 ### 18. Тесты компонентов и сравнение с nginx
 
-**Статус: выполнен.** Функциональные тесты и сравнение с nginx сделаны, оптимизации итераций 1–8 завершены; итоги, замеры и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный прогон на Windows: **436 библиотечных тестов, 2 теста бинарника и 3 CLI-теста** (1 doc-тест ignored), Python-тестов стенда **79**, `cargo fmt --all -- --check` и `cargo clippy --all-targets --locked -- -D warnings` зелёные. Финальный release-образ — `nginr-bench:iter17`. Plus не начат.
+**Статус: выполнен.** Функциональные тесты и сравнение с nginx сделаны, оптимизации итераций 1–8 завершены; итоги, замеры и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный прогон на Windows: **438 библиотечных тестов, 2 теста бинарника и 3 CLI-теста** (1 doc-тест ignored), Python-тестов стенда **79**, `cargo fmt --all -- --check` и `cargo clippy --all-targets --locked -- -D warnings` зелёные. Финальный release-образ — `nginr-bench:iter18`. Plus не начат.
 
 Первый прогон был выполнен одним проходом после этапа 17. `cargo test` остаётся. Сценарии Locust лежат в `locust/`: http, reply, proxy, pooled proxy, grpc, apps, tls, access, vars, extra, acme. Поток и почта не HTTP: их читает клиент Python в том же `scripts/compare.ps1` (один байт TCP и строка приветствия SMTP). Конфиги в `configs/compare/` слушают только `127.0.0.1` и отличаются портом.
 
@@ -342,7 +342,7 @@ PROPFIND с Depth 0 и Depth 1 отдаёт короткий XML с именам
 
 ### Итоги оптимизаций этапа 18 (итерации 1–8)
 
-Подробности, условия замеров и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный release-образ `nginr-bench:iter17` включает все изменения ниже; числа сняты на release-образах итераций 3–17.
+Подробности, условия замеров и ограничения — в [docs/optimization-log.md](docs/optimization-log.md). Финальный release-образ `nginr-bench:iter18` включает все изменения ниже; числа сняты на release-образах итераций 3–17.
 
 - **gRPC:** пул HTTP/2-соединений с поколениями и счётчиками. `nginr-bench:iter3` — **90 981 запрос, 0 ошибок** против 27 285 запросов у nginx; `iter5` — 91 393 запроса, 0 ошибок.
 - **Pooled proxy:** одинаковый `keepalive 32` у обоих серверов. `iter5` — 101 186 против 101 795 запросов у nginx, ошибок 0, **99,4% goodput nginx**; `iter4` — 94 970 против 96 786 (~98%).
@@ -396,7 +396,7 @@ HTTP-эндпоинт включается независимо от перио�
 
 ## Низкорисковые оптимизации HTTP: vectored write и таймеры (пункт 6)
 
-**Статус: low-risk часть реализована.** `LimitedIo` в `src/http.rs` реализует `poll_write_vectored`/`is_write_vectored`: hyper HTTP/1 может использовать Queue/writev (plain TCP и rustls) и не копировать каждый 64-КиБ чанк тела. Таймеры чтения/записи создаются лениво (`Sleep` — только при реальном ожидании, а не `Box<Pin<Sleep>>` на каждом poll), дедлайны и семантика inactivity-таймаутов сохранены. HTTP/2 и HTTP/3 не затронуты; `http::tests` — 57, всего 436 библиотечных тестов, 2 теста бинарника и 3 CLI-теста (1 doc-тест ignored). A/B на длинной статике (iter12→iter13): plain HTTP/1.1 +8,8%, TLS HTTP/1.1 +5,4%, TLS HTTP/2 +8,7%; четыре независимых клиента — ~2,3–2,9× суммарной скорости; hot-tier 64КиБ…1МиБ покрыт тестами (`proxy::tests` — 81). `sendfile` и async access log осознанно не внедрялись. Подробности — в [docs/optimization-log.md](docs/optimization-log.md).
+**Статус: low-risk часть реализована.** `LimitedIo` в `src/http.rs` реализует `poll_write_vectored`/`is_write_vectored`: hyper HTTP/1 может использовать Queue/writev (plain TCP и rustls) и не копировать каждый 64-КиБ чанк тела. Таймеры чтения/записи создаются лениво (`Sleep` — только при реальном ожидании, а не `Box<Pin<Sleep>>` на каждом poll), дедлайны и семантика inactivity-таймаутов сохранены. HTTP/2 и HTTP/3 не затронуты; `http::tests` — 57, всего 438 библиотечных тестов, 2 теста бинарника и 3 CLI-теста (1 doc-тест ignored). A/B на длинной статике (iter12→iter13): plain HTTP/1.1 +8,8%, TLS HTTP/1.1 +5,4%, TLS HTTP/2 +8,7%; четыре независимых клиента — ~2,3–2,9× суммарной скорости; hot-tier 64КиБ…1МиБ покрыт тестами (`proxy::tests` — 81). `sendfile` и async access log осознанно не внедрялись. Подробности — в [docs/optimization-log.md](docs/optimization-log.md).
 
 ## Нагрузочный стенд и приёмка (пункт 5)
 

@@ -2476,17 +2476,50 @@ mod tests {
         (slash(&cert), slash(&key))
     }
 
-    fn h3_client(der: rustls::pki_types::CertificateDer<'static>) -> quinn::ClientConfig {
+    type ClientIdentity = (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    );
+
+    fn h3_client(
+        der: rustls::pki_types::CertificateDer<'static>,
+        identity: Option<ClientIdentity>,
+    ) -> quinn::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
-        let mut tls = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+        let builder = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_root_certificates(roots);
+        let mut tls = match identity {
+            Some((certs, key)) => builder.with_client_auth_cert(certs, key).unwrap(),
+            None => builder.with_no_client_auth(),
+        };
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
         quinn::ClientConfig::new(Arc::new(crypto))
+    }
+
+    fn client_authority() -> (rcgen::CertificateParams, rcgen::KeyPair) {
+        let mut params = rcgen::CertificateParams::new(vec!["ca.example".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let key = rcgen::KeyPair::generate().unwrap();
+        (params, key)
+    }
+
+    fn issue_client(name: &str, ca: &(rcgen::CertificateParams, rcgen::KeyPair)) -> ClientIdentity {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let issuer = rcgen::Issuer::from_params(&ca.0, &ca.1);
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        (
+            vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                key.serialize_der(),
+            )),
+        )
     }
 
     async fn h3_get(
@@ -2494,9 +2527,18 @@ mod tests {
         der: rustls::pki_types::CertificateDer<'static>,
         path: &str,
     ) -> Result<(u16, Vec<u8>), String> {
+        h3_get_with_identity(addr, der, None, path).await
+    }
+
+    async fn h3_get_with_identity(
+        addr: SocketAddr,
+        der: rustls::pki_types::CertificateDer<'static>,
+        identity: Option<ClientIdentity>,
+        path: &str,
+    ) -> Result<(u16, Vec<u8>), String> {
         let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
             .map_err(|err| err.to_string())?;
-        endpoint.set_default_client_config(h3_client(der));
+        endpoint.set_default_client_config(h3_client(der, identity));
         let connecting = endpoint
             .connect(addr, "localhost")
             .map_err(|err| err.to_string())?;
@@ -2547,27 +2589,52 @@ mod tests {
         alpn: &[u8],
         request: &[u8],
     ) -> String {
+        tls_text_with_identity(addr, der, None, alpn, request)
+            .await
+            .unwrap()
+    }
+
+    async fn tls_text_with_identity(
+        addr: SocketAddr,
+        der: rustls::pki_types::CertificateDer<'static>,
+        identity: Option<ClientIdentity>,
+        alpn: &[u8],
+        request: &[u8],
+    ) -> Result<String, String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
-        let mut tls = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+        let builder = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
             .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
             .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_root_certificates(roots);
+        let mut tls = match identity {
+            Some((certs, key)) => builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|err| err.to_string())?,
+            None => builder.with_no_client_auth(),
+        };
         tls.alpn_protocols = vec![alpn.to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
-        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|err| err.to_string())?;
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let mut stream = connector.connect(name, tcp).await.unwrap();
-        stream.write_all(request).await.unwrap();
+        let mut stream = timeout(Duration::from_secs(3), connector.connect(name, tcp))
+            .await
+            .map_err(|_| "таймаут tls".to_string())?
+            .map_err(|err| err.to_string())?;
+        stream
+            .write_all(request)
+            .await
+            .map_err(|err| err.to_string())?;
         let buf = timeout(
             Duration::from_secs(3),
             crate::http::read_response(&mut stream),
         )
         .await
-        .unwrap()
-        .unwrap();
-        String::from_utf8_lossy(&buf).into_owned()
+        .map_err(|_| "таймаут ответа".to_string())?
+        .map_err(|err| err.to_string())?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     #[tokio::test]
@@ -2640,6 +2707,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http3_mtls_requires_a_trusted_client_certificate_like_tcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = issue();
+        let (cert, key) = write_pair(dir.path(), &issued);
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("hello.txt"), "H3MTLS").unwrap();
+        let root = slash(&public);
+        let ca = client_authority();
+        let ca_cert = ca.0.self_signed(&ca.1).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let ca_arg = slash(&ca_path);
+        let trusted = issue_client("trusted.example", &ca);
+        let live = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_client_certificate \"{ca_arg}\"; ssl_verify_client on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+        ))
+        .await;
+
+        let missing = h3_get(live.addr, issued.der.clone(), "/hello.txt").await;
+        let missing_error = missing.expect_err("QUIC пустил клиента без сертификата");
+        assert!(
+            !missing_error.contains("таймаут"),
+            "QUIC без сертификата не завершился ошибкой рукопожатия: {missing_error}"
+        );
+
+        let stranger_key = rcgen::KeyPair::generate().unwrap();
+        let mut stranger_params =
+            rcgen::CertificateParams::new(vec!["stranger.example".to_string()]).unwrap();
+        stranger_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let stranger_cert = stranger_params.self_signed(&stranger_key).unwrap();
+        let stranger = (
+            vec![rustls::pki_types::CertificateDer::from(
+                stranger_cert.der().to_vec(),
+            )],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                stranger_key.serialize_der(),
+            )),
+        );
+        let untrusted =
+            h3_get_with_identity(live.addr, issued.der.clone(), Some(stranger), "/hello.txt").await;
+        let untrusted_error = untrusted.expect_err("QUIC пустил чужой клиентский сертификат");
+        assert!(
+            !untrusted_error.contains("таймаут"),
+            "QUIC с чужим сертификатом не завершился ошибкой рукопожатия: {untrusted_error}"
+        );
+
+        let (status, body) = h3_get_with_identity(
+            live.addr,
+            issued.der.clone(),
+            Some((trusted.0.clone(), trusted.1.clone_key())),
+            "/hello.txt",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"H3MTLS");
+
+        let tcp = tls_text_with_identity(
+            live.addr,
+            issued.der.clone(),
+            Some((trusted.0.clone(), trusted.1.clone_key())),
+            b"http/1.1",
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert!(tcp.contains("H3MTLS"), "{tcp}");
+        let tcp_missing = tls_text_with_identity(
+            live.addr,
+            issued.der.clone(),
+            None,
+            b"http/1.1",
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            tcp_missing.is_err(),
+            "TCP TLS пустил клиента без сертификата: {tcp_missing:?}"
+        );
+        live.stop().await;
+
+        let off = Live::boot(&format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_verify_client off; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+        ))
+        .await;
+        let (status, body) = h3_get(off.addr, issued.der, "/hello.txt").await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"H3MTLS");
+        off.stop().await;
+    }
+
+    #[tokio::test]
     async fn http3_off_does_not_bind_udp() {
         let dir = tempfile::tempdir().unwrap();
         let issued = issue();
@@ -2670,7 +2830,7 @@ mod tests {
         ))
         .await;
         let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(h3_client(issued.der));
+        endpoint.set_default_client_config(h3_client(issued.der, None));
         let connection = endpoint
             .connect(live.addr, "localhost")
             .unwrap()
@@ -2736,7 +2896,7 @@ mod tests {
             Arc::new(quinn::TokioRuntime),
         )
         .unwrap();
-        endpoint.set_default_client_config(h3_client(issued.der.clone()));
+        endpoint.set_default_client_config(h3_client(issued.der.clone(), None));
         let connecting = endpoint.connect(addr, "localhost").unwrap();
         let stalled = tokio::spawn(async move {
             let _endpoint = endpoint;
