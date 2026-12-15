@@ -1,0 +1,33 @@
+#!/bin/sh
+# Debian/Ubuntu prerm for nginr.  Stop a running service on remove/deconfigure.
+# Upgrades leave a running process alone; restart it manually after upgrading.
+set -eu
+
+stop_service() {
+    if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
+        return 0
+    fi
+    if ! systemctl is-active --quiet nginr.service; then
+        return 0
+    fi
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+        # deb-systemd-invoke honours policy-rc.d (including stop denials).
+        deb-systemd-invoke stop nginr.service >/dev/null 2>&1 || true
+    else
+        systemctl stop nginr.service >/dev/null 2>&1 || true
+    fi
+}
+
+case "${1:-}" in
+    remove|deconfigure)
+        stop_service
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+    *)
+        echo "nginr prerm: unknown argument '${1:-}'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

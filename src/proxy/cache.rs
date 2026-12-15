@@ -7,14 +7,15 @@ pub struct CacheTime {
     pub time: Duration,
 }
 
-/// Значение `$upstream_cache_status`. Варианты, которые пока не создаются
-/// (UPDATING, REVALIDATED), появятся вместе с CACHE-02/CACHE-03.
+/// Значение `$upstream_cache_status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheStatus {
     Miss,
     Bypass,
     Expired,
     Stale,
+    Updating,
+    Revalidated,
     Hit,
 }
 
@@ -25,6 +26,8 @@ impl CacheStatus {
             Self::Bypass => "BYPASS",
             Self::Expired => "EXPIRED",
             Self::Stale => "STALE",
+            Self::Updating => "UPDATING",
+            Self::Revalidated => "REVALIDATED",
             Self::Hit => "HIT",
         }
     }
@@ -77,6 +80,10 @@ pub(super) struct CacheState {
     /// ограничена числом одновременно идущих заполнений.
     pub(super) locks: HashMap<String, CacheLockEntry>,
     pub(super) lock_seq: u64,
+    /// Ключи (SHA256 cache-key), для которых сейчас идёт отвязанное фоновое
+    /// обновление (`proxy_cache_background_update`). Таблица ограничена
+    /// `CACHE_REFRESH_MAX`, запись живёт ровно столько, сколько задача.
+    pub(super) refreshing: std::collections::HashSet<String>,
 }
 
 /// Владелец cold-miss lock. `deadline` — момент, после которого другой
@@ -117,6 +124,77 @@ impl Drop for CacheLockGuard {
             self.zone.notify_lock_change();
         }
     }
+}
+
+/// Верхняя граница одновременных фоновых обновлений: на зону и глобально.
+pub(super) const CACHE_REFRESH_MAX: usize = 32;
+
+/// Глобальный счётчик активных фоновых обновлений всех зон. Задача-обновление
+/// обязана держать `CacheRefreshGuard`: его Drop уменьшает счётчик, даже
+/// если задача отменена/паникнула или клиент, который её запустил, ушёл.
+static CACHE_REFRESH_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII-запись о фоновом обновлении ключа.
+pub(super) struct CacheRefreshGuard {
+    pub(super) zone: Arc<CacheZone>,
+    pub(super) hash: String,
+}
+
+impl Drop for CacheRefreshGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.zone.state);
+            state.refreshing.remove(&self.hash);
+        }
+        CACHE_REFRESH_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Занять слот фонового обновления для ключа. Возвращает `None`, если этот
+/// ключ уже обновляется, или если исчерпан лимит зоны/глобальный лимит:
+/// вызывающий в этом случае не создаёт задачу (никакой очереди ожидания,
+/// которая могла бы расти безгранично).
+pub(super) fn acquire_cache_refresh(zone: &Arc<CacheZone>, key: &str) -> Option<CacheRefreshGuard> {
+    let hash = cache_hash(key);
+    {
+        let state = lock(&zone.state);
+        if state.refreshing.contains(&hash) || state.refreshing.len() >= CACHE_REFRESH_MAX {
+            return None;
+        }
+    }
+    let mut current = CACHE_REFRESH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        if current >= CACHE_REFRESH_MAX {
+            return None;
+        }
+        match CACHE_REFRESH_ACTIVE.compare_exchange_weak(
+            current,
+            current + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+    let inserted = {
+        let mut state = lock(&zone.state);
+        if state.refreshing.contains(&hash) || state.refreshing.len() >= CACHE_REFRESH_MAX {
+            false
+        } else {
+            state.refreshing.insert(hash.clone());
+            true
+        }
+    };
+    if !inserted {
+        CACHE_REFRESH_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        return None;
+    }
+    Some(CacheRefreshGuard {
+        zone: Arc::clone(zone),
+        hash,
+    })
 }
 
 /// Итог ожидания `proxy_cache_lock`.
@@ -342,6 +420,22 @@ impl CacheZone {
     #[cfg(test)]
     pub(super) fn uses_len(&self) -> usize {
         lock(&self.state).uses.len()
+    }
+
+    /// Идёт ли сейчас фоновое обновление этого ключа.
+    pub(super) fn is_refreshing(&self, key: &str) -> bool {
+        let hash = cache_hash(key);
+        lock(&self.state).refreshing.contains(&hash)
+    }
+
+    #[cfg(test)]
+    pub(super) fn refreshing_count(&self) -> usize {
+        lock(&self.state).refreshing.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn global_refresh_count() -> usize {
+        CACHE_REFRESH_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn stats(&self) -> CacheStats {
@@ -654,6 +748,16 @@ pub(super) fn response_from_cache(found: Found, method: &Method) -> Response<Res
             FoundBody::File(reader) => CacheFileBody::new(reader, body_len).boxed(),
         }
     };
+    cache_response(status, headers, body, body_len)
+}
+
+/// Собрать ответ из уже готового тела/заголовков кэшированной записи.
+pub(super) fn cache_response(
+    status: u16,
+    headers: HeaderMap,
+    body: RespBody,
+    body_len: u64,
+) -> Response<RespBody> {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -664,6 +768,137 @@ pub(super) fn response_from_cache(found: Found, method: &Method) -> Response<Res
         }
     }
     response
+}
+
+/// Заголовки запроса в апстрим при включённом кэше. Как и default
+/// `proxy_set_header` в nginx при `proxy_cache`, клиентские условные
+/// заголовки и Range убираются: иначе `304` мог бы быть ответом на чужой
+/// `If-None-Match`. Если передан `cached` (revalidate просроченной записи),
+/// вместо них подставляются ETag и Last-Modified самой записи.
+pub(super) fn cache_upstream_headers(base: &HeaderMap, cached: Option<&HeaderMap>) -> HeaderMap {
+    let mut headers = base.clone();
+    for name in [
+        header::IF_MODIFIED_SINCE,
+        header::IF_NONE_MATCH,
+        header::IF_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+        header::IF_RANGE,
+        header::RANGE,
+    ] {
+        headers.remove(name);
+    }
+    if let Some(cached) = cached {
+        if let Some(value) = cached.get(header::LAST_MODIFIED) {
+            headers.insert(header::IF_MODIFIED_SINCE, value.clone());
+        }
+        if let Some(value) = cached.get(header::ETAG) {
+            headers.insert(header::IF_NONE_MATCH, value.clone());
+        }
+    }
+    headers
+}
+
+/// Разрешён ли `proxy_cache_use_stale` для этого HTTP-статуса апстрима.
+pub(super) fn stale_status_allowed(proxy: &Proxy, status: u16) -> bool {
+    match status {
+        500 => proxy.stale_http_500,
+        502 => proxy.stale_http_502,
+        503 => proxy.stale_http_503,
+        504 => proxy.stale_http_504,
+        403 => proxy.stale_http_403,
+        404 => proxy.stale_http_404,
+        429 => proxy.stale_http_429,
+        _ => false,
+    }
+}
+
+/// Обработать 304 на условный запрос revalidate: обновить метаданные и
+/// свежесть существующей записи, сохранив её тело, и вернуть клиенту
+/// исходный (например 200) ответ с кэшированным телом.
+pub(super) async fn revalidated_response(
+    proxy: &Proxy,
+    ctx: &Ctx,
+    method: &Method,
+    found: Found,
+    not_modified: &HeaderMap,
+) -> Response<RespBody> {
+    let Found {
+        fresh: _,
+        status,
+        mut headers,
+        body,
+        body_len,
+        source: _,
+    } = found;
+    let mut update = strip_response(not_modified, &proxy.hide, false);
+    rewrite_response_headers(&mut update, proxy, None);
+    for (name, value) in update.iter() {
+        // Content-Length у 304 — про пустое тело 304, а не про сохраняемое;
+        // Content-Encoding относится к представлению, которое мы не меняем.
+        if name == header::CONTENT_LENGTH || name == header::CONTENT_ENCODING {
+            continue;
+        }
+        headers.remove(name);
+        headers.append(name.clone(), value.clone());
+    }
+    let mut read_failed = false;
+    let body_bytes = match body {
+        FoundBody::Bytes(bytes) => bytes,
+        FoundBody::File(mut reader) => {
+            let mut bytes = Vec::with_capacity(usize::try_from(body_len).unwrap_or(0));
+            if reader.read_to_end(&mut bytes).await.is_err() {
+                read_failed = true;
+                bytes.clear();
+            }
+            Bytes::from(bytes)
+        }
+    };
+    if read_failed {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    // Для HEAD тело не читалось (want_body=false): чтобы обновить запись,
+    // при необходимости дочитываем его из зоны (старая свежесть при этом
+    // только что заменяется новым store).
+    let stored_body = if method == Method::HEAD {
+        match (proxy.cache.as_ref(), ctx.cache_key.as_deref()) {
+            (Some(zone), Some(key)) => match zone.lookup(key, true).await {
+                Some(full) => match full.body {
+                    FoundBody::Bytes(bytes) => bytes,
+                    FoundBody::File(mut reader) => {
+                        let mut bytes =
+                            Vec::with_capacity(usize::try_from(full.body_len).unwrap_or(0));
+                        if reader.read_to_end(&mut bytes).await.is_err() {
+                            bytes.clear();
+                        }
+                        Bytes::from(bytes)
+                    }
+                },
+                None => Bytes::new(),
+            },
+            _ => Bytes::new(),
+        }
+    } else {
+        body_bytes.clone()
+    };
+    let ttl =
+        fresh_for(proxy, StatusCode::NOT_MODIFIED.as_u16()).or_else(|| fresh_for(proxy, status));
+    if !ctx.cache_no_cache && stored_body.len() as u64 == body_len {
+        if let (Some(zone), Some(key), Some(ttl)) =
+            (proxy.cache.as_ref(), ctx.cache_key.as_deref(), ttl)
+        {
+            let extra = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+            let fresh = now_ms().saturating_add(extra);
+            if let Some(entry) = encode_entry(status, fresh, &headers, &stored_body) {
+                let _ = zone.store_encoded(key, Bytes::from(entry)).await;
+            }
+        }
+    }
+    let response_body = if method == Method::HEAD {
+        empty_body()
+    } else {
+        full_bytes(body_bytes)
+    };
+    cache_response(status, headers, response_body, body_len)
 }
 
 pub(super) fn full_bytes(bytes: Bytes) -> RespBody {

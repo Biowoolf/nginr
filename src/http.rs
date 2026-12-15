@@ -2010,6 +2010,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 server_addr: local.ip().to_string(),
                 server_port: local.port(),
                 request_id: format!("{request_id:016x}"),
+                cache_refresh: false,
             },
             &target_uri,
         )
@@ -2684,6 +2685,7 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
                 server_addr: String::new(),
                 server_port: 0,
                 request_id: String::new(),
+                cache_refresh: false,
             },
             &decoded,
         )

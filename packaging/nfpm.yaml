@@ -1,0 +1,152 @@
+# nFPM template for nginr .deb and .rpm packages.
+#
+# Build from the repository root on Linux (see packaging/README.md).  nFPM
+# expands ${NGINR_ARCH}, ${NGINR_VERSION} and ${NGINR_RELEASE}.  The two
+# release-blocking placeholders below must be replaced by the owner before
+# anything is published; nFPM itself does not reject them.
+
+name: "nginr"
+arch: "${NGINR_ARCH}"          # Go arch: amd64 or arm64
+platform: "linux"
+version: "${NGINR_VERSION}"    # upstream version from Cargo.toml, e.g. 0.1.0
+release: "${NGINR_RELEASE}"    # package revision, e.g. 1
+version_schema: "semver"
+
+section: "httpd"
+priority: "optional"
+
+# PLACEHOLDER: owner has not provided a real maintainer.
+maintainer: "nginr maintainers PLACEHOLDER <maintainer@example.invalid>"
+description: "nginx-compatible HTTP server and reverse proxy written in Rust"
+vendor: "nginr"
+# PLACEHOLDER: LICENSE has not been selected by the owner.
+license: "OWNER-LICENSE-DECISION-PENDING"
+
+# glibc floor is intentionally not pinned here: the supported baseline has
+# not been chosen yet (see docs/distribution-plan.md, section 8).  Add the
+# proper libc6 (>= X) / glibc >= X entries to the overrides once it is known.
+# libssl is not needed: TLS uses rustls.
+depends:
+  - ca-certificates
+
+# Debian maintainer scripts.  They never enable or start the service.
+scripts:
+  postinstall: packaging/deb/postinst
+  preremove: packaging/deb/prerm
+  postremove: packaging/deb/postrm
+
+contents:
+  - src: target/release/nginr
+    dst: /usr/sbin/nginr
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  # conffile on deb; %config(noreplace) on rpm.
+  - src: packaging/nginr.conf
+    dst: /etc/nginr/nginr.conf
+    type: config|noreplace
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - dst: /etc/nginr/conf.d
+    type: dir
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  - src: packaging/systemd/nginr.service
+    dst: /usr/lib/systemd/system/nginr.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: packaging/systemd/nginr.tmpfiles.conf
+    dst: /usr/lib/tmpfiles.d/nginr.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: packaging/systemd/nginr.sysusers.conf
+    dst: /usr/lib/sysusers.d/nginr.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  # Prepared by the build commands in packaging/README.md:
+  #   gzip -9n -c docs/man/nginr.8 > dist/man/nginr.8.gz
+  #   gzip -9n -c docs/man/nginr.5 > dist/man/nginr.5.gz
+  - src: dist/man/nginr.8.gz
+    dst: /usr/share/man/man8/nginr.8.gz
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: dist/man/nginr.5.gz
+    dst: /usr/share/man/man5/nginr.5.gz
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: README.md
+    dst: /usr/share/doc/nginr/README.md
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: docs/user.md
+    dst: /usr/share/doc/nginr/user.md
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: config.example.conf
+    dst: /usr/share/doc/nginr/examples/nginr.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - src: config.example.toml
+    dst: /usr/share/doc/nginr/examples/nginr.toml
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  # Pending owner decision: add LICENSE/NOTICE and copyright here once chosen.
+  # - src: LICENSE
+  #   dst: /usr/share/doc/nginr/LICENSE
+  #   file_info:
+  #     mode: 0644
+  #     owner: root
+  #     group: root
+
+overrides:
+  deb:
+    recommends:
+      - systemd
+  rpm:
+    # glibc floor: see the note above.
+    scripts:
+      preinstall: packaging/rpm/preinstall.sh
+      postinstall: packaging/rpm/postinstall.sh
+      preremove: packaging/rpm/preremove.sh
+      postremove: packaging/rpm/postremove.sh
+
+rpm:
+  # Do not leak the builder's hostname into package metadata.
+  buildhost: "reproducible"
+  scripts:
+    posttrans: packaging/rpm/posttrans.sh

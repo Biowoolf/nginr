@@ -246,7 +246,7 @@ pub(super) async fn send_once(
                 )
                 .await;
                 match result {
-                    Attempt::SendReset | Attempt::SendTimeout => {}
+                    Attempt::SendReset | Attempt::SendTimeout | Attempt::SendInvalidHeader => {}
                     other => return attach_attempt_result(other, trace),
                 }
             }
@@ -380,6 +380,7 @@ pub(super) async fn send_once(
                 Attempt::ConnectReset => "connect_reset",
                 Attempt::SendTimeout => "send_timeout",
                 Attempt::SendReset => "send_reset",
+                Attempt::SendInvalidHeader => "send_invalid_header",
                 Attempt::Response(_) => "internal",
             };
             trace.error(kind, Some("error"));

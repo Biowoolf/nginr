@@ -182,6 +182,14 @@ Basic также проверяет `{SSHA}`, `$apr1$` и bcrypt (`$2a$`/`$2b$`/
 
 Ожидающий получает `HIT`, если запись появилась раньше `lock_timeout`; иначе идёт в upstream без сохранения (`MISS`), пока lock ещё жив. Timeout отсчитывается от начала ожидания; `0` — как в nginx: свободный holder сохраняет, занятый — пропускает save. По `lock_age` можно перехватить заполнение у живого владельца. Lock — RAII до заголовков upstream; при потоковом теле владение переносится в body-store до завершения записи, освобождается на ошибке/отмене/обрыве клиента/некэшируемом ответе; StoreTicket будит ожидающих при появлении записи. При медленном клиенте и потоковом теле lock держится дольше, чем у nginx с буферизацией.
 
+## proxy_cache_revalidate, background_update и use_stale
+
+`proxy_cache_revalidate on|off`, `proxy_cache_background_update on|off` (оба default off) и `proxy_cache_use_stale` с термами `error`, `timeout`, `invalid_header`, `updating`, `http_500`, `http_502`, `http_503`, `http_504`, `http_403`, `http_404`, `http_429`, `off` работают в `http`/`server`/`location`. Свои `use_stale`-термы заменяют inherited, несколько на одном уровне накапливаются; `off` доминирует и очищает список даже с другими термами; неизвестный терм — ошибка.
+
+Revalidate отправляет к upstream валидаторы `ETag` → `If-None-Match` и `Last-Modified` → `If-Modified-Since`; клиентские conditional/range заголовки, пока используется кэш, к upstream не идут. `304` сливает заголовки, обновляет TTL, сохраняет тело и исходный `200`, статус `REVALIDATED`; `200` заменяет запись со статусом `EXPIRED`; без валидаторов запрос безусловный; HEAD при `convert_head on` после revalidate `304` получает пустой `200`.
+
+Background работает только при `use_stale updating`, иначе синхронно; статус `UPDATING`. Отделённая tokio-задача владеет клонами `Proxy`/`Ctx`/RAII-слота, обрыв клиента её не отменяет. Только GET/HEAD (`convert_head on`); POST со stale — синхронное ограничение. Single-flight refresh по SHA256-ключу: лимит 32 на зону и общий `AtomicUsize` 32, при заполнении очереди нет. Задача вычитывает тело/StoreBody и коммитит; ошибка/некэшируемость оставляет stale и слот для повтора; `no_cache` запрещает save включая `304`; background не берёт cache lock. `use_stale error/timeout/invalid_header` (malformed response) и `http_*` отдают stale-тело `200` со статусом `STALE`; несработавший терм идёт обычным путём; `off` отключает. `$upstream_cache_status` теперь также `STALE`, `UPDATING`, `REVALIDATED` (в extension-заголовках и access_log). Ограничения: POST background не поддерживается; `304`-revalidation материализует кэшированное тело в памяти; refresh cap 32 на процесс; `Warning: 110` не выдаётся.
+
 ## Эксплуатационные метрики
 
 Периодический снимок счётчиков включается переменной окружения `NGINR_METRICS_INTERVAL_MS` — целым числом миллисекунд от 1000 до 600000. По умолчанию он выключен; пустое значение или `0` тоже выключают. Некорректное значение пишет одну ошибку в target `metrics` и оставляет процесс работать без периодического снимка. При включении первый снимок делается сразу, затем раз в интервал, а при штатной остановке — финальный.
@@ -245,7 +253,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter25`; числа сняты на release-образах итераций 3–25. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter26`; числа сняты на release-образах итераций 3–26. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

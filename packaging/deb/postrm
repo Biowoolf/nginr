@@ -1,0 +1,55 @@
+#!/bin/sh
+# Debian/Ubuntu postrm for nginr.  Purge removes state/log data but never
+# removes user configuration outside the packaged conffile.
+set -eu
+
+STATE_DIR=/var/lib/nginr
+LOG_DIR=/var/log/nginr
+
+in_container() {
+    if [ -n "${container:-}" ]; then
+        return 0
+    fi
+    if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+        return 0
+    fi
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        if systemd-detect-virt --container --quiet; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+reload_systemd() {
+    if [ ! -d /run/systemd/system ] || in_container ||
+        ! command -v systemctl >/dev/null 2>&1; then
+        return 0
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed nginr.service >/dev/null 2>&1 || true
+}
+
+case "${1:-}" in
+    purge)
+        rm -rf "$STATE_DIR" "$LOG_DIR"
+        # Remove only directories that are now empty; user files are kept.
+        rmdir /etc/nginr/conf.d 2>/dev/null || true
+        rmdir /etc/nginr 2>/dev/null || true
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper purge nginr.service >/dev/null 2>&1 || true
+        fi
+        reload_systemd
+        ;;
+    remove)
+        reload_systemd
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        echo "nginr postrm: unknown argument '${1:-}'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

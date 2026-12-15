@@ -3402,7 +3402,24 @@ struct ProxyDraft {
     lock_age_here: bool,
     stale_error: bool,
     stale_timeout: bool,
+    stale_invalid_header: bool,
+    stale_updating: bool,
+    stale_http_500: bool,
+    stale_http_502: bool,
+    stale_http_503: bool,
+    stale_http_504: bool,
+    stale_http_403: bool,
+    stale_http_404: bool,
+    stale_http_429: bool,
     stale_here: bool,
+    /// `proxy_cache_use_stale off` на текущем уровне: как в nginx, `off`
+    /// в списке стирает весь набор на этом уровне и не даёт последующим
+    /// директивам того же уровня снова его включить.
+    stale_off_here: bool,
+    cache_revalidate: Option<bool>,
+    revalidate_here: bool,
+    cache_background_update: Option<bool>,
+    background_update_here: bool,
     mirror: Option<String>,
     mirror_body: Option<bool>,
     ssl_server_name: Option<bool>,
@@ -3482,7 +3499,21 @@ fn fresh_draft() -> ProxyDraft {
         lock_age_here: false,
         stale_error: false,
         stale_timeout: false,
+        stale_invalid_header: false,
+        stale_updating: false,
+        stale_http_500: false,
+        stale_http_502: false,
+        stale_http_503: false,
+        stale_http_504: false,
+        stale_http_403: false,
+        stale_http_404: false,
+        stale_http_429: false,
         stale_here: false,
+        stale_off_here: false,
+        cache_revalidate: None,
+        revalidate_here: false,
+        cache_background_update: None,
+        background_update_here: false,
         mirror: None,
         mirror_body: None,
         ssl_server_name: None,
@@ -3510,6 +3541,9 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.lock_timeout_here = false;
     draft.lock_age_here = false;
     draft.stale_here = false;
+    draft.stale_off_here = false;
+    draft.revalidate_here = false;
+    draft.background_update_here = false;
     draft.redirects_local = false;
     draft.cookie_domains_local = false;
     draft.cookie_paths_local = false;
@@ -3879,13 +3913,25 @@ fn apply_proxy(
             draft.cache_lock_age = Some(cache_lock_time(name, args, placed)?);
             draft.lock_age_here = true;
         }
+        "proxy_cache_revalidate" => {
+            if draft.revalidate_here {
+                return Err(placed.invalid("proxy_cache_revalidate: директива уже задана"));
+            }
+            draft.cache_revalidate = Some(on_off(args, placed, name)?);
+            draft.revalidate_here = true;
+        }
+        "proxy_cache_background_update" => {
+            if draft.background_update_here {
+                return Err(placed.invalid("proxy_cache_background_update: директива уже задана"));
+            }
+            draft.cache_background_update = Some(on_off(args, placed, name)?);
+            draft.background_update_here = true;
+        }
         "mirror" => parse_mirror(args, placed, draft)?,
         "mirror_request_body" => {
             draft.mirror_body = Some(on_off(args, placed, name)?);
         }
-        "proxy_cache_background_update"
-        | "proxy_cache_revalidate"
-        | "proxy_cache_purge"
+        "proxy_cache_purge"
         | "proxy_cache_max_range_offset"
         | "proxy_store"
         | "proxy_store_access" => {
@@ -4291,21 +4337,58 @@ fn parse_cache_stale(
     if !draft.stale_here {
         draft.stale_error = false;
         draft.stale_timeout = false;
+        draft.stale_invalid_header = false;
+        draft.stale_updating = false;
+        draft.stale_http_500 = false;
+        draft.stale_http_502 = false;
+        draft.stale_http_503 = false;
+        draft.stale_http_504 = false;
+        draft.stale_http_403 = false;
+        draft.stale_http_404 = false;
+        draft.stale_http_429 = false;
+        draft.stale_off_here = false;
         draft.stale_here = true;
     }
-    if args.iter().any(|arg| arg == "off") {
-        if args.len() != 1 {
-            return Err(placed.invalid("proxy_cache_use_stale: off отдельно"));
+    // Сначала проверяем все термины: неизвестный обязан быть ошибкой
+    // конфигурации даже рядом с `off` (nginx валидирует каждый аргумент).
+    let mut off = false;
+    for arg in args {
+        match arg.as_str() {
+            "off" => off = true,
+            "error" | "timeout" | "invalid_header" | "updating" | "http_500" | "http_502"
+            | "http_503" | "http_504" | "http_403" | "http_404" | "http_429" => {}
+            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
         }
+    }
+    if off || draft.stale_off_here {
+        draft.stale_off_here = true;
         draft.stale_error = false;
         draft.stale_timeout = false;
+        draft.stale_invalid_header = false;
+        draft.stale_updating = false;
+        draft.stale_http_500 = false;
+        draft.stale_http_502 = false;
+        draft.stale_http_503 = false;
+        draft.stale_http_504 = false;
+        draft.stale_http_403 = false;
+        draft.stale_http_404 = false;
+        draft.stale_http_429 = false;
         return Ok(());
     }
     for arg in args {
         match arg.as_str() {
             "error" => draft.stale_error = true,
             "timeout" => draft.stale_timeout = true,
-            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+            "invalid_header" => draft.stale_invalid_header = true,
+            "updating" => draft.stale_updating = true,
+            "http_500" => draft.stale_http_500 = true,
+            "http_502" => draft.stale_http_502 = true,
+            "http_503" => draft.stale_http_503 = true,
+            "http_504" => draft.stale_http_504 = true,
+            "http_403" => draft.stale_http_403 = true,
+            "http_404" => draft.stale_http_404 = true,
+            "http_429" => draft.stale_http_429 = true,
+            _ => unreachable!("terms validated above"),
         }
     }
     Ok(())
@@ -5058,6 +5141,17 @@ fn build_proxy(
         cache_lock_age: draft.cache_lock_age.unwrap_or(Duration::from_secs(5)),
         stale_error: draft.stale_error,
         stale_timeout: draft.stale_timeout,
+        stale_invalid_header: draft.stale_invalid_header,
+        stale_updating: draft.stale_updating,
+        stale_http_500: draft.stale_http_500,
+        stale_http_502: draft.stale_http_502,
+        stale_http_503: draft.stale_http_503,
+        stale_http_504: draft.stale_http_504,
+        stale_http_403: draft.stale_http_403,
+        stale_http_404: draft.stale_http_404,
+        stale_http_429: draft.stale_http_429,
+        cache_revalidate: draft.cache_revalidate.unwrap_or(false),
+        cache_background_update: draft.cache_background_update.unwrap_or(false),
         mirror,
         stats: Arc::new(crate::proxy::ProxyStats::default()),
     })
@@ -10558,13 +10652,11 @@ mod tests {
             "http { proxy_cache_path c keys_zone=one:1m loader_files=1; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { proxy_cache_path c keys_zone=one:1m purger=on; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { proxy_cache_path c keys_zone=one:1m min_free=1g; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_background_update on; proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_revalidate on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_purge on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_max_range_offset 1; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store_access user:rw; proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_use_stale updating; proxy_pass http://127.0.0.1:1; } } }",
+            "http { server { listen 127.0.0.1:9; location / { proxy_cache_use_stale busy_lock; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_key $scheme$upstream_addr; proxy_pass http://127.0.0.1:1; } } }",
         ];
         for text in cases {

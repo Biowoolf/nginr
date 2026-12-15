@@ -1,0 +1,53 @@
+[Unit]
+Description=nginr nginx-compatible HTTP server
+Documentation=man:nginr(8) man:nginr(5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nginr
+Group=nginr
+
+# The process stays in the foreground.  --test only parses the configuration;
+# it does not bind ports, but it may create the log files named in the config.
+ExecStartPre=/usr/sbin/nginr --test /etc/nginr/nginr.conf
+ExecStart=/usr/sbin/nginr /etc/nginr/nginr.conf
+
+# There is deliberately no ExecReload: nginr has no reload signal yet.
+# Use "systemctl restart nginr" after changing the configuration.
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=40s
+KillSignal=SIGTERM
+
+# Number of open files; override with a systemd drop-in if needed.
+LimitNOFILE=65536
+
+# Bind low ports without running as root.  No other capabilities are granted.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+
+# Keep these paths in sync with nginr.tmpfiles.conf.
+ReadWritePaths=/var/lib/nginr /var/log/nginr
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nginr
+
+[Install]
+WantedBy=multi-user.target

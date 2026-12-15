@@ -1,0 +1,116 @@
+#!/bin/sh
+# Debian/Ubuntu postinst for nginr.  Invoked by nFPM as the package's
+# postinst script.  The package never enables or starts the service.
+set -eu
+
+NGINR_USER=nginr
+NGINR_GROUP=nginr
+STATE_DIR=/var/lib/nginr
+LOG_DIR=/var/log/nginr
+CONFIG=/etc/nginr/nginr.conf
+BIN=/usr/sbin/nginr
+SYSUSERS=/usr/lib/sysusers.d/nginr.conf
+TMPFILES=/usr/lib/tmpfiles.d/nginr.conf
+
+in_container() {
+    if [ -n "${container:-}" ]; then
+        return 0
+    fi
+    if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+        return 0
+    fi
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        if systemd-detect-virt --container --quiet; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+ensure_user_and_group() {
+    if getent group "$NGINR_GROUP" >/dev/null 2>&1 &&
+        id -u "$NGINR_USER" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if command -v systemd-sysusers >/dev/null 2>&1 && [ -r "$SYSUSERS" ]; then
+        systemd-sysusers "$SYSUSERS" >/dev/null 2>&1 || true
+    fi
+    if getent group "$NGINR_GROUP" >/dev/null 2>&1 &&
+        id -u "$NGINR_USER" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if ! getent group "$NGINR_GROUP" >/dev/null 2>&1; then
+        if command -v groupadd >/dev/null 2>&1; then
+            groupadd --system "$NGINR_GROUP"
+        else
+            addgroup --system "$NGINR_GROUP"
+        fi
+    fi
+    if ! id -u "$NGINR_USER" >/dev/null 2>&1; then
+        if command -v useradd >/dev/null 2>&1; then
+            useradd --system --gid "$NGINR_GROUP" \
+                --home-dir "$STATE_DIR" --no-create-home \
+                --shell /usr/sbin/nologin \
+                --comment "nginr HTTP server" "$NGINR_USER"
+        else
+            adduser --system --ingroup "$NGINR_GROUP" --home "$STATE_DIR" \
+                --no-create-home --shell /usr/sbin/nologin \
+                --disabled-password --gecos "nginr HTTP server" "$NGINR_USER"
+        fi
+    fi
+}
+
+ensure_runtime_dirs() {
+    if command -v systemd-tmpfiles >/dev/null 2>&1 && [ -r "$TMPFILES" ]; then
+        systemd-tmpfiles --create "$TMPFILES" >/dev/null 2>&1 || true
+    fi
+    install -d -m 0750 -o "$NGINR_USER" -g "$NGINR_GROUP" \
+        "$STATE_DIR" "$STATE_DIR/www" "$LOG_DIR"
+}
+
+validate_config() {
+    if [ ! -x "$BIN" ] || [ ! -r "$CONFIG" ]; then
+        return 0
+    fi
+    # --test may open/create the configured log files.  Run it as nginr so
+    # those files do not end up owned by root.
+    if command -v runuser >/dev/null 2>&1; then
+        if runuser -u "$NGINR_USER" -- "$BIN" --test "$CONFIG" >/dev/null 2>&1; then
+            return 0
+        fi
+    elif command -v su >/dev/null 2>&1; then
+        if su -s /bin/sh -c "$BIN --test $CONFIG" "$NGINR_USER" >/dev/null 2>&1; then
+            return 0
+        fi
+    else
+        echo "nginr: warning: runuser/su not found; skipped 'nginr --test $CONFIG'" >&2
+        return 0
+    fi
+    echo "nginr: warning: '$BIN --test $CONFIG' failed; fix the configuration before starting the service" >&2
+}
+
+case "${1:-}" in
+    configure)
+        ensure_user_and_group
+        ensure_runtime_dirs
+        validate_config
+
+        # Refresh the unit cache only when systemd is the live service manager
+        # and this is not a container.  Do not enable or start nginr here.
+        if [ -d /run/systemd/system ] && ! in_container &&
+            command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        echo "nginr: service was not enabled or started. Review $CONFIG, then run: systemctl enable --now nginr" >&2
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "nginr postinst: unknown argument '${1:-}'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

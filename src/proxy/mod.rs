@@ -105,6 +105,22 @@ pub struct Proxy {
     pub cache_lock_age: Duration,
     pub stale_error: bool,
     pub stale_timeout: bool,
+    pub stale_invalid_header: bool,
+    pub stale_updating: bool,
+    pub stale_http_500: bool,
+    pub stale_http_502: bool,
+    pub stale_http_503: bool,
+    pub stale_http_504: bool,
+    pub stale_http_403: bool,
+    pub stale_http_404: bool,
+    pub stale_http_429: bool,
+    /// `proxy_cache_revalidate` (по умолчанию off): просроченная запись
+    /// запрашивается условно по её Last-Modified/ETag.
+    pub cache_revalidate: bool,
+    /// `proxy_cache_background_update` (по умолчанию off): при разрешённом
+    /// `use_stale updating` старый ответ отдаётся сразу, а обновление идёт
+    /// отвязанной фоновой задачей.
+    pub cache_background_update: bool,
     pub mirror: Option<MirrorTo>,
     /// Общие на все клоны счётчики фаз обращений к апстриму.
     pub(crate) stats: Arc<ProxyStats>,
@@ -250,6 +266,9 @@ pub struct Ctx {
     pub server_port: u16,
     /// `$request_id` исходного запроса (hex).
     pub request_id: String,
+    /// Внутренний фоновый запрос обновления кэша: не читает/не запускает
+    /// обновление заново, а обновляет уже выбранную просроченную запись.
+    pub cache_refresh: bool,
 }
 
 enum Choice {
@@ -301,6 +320,8 @@ enum Attempt {
     ConnectReset,
     SendTimeout,
     SendReset,
+    /// Апстрим вернул пустой/невалидный ответ вместо заголовков.
+    SendInvalidHeader,
     Response(Box<Delivered>),
 }
 
@@ -487,18 +508,6 @@ async fn drive_inner(
         }
     }
     let slice_on = ctx.slice > 0 && input.method == Method::GET;
-    let ranged;
-    let upstream_headers = if slice_on {
-        let mut headers = input.headers.clone();
-        let end = ctx.slice.saturating_sub(1);
-        if let Ok(value) = HeaderValue::from_str(&format!("bytes=0-{end}")) {
-            headers.insert(header::RANGE, value);
-        }
-        ranged = headers;
-        &ranged
-    } else {
-        &input.headers
-    };
     // `$upstream_cache_status` непуст только тогда, когда кэш реально
     // выбран для этого запроса (зона задана, метод разрешён). Как и в nginx,
     // проверка метода идёт до вычисления bypass-условия.
@@ -507,7 +516,7 @@ async fn drive_inner(
         && ctx.cache_key.is_some()
         && proxy.cache_methods.contains(&input.method);
     if cache_applicable {
-        *cache_status = Some(if ctx.cache_bypass {
+        *cache_status = Some(if ctx.cache_bypass && !ctx.cache_refresh {
             CacheStatus::Bypass
         } else {
             CacheStatus::Miss
@@ -516,12 +525,27 @@ async fn drive_inner(
     // Bypass и срез не читают кэш. Как и в nginx, bypass-запрос, который
     // сохраняет ответ, не проходит порог min_uses (создаваемая запись сразу
     // становится пригодной); обычный запрос должен набрать min_uses.
-    let mut cache_save_ok = slice_on || ctx.cache_bypass;
+    let mut cache_save_ok = slice_on || ctx.cache_bypass || ctx.cache_refresh;
     let mut stale = None;
     // Владелец `proxy_cache_lock` (если этот запрос им стал). До получения
     // заголовков guard лежит здесь; после — внутри тела ответа/StoreBody.
     let mut cache_lock: Option<CacheLockGuard> = None;
-    if cache_applicable {
+    if cache_applicable && ctx.cache_refresh {
+        // Фоновое обновление не проходит min_uses-счётчик и не берёт lock:
+        // оно уже владеет слотом ключа (CacheRefreshGuard). Если запись
+        // успела стать свежей — просто возвращаем её, а если исчезла —
+        // заполняем заново как холодный промах.
+        if let (Some(zone), Some(key)) = (proxy.cache.as_ref(), ctx.cache_key.as_deref()) {
+            if let Some(found) = zone.lookup(key, input.method != Method::HEAD).await {
+                if found.fresh {
+                    *cache_status = Some(CacheStatus::Hit);
+                    return response_from_cache(found, &input.method);
+                }
+                *cache_status = Some(CacheStatus::Expired);
+                stale = Some(found);
+            }
+        }
+    } else if cache_applicable {
         let (found, uses) = lookup_cache_counted(proxy, &ctx, &input.method, false).await;
         if let Some(found) = found {
             if found.fresh {
@@ -581,12 +605,66 @@ async fn drive_inner(
     } else {
         input.method.clone()
     };
+    // `proxy_cache_use_stale updating` + background update: отдаём старую
+    // запись сразу, не дожидаясь апстрима, и запускаем ровно одну фоновую
+    // задачу на ключ. Как в nginx, одного `background_update on` мало: без
+    // `use_stale updating` просроченная запись идёт обычным путём в upstream.
+    if !ctx.cache_refresh && stale.is_some() && proxy.stale_updating {
+        let refreshing = proxy.cache.as_ref().is_some_and(|zone| {
+            ctx.cache_key
+                .as_deref()
+                .is_some_and(|key| zone.is_refreshing(key))
+        });
+        if refreshing {
+            *cache_status = Some(CacheStatus::Updating);
+            return response_from_cache(stale.take().expect("checked above"), &input.method);
+        }
+        let refreshable = input.method == Method::GET
+            || (input.method == Method::HEAD
+                && proxy.cache_convert_head
+                && proxy.cache_methods.contains(&Method::HEAD));
+        if proxy.cache_background_update && refreshable {
+            spawn_cache_refresh(proxy, kind, &input, &ctx, decoded);
+            *cache_status = Some(CacheStatus::Updating);
+            return response_from_cache(stale.take().expect("checked above"), &input.method);
+        }
+    }
+    // Как default proxy_set_header в nginx при включённом кэше: клиентские
+    // условные заголовки/Range не уходят в апстрим. Revalidate подставляет
+    // вместо них валидаторы старой записи (только при просроченной записи).
+    let cache_headers = (cache_applicable && !slice_on).then(|| {
+        let cached = if proxy.cache_revalidate {
+            stale.as_ref().map(|found| &found.headers)
+        } else {
+            None
+        };
+        cache_upstream_headers(&input.headers, cached)
+    });
+    let revalidate_used = cache_headers.as_ref().is_some_and(|headers| {
+        headers.contains_key(header::IF_NONE_MATCH)
+            || headers.contains_key(header::IF_MODIFIED_SINCE)
+    });
+    let ranged;
+    let upstream_headers = if slice_on {
+        let mut headers = input.headers.clone();
+        let end = ctx.slice.saturating_sub(1);
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes=0-{end}")) {
+            headers.insert(header::RANGE, value);
+        }
+        ranged = headers;
+        &ranged
+    } else if let Some(headers) = &cache_headers {
+        headers
+    } else {
+        &input.headers
+    };
     let allows = allows_retry(proxy, &input.method);
     let mut tried = Vec::new();
     let mut single_used = false;
     let mut relaxed = false;
     let mut last_status: Option<Delivered> = None;
     let mut last_timeout = false;
+    let mut last_invalid_header = false;
     let mut attempted = false;
     let mut attempt_seq = 0u64;
     loop {
@@ -652,6 +730,7 @@ async fn drive_inner(
             Attempt::ConnectTimeout => {
                 mark(&choice, false);
                 last_timeout = true;
+                last_invalid_header = false;
                 if allows && proxy.next_timeout {
                     continue;
                 }
@@ -660,6 +739,7 @@ async fn drive_inner(
             Attempt::ConnectReset => {
                 mark(&choice, false);
                 last_timeout = false;
+                last_invalid_header = false;
                 if allows && proxy.next_error {
                     continue;
                 }
@@ -668,6 +748,7 @@ async fn drive_inner(
             Attempt::SendTimeout => {
                 mark(&choice, false);
                 last_timeout = true;
+                last_invalid_header = false;
                 if allows && proxy.next_timeout && input.empty {
                     continue;
                 }
@@ -676,6 +757,16 @@ async fn drive_inner(
             Attempt::SendReset => {
                 mark(&choice, false);
                 last_timeout = false;
+                last_invalid_header = false;
+                if allows && proxy.next_error && input.empty {
+                    continue;
+                }
+                break;
+            }
+            Attempt::SendInvalidHeader => {
+                mark(&choice, false);
+                last_timeout = false;
+                last_invalid_header = true;
                 if allows && proxy.next_error && input.empty {
                     continue;
                 }
@@ -707,6 +798,20 @@ async fn drive_inner(
                     )
                     .await;
                 }
+                let delivered = match special_response(
+                    delivered,
+                    &mut stale,
+                    proxy,
+                    &ctx,
+                    &input.method,
+                    revalidate_used,
+                    cache_status,
+                )
+                .await
+                {
+                    Ok(response) => return response,
+                    Err(delivered) => delivered,
+                };
                 let response = finish_response(
                     delivered,
                     proxy,
@@ -727,6 +832,20 @@ async fn drive_inner(
         }
     }
     if let Some(delivered) = last_status {
+        let delivered = match special_response(
+            delivered,
+            &mut stale,
+            proxy,
+            &ctx,
+            &input.method,
+            revalidate_used,
+            cache_status,
+        )
+        .await
+        {
+            Ok(response) => return response,
+            Err(delivered) => delivered,
+        };
         let response = finish_response(
             delivered,
             proxy,
@@ -747,6 +866,8 @@ async fn drive_inner(
     if let Some(found) = stale {
         let serve = if last_timeout {
             proxy.stale_timeout
+        } else if last_invalid_header {
+            proxy.stale_invalid_header
         } else {
             proxy.stale_error
         };
@@ -760,6 +881,38 @@ async fn drive_inner(
     } else {
         StatusCode::BAD_GATEWAY
     })
+}
+
+/// Обработать ответ апстрима, который по правилам stale/revalidate не идёт
+/// обычным путём: 304 на наш условный запрос или статус из
+/// `proxy_cache_use_stale http_*`. Возвращает исходный ответ, если это
+/// обычный случай (его дальше обрабатывает finish_response).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
+async fn special_response(
+    delivered: Delivered,
+    stale: &mut Option<Found>,
+    proxy: &Proxy,
+    ctx: &Ctx,
+    method: &Method,
+    revalidate_used: bool,
+    cache_status: &mut Option<CacheStatus>,
+) -> Result<Response<RespBody>, Delivered> {
+    let status = delivered.response.status().as_u16();
+    if status == StatusCode::NOT_MODIFIED.as_u16() && revalidate_used && stale.is_some() {
+        let found = stale.take().expect("checked above");
+        let not_modified = delivered.response.headers().clone();
+        drop(delivered);
+        *cache_status = Some(CacheStatus::Revalidated);
+        return Ok(revalidated_response(proxy, ctx, method, found, &not_modified).await);
+    }
+    if stale_status_allowed(proxy, status) && stale.is_some() {
+        let found = stale.take().expect("checked above");
+        drop(delivered);
+        *cache_status = Some(CacheStatus::Stale);
+        return Ok(response_from_cache(found, method));
+    }
+    Err(delivered)
 }
 
 /// HEAD, преобразованный в GET для кэша: upstream вернул полное тело.
@@ -937,6 +1090,7 @@ fn attach_attempt_result(result: Attempt, trace: AttemptTrace) -> Attempt {
                 Attempt::ConnectReset => "connect_reset",
                 Attempt::SendTimeout => "send_timeout",
                 Attempt::SendReset => "send_reset",
+                Attempt::SendInvalidHeader => "send_invalid_header",
                 Attempt::Response(_) => "internal",
             };
             trace.error(kind, Some("error"));
@@ -957,6 +1111,80 @@ struct Outgoing<'a> {
 
 fn allows_retry(proxy: &Proxy, method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || proxy.next_non_idempotent
+}
+
+/// Запустить отвязанное фоновое обновление просроченной записи GET/HEAD.
+///
+/// Задача владеет только клонами `Proxy`/`Ctx`/`LocationKind` и слотом
+/// `CacheRefreshGuard`; от клиентского future/соединения она не зависит,
+/// поэтому обрыв клиента её не отменяет. Один ключ одновременно обновляет
+/// только одна задача, общее число задач ограничено `CACHE_REFRESH_MAX`.
+/// Если слот не достался (ключ уже обновляется или лимит исчерпан), задача
+/// не создаётся; вызывающий всё равно отдаёт stale.
+///
+/// Ограничение: для POST (если он включён в `proxy_cache_methods`) фон не
+/// запускается — тело исходного запроса уже потоково ушло в upstream и не
+/// сохранено для повтора; такой запрос идёт обычным (не фоновым) путём.
+fn spawn_cache_refresh(
+    proxy: &Proxy,
+    kind: &LocationKind,
+    input: &Drive,
+    ctx: &Ctx,
+    decoded: &str,
+) {
+    let Some(zone) = proxy.cache.as_ref() else {
+        return;
+    };
+    let Some(key) = ctx.cache_key.as_deref() else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(guard) = cache::acquire_cache_refresh(zone, key) else {
+        return;
+    };
+    let proxy = proxy.clone();
+    let kind = kind.clone();
+    let mut headers = input.headers.clone();
+    // Фоновый запрос — внутренний безусловный GET; revalidate сам добавит
+    // валидаторы кэшированной записи. Диапазон/условия исходного клиента
+    // не должны влиять на обновление целой записи.
+    for name in [
+        header::IF_MODIFIED_SINCE,
+        header::IF_NONE_MATCH,
+        header::IF_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+        header::IF_RANGE,
+        header::RANGE,
+    ] {
+        headers.remove(name);
+    }
+    let raw = input.raw.clone();
+    let decoded = decoded.to_string();
+    let mut ctx = ctx.clone();
+    ctx.cache_refresh = true;
+    ctx.cache_bypass = false;
+    ctx.mirror_hop = true;
+    ctx.slice = 0;
+    let trace_context = trace::current();
+    runtime.spawn(async move {
+        let _guard = guard;
+        let response = with_optional_context(
+            trace_context,
+            forward_empty(Method::GET, &raw, headers, &kind, &proxy, ctx, &decoded),
+        )
+        .await;
+        // Дочитываем тело: StoreBody завершает запись в кэш только после
+        // полного чтения. Ошибки фонового обновления не должны ничего
+        // ломать — старая запись остаётся, задача просто завершается.
+        let mut body = response.into_body();
+        while let Some(frame) = body.frame().await {
+            if frame.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, ctx: &Ctx) {
@@ -991,6 +1219,7 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         server_addr: ctx.server_addr.clone(),
         server_port: ctx.server_port,
         request_id: ctx.request_id.clone(),
+        cache_refresh: ctx.cache_refresh,
     };
     let trace_context = trace::current();
     tokio::spawn(async move {

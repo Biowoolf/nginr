@@ -1,0 +1,10 @@
+#!/bin/sh
+# RPM %posttrans for nginr.  Refresh the unit cache after install/upgrade.
+set -eu
+
+if [ -d /run/systemd/system ] && [ -z "${container:-}" ] &&
+    command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0

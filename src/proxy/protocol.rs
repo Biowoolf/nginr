@@ -95,10 +95,17 @@ pub(super) async fn dispatch(
                 Attempt::SendTimeout
             }
             FailKind::Reset => {
-                response_headers.record_error("send_reset");
-                response_headers.finish_with("error");
-                ProxyStats::add(&proxy.stats.send_failures, 1);
-                Attempt::SendReset
+                if err.is_parse() {
+                    response_headers.record_error("invalid_header");
+                    response_headers.finish_with("error");
+                    ProxyStats::add(&proxy.stats.send_failures, 1);
+                    Attempt::SendInvalidHeader
+                } else {
+                    response_headers.record_error("send_reset");
+                    response_headers.finish_with("error");
+                    ProxyStats::add(&proxy.stats.send_failures, 1);
+                    Attempt::SendReset
+                }
             }
         },
         Ok(Ok(response)) => {
@@ -964,6 +971,8 @@ pub(super) async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64
             Err(io::Error::new(ErrorKind::TimedOut, "таймаут"))
         }
         Attempt::Limit => Err(io::Error::other("тело больше лимита")),
-        Attempt::ConnectReset | Attempt::SendReset => Err(io::Error::other("срез")),
+        Attempt::ConnectReset | Attempt::SendReset | Attempt::SendInvalidHeader => {
+            Err(io::Error::other("срез"))
+        }
     }
 }
