@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 .rnd
 configs/compare/pki/
+.cache/
+.ci-python/

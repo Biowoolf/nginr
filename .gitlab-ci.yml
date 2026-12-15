@@ -1,8 +1,11 @@
 # Рабочий CI проекта для GitLab (gitlab.biowoolf.ru).
 # .github/workflows/* остаётся заготовкой для будущего зеркала на GitHub.
 #
-# Нужен GitLab Runner с docker executor: задания используют image/services.
-# Для bench-nightly нужен privileged runner: docker:dind поднимает Docker daemon.
+# Основной runner использует shell executor: поля image/services для него
+# игнорируются, команды выполняются установленными на хосте rust/cargo/python.
+# На docker executor те же задания используют образы. Python-зависимости
+# ставятся в .ci-python внутри workspace, чтобы не упираться в PEP 668.
+# Для bench-nightly нужен docker executor/privileged runner: docker:dind.
 
 stages:
   - fmt
@@ -71,9 +74,10 @@ python-tests:
     paths:
       - .cache/pip/
   script:
-    - python -m pip install -r .github/requirements-ci.txt
-    - python -m unittest scripts.test_compare_backends scripts.test_locust_common -v
-    - python -m compileall -q locust scripts
+    - rm -rf .ci-python
+    - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}" python -m unittest scripts.test_compare_backends scripts.test_locust_common -v
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}" python -m compileall -q locust scripts
 
 cargo-audit:
   stage: audit

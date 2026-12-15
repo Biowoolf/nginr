@@ -580,6 +580,15 @@ Nginr сохранил ~98,2 % goodput nginx, показал чуть выше �
 - Windows после исправлений: `cargo test --offline --locked -- --test-threads=1` — **269 библиотечных +3 CLI, 0 failed**; clippy `-D warnings` и `cargo fmt --check` — exit0.
 - Изменения относятся только к тестам `src/grpc.rs` и `src/proxy.rs`; компилятор сервера и функциональность не затронуты.
 
+## Итерация 12 — 2026-12-15: GitLab shell executor и PEP 668 в Python-job
+
+- Первый реальный GitLab pipeline выявил: runner `gitlab-runner` работает через **Shell (bash) executor**, а не docker. Поля `image: $PYTHON_IMAGE` игнорируются, поэтому команда `python -m pip install -r .github/requirements-ci.txt` попала в системный Python3.12 Ubuntu и упала с `externally-managed-environment` (PEP 668). При этом rust/cargo на хосте доступны — `clippy-test` в том же runner'е реально запускал тесты и выявил две гонки, исправленные в итерации11.
+- `.gitlab-ci.yml`: Python-job больше не полагается на pip в системный `/usr`. Внутри workspace создаётся изолированный каталог зависимостей: `rm -rf .ci-python`, затем `python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt` (флаг снимает только PEP668-запрет, `--target` не трогает системные пакеты). Проверки запускаются с `PYTHONPATH="$CI_PROJECT_DIR/.ci-python${PYTHONPATH:+:$PYTHONPATH}"`: `python -m unittest scripts.test_compare_backends scripts.test_locust_common -v` и `python -m compileall -q locust scripts`. Это работает и в shell executor, и в docker-образе `python:3.12-slim`.
+- Комментарии в `.gitlab-ci.yml` исправлены: основной runner — shell; `image/services` применяются только docker executor'ом; ночной bench требует docker/privileged+dind.
+- `.gitignore` дополняет `.ci-python/` и `.cache/` (CI-зависимости и pip cache), чтобы они не попадали в git.
+- Проверка: YAML parses, список job'ов неизменен. В Linux-контейнере `python:3.12-slim` выполнен тот же набор команд (установка в проектный `.ci-python`): **73 теста OK, compileall exit0**. Локальный staging-каталог после проверки удалён.
+- Следующий GitLab pipeline должен проверить исправление на реальном shell runner'е; до его зелёного результата CI считается настроенным, но не подтверждённым полностью.
+
 ## Следующие действия
 
 1. Реализовать TRACE-001 по отдельному плану [tracing-task.md](tracing-task.md): сначала контекст/HTTP root/OTLP bounded exporter, затем критические дочерние спаны.
