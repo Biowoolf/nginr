@@ -12,9 +12,7 @@ deb/rpm, SBOM и SHA256SUMS. Подписей релизных артефакт�
 только скрипты `scripts/sign-release.sh`/`.ps1`, требующие внешний ключ и
 проверенные лишь на одноразовых тестовых ключах; шаблон
 `packaging/ci/release.gitlab-ci.yml` не подключён к `.gitlab-ci.yml`.
-Отдельная OCI-часть D2 реализована для `linux/amd64` и проверена smoke-тестами
-(см. [packaging/oci/README.md](oci/README.md)), но D2 не принят: arm64,
-публикация с digest pin, cosign-подпись образа и CI не подтверждены.
+Отдельная OCI-часть D2 реализована: `linux/amd64` и `linux/arm64` реально собраны multi-arch buildx (arm64 через QEMU, ~12 мин) и проверены smoke-тестами 2026-12-16 (см. [packaging/oci/README.md](oci/README.md)); но D2 не принят: публикация с digest pin, cosign-подпись образа, CI и LICENSE/legal пока не подтверждены.
 `.gitlab-ci.yml` в этом изменении не менялся; CI-задания для упаковки и OCI
 ещё не подключены.
 
@@ -478,7 +476,7 @@ x86_64-pc-windows-msvc --out dist` — формат `zip` выбирается �
 установки/запуска сервиса на чистой Windows-машине и проверки glibc floor.
 **D1 и D3 не приняты.**
 
-## OCI — практическая часть D2 (частично проверено)
+## OCI — практическая часть D2 (multi-arch проверен, D2 не принят)
 
 `Dockerfile.release` в корне — отдельный release-образ (не bench):
 multi-stage сборка `rust:1.100.1-bookworm` (точный тег, совпадает с
@@ -534,17 +532,9 @@ BuildKit 0.34.0, `linux/amd64`, 2026-12-15; исходники HEAD `1074256...`
   аргументы локальной и multiarch/attest сборки и exit 2 для запрещённых
   комбинаций. Реальный `.sh`-билд на Linux не запускался.
 
-**Ещё pending для D2:** фактическая сборка/запуск `linux/arm64` (в индексах
-базовых образов arm64 есть, но образ не собирался; QEMU/эмуляция не
-тестировались); push в настоящий registry, получение и фиксация registry
-digest в примерах; проверка attestations после публикации; реальная
-cosign-подпись OCI-образа и её проверка (добавлены только скрипты
-`scripts/sign-release.*`; проверен `cosign-blob` на одноразовом ключе и
-dry-run image-команд, подписей и ключей нет); CI-задания (есть шаблон
-`packaging/ci/release.gitlab-ci.yml`, но он не подключён и не запускался),
-release notes и автоматизация публикации; TLS/8443/HTTP3, rootless
-Docker/Podman, Kubernetes/OpenShift; сканирование уязвимостей и фиксация
-digest базовых образов. **D2 не считать принятым до закрытия этих пунктов.**
+**Обновление 2026-12-16 — multi-arch OCI реально собран и проверен:** независимый rust_subagent D2 завершён, без изменений репозитория; временные артефакты удалены. `docker buildx build` собрал `linux/amd64` + `linux/arm64` с `VERSION=0.1.0`, `NGINR_BUILD_COMMIT=1074256974f71138968ac1fe4c82751057350429`; arm64 под QEMU ~12 мин. OCI tarball 84 371 456 байт; manifest list sha256:59ae2dd6916d020bae31b746bb0c6a92e4a2452d669850a26c5e12e094cc78a8; index 4 entries: amd64 manifest sha256:dafb11c4cab31a3e95c8f271a7b3bd9b827b7dc4fc8583f7fed4c0c16703c4e9 (7 layers), arm64 manifest sha256:8a834ceadeb63b22a1419433767a1ecfdea55178ee0dee252adb7b125af9d79f (7 layers), +2 provenance attestations; все blob digest пересчитаны и совпали; OCI layout 1.0.0. Config обоих: User10001:10001, Entrypoint /usr/sbin/nginr, Cmd /etc/nginr/nginr.conf, labels version0.1.0/revision commit. ARM64 под QEMU из OCI layers: --version точный commit, --test OK, GET / →200 (309b), /nonexistent →404; amd64 существующий образ с тем же commit работает, GET / →200 (309b). **Осторожно:** arm64 runtime smoke выполнялся как root (контейнер по умолчанию); UID10001 подтверждён для обоих образов статически по config, non-root runtime smoke подтверждён только для amd64.
+
+**Ещё pending для D2:** multi-arch сборка и QEMU arm64 smoke подтверждены 2026-12-16 (выше); остаются push в настоящий registry, получение/фиксация registry digest в примерах; проверка attestations после публикации; реальная cosign-подпись OCI-образа и её проверка (добавлены только скрипты `scripts/sign-release.*`; проверен `cosign-blob` на одноразовом ключе и dry-run image-команд, подписей и ключей нет); CI-задания (есть шаблон `packaging/ci/release.gitlab-ci.yml`, но он не подключён и не запускался), release notes и автоматизация публикации; TLS/8443/HTTP3, rootless Docker/Podman, Kubernetes/OpenShift; сканирование уязвимостей и фиксация digest базовых образов; LICENSE/legal. **D2 не считать принятым до закрытия этих пунктов.**
 
 ## Проверено 2026-12-15: systemd как PID 1 (Debian 12, Fedora 45)
 
@@ -707,9 +697,7 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   MSI/winget/service wrapper, установка и запуск на чистой Windows-машине не
   проверялись. Кросс-хост/кросс-zlib побайтная воспроизводимость и glibc
   baseline не доказаны.
-- OCI `arm64`/публикация/digest pin/cosign-подпись OCI, реальный
-  запуск шаблона `packaging/ci/release.gitlab-ci.yml` в CI и CI-матрица,
-  публикация, release notes.
+- OCI публикация/digest pin/cosign-подпись OCI (multi-arch сборка и arm64 QEMU smoke подтверждены 2026-12-16), реальный запуск шаблона `packaging/ci/release.gitlab-ci.yml` в CI и CI-матрица, публикация, release notes.
 
 До закрытия этих пунктов D1, D2 и D3 не считать принятыми; документация и
 шаблоны выше дают воспроизводимую отправную точку, но не заменяют приёмку

@@ -352,6 +352,10 @@ $env:NGINR_TRACE_SERVICE_NAME = "nginr"
 cargo run --release -- config.example.conf
 ```
 
+## OCI-образ и D2 (частично)
+
+Multi-arch OCI `linux/amd64`+`linux/arm64` реально собран buildx 2026-12-16 (`VERSION=0.1.0`, commit `1074256974f71138968ac1fe4c82751057350429`; arm64 QEMU ~12 мин; OCI tarball 84 371 456 байт, manifest list sha256:59ae2d…78a8; amd64/arm64 manifests по 7 layers +2 provenance attestations; blob digests совпали; OCI layout1.0.0). ARM64 под QEMU: `--version` точный commit, `--test` OK, `GET /` 200/309b, `/nonexistent` 404; amd64 existing с тем же commit — GET /200 309b. Config обоих: UID10001:10001, Entrypoint /usr/sbin/nginr, Cmd /etc/nginr/nginr.conf. **Оговорка:** arm64 runtime smoke был root; UID10001 подтверждён статически по config обоих, non-root runtime smoke — только amd64. D2 не принят: pending registry push/digest pin, cosign sign/verify, CI, TLS/H3, vulnerability scan, LICENSE/legal; подробности — [packaging/oci/README.md](../packaging/oci/README.md).
+
 ## Ограничения и что ещё не принимается
 
 `geoip_country` и `geoip_city` читают локальный файл MMDB. `$geoip_country_code` и `$geoip_city` берутся по адресу клиента после `real_ip`. Адреса нет в базе — пустая строка. `otel_trace` и `otel_exporter` описаны в разделе [«Журнал доступа и OpenTelemetry»](#журнал-доступа-и-opentelemetry).

@@ -1,9 +1,6 @@
 # OCI-образ nginr
 
-Статус: **практическая часть D2; принятие D2 неполное**. Образ
-`linux/amd64` собирается и проверен smoke-тестами (см.
-[Проверено и что остаётся](#проверено-и-что-остаётся)), но сборка
-`linux/arm64`, публикация, digest pin, подпись и CI пока не подтверждены.
+Статус: **практическая часть D2; принятие D2 неполное**. Образы `linux/amd64` и `linux/arm64` собраны multi-arch buildx (arm64 через QEMU) и проверены smoke-тестами — см. обновление 2026-12-16 ниже; но публикация в registry/digest pin, cosign-подпись и CI пока не подтверждены, D2 не принят.
 Это отдельный release-путь, не bench-образ из `docker/bench/`. Общие
 пакетные требования и открытые вопросы D1 остаются в
 [packaging/README.md](../README.md) и
@@ -101,7 +98,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-oci.ps1 
 Обычная сборка использует `--load`: образ появляется в локальном Docker
 (`docker image ls nginr`). Для `arm64` на amd64-хосте нужен настроенный
 binfmt/QEMU или отдельный arm64 builder; без него `-Arch arm64` не
-запустится. В этом изменении arm64 не собирался.
+запустится. В том изменении (2026-12-15) arm64 не собирался; 2026-12-16 multi-arch arm64 сборка/запуск через QEMU подтверждены — см. обновление ниже.
 
 ### Linux / POSIX sh
 
@@ -183,10 +180,11 @@ docker buildx build --builder nginr-oci-builder \
 скриптах; эквивалент через `--attest type=sbom --attest
 type=provenance,mode=max`. Dockerfile собирает каждый target platform в
 образе Rust для этой же платформы; для `linux/arm64` нужен arm64 runner
-или работающая эмуляция. Наличие в индексах базовых образов манифестов
-`linux/arm64` проверено, но **сам arm64-образ в этой сессии не собирался и
-не запускался**. Не считать строку `--platform ...arm64` доказательством
-успешной arm64-сборки.
+или работающая эмуляция. На 2026-12-15 наличие манифестов `linux/arm64` в
+базовых образах проверялось, но сам arm64-образ не собирался; **обновление
+2026-12-16:** multi-arch сборка и QEMU-запуск `linux/arm64` фактически
+подтверждены (см. раздел ниже). Сама строка `--platform ...arm64` не является
+доказательством без такого прогона.
 
 Проверка опубликованного OCI-индекса и digest (после реального push):
 
@@ -334,6 +332,17 @@ Loopback-listener без токена (`NGINR_METRICS_LISTEN=127.0.0.1:9100`)
 лог есть `NGINR_METRICS_INTERVAL_MS` (не включает HTTP-listener
 самостоятельно, см. `docs/user.md`).
 
+## Обновление 2026-12-16: multi-arch OCI (amd64 + arm64) реально собран и проверен
+
+Независимый rust_subagent D2 завершён успешно, **изменений в репозитории не было**; временные артефакты после проверки очищены.
+
+- `docker buildx build` реально собрал `linux/amd64` + `linux/arm64` с `VERSION=0.1.0`, `NGINR_BUILD_COMMIT=1074256974f71138968ac1fe4c82751057350429`; arm64-сборка под QEMU заняла ~12 мин.
+- OCI tarball — 84 371 456 байт; manifest list sha256:59ae2dd6916d020bae31b746bb0c6a92e4a2452d669850a26c5e12e094cc78a8. В OCI index 4 записи: `linux/amd64` manifest sha256:dafb11c4cab31a3e95c8f271a7b3bd9b827b7dc4fc8583f7fed4c0c16703c4e9 (7 layers), `linux/arm64` manifest sha256:8a834ceadeb63b22a1419433767a1ecfdea55178ee0dee252adb7b125af9d79f (7 layers) и 2 provenance attestations. Все blob digest пересчитаны и совпали; OCI layout 1.0.0.
+- Конфиг обоих образов: `User=10001:10001`, `Entrypoint=/usr/sbin/nginr`, `Cmd=/etc/nginr/nginr.conf`, labels `version=0.1.0`, `revision=1074256974f71138968ac1fe4c82751057350429`.
+- ARM64 запущен под QEMU из OCI layers: `--version` печатает точный commit, `--test` OK, `GET /` → 200 (309-байтная стартовая страница), `/nonexistent` →404. AMD64 существующий образ с тем же commit запущен: `GET /` →200 (309 байт).
+- **Осторожно про non-root runtime:** arm64 runtime smoke выполнялся как root (контейнер по умолчанию); UID 10001 подтверждён для обоих образов статически по config, non-root runtime smoke по-прежнему подтверждён только для amd64. Не заявлять arm64 non-root runtime.
+- **D2 всё ещё не принят:** остаются registry push/digest pin, реальные cosign sign/verify, запуск CI, LICENSE/legal и прочие пункты ниже; multi-arch сборка и QEMU smoke закрывают только бывший пробел arm64 build/run.
+
 ## Проверено и что остаётся
 
 Проверено 2026-12-15 на Windows-хосте (Docker Desktop 4.98.0, Docker Engine
@@ -413,11 +422,7 @@ registry digest.
   --sbom=true --provenance=mode=max`) и exit 2 для запрещённых комбинаций.
   Реальная сборка через `.sh` на Linux не запускалась.
 
-**Не проверено:** сборка/запуск `linux/arm64` (только наличие arm64 в
-индексах базовых образов), реальный push в registry, digest pin из registry,
-реальная подпись cosign OCI-образа и её проверка, запуск CI, TLS/8443/HTTP3,
-rootless Docker/Podman, Kubernetes/OpenShift. Список оставшихся работ для
-полного D2 — ниже.
+**На 2026-12-15 не проверено (исторический срез):** сборка/запуск `linux/arm64`; **обновление 2026-12-16:** multi-arch build и QEMU-запуск arm64 подтверждены выше. Всё ещё не проверено: реальный push в registry, digest pin из registry, реальная подпись cosign OCI-образа и её проверка, запуск CI, TLS/8443/HTTP3, rootless Docker/Podman, Kubernetes/OpenShift. Список оставшихся работ для полного D2 — ниже.
 
 ### Подпись и CI: добавлены только скрипты и шаблон (2026-12-15)
 
@@ -439,13 +444,11 @@ rootless Docker/Podman, Kubernetes/OpenShift. Список оставшихся 
   `release:checksums`. Активный `.gitlab-ci.yml` не менялся, шаблон не
   подключён и ни разу не запускался (в т.ч. в GitLab); OCI-задание
   собирает только `linux/amd64` с `--load`, без push и подписи.
-- D2 по-прежнему не принят: arm64, registry digest, реальная cosign-подпись
-  OCI, проверка attestations после публикации и запуск CI отсутствуют.
+- D2 по-прежнему не принят: multi-arch сборка и arm64 QEMU smoke подтверждены 2026-12-16 (выше), но registry digest, реальная cosign-подпись OCI, проверка attestations после публикации и запуск CI отсутствуют; LICENSE/legal также открыт.
 
 ## Что остаётся для полного D2
 
-- Подписанный multi-arch OCI: фактическая сборка/запуск `linux/arm64`
-  (нативно или через QEMU), проверка манифеста из двух платформ.
+- Multi-arch OCI index двух платформ собран, arm64 QEMU smoke пройден 2026-12-16 (выше); для принятия D2 остаётся подписать и опубликовать индекс.
 - Публикация в реальный registry, получение и фиксация digest в примерах;
   проверка, что registry сохраняет и отдаёт BuildKit SBOM/provenance.
 - Cosign: реальная подпись и проверка OCI-образа keyless/ключом, политика
@@ -461,5 +464,4 @@ rootless Docker/Podman, Kubernetes/OpenShift. Список оставшихся 
   образов, проверка обновлений базовых образов, rootless Docker/Podman,
   Kubernetes/OpenShift smoke, TLS/HTTP3-конфиг и нагрузочные проверки.
 
-До этого D2 считать **частично реализованным, не принятым**: подпись,
-arm64 и публикация не подтверждены.
+До этого D2 считать **частично реализованным, не принятым**: multi-arch сборка/arm64 QEMU smoke подтверждены 2026-12-16, но подпись, публикация/digest pin и CI не подтверждены.
