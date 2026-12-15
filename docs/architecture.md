@@ -2,7 +2,7 @@
 
 Пользовательский запуск и список возможностей: [user.md](user.md). Поведение каждого модуля: [components/_index.md](components/_index.md). Имена, куда добавлять директиву: [wiring.md](wiring.md).
 
-Актуальное состояние, итоги оптимизаций и ограничения — в [optimization-log.md](optimization-log.md); текущая очередь — в [plan.md](../plan.md). Ниже — общая схема; оптимизации итераций 1–8 (пул gRPC, горячий RAM-кэш, `FileChunks`, периодические метрики) добавляют детали, не меняя маршрут запроса.
+Актуальное состояние, итоги оптимизаций и ограничения — в [optimization-log.md](optimization-log.md); текущая очередь — в [plan.md](../plan.md). Ниже — общая схема; оптимизации итераций 1–8 (пул gRPC, горячий RAM-кэш, `FileChunks`, периодические метрики) и трассировка TRACE-001 (`src/trace.rs`) добавляют детали, не меняя маршрут запроса.
 
 Своего разбора кадров HTTP, HTTP/2, HPACK и QUIC нет. HTTP/1 и HTTP/2 берёт hyper, HTTP/3 — h3 поверх quinn. TLS берёт rustls. Своими остаются конфиг, приём соединений, маршрут, лимиты и протоколы апстрима.
 
@@ -91,6 +91,7 @@ flowchart TD
 | доступ | `src/access.rs` | адрес и заголовки | пуск или отказ |
 | переменные | `src/vars.rs` | шаблон и запрос | строка данных или эффект rewrite |
 | метрики | `src/metrics.rs` | `Config`, `Live` и счётчики зон и пулов | периодическая JSON-строка в target `metrics` |
+| трассировка | `src/trace.rs` | env `NGINR_TRACE_*`, входящий `traceparent`, события фаз | иерархия спанов, `trace_id`/`span_id` в access log, OTLP/HTTP JSON |
 
 Ниже функции, которые вызывает соседний модуль. Разбор каждой директивы остаётся рядом с ней в `nginx_conf.rs` и в этот список не копируется.
 
@@ -247,3 +248,18 @@ flowchart TD
 | `accept_rewritten` | новый URI не выходит из каталога |
 | `var_known` | имя встроенное или объявленное |
 | `compile_pattern` | регулярное выражение без обратной ссылки PCRE |
+
+### Трассировка
+
+`src/trace.rs` — встроенная трассировка TRACE-001: W3C Trace Context, иерархические спаны и экспорт OTLP/HTTP JSON.
+
+| Функция | Что делает |
+|---|---|
+| `init` | читает env `NGINR_TRACE_*`; при `NGINR_TRACE_SAMPLE_PERCENT > 0` запускает worker |
+| `shutdown` | закрывает очередь и до переданного таймаута (в `main` — 2 с) ждёт сброса |
+| `start_root_with_parent`, `start_child`, `start_child_with`, `in_context` | создают корневые/дочерние спаны и распространяют контекст задачи |
+| `parse_traceparent` | строго разбирает входящий `traceparent` версии 00 |
+| `otlp_json` | кодирует батчи в OTLP/HTTP JSON (`resourceSpans`) |
+| `stats`, `buffered_batches` | счётчики экспортёра и внутренний буфер без endpoint |
+
+Корневые спаны создаются для HTTP (`http.request`), входящего TLS, ACME, потока и почты; дочерние — в HTTP, proxy, кэше, gRPC, TLS/ACME, stream и mail. В access log добавляются `trace_id`/`span_id`. Трассировка выключена по умолчанию (`NGINR_TRACE_SAMPLE_PERCENT=0`): `start_root` возвращает no-op без генерации ID и чтения часов. Экспорт асинхронный: ограниченная очередь `mpsc`, батчи до 64 спанов или раз в 100 мс, POST на `NGINR_TRACE_ENDPOINT`; без endpoint сеть не используется, последние 64 батча остаются во внутреннем буфере. Фактические env, спаны и ограничения — в [tracing-task.md](tracing-task.md).

@@ -14,6 +14,7 @@ mod reply;
 mod server;
 mod stream;
 mod tls;
+pub mod trace;
 mod vars;
 
 pub use config::{load, Config, ConfigError};

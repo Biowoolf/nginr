@@ -6,9 +6,9 @@
 
 ## Сейчас
 
-Открытый набор этапов 1–18 функционально реализован: каркас, файлы, location, текст nginx, прокси и балансировка, TLS и ACME (HTTP-01), сжатие и диапазоны, доступ, переменные, HTTP/2, кэш, зеркало и нарезка, gRPC, FastCGI, SCGI, uwsgi, memcached и CONNECT, правка тела (`sub_filter`, вставка файла, `charset utf-8`, урезанный SSI), HTTP/3, поток TCP и UDP, почта (IMAP, POP3, SMTP, STARTTLS), открытый набор (каталог, статус, Referer, ссылка, кука, WebDAV, FLV, MP4, картинки, XSLT, MaxMind и OpenTelemetry), сравнение с nginx. Последний прогон на Windows: **269 библиотечных тестов и 3 CLI-теста**, **73 Python-теста** стенда, `cargo clippy --all-targets --locked -- -D warnings` чистый. Сокет `unix:` проверяет `scripts/test-linux.ps1`, не этот прогон. Финальный release-образ — `nginr-bench:iter10`.
+Открытый набор этапов 1–18 функционально реализован: каркас, файлы, location, текст nginx, прокси и балансировка, TLS и ACME (HTTP-01), сжатие и диапазоны, доступ, переменные, HTTP/2, кэш, зеркало и нарезка, gRPC, FastCGI, SCGI, uwsgi, memcached и CONNECT, правка тела (`sub_filter`, вставка файла, `charset utf-8`, урезанный SSI), HTTP/3, поток TCP и UDP, почта (IMAP, POP3, SMTP, STARTTLS), открытый набор (каталог, статус, Referer, ссылка, кука, WebDAV, FLV, MP4, картинки, XSLT, MaxMind и OpenTelemetry), сравнение с nginx. Последний прогон на Windows: **314 библиотечных тестов и 3 CLI-теста**, **73 Python-теста** стенда, `cargo clippy --all-targets --locked -- -D warnings` чистый. Сокет `unix:` проверяет `scripts/test-linux.ps1`, не этот прогон. Финальный release-образ — `nginr-bench:iter10`.
 
-Функциональные и оптимизационные задачи этапа 18 закрыты. Итоги итераций 1–9, замеры и условия — в [optimization-log.md](optimization-log.md). Финальная доводка iter10: реальный `cargo audit` выявил только unmaintained-предупреждение `rustls-pemfile`, зависимость заменена на `rustls-pki-types`; повторный аудит чистый, Semgrep —0 находок, ночной smoke пройден. Отчёт: [security-report.md](security-report.md). Холодный `proxy` без keepalive — ограничение Docker-стенда, а не ошибка кода: при новом TCP-соединении на каждый запрос старый Python-апстрим и NAT Docker Desktop дают `SYN_SENT` и ожидание до `proxy_connect_timeout`. Штатный сравнительный сценарий — `proxy_pooled` с `keepalive 32` у обоих серверов. Plus не начат.
+Функциональные и оптимизационные задачи этапа 18 закрыты. Итоги оптимизаций, финализации и CI, замеры и условия — в [optimization-log.md](optimization-log.md). Финальная доводка iter10: реальный `cargo audit` выявил только unmaintained-предупреждение `rustls-pemfile`, зависимость заменена на `rustls-pki-types`; повторный аудит чистый, Semgrep —0 находок, ночной smoke пройден. Отчёт: [security-report.md](security-report.md). Холодный `proxy` без keepalive — ограничение Docker-стенда, а не ошибка кода: при новом TCP-соединении на каждый запрос старый Python-апстрим и NAT Docker Desktop дают `SYN_SENT` и ожидание до `proxy_connect_timeout`. Штатный сравнительный сценарий — `proxy_pooled` с `keepalive 32` у обоих серверов. Plus не начат.
 
 Что дали оптимизации (подробности — в журнале):
 
@@ -16,7 +16,11 @@
 - Pooled proxy: около **99–100% nginx** по goodput (iter5 — 99,4%, 101 186 против 101 795, ошибок 0).
 - Кэш: асинхронный дисковый ввод-вывод и горячий RAM-слой. Hot RAM дал +6,2% RPS против disk-only (50 977 против 48 202, ошибок 0); потоковая запись больших и chunked-ответов снизила пиковый RSS холодного miss примерно в 4,5 раза; большие попадания читаются с диска потоком.
 - Длинная статика 32 МиБ, один клиент: plain HTTP/1.1 — около **94,1%** nginx (98,90 против 105,03 МБ/с; рост в 6 раз к iter4), TLS HTTP/1.1 — **88,5%** (71,22 против 80,47), HTTPS HTTP/2 — **101,5%** (103,31 против 101,83; рост в 3,5 раза после `FileChunks`). `sendfile` не реализован; остаток ~6% только на plain HTTP/1.1 признан нецелесообразным приоритетом.
-- Наблюдаемость: access log H1/H2/H3 после завершения тела, OTel-спан с длительностью до конца тела, opt-in метрики `NGINR_METRICS_INTERVAL_MS` (JSON, target `metrics`, только счётчики).
+- Наблюдаемость: access log H1/H2/H3 после завершения тела, OTel-спан с длительностью до конца тела, opt-in метрики `NGINR_METRICS_INTERVAL_MS` (JSON, target `metrics`, только счётчики), встроенная трассировка TRACE-001.
+
+TRACE-001 реализован (2026-12-15). Новый модуль `src/trace.rs` добавляет иерархические спаны HTTP/proxy/gRPC/cache/TLS/ACME/stream/mail, строгий входящий `traceparent` версии 00 и исходящий `traceparent` для proxy/gRPC, а также асинхронный экспорт OTLP/HTTP JSON (не protobuf). `trace_id` и `span_id` добавлены в access log. Трассировка по умолчанию выключена: `NGINR_TRACE_SAMPLE_PERCENT=0` полностью отключает сбор, включая tail; при `>0` сохраняются head-сэмплы и tail-трейсы с исходом не `complete`, длительностью ≥ `NGINR_TRACE_SLOW_MS` или 5xx корня. Остальные env: `NGINR_TRACE_MAX_SPANS_PER_TRACE=64` (включая root, 2…4096), `NGINR_TRACE_QUEUE_CAPACITY=1024` (16…65536), `NGINR_TRACE_TIMEOUT_MS=2000`, `NGINR_TRACE_ENDPOINT` (без него сеть не используется, последние 64 батча — во внутреннем буфере), `NGINR_TRACE_SERVICE_NAME=nginr`. Некорректное значение пишет ERROR в target `trace` и отключает трассировку; числовые лимиты вне диапазона ограничиваются. Ограниченная очередь `mpsc` с `try_send`, батчи до 64 спанов/100 мс, счётчики потерь в `trace::stats()`, graceful shutdown до 2 с. Фактические спаны, env и ограничения — в [tracing-task.md](tracing-task.md); замеры накладных расходов — в [optimization-log.md](optimization-log.md). Первая версия не поддерживает `tracestate`/`baggage`, точные спаны `reply`/body-фильтров и исходящего TLS gRPC; входящий TLS-handshake — отдельный root, HTTP-запросы на нём не в том же trace; UDP worker завершается только при остановке; OTLP JSON, без custom CA/insecure и без ретраев коллектора; атрибуты — ответственность инструментатора.
+
+Дальнейшие кандидаты (не начаты): гистограммы/перцентили фаз upstream и HTTP-эндпоинт метрик с защитой доступа, расширенные soak-тесты. Plus не начат.
 
 На этапе 18 анализаторы прошли: Semgrep, cargo-geiger и SonarQube, `scripts/analyze.ps1` завершился с кодом 0. MD5 оставлен только в `secure_link`, потому что так задан алгоритм nginx. Секреты Sonar в репозиторий и в чат не попадают.
 
@@ -39,13 +43,13 @@
 | поведение модуля | [components/_index.md](components/_index.md) |
 | пример запуска | `config.example.conf` |
 | итоги оптимизаций и замеры | [optimization-log.md](optimization-log.md) |
-| следующая задача | [tracing-task.md](tracing-task.md) |
+| трассировка TRACE-001 (реализовано) | [tracing-task.md](tracing-task.md) |
 
 ## Правила, которые уже ломали сборку и тесты
 
 - В своём коде нет `unsafe`. В `Cargo.toml` это `forbid`.
 - Ошибки конфига — русские строки, как в соседнем коде. Процесс при плохом запросе не падает.
-- В журнал не попадают тела, пароли, `Authorization`, `Cookie`, ключи, токены ACME и значения секретных заголовков. Access log, OTel-спаны, метрики и будущая трассировка следуют тому же правилу: только перечисленные безопасные поля и счётчики; в метриках нет адресов апстримов, ключей кэша, заголовков и тел.
+- В журнал не попадают тела, пароли, `Authorization`, `Cookie`, ключи, токены ACME и значения секретных заголовков. Access log, OTel-спаны, метрики и трассировка следуют тому же правилу: только перечисленные безопасные поля и счётчики; в метриках нет адресов апстримов, ключей кэша, заголовков и тел.
 - Таймаут, если он задан, от 1 до 600 секунд. Исключение: `keepalive_timeout 0` выключает keepalive. По умолчанию keepalive 75 секунд.
 - Тесты, которые читают ответ до EOF, посылают `Connection: close`. Иначе чтение ждёт 2 секунды и падает.
 - На этой Windows закрытый `127.0.0.1` часто не отказывает сразу. Для быстрой ошибки апстрим должен принять соединение и сбросить его. Ответ шлюза тогда 502 или 504.
@@ -59,6 +63,7 @@
 - `keys_zone=N` в `proxy_cache_path` — ленивый бюджет payload горячего RAM-слоя: до N байт, одна запись ≤ `min(N, 1 МиБ)`; память заранее не выделяется. LRU-вытеснение из RAM не удаляет файл на диске, disk-hit прогревает RAM. `max_size` ограничивает диск.
 - Тела больше лимита горячей записи (`min(keys_zone, 1 МиБ)`), а также chunked/без `Content-Length` пишутся в кэш потоково; тела >1 МиБ в RAM не кладутся.
 - Метрики — opt-in: `NGINR_METRICS_INTERVAL_MS` от 1000 до 600000 мс, по умолчанию выключено. JSON target `metrics` содержит только счётчики `http`, `caches`, `grpc_pools`, `proxy_upstreams`; средние длительности = `*_micros_total / *_count`, гистограмм и перцентилей пока нет.
+- Трассировка — opt-in: `NGINR_TRACE_SAMPLE_PERCENT=0` по умолчанию полностью выключает сбор; при `>0` работают head-сэмплирование и tail (ошибка/обрыв/таймаут, длительность ≥ `NGINR_TRACE_SLOW_MS`, 5xx корня). Env читаются один раз в `trace::init()`; некорректное значение — ERROR target `trace` и трассировка выключена. Экспорт только OTLP/HTTP JSON (не protobuf) на `NGINR_TRACE_ENDPOINT`; без endpoint сеть не используется, последние 64 батча — внутренний буфер. Новые спаны создаются через `trace::start_root`/`start_child`/`start_child_with`; незавершённый `Span` при Drop получает `aborted`, секреты и тела в атрибуты не передавать.
 - Компонент закрывается вместе со страницей `docs/components/<имя>.md`: назначение, входы и выходы, зависимости, журнал. Указатель `docs/components/_index.md` на неё ссылается. В конце этапа страница обновляется, если поведение модуля изменилось.
 
 ## Проверка

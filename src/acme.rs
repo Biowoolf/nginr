@@ -21,8 +21,68 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 use crate::tls::{self, CertSlots};
+use crate::trace::{self, SpanKind};
 
 const RENEW_WITHIN: i64 = 30 * 24 * 60 * 60;
+
+/// Тип ошибки только из контролируемых строк модуля. Текст ошибки, ответ CA,
+/// URL, ключи и токены в атрибуты не попадают.
+fn error_kind(message: &str) -> &'static str {
+    if message == "остановлен" {
+        "cancel"
+    } else if message.contains("таймаут") {
+        "timeout"
+    } else if message.contains("tls") {
+        "tls"
+    } else if message.contains("соединение") || message.contains("connect") {
+        "connect"
+    } else if message.contains("сертификат") || message.contains("csr") {
+        "certificate"
+    } else if message.contains("ключ") || message.contains("подпис") {
+        "account"
+    } else if message.contains("проверка") || message.contains("заказ") {
+        "acme_rejected"
+    } else if message.contains("адрес")
+        || message.contains("каталог")
+        || message.contains("ответ")
+        || message.contains("не разобран")
+        || message.contains("authorization")
+        || message.contains("финализац")
+    {
+        "protocol"
+    } else {
+        "acme"
+    }
+}
+
+fn set_domains(span: &mut trace::Span, names: &[String]) {
+    if !span.is_recording() {
+        return;
+    }
+    if names.len() == 1 {
+        span.set_str("domain", names[0].clone());
+    } else {
+        span.set_str("domains", names.join(","));
+    }
+}
+
+fn finish_acme_result<T>(mut span: trace::Span, result: &Result<T, String>) {
+    match result {
+        Ok(_) => span.finish_with("complete"),
+        Err(message) if message == "остановлен" => {
+            if span.is_recording() {
+                span.set_str("error.kind", "cancel");
+            }
+            span.finish_with("aborted");
+        }
+        Err(message) => {
+            if span.is_recording() {
+                span.record_error(error_kind(message));
+            }
+            span.finish_with("error");
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ChallengeBoard {
@@ -160,6 +220,22 @@ async fn ensure(
     board: &ChallengeBoard,
     stop: &CancellationToken,
 ) -> Result<i64, String> {
+    let mut span = trace::start_root("acme.renew", 0);
+    if span.is_recording() {
+        span.set_bool("background", true);
+        set_domains(&mut span, &job.names);
+    }
+    let context = span.context();
+    let result = trace::in_context(context, ensure_inner(job, board, stop)).await;
+    finish_acme_result(span, &result);
+    result
+}
+
+async fn ensure_inner(
+    job: &Job,
+    board: &ChallengeBoard,
+    stop: &CancellationToken,
+) -> Result<i64, String> {
     if job
         .names
         .iter()
@@ -266,6 +342,30 @@ async fn place_order(
     account_url: &mut Option<String>,
     stop: &CancellationToken,
 ) -> Result<Issued, String> {
+    let mut span = trace::start_child("acme.order", SpanKind::Internal);
+    if span.is_recording() {
+        set_domains(&mut span, &job.names);
+    }
+    let context = span.context();
+    let result = trace::in_context(
+        context,
+        place_order_inner(job, board, material, account_url, stop),
+    )
+    .await;
+    if result.is_ok() && span.is_recording() {
+        span.set_str("status", "valid");
+    }
+    finish_acme_result(span, &result);
+    result
+}
+
+async fn place_order_inner(
+    job: &Job,
+    board: &ChallengeBoard,
+    material: &AccountMaterial,
+    account_url: &mut Option<String>,
+    stop: &CancellationToken,
+) -> Result<Issued, String> {
     if stop.is_cancelled() {
         return Err("остановлен".into());
     }
@@ -294,6 +394,7 @@ async fn place_order(
         Some(&kid),
         &json!({"identifiers": identifiers}).to_string().into_bytes(),
         &mut nonce,
+        "order",
     )
     .await?;
     let authorizations = order
@@ -303,7 +404,15 @@ async fn place_order(
     let mut posted = Vec::new();
     for auth_url in authorizations {
         let auth_url = auth_url.as_str().ok_or("authorization")?;
-        let auth = signed_json(material, auth_url, Some(&kid), b"", &mut nonce).await?;
+        let auth = signed_json(
+            material,
+            auth_url,
+            Some(&kid),
+            b"",
+            &mut nonce,
+            "authorization",
+        )
+        .await?;
         let challenge = auth
             .get("challenges")
             .and_then(Value::as_array)
@@ -327,7 +436,15 @@ async fn place_order(
             board: board.clone(),
             token: token.to_string(),
         });
-        let _ = signed_json(material, challenge_url, Some(&kid), b"{}", &mut nonce).await?;
+        let _ = signed_json(
+            material,
+            challenge_url,
+            Some(&kid),
+            b"{}",
+            &mut nonce,
+            "challenge_submit",
+        )
+        .await?;
         wait_status(material, auth_url, Some(&kid), &mut nonce, "valid").await?;
     }
     let finalize = order
@@ -341,6 +458,7 @@ async fn place_order(
         Some(&kid),
         &json!({"csr": csr}).to_string().into_bytes(),
         &mut nonce,
+        "finalize",
     )
     .await?;
     let order_url = finished
@@ -360,7 +478,15 @@ async fn place_order(
         .get("certificate")
         .and_then(Value::as_str)
         .ok_or("нет сертификата")?;
-    let cert = signed_body(material, cert_url, Some(&kid), b"", &mut nonce).await?;
+    let cert = signed_body(
+        material,
+        cert_url,
+        Some(&kid),
+        b"",
+        &mut nonce,
+        "certificate",
+    )
+    .await?;
     let cert = String::from_utf8(cert).map_err(|_| "сертификат не разобран".to_string())?;
     drop(posted);
     Ok(Issued { cert, key: key_pem })
@@ -394,7 +520,7 @@ async fn wait_status(
     wanted: &str,
 ) -> Result<(), String> {
     for _ in 0..8 {
-        let value = signed_json(material, url, kid, b"", nonce).await?;
+        let value = signed_json(material, url, kid, b"", nonce, "challenge_poll").await?;
         match value.get("status").and_then(Value::as_str) {
             Some(status) if status == wanted || status == "ready" => return Ok(()),
             Some("invalid") => return Err("проверка отклонена".into()),
@@ -411,7 +537,7 @@ async fn wait_certificate(
     nonce: &mut String,
 ) -> Result<Value, String> {
     for _ in 0..8 {
-        let value = signed_json(material, url, kid, b"", nonce).await?;
+        let value = signed_json(material, url, kid, b"", nonce, "certificate_poll").await?;
         if value.get("certificate").and_then(Value::as_str).is_some() {
             return Ok(value);
         }
@@ -424,7 +550,7 @@ async fn wait_certificate(
 }
 
 async fn fetch_directory(url: &str) -> Result<Directory, String> {
-    let reply = http_exchange("GET", url, None, None).await?;
+    let reply = http_exchange("GET", url, None, None, "directory").await?;
     if reply.status != 200 {
         return Err("каталог acme".into());
     }
@@ -450,7 +576,7 @@ async fn fetch_directory(url: &str) -> Result<Directory, String> {
 }
 
 async fn fresh_nonce(url: &str) -> Result<String, String> {
-    let reply = http_exchange("GET", url, None, None).await?;
+    let reply = http_exchange("GET", url, None, None, "nonce").await?;
     reply.nonce.ok_or("nonce".to_string())
 }
 
@@ -471,6 +597,7 @@ async fn register(
         None,
         &Value::Object(payload).to_string().into_bytes(),
         nonce,
+        "register",
     )
     .await?;
     reply.location.ok_or("аккаунт без адреса".to_string())
@@ -482,8 +609,9 @@ async fn signed_json(
     kid: Option<&str>,
     payload: &[u8],
     nonce: &mut String,
+    phase: &'static str,
 ) -> Result<Value, String> {
-    let body = signed_body(material, url, kid, payload, nonce).await?;
+    let body = signed_body(material, url, kid, payload, nonce, phase).await?;
     if body.is_empty() {
         return Ok(Value::Null);
     }
@@ -496,8 +624,9 @@ async fn signed_body(
     kid: Option<&str>,
     payload: &[u8],
     nonce: &mut String,
+    phase: &'static str,
 ) -> Result<Vec<u8>, String> {
-    let reply = signed_post(material, url, kid, payload, nonce).await?;
+    let reply = signed_post(material, url, kid, payload, nonce, phase).await?;
     Ok(reply.body)
 }
 
@@ -507,13 +636,14 @@ async fn signed_post(
     kid: Option<&str>,
     payload: &[u8],
     nonce: &mut String,
+    phase: &'static str,
 ) -> Result<HttpReply, String> {
-    let mut reply = signed_post_once(material, url, kid, payload, nonce).await?;
+    let mut reply = signed_post_once(material, url, kid, payload, nonce, phase).await?;
     if bad_nonce(&reply) {
         if let Some(next) = reply.nonce.clone() {
             *nonce = next;
         }
-        reply = signed_post_once(material, url, kid, payload, nonce).await?;
+        reply = signed_post_once(material, url, kid, payload, nonce, phase).await?;
     }
     if let Some(next) = reply.nonce.clone() {
         *nonce = next;
@@ -546,6 +676,7 @@ async fn signed_post_once(
     kid: Option<&str>,
     payload: &[u8],
     nonce: &str,
+    phase: &'static str,
 ) -> Result<HttpReply, String> {
     let mut protected = serde_json::Map::new();
     protected.insert("alg".into(), json!("ES256"));
@@ -575,7 +706,14 @@ async fn signed_post_once(
     })
     .to_string()
     .into_bytes();
-    http_exchange("POST", url, Some(body), Some("application/jose+json")).await
+    http_exchange(
+        "POST",
+        url,
+        Some(body),
+        Some("application/jose+json"),
+        phase,
+    )
+    .await
 }
 
 struct HttpReply {
@@ -590,9 +728,24 @@ async fn http_exchange(
     url: &str,
     body: Option<Vec<u8>>,
     content_type: Option<&str>,
+    phase: &'static str,
 ) -> Result<HttpReply, String> {
-    let target = parse_target(url)?;
-    match tokio::time::timeout(
+    let mut span = trace::start_child("acme.http", SpanKind::Client);
+    if span.is_recording() {
+        span.set_str("http.request.method", method);
+        span.set_str("acme.phase", phase);
+    }
+    let target = match parse_target(url) {
+        Ok(target) => target,
+        Err(message) => {
+            if span.is_recording() {
+                span.record_error(error_kind(&message));
+            }
+            span.finish_with("error");
+            return Err(message);
+        }
+    };
+    let result = match tokio::time::timeout(
         Duration::from_secs(10),
         exchange_inner(method, &target, body, content_type),
     )
@@ -600,7 +753,14 @@ async fn http_exchange(
     {
         Ok(result) => result,
         Err(_) => Err("таймаут acme".into()),
+    };
+    if span.is_recording() {
+        if let Ok(reply) = &result {
+            span.set_i64("http.response.status_code", i64::from(reply.status));
+        }
     }
+    finish_acme_result(span, &result);
+    result
 }
 
 struct Target {
@@ -641,12 +801,41 @@ async fn exchange_inner(
         .await
         .map_err(|_| "соединение acme".to_string())?;
     if target.https {
-        let name =
-            ServerName::try_from(target.host.clone()).map_err(|_| "адрес acme".to_string())?;
-        let tls = TlsConnector::from(https_config())
+        let mut span = trace::start_child("tls.handshake", SpanKind::Client);
+        if span.is_recording() {
+            span.set_bool("mtls", false);
+        }
+        let name = match ServerName::try_from(target.host.clone()) {
+            Ok(name) => name,
+            Err(_) => {
+                if span.is_recording() {
+                    span.record_error("bad_request");
+                }
+                span.finish_with("error");
+                return Err("адрес acme".to_string());
+            }
+        };
+        let tls = match TlsConnector::from(https_config())
             .connect(name, stream)
             .await
-            .map_err(|_| "tls acme".to_string())?;
+        {
+            Ok(tls) => {
+                if span.is_recording() {
+                    let connection = tls.get_ref().1;
+                    span.set_str("version", tls::version_name(connection.protocol_version()));
+                    span.set_str("alpn", tls::alpn_name(connection.alpn_protocol()));
+                }
+                span.finish_with("complete");
+                tls
+            }
+            Err(_) => {
+                if span.is_recording() {
+                    span.record_error("tls");
+                }
+                span.finish_with("error");
+                return Err("tls acme".to_string());
+            }
+        };
         send_request(TokioIo::new(tls), method, target, body, content_type).await
     } else {
         send_request(TokioIo::new(stream), method, target, body, content_type).await
@@ -1800,5 +1989,73 @@ http {{
             }
             self
         }
+    }
+
+    #[tokio::test]
+    async fn trace_order_http_hierarchy_is_safe() {
+        let state = tempfile::tempdir().unwrap();
+        let setup = crate::tls::build_waiting(true, true, None, false).unwrap();
+        let job = Job {
+            directory: "not-a-url?token=ACME-CANARY-TOKEN".into(),
+            state: state.path().to_path_buf(),
+            contact: None,
+            account_key: None,
+            names: vec!["trace.example".into()],
+            slots: setup.slots,
+            default_server: true,
+        };
+        let board = ChallengeBoard::new();
+        let stop = CancellationToken::new();
+        let (mut root, capture) = crate::trace::build_test_root("acme.renew", 0, None, true, 0, 64);
+        root.set_bool("background", true);
+        set_domains(&mut root, &job.names);
+        let root_span_id = root.context().span_id;
+        let context = root.context();
+        let result = crate::trace::in_context(context, ensure(&job, &board, &stop)).await;
+        let message = result
+            .as_ref()
+            .expect_err("невалидный directory должен упасть");
+        assert!(!message.contains("ACME-CANARY"));
+        finish_acme_result(root, &result);
+
+        let batches = capture.lock().unwrap_or_else(|err| err.into_inner());
+        let spans = &batches[0].spans;
+        let renew = spans
+            .iter()
+            .find(|span| span.name == "acme.renew")
+            .expect("нет acme.renew");
+        let order = spans
+            .iter()
+            .find(|span| span.name == "acme.order")
+            .expect("нет acme.order");
+        let http = spans
+            .iter()
+            .find(|span| span.name == "acme.http")
+            .expect("нет acme.http");
+        assert_eq!(renew.span_id, root_span_id);
+        assert_eq!(order.parent_span_id, Some(root_span_id));
+        assert_eq!(http.parent_span_id, Some(order.span_id));
+        assert_eq!(renew.outcome, "error");
+        assert_eq!(order.outcome, "error");
+        assert_eq!(http.outcome, "error");
+        for span in spans {
+            for attribute in &span.attributes {
+                let rendered = format!("{:?}", attribute.value);
+                assert!(!rendered.contains("ACME-CANARY"), "{attribute:?}");
+                assert!(!rendered.contains("not-a-url"), "{attribute:?}");
+            }
+        }
+        assert!(order.attributes.iter().any(|attribute| {
+            attribute.key == "error.kind"
+                && attribute.value == crate::trace::AttributeValue::Str("protocol".into())
+        }));
+        assert!(http.attributes.iter().any(|attribute| {
+            attribute.key == "http.request.method"
+                && attribute.value == crate::trace::AttributeValue::Str("GET".into())
+        }));
+        assert!(http.attributes.iter().any(|attribute| {
+            attribute.key == "acme.phase"
+                && attribute.value == crate::trace::AttributeValue::Str("directory".into())
+        }));
     }
 }

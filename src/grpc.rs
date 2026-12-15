@@ -29,10 +29,12 @@ use tokio_rustls::TlsConnector;
 
 use crate::http::{text_response, RespBody};
 use crate::proxy::{HeaderVal, SetHeader};
+use crate::trace::{self, Span, SpanKind, TraceContext};
 
 const REASON_NONE: u8 = 0;
 const REASON_TIMEOUT: u8 = 1;
 const REASON_LIMIT: u8 = 2;
+const REASON_RESET: u8 = 3;
 /// Сколько простаивающее соединение можно выдать повторно. Уборка ленивая:
 /// просроченная запись удаляется при следующем обращении к тому же адресу.
 /// Отсчёт идёт от последней выдачи: момент завершения потока пул не видит.
@@ -68,6 +70,13 @@ struct PooledConn {
 struct Lease {
     sender: hyper::client::conn::http2::SendRequest<ReqBody>,
     generation: u64,
+    reused: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SenderError {
+    fail: Fail,
+    kind: &'static str,
 }
 
 struct AddrPool {
@@ -222,14 +231,24 @@ impl GrpcPool {
         }))
     }
 
-    async fn sender(&self, grpc: &Grpc, addr: SocketAddr) -> Result<Lease, Fail> {
+    async fn sender(
+        &self,
+        grpc: &Grpc,
+        addr: SocketAddr,
+        parent: Option<&TraceContext>,
+    ) -> Result<Lease, SenderError> {
         let slot = self.slot(addr);
         // Холодный connect сериализован gate'ом, но ожидание чужой попытки тоже
         // часть connect-фазы запроса: без таймаута очередь из N запросов к
         // молчащему апстриму ждала бы N * connect_timeout вместо одного.
         let _gate = match timeout(grpc.connect_timeout, slot.gate.lock()).await {
             Ok(gate) => gate,
-            Err(_) => return Err(Fail::Timeout),
+            Err(_) => {
+                return Err(SenderError {
+                    fail: Fail::Timeout,
+                    kind: "connect_timeout",
+                })
+            }
         };
         let now = Instant::now();
         let mut expired = 0u64;
@@ -271,8 +290,16 @@ impl GrpcPool {
                     stats = ?self.snapshot(),
                     "grpc pool: reused connection"
                 );
-                return Ok(Lease { sender, generation });
+                return Ok(Lease {
+                    sender,
+                    generation,
+                    reused: true,
+                });
             }
+        }
+        let mut connect_span = phase_span(parent, "grpc.connect");
+        if let Some(span) = connect_span.as_mut() {
+            span.set_bool("reused_connection", false);
         }
         let connect_started = Instant::now();
         let connected = connect(grpc, addr).await;
@@ -282,16 +309,36 @@ impl GrpcPool {
         );
         Self::add(&self.connect_count, 1);
         let sender = match connected {
-            Ok(sender) => sender,
+            Ok(sender) => {
+                finish_span(connect_span.take(), TraceOutcome::Complete);
+                sender
+            }
             Err(Fail::Timeout) => {
+                finish_span(
+                    connect_span.take(),
+                    TraceOutcome::Timeout("connect_timeout"),
+                );
                 Self::add(&self.connect_timeouts, 1);
-                return Err(Fail::Timeout);
+                return Err(SenderError {
+                    fail: Fail::Timeout,
+                    kind: "connect_timeout",
+                });
             }
             Err(Fail::Error) => {
+                finish_span(connect_span.take(), TraceOutcome::Error("connect_reset"));
                 Self::add(&self.connect_failures, 1);
-                return Err(Fail::Error);
+                return Err(SenderError {
+                    fail: Fail::Error,
+                    kind: "connect_reset",
+                });
             }
-            Err(other) => return Err(other),
+            Err(other) => {
+                finish_span(connect_span.take(), TraceOutcome::Aborted);
+                return Err(SenderError {
+                    fail: other,
+                    kind: "connect_reset",
+                });
+            }
         };
         let generation = slot.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         {
@@ -310,7 +357,11 @@ impl GrpcPool {
             stats = ?self.snapshot(),
             "grpc pool: opened connection"
         );
-        Ok(Lease { sender, generation })
+        Ok(Lease {
+            sender,
+            generation,
+            reused: false,
+        })
     }
 
     /// После ошибки/таймаута убираем из пула только соединение того поколения,
@@ -488,7 +539,18 @@ pub(crate) async fn forward(
         target: &target,
     };
     for (index, addr) in grpc.addrs.iter().copied().enumerate() {
-        let missed = match try_one(grpc, addr, &ctx, &ask, &mut carried, &mut replay).await {
+        let missed = match try_one(
+            grpc,
+            addr,
+            index,
+            grpc.addrs.len(),
+            &ctx,
+            &ask,
+            &mut carried,
+            &mut replay,
+        )
+        .await
+        {
             Ok(response) => return response,
             Err(missed) => missed,
         };
@@ -539,63 +601,222 @@ fn may_retry(miss: &Miss, replay: &Option<Bytes>, grpc: &Grpc) -> bool {
     grpc.next_non_idempotent && replay.is_some()
 }
 
+#[derive(Clone, Copy)]
+enum TraceOutcome {
+    Complete,
+    Error(&'static str),
+    Timeout(&'static str),
+    Aborted,
+}
+
+fn finish_span(span: Option<Span>, outcome: TraceOutcome) {
+    let Some(mut span) = span else {
+        return;
+    };
+    match outcome {
+        TraceOutcome::Complete => span.finish(),
+        TraceOutcome::Error(kind) => {
+            span.record_error(kind);
+            span.finish();
+        }
+        TraceOutcome::Timeout(kind) => {
+            span.record_error(kind);
+            span.finish_with("timeout");
+        }
+        TraceOutcome::Aborted => span.finish_with("aborted"),
+    }
+}
+
+fn outcome_for_fail(fail: Fail, kind: &'static str) -> TraceOutcome {
+    match fail {
+        Fail::Timeout => TraceOutcome::Timeout(kind),
+        Fail::Error => TraceOutcome::Error(kind),
+        Fail::Limit | Fail::Bad => TraceOutcome::Aborted,
+    }
+}
+
+fn phase_span(parent: Option<&TraceContext>, name: &'static str) -> Option<Span> {
+    let parent = parent?;
+    if !parent.is_recording() {
+        return None;
+    }
+    let span = trace::start_child_with(parent, name, SpanKind::Internal);
+    span.is_recording().then_some(span)
+}
+
+fn record_reset(parent: Option<&TraceContext>, kind: &'static str, phase: &'static str) {
+    let Some(mut span) = phase_span(parent, "grpc.reset") else {
+        return;
+    };
+    span.set_str("phase", phase);
+    span.record_error(kind);
+    span.finish();
+}
+
+fn classify_h2_error(err: &hyper::Error) -> &'static str {
+    let mut source = std::error::Error::source(err);
+    while let Some(error) = source {
+        if let Some(h2) = error.downcast_ref::<h2::Error>() {
+            return if h2.is_reset() {
+                "reset"
+            } else {
+                "stream_error"
+            };
+        }
+        source = error.source();
+    }
+    "stream_error"
+}
+
+fn grpc_status(headers: &HeaderMap) -> Option<i64> {
+    let text = headers.get("grpc-status")?.to_str().ok()?;
+    text.trim().parse::<i32>().ok().map(i64::from)
+}
+
 struct Ask<'a> {
     method: &'a Method,
     headers: &'a HeaderMap,
     target: &'a str,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_one(
     grpc: &Grpc,
     addr: SocketAddr,
+    index: usize,
+    addrs_count: usize,
     ctx: &Ctx,
     ask: &Ask<'_>,
     carried: &mut Option<Incoming>,
     replay: &mut Option<Bytes>,
 ) -> Result<Response<RespBody>, Miss> {
     GrpcPool::add(&grpc.pool.attempts_total, 1);
+    let attempt_span = trace::start_child("upstream.grpc.attempt", SpanKind::Client);
+    let mut attempt = if attempt_span.is_recording() {
+        Some(attempt_span)
+    } else {
+        None
+    };
+    let attempt_ctx = attempt.as_ref().map(Span::context);
+    if let Some(span) = attempt.as_mut() {
+        span.set_i64("attempt", index as i64 + 1);
+        span.set_i64("upstream.addrs_count", addrs_count as i64);
+        span.set_i64("upstream.peer.index", index as i64);
+    }
     let uri = match upstream_uri(grpc.tls.is_some(), addr, ask.target) {
         Ok(uri) => uri,
         Err(()) => {
+            finish_span(attempt.take(), TraceOutcome::Aborted);
             return Err(Miss {
                 fail: Fail::Bad,
                 sent: false,
             });
         }
     };
-    let lease = match grpc.pool.sender(grpc, addr).await {
+    let lease = match grpc.pool.sender(grpc, addr, attempt_ctx.as_ref()).await {
         Ok(lease) => lease,
-        Err(fail) => {
-            return Err(Miss { fail, sent: false });
+        Err(error) => {
+            finish_span(attempt.take(), outcome_for_fail(error.fail, error.kind));
+            return Err(Miss {
+                fail: error.fail,
+                sent: false,
+            });
         }
     };
     let generation = lease.generation;
+    let reused = lease.reused;
     let mut sender = lease.sender;
+    if let Some(span) = attempt.as_mut() {
+        span.set_bool("reused_connection", reused);
+        span.set_i64("pool_generation", generation as i64);
+    }
+    let mut send_headers_span = phase_span(attempt_ctx.as_ref(), "grpc.send_headers");
     let share = Share::new();
     let home = Arc::new(Mutex::new(None));
     let body = assemble_body(carried, replay, &share, &home, grpc, ctx.max_body);
-    let headers = outgoing(ask.headers, grpc, ctx, addr);
+    let mut headers = outgoing(ask.headers, grpc, ctx, addr);
+    if let Some(trace_ctx) = attempt_ctx.as_ref() {
+        if trace_ctx.is_recording() {
+            let traceparent = trace_ctx.traceparent();
+            if let Ok(value) = HeaderValue::from_str(&traceparent) {
+                headers.insert(HeaderName::from_static("traceparent"), value);
+            }
+        }
+    }
     let mut request = Request::new(body);
     *request.method_mut() = ask.method.clone();
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
     let headers_started = Instant::now();
-    let result = timeout(grpc.read_timeout, sender.send_request(request)).await;
+    let send_future = sender.send_request(request);
+    finish_span(send_headers_span.take(), TraceOutcome::Complete);
+    let mut response_headers_span = phase_span(attempt_ctx.as_ref(), "grpc.response_headers");
+    let result = timeout(grpc.read_timeout, send_future).await;
     let fail = match result {
         Ok(Ok(response)) => {
+            let header_status = grpc_status(response.headers());
+            if let Some(status) = header_status {
+                if let Some(span) = response_headers_span.as_mut() {
+                    span.set_i64("grpc.status", status);
+                }
+            }
+            finish_span(response_headers_span.take(), TraceOutcome::Complete);
             grpc.pool.record_headers(headers_started);
-            return Ok(to_client(response, grpc, ctx.http2));
+            return Ok(to_client(
+                response,
+                grpc,
+                ctx.http2,
+                attempt.take(),
+                attempt_ctx.clone(),
+                header_status,
+            ));
         }
-        Ok(Err(_)) => {
+        Ok(Err(err)) => {
             grpc.pool.evict(addr, generation);
             let fail = fail_from(&share, false);
             grpc.pool.record_send_failure(fail);
+            match fail {
+                Fail::Limit | Fail::Bad => {
+                    finish_span(response_headers_span.take(), TraceOutcome::Aborted);
+                    finish_span(attempt.take(), TraceOutcome::Aborted);
+                }
+                Fail::Timeout => {
+                    finish_span(
+                        response_headers_span.take(),
+                        TraceOutcome::Timeout("send_timeout"),
+                    );
+                    finish_span(attempt.take(), TraceOutcome::Timeout("send_timeout"));
+                }
+                Fail::Error => {
+                    let kind = if share.reason.load(Ordering::Acquire) == REASON_RESET {
+                        "reset"
+                    } else {
+                        classify_h2_error(&err)
+                    };
+                    finish_span(response_headers_span.take(), TraceOutcome::Error(kind));
+                    record_reset(attempt_ctx.as_ref(), kind, "headers");
+                    finish_span(attempt.take(), TraceOutcome::Error(kind));
+                }
+            }
             fail
         }
         Err(_) => {
             grpc.pool.evict(addr, generation);
             let fail = fail_from(&share, true);
             grpc.pool.record_send_failure(fail);
+            match fail {
+                Fail::Limit | Fail::Bad => {
+                    finish_span(response_headers_span.take(), TraceOutcome::Aborted);
+                    finish_span(attempt.take(), TraceOutcome::Aborted);
+                }
+                _ => {
+                    finish_span(
+                        response_headers_span.take(),
+                        TraceOutcome::Timeout("send_timeout"),
+                    );
+                    finish_span(attempt.take(), TraceOutcome::Timeout("send_timeout"));
+                }
+            }
             fail
         }
     };
@@ -609,6 +830,7 @@ fn fail_from(share: &Share, elapsed: bool) -> Fail {
     match share.reason.load(Ordering::Acquire) {
         REASON_LIMIT => Fail::Limit,
         REASON_TIMEOUT => Fail::Timeout,
+        REASON_RESET => Fail::Error,
         _ if elapsed => Fail::Timeout,
         _ => Fail::Error,
     }
@@ -789,18 +1011,57 @@ fn apply_set(headers: &mut HeaderMap, set: &SetHeader, host: &str, client: &Head
     }
 }
 
-fn to_client(response: Response<Incoming>, grpc: &Grpc, http2: bool) -> Response<RespBody> {
+fn to_client(
+    response: Response<Incoming>,
+    grpc: &Grpc,
+    http2: bool,
+    attempt: Option<Span>,
+    attempt_ctx: Option<TraceContext>,
+    initial_status: Option<i64>,
+) -> Response<RespBody> {
     let (parts, incoming) = response.into_parts();
     let mut headers = strip(&parts.headers, &grpc.hide);
     if http2 {
         headers.remove(header::CONTENT_LENGTH);
     }
+    let trace = match (attempt, attempt_ctx) {
+        (Some(mut attempt), Some(ctx)) if attempt.is_recording() && ctx.is_recording() => {
+            let mut body = trace::start_child_with(&ctx, "grpc.response_body", SpanKind::Internal);
+            if body.is_recording() {
+                if let Some(status) = initial_status {
+                    attempt.set_i64("grpc.status", status);
+                    body.set_i64("grpc.status", status);
+                }
+                Some(GrpcBodyTrace {
+                    attempt: Some(attempt),
+                    attempt_ctx: ctx,
+                    body: Some(body),
+                })
+            } else {
+                if let Some(status) = initial_status {
+                    attempt.set_i64("grpc.status", status);
+                }
+                attempt.finish();
+                None
+            }
+        }
+        (attempt, _) => {
+            if let Some(mut attempt) = attempt {
+                if let Some(status) = initial_status {
+                    attempt.set_i64("grpc.status", status);
+                }
+                attempt.finish();
+            }
+            None
+        }
+    };
     let body = UpBody {
         inner: incoming,
         timeout: grpc.read_timeout,
         sleep: None,
         trailers: http2,
         hide: grpc.hide.clone(),
+        trace,
     }
     .boxed();
     let mut out = Response::new(body);
@@ -1019,7 +1280,7 @@ impl Body for ReqBody {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => this.finish(),
             Poll::Ready(Some(Err(_))) => Poll::Ready(Some(Err(this.fail(
-                REASON_NONE,
+                REASON_RESET,
                 ErrorKind::ConnectionReset,
                 "обрыв",
             )))),
@@ -1040,6 +1301,48 @@ struct UpBody {
     sleep: Option<Pin<Box<Sleep>>>,
     trailers: bool,
     hide: Vec<String>,
+    trace: Option<GrpcBodyTrace>,
+}
+
+struct GrpcBodyTrace {
+    attempt: Option<Span>,
+    attempt_ctx: TraceContext,
+    body: Option<Span>,
+}
+
+impl GrpcBodyTrace {
+    fn set_status(&mut self, status: i64) {
+        if let Some(span) = self.attempt.as_mut() {
+            span.set_i64("grpc.status", status);
+        }
+        if let Some(span) = self.body.as_mut() {
+            span.set_i64("grpc.status", status);
+        }
+    }
+
+    fn finish(&mut self, outcome: TraceOutcome) {
+        if let TraceOutcome::Error(kind) = outcome {
+            record_reset(Some(&self.attempt_ctx), kind, "body");
+        }
+        finish_span(self.body.take(), outcome);
+        finish_span(self.attempt.take(), outcome);
+    }
+
+    fn complete(&mut self, status: Option<i64>) {
+        if let Some(status) = status {
+            self.set_status(status);
+        }
+        self.finish(TraceOutcome::Complete);
+    }
+}
+
+impl Drop for GrpcBodyTrace {
+    fn drop(&mut self) {
+        if self.body.is_some() || self.attempt.is_some() {
+            finish_span(self.body.take(), TraceOutcome::Aborted);
+            finish_span(self.attempt.take(), TraceOutcome::Aborted);
+        }
+    }
 }
 
 impl Body for UpBody {
@@ -1057,13 +1360,25 @@ impl Body for UpBody {
             }
             if let Some(wait) = this.sleep.as_mut() {
                 if wait.as_mut().poll(cx).is_ready() {
+                    if let Some(trace) = this.trace.as_mut() {
+                        trace.finish(TraceOutcome::Timeout("read_timeout"));
+                    }
                     return Poll::Ready(Some(Err(io::Error::new(ErrorKind::TimedOut, "таймаут"))));
                 }
             }
             match Pin::new(&mut this.inner).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(_))) => {
+                Poll::Ready(None) => {
+                    if let Some(trace) = this.trace.as_mut() {
+                        trace.complete(None);
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    let kind = classify_h2_error(&err);
+                    if let Some(trace) = this.trace.as_mut() {
+                        trace.finish(TraceOutcome::Error(kind));
+                    }
                     return Poll::Ready(Some(Err(io::Error::new(
                         ErrorKind::ConnectionReset,
                         "обрыв",
@@ -1079,16 +1394,36 @@ impl Body for UpBody {
                         return Poll::Ready(Some(Ok(Frame::data(data))));
                     }
                     if frame.is_trailers() {
-                        if !this.trailers {
-                            return Poll::Ready(None);
-                        }
                         let trailers = match frame.into_trailers() {
                             Ok(trailers) => trailers,
-                            Err(_) => return Poll::Ready(None),
+                            Err(_) => {
+                                if let Some(trace) = this.trace.as_mut() {
+                                    trace.complete(None);
+                                }
+                                return Poll::Ready(None);
+                            }
                         };
+                        let status = grpc_status(&trailers);
+                        if let Some(status) = status {
+                            if let Some(trace) = this.trace.as_mut() {
+                                trace.set_status(status);
+                            }
+                        }
+                        if !this.trailers {
+                            if let Some(trace) = this.trace.as_mut() {
+                                trace.complete(None);
+                            }
+                            return Poll::Ready(None);
+                        }
                         let clean = strip(&trailers, &this.hide);
                         if clean.is_empty() {
+                            if let Some(trace) = this.trace.as_mut() {
+                                trace.complete(None);
+                            }
                             return Poll::Ready(None);
+                        }
+                        if let Some(trace) = this.trace.as_mut() {
+                            trace.complete(None);
                         }
                         return Poll::Ready(Some(Ok(Frame::trailers(clean))));
                     }
@@ -2911,6 +3246,491 @@ mod tests {
         assert_eq!(stats.headers_count, 0, "{stats:?}");
         assert_eq!(stats.headers_micros_total, 0, "{stats:?}");
         running.stop().await;
+        mock.stop().await;
+    }
+
+    fn grpc_from_conf(text: &str) -> Grpc {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        let config = crate::config::load(&path).unwrap();
+        config.sites[0].locations[0].grpc.clone().unwrap()
+    }
+
+    async fn ask_forward(
+        grpc: Grpc,
+        max_body: u64,
+        request: &str,
+    ) -> (String, Vec<crate::trace::SpanData>) {
+        let (root, captured) =
+            crate::trace::build_test_root("http.request", 1, None, true, 1_000, 64);
+        let root_ctx = root.context();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, peer) = listener.accept().await.unwrap();
+            let io = hyper_util::rt::TokioIo::new(socket);
+            let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                let grpc = grpc.clone();
+                let ctx = root_ctx.clone();
+                async move {
+                    let response = crate::trace::in_context(ctx, async move {
+                        crate::grpc::forward(
+                            request,
+                            &grpc,
+                            Ctx {
+                                peer,
+                                max_body,
+                                http2: false,
+                            },
+                        )
+                        .await
+                    })
+                    .await;
+                    Ok::<_, std::convert::Infallible>(response)
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let buf = timeout(
+            Duration::from_secs(8),
+            crate::http::read_response(&mut socket),
+        )
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()))
+        .unwrap_or_default();
+        let response = String::from_utf8_lossy(&buf).into_owned();
+        let _ = server.await;
+        root.finish();
+        let mut spans = Vec::new();
+        for batch in captured.lock().unwrap().iter() {
+            spans.extend(batch.spans.iter().cloned());
+        }
+        spans.sort_by_key(|span| (span.start_unix_nanos, span.span_id));
+        (response, spans)
+    }
+
+    fn named<'a>(
+        spans: &'a [crate::trace::SpanData],
+        name: &str,
+    ) -> Vec<&'a crate::trace::SpanData> {
+        spans.iter().filter(|span| span.name == name).collect()
+    }
+
+    fn attr_i64(span: &crate::trace::SpanData, key: &str) -> Option<i64> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .and_then(|attribute| match attribute.value {
+                crate::trace::AttributeValue::Int(value) => Some(value),
+                _ => None,
+            })
+    }
+
+    fn attr_bool(span: &crate::trace::SpanData, key: &str) -> Option<bool> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .and_then(|attribute| match attribute.value {
+                crate::trace::AttributeValue::Bool(value) => Some(value),
+                _ => None,
+            })
+    }
+
+    fn attr_str<'a>(span: &'a crate::trace::SpanData, key: &str) -> Option<&'a str> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .and_then(|attribute| match &attribute.value {
+                crate::trace::AttributeValue::Str(value) => Some(value.as_str()),
+                _ => None,
+            })
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_attempt_and_phase_children() {
+        let mock = h2_peer(Job::Reply(Bytes::from_static(b"pong-body"))).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        let (response, spans) = ask_forward(grpc, 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        assert!(
+            response.contains("200") && response.contains("pong-body"),
+            "{response}"
+        );
+        let root = named(&spans, "http.request");
+        assert_eq!(root.len(), 1, "{spans:?}");
+        let root_id = root[0].span_id;
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        let attempt = attempts[0];
+        assert_eq!(attempt.kind, crate::trace::SpanKind::Client);
+        assert_eq!(attempt.parent_span_id, Some(root_id));
+        assert_eq!(attr_i64(attempt, "attempt"), Some(1));
+        assert_eq!(attr_i64(attempt, "upstream.addrs_count"), Some(1));
+        assert_eq!(attr_i64(attempt, "upstream.peer.index"), Some(0));
+        assert_eq!(attr_bool(attempt, "reused_connection"), Some(false));
+        assert_eq!(attr_i64(attempt, "pool_generation"), Some(1));
+        assert_eq!(attempt.outcome, "complete");
+        assert_eq!(attr_i64(attempt, "grpc.status"), Some(0));
+        assert_eq!(attr_str(attempt, "error.kind"), None);
+        assert_eq!(attr_bool(attempt, "error"), None);
+
+        let connect = named(&spans, "grpc.connect");
+        let send_headers = named(&spans, "grpc.send_headers");
+        let response_headers = named(&spans, "grpc.response_headers");
+        let response_body = named(&spans, "grpc.response_body");
+        assert_eq!(connect.len(), 1, "{spans:?}");
+        assert_eq!(send_headers.len(), 1, "{spans:?}");
+        assert_eq!(response_headers.len(), 1, "{spans:?}");
+        assert_eq!(response_body.len(), 1, "{spans:?}");
+        for child in [
+            connect[0],
+            send_headers[0],
+            response_headers[0],
+            response_body[0],
+        ] {
+            assert_eq!(child.parent_span_id, Some(attempt.span_id));
+        }
+        assert_eq!(connect[0].outcome, "complete");
+        assert_eq!(attr_bool(connect[0], "reused_connection"), Some(false));
+        assert_eq!(send_headers[0].outcome, "complete");
+        assert_eq!(response_headers[0].outcome, "complete");
+        assert_eq!(response_body[0].outcome, "complete");
+        assert_eq!(attr_i64(response_body[0], "grpc.status"), Some(0));
+        assert!(attempt.start_unix_nanos <= connect[0].start_unix_nanos);
+        assert!(connect[0].end_unix_nanos <= send_headers[0].start_unix_nanos);
+        assert!(send_headers[0].end_unix_nanos <= response_headers[0].start_unix_nanos);
+        assert!(response_headers[0].end_unix_nanos <= response_body[0].start_unix_nanos);
+        assert!(response_body[0].end_unix_nanos <= attempt.end_unix_nanos);
+        let mock_addr = mock.addr.to_string();
+        for attribute in &attempt.attributes {
+            if let crate::trace::AttributeValue::Str(value) = &attribute.value {
+                assert!(!value.contains(&mock_addr), "{attribute:?}");
+                assert!(!value.contains("pong-body"), "{attribute:?}");
+                assert!(!value.contains("authorization"), "{attribute:?}");
+            }
+        }
+        let trace_hex: String = attempt
+            .trace_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let span_hex: String = attempt
+            .span_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let expected_traceparent = format!(
+            "traceparent: 00-{trace_hex}-{span_hex}-{:02x}",
+            attempt.trace_flags
+        );
+        assert!(
+            seen(&mock).contains(&expected_traceparent),
+            "{}",
+            seen(&mock)
+        );
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_reused_connection_has_no_connect_child() {
+        let mock = h2_peer(Job::Reply(Bytes::from_static(b"pooled-body"))).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        let (first_response, first_spans) =
+            ask_forward(grpc.clone(), 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        assert!(first_response.contains("200"), "{first_response}");
+        let (second_response, second_spans) =
+            ask_forward(grpc, 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        assert!(second_response.contains("200"), "{second_response}");
+
+        let first = named(&first_spans, "upstream.grpc.attempt");
+        assert_eq!(first.len(), 1);
+        assert_eq!(attr_bool(first[0], "reused_connection"), Some(false));
+        assert_eq!(attr_i64(first[0], "pool_generation"), Some(1));
+        assert_eq!(named(&first_spans, "grpc.connect").len(), 1);
+        let second = named(&second_spans, "upstream.grpc.attempt");
+        assert_eq!(second.len(), 1);
+        assert_eq!(attr_bool(second[0], "reused_connection"), Some(true));
+        assert_eq!(attr_i64(second[0], "pool_generation"), Some(1));
+        assert!(named(&second_spans, "grpc.connect").is_empty());
+        assert_eq!(named(&second_spans, "grpc.send_headers").len(), 1);
+        assert_eq!(named(&second_spans, "grpc.response_headers").len(), 1);
+        assert_eq!(named(&second_spans, "grpc.response_body").len(), 1);
+        assert_eq!(second[0].outcome, "complete");
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_connect_timeout_and_reset() {
+        let quiet = stall().await;
+        let mut grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", quiet.addr),
+        ));
+        grpc.connect_timeout = Duration::from_millis(150);
+        let (response, spans) = ask_forward(
+            grpc,
+            1_048_576,
+            "POST /demo.Svc/Call HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("504"), "{response}");
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "timeout");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("connect_timeout"));
+        assert_eq!(attr_bool(attempts[0], "error"), Some(true));
+        let connect = named(&spans, "grpc.connect");
+        assert_eq!(connect.len(), 1, "{spans:?}");
+        assert_eq!(connect[0].outcome, "timeout");
+        assert_eq!(attr_str(connect[0], "error.kind"), Some("connect_timeout"));
+        assert!(named(&spans, "grpc.send_headers").is_empty());
+        assert!(named(&spans, "grpc.response_headers").is_empty());
+        assert!(named(&spans, "grpc.response_body").is_empty());
+        assert!(named(&spans, "grpc.reset").is_empty());
+        quiet.stop().await;
+
+        let dropped = accept_drop().await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", dropped.addr),
+        ));
+        let (response, spans) = ask_forward(
+            grpc,
+            1_048_576,
+            "POST /demo.Svc/Call HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("502"), "{response}");
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "error");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("connect_reset"));
+        let connect = named(&spans, "grpc.connect");
+        assert_eq!(connect.len(), 1, "{spans:?}");
+        assert_eq!(connect[0].outcome, "error");
+        assert_eq!(attr_str(connect[0], "error.kind"), Some("connect_reset"));
+        assert!(named(&spans, "grpc.reset").is_empty());
+        dropped.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_headers_timeout_and_reset() {
+        let held = hold_headers().await;
+        let mut grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", held.addr),
+        ));
+        grpc.read_timeout = Duration::from_millis(150);
+        let (response, spans) = ask_forward(
+            grpc,
+            1_048_576,
+            "POST /demo.Svc/Call HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("504"), "{response}");
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "timeout");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("send_timeout"));
+        let response_headers = named(&spans, "grpc.response_headers");
+        assert_eq!(response_headers.len(), 1, "{spans:?}");
+        assert_eq!(response_headers[0].outcome, "timeout");
+        assert_eq!(
+            attr_str(response_headers[0], "error.kind"),
+            Some("send_timeout")
+        );
+        assert_eq!(named(&spans, "grpc.send_headers").len(), 1);
+        assert_eq!(named(&spans, "grpc.send_headers")[0].outcome, "complete");
+        assert!(named(&spans, "grpc.response_body").is_empty());
+        assert!(named(&spans, "grpc.reset").is_empty());
+        held.stop().await;
+
+        let mock = h2_peer(Job::ReadReset).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        let (response, spans) = ask_forward(grpc, 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        assert!(
+            response.contains("502") || response.contains("504"),
+            "{response}"
+        );
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "error");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("reset"));
+        let response_headers = named(&spans, "grpc.response_headers");
+        assert_eq!(response_headers.len(), 1, "{spans:?}");
+        assert_eq!(response_headers[0].outcome, "error");
+        assert_eq!(attr_str(response_headers[0], "error.kind"), Some("reset"));
+        let resets = named(&spans, "grpc.reset");
+        assert_eq!(resets.len(), 1, "{spans:?}");
+        assert_eq!(resets[0].parent_span_id, Some(attempts[0].span_id));
+        assert_eq!(resets[0].outcome, "error");
+        assert_eq!(attr_str(resets[0], "error.kind"), Some("reset"));
+        assert_eq!(attr_str(resets[0], "phase"), Some("headers"));
+        assert!(named(&spans, "grpc.response_body").is_empty());
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_body_completion_reset_and_timeout() {
+        let mock = h2_peer(Job::SlowAndReset).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        let (response, spans) = ask_forward(grpc, 1_048_576, &post("/slow", "ping")).await;
+        assert!(
+            response.contains("part-one") && response.contains("part-two"),
+            "{response}"
+        );
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "complete");
+        assert_eq!(attr_i64(attempts[0], "grpc.status"), Some(0));
+        let bodies = named(&spans, "grpc.response_body");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].outcome, "complete");
+        assert_eq!(attr_i64(bodies[0], "grpc.status"), Some(0));
+        assert!(bodies[0].end_unix_nanos <= attempts[0].end_unix_nanos);
+        assert!(attempts[0].duration_ms >= 250, "{:?}", attempts[0]);
+        assert!(attempts[0].duration_ms >= bodies[0].duration_ms);
+        mock.stop().await;
+
+        let mock = h2_peer(Job::HeadersThenReset(Bytes::from_static(b"alpha"))).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        let (_response, spans) =
+            ask_forward(grpc, 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "error");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("reset"));
+        let bodies = named(&spans, "grpc.response_body");
+        assert_eq!(bodies.len(), 1, "{spans:?}");
+        assert_eq!(bodies[0].outcome, "error");
+        assert_eq!(attr_str(bodies[0], "error.kind"), Some("reset"));
+        let resets = named(&spans, "grpc.reset");
+        assert_eq!(resets.len(), 1, "{spans:?}");
+        assert_eq!(resets[0].parent_span_id, Some(attempts[0].span_id));
+        assert_eq!(attr_str(resets[0], "phase"), Some("body"));
+        assert_eq!(attr_str(resets[0], "error.kind"), Some("reset"));
+        assert_eq!(attr_i64(attempts[0], "grpc.status"), None);
+        mock.stop().await;
+
+        let mock = h2_peer(Job::SlowAndReset).await;
+        let mut grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        grpc.read_timeout = Duration::from_millis(100);
+        let (_response, spans) = ask_forward(grpc, 1_048_576, &post("/slow", "ping")).await;
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "timeout");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("read_timeout"));
+        let bodies = named(&spans, "grpc.response_body");
+        assert_eq!(bodies.len(), 1, "{spans:?}");
+        assert_eq!(bodies[0].outcome, "timeout");
+        assert_eq!(attr_str(bodies[0], "error.kind"), Some("read_timeout"));
+        assert!(named(&spans, "grpc.reset").is_empty());
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_retry_attempts_are_siblings_under_root() {
+        let dropped = accept_drop().await;
+        let live = h2_peer(Job::Reply(Bytes::from_static(b"after-connect-retry"))).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            &format!(
+                "grpc_next_upstream error timeout non_idempotent;\nupstream u {{ server {}; server {}; }}",
+                dropped.addr, live.addr
+            ),
+            "grpc_pass grpc://u;",
+        ));
+        let (response, spans) = ask_forward(grpc, 1_048_576, &post("/demo.Svc/Call", "ping")).await;
+        assert_eq!(
+            response.matches("after-connect-retry").count(),
+            1,
+            "{response}"
+        );
+        let root = named(&spans, "http.request");
+        assert_eq!(root.len(), 1);
+        let root_id = root[0].span_id;
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 2, "{spans:?}");
+        for attempt in &attempts {
+            assert_eq!(attempt.parent_span_id, Some(root_id));
+            assert_eq!(attr_i64(attempt, "upstream.addrs_count"), Some(2));
+        }
+        assert_eq!(attr_i64(attempts[0], "attempt"), Some(1));
+        assert_eq!(attr_i64(attempts[0], "upstream.peer.index"), Some(0));
+        assert_eq!(attempts[0].outcome, "error");
+        assert_eq!(attr_str(attempts[0], "error.kind"), Some("connect_reset"));
+        assert_eq!(attr_i64(attempts[1], "attempt"), Some(2));
+        assert_eq!(attr_i64(attempts[1], "upstream.peer.index"), Some(1));
+        assert_eq!(attempts[1].outcome, "complete");
+        assert_eq!(attr_i64(attempts[1], "pool_generation"), Some(1));
+        let connects = named(&spans, "grpc.connect");
+        assert_eq!(connects.len(), 2, "{spans:?}");
+        assert_eq!(connects[0].parent_span_id, Some(attempts[0].span_id));
+        assert_eq!(connects[0].outcome, "error");
+        assert_eq!(attr_str(connects[0], "error.kind"), Some("connect_reset"));
+        assert_eq!(connects[1].parent_span_id, Some(attempts[1].span_id));
+        assert_eq!(connects[1].outcome, "complete");
+        dropped.stop().await;
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_grpc_limit_is_aborted_without_error_kind() {
+        let mock = h2_peer(Job::Reply(Bytes::from_static(b"nope"))).await;
+        let grpc = grpc_from_conf(&conf(
+            "127.0.0.1:0",
+            "client_max_body_size 4;",
+            &format!("grpc_pass grpc://{};", mock.addr),
+        ));
+        let (response, spans) = ask_forward(
+            grpc,
+            4,
+            "POST /demo.Svc/Call HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n12345678\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("413"), "{response}");
+        let attempts = named(&spans, "upstream.grpc.attempt");
+        assert_eq!(attempts.len(), 1, "{spans:?}");
+        assert_eq!(attempts[0].outcome, "aborted");
+        assert_eq!(attr_str(attempts[0], "error.kind"), None);
+        assert_eq!(attr_bool(attempts[0], "error"), None);
+        let response_headers = named(&spans, "grpc.response_headers");
+        assert_eq!(response_headers.len(), 1, "{spans:?}");
+        assert_eq!(response_headers[0].outcome, "aborted");
+        assert_eq!(attr_str(response_headers[0], "error.kind"), None);
+        assert!(named(&spans, "grpc.response_body").is_empty());
+        assert!(named(&spans, "grpc.reset").is_empty());
         mock.stop().await;
     }
 }

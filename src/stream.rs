@@ -4,7 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -19,10 +19,131 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{self, Access};
 use crate::proxy::Group;
+use crate::trace::{self, SpanKind};
 
 const MAX_DATAGRAM: usize = 64 * 1024;
 const MAX_PREREAD: usize = 16 * 1024;
 const PROXY_LIMIT: usize = 108;
+
+#[derive(Clone, Copy)]
+struct End {
+    outcome: &'static str,
+    kind: Option<&'static str>,
+}
+
+impl End {
+    fn complete() -> Self {
+        Self {
+            outcome: "complete",
+            kind: None,
+        }
+    }
+
+    fn error(kind: &'static str) -> Self {
+        Self {
+            outcome: "error",
+            kind: Some(kind),
+        }
+    }
+
+    fn aborted(kind: &'static str) -> Self {
+        Self {
+            outcome: "aborted",
+            kind: Some(kind),
+        }
+    }
+}
+
+struct SessionReport {
+    end: End,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    upstream: Option<String>,
+}
+
+struct UdpReport {
+    end: End,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    datagrams: u64,
+}
+
+fn report(end: End) -> SessionReport {
+    SessionReport {
+        end,
+        bytes_tx: 0,
+        bytes_rx: 0,
+        upstream: None,
+    }
+}
+
+fn apply_end(span: &mut trace::Span, end: End) {
+    if !span.is_recording() {
+        return;
+    }
+    if let Some(kind) = end.kind {
+        span.set_str("error.kind", kind);
+        if end.outcome == "error" {
+            span.set_bool("error", true);
+        }
+    }
+}
+
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Счётчик байтов для двух направлений `copy_bidirectional`. Создаётся
+/// только при записываемом span; при выключенной трассировке путь старый.
+struct Counted<T> {
+    inner: T,
+    read: Arc<AtomicU64>,
+    written: Arc<AtomicU64>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let added = buf.filled().len().saturating_sub(before);
+            if added > 0 {
+                this.read.fetch_add(added as u64, Ordering::Relaxed);
+            }
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(added)) = &poll {
+            if *added > 0 {
+                this.written.fetch_add(*added as u64, Ordering::Relaxed);
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindAddr {
@@ -323,10 +444,46 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
 pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<AtomicUsize>) {
     let _busy = Busy::enter(&active);
     match incoming {
-        Incoming::Tcp { socket, peer, meta } => drive_io(socket, peer, meta, shutdown).await,
+        Incoming::Tcp { socket, peer, meta } => {
+            drive_session(socket, peer, meta, shutdown, "tcp").await
+        }
         #[cfg(unix)]
-        Incoming::Unix { socket, peer, meta } => drive_io(socket, peer, meta, shutdown).await,
+        Incoming::Unix { socket, peer, meta } => {
+            drive_session(socket, peer, meta, shutdown, "unix").await
+        }
     }
+}
+
+async fn drive_session<C>(
+    client: C,
+    peer: SocketAddr,
+    meta: Meta,
+    shutdown: CancellationToken,
+    network: &'static str,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut span = trace::start_root("stream.session", 0);
+    if span.is_recording() {
+        span.set_bool("background", true);
+        span.set_str("network", network);
+        if network == "tcp" {
+            span.set_str("client.addr", peer.to_string());
+        }
+    }
+    let context = span.context();
+    let recording = span.is_recording();
+    let result =
+        trace::in_context(context, drive_io(client, peer, meta, shutdown, recording)).await;
+    if span.is_recording() {
+        span.set_i64("bytes_tx", saturating_i64(result.bytes_tx));
+        span.set_i64("bytes_rx", saturating_i64(result.bytes_rx));
+        if let Some(upstream) = &result.upstream {
+            span.set_str("upstream", upstream.clone());
+        }
+    }
+    apply_end(&mut span, result.end);
+    span.finish_with(result.end.outcome);
 }
 
 pub async fn run_udp(
@@ -336,59 +493,129 @@ pub async fn run_udp(
     shutdown: CancellationToken,
     active: Arc<AtomicUsize>,
 ) {
+    let mut span = trace::start_root("stream.udp.worker", 0);
+    if span.is_recording() {
+        span.set_bool("background", true);
+        span.set_str("network", "udp");
+        if let Ok(local) = socket.local_addr() {
+            span.set_str("local.addr", local.to_string());
+        }
+    }
+    let context = span.context();
+    let result = trace::in_context(
+        context,
+        run_udp_worker(socket, meta, slots, shutdown, active),
+    )
+    .await;
+    if span.is_recording() {
+        span.set_i64("bytes_tx", saturating_i64(result.bytes_tx));
+        span.set_i64("bytes_rx", saturating_i64(result.bytes_rx));
+        span.set_i64("datagram.count", saturating_i64(result.datagrams));
+    }
+    apply_end(&mut span, result.end);
+    span.finish_with(result.end.outcome);
+}
+
+async fn run_udp_worker(
+    socket: Arc<UdpSocket>,
+    meta: Meta,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    active: Arc<AtomicUsize>,
+) -> UdpReport {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut bytes_tx = 0u64;
+    let mut bytes_rx = 0u64;
+    let mut datagrams = 0u64;
     loop {
         let received = tokio::select! {
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => {
+                return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
+            }
             result = socket.recv_from(&mut buf) => result,
         };
         let Ok((n, peer)) = received else {
-            return;
+            return UdpReport {
+                end: End::error("io"),
+                bytes_tx,
+                bytes_rx,
+                datagrams,
+            };
         };
         if n >= buf.len() {
             continue;
         }
         let payload = buf[..n].to_vec();
         let permit = tokio::select! {
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => {
+                return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
+            }
             result = Arc::clone(&slots).acquire_owned() => result,
         };
         let Ok(_permit) = permit else {
-            return;
+            return UdpReport {
+                end: End::aborted("cancel"),
+                bytes_tx,
+                bytes_rx,
+                datagrams,
+            };
         };
         let _busy = Busy::enter(&active);
-        forward_udp(&socket, peer, &payload, &meta, &shutdown).await;
+        let (tx, rx) = forward_udp(&socket, peer, &payload, &meta, &shutdown).await;
+        bytes_tx = bytes_tx.saturating_add(tx);
+        bytes_rx = bytes_rx.saturating_add(rx);
+        datagrams = datagrams.saturating_add(1);
     }
 }
 
-async fn drive_io<C>(mut client: C, peer: SocketAddr, meta: Meta, shutdown: CancellationToken)
+async fn drive_io<C>(
+    mut client: C,
+    peer: SocketAddr,
+    meta: Meta,
+    shutdown: CancellationToken,
+    recording: bool,
+) -> SessionReport
 where
-    C: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Send,
 {
     if meta.seats.is_empty() {
-        return;
+        return report(End::aborted("empty"));
     }
     tracing::debug!(%peer, "поток");
     let header_ip = if meta.proxy_protocol {
         let wait = protocol_wait(&meta);
         match read_proxy(&mut client, wait).await {
             Ok(ip) => Some(ip),
-            Err(()) => return,
+            Err(()) => return report(End::error("proxy_protocol")),
         }
     } else {
         None
     };
     let (prefix, sni) = if meta.preread {
+        let mut child = trace::start_child("stream.preread", SpanKind::Internal);
         match preread(&mut client, protocol_wait(&meta)).await {
-            Ok(pair) => pair,
-            Err(_) => return,
+            Ok((prefix, sni)) => {
+                if child.is_recording() {
+                    child.set_i64("bytes", saturating_i64(prefix.len() as u64));
+                    child.set_bool("sni_found", sni.is_some());
+                }
+                child.finish_with("complete");
+                (prefix, sni)
+            }
+            Err(_) => {
+                if child.is_recording() {
+                    child.record_error("io");
+                }
+                child.finish_with("error");
+                return report(End::error("io"));
+            }
         }
     } else {
         (Vec::new(), None)
     };
     let virt = select_seat(&meta.seats, sni.as_deref()).virt.clone();
     if meta.proxy_protocol && !peer_trusted(&virt.access, peer.ip()) {
-        return;
+        return report(End::error("access"));
     }
     let mut headers = HeaderMap::new();
     if let Some(Some(ip)) = header_ip {
@@ -397,20 +624,68 @@ where
         }
     }
     let Some(_guard) = admit(&virt, peer.ip(), &headers) else {
-        return;
+        return report(End::error("access"));
     };
-    let Some(upstream) = open_upstream(&virt.pass, virt.connect_timeout, virt.next_upstream).await
-    else {
-        return;
-    };
+    let mut connect_span = trace::start_child("stream.connect", SpanKind::Client);
+    match open_upstream(&virt.pass, virt.connect_timeout, virt.next_upstream).await {
+        Ok(upstream) => {
+            let name = if connect_span.is_recording() {
+                Some(upstream_label(&upstream))
+            } else {
+                None
+            };
+            if connect_span.is_recording() {
+                if let Some(name) = &name {
+                    connect_span.set_str("upstream", name.clone());
+                }
+            }
+            connect_span.finish_with("complete");
+            let mut report = match upstream {
+                Upstream::Tcp(stream) => {
+                    splice(
+                        client,
+                        prefix,
+                        stream,
+                        virt.session_timeout,
+                        &shutdown,
+                        recording,
+                    )
+                    .await
+                }
+                #[cfg(unix)]
+                Upstream::Unix(stream) => {
+                    splice(
+                        client,
+                        prefix,
+                        stream,
+                        virt.session_timeout,
+                        &shutdown,
+                        recording,
+                    )
+                    .await
+                }
+            };
+            report.upstream = name;
+            report
+        }
+        Err(kind) => {
+            if connect_span.is_recording() {
+                connect_span.record_error(kind);
+            }
+            connect_span.finish_with("error");
+            report(End::error(kind))
+        }
+    }
+}
+
+fn upstream_label(upstream: &Upstream) -> String {
     match upstream {
-        Upstream::Tcp(stream) => {
-            splice(client, prefix, stream, virt.session_timeout, &shutdown).await
-        }
+        Upstream::Tcp(stream) => stream
+            .peer_addr()
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|_| "tcp".to_string()),
         #[cfg(unix)]
-        Upstream::Unix(stream) => {
-            splice(client, prefix, stream, virt.session_timeout, &shutdown).await
-        }
+        Upstream::Unix(_) => "unix".to_string(),
     }
 }
 
@@ -420,28 +695,30 @@ async fn forward_udp(
     payload: &[u8],
     meta: &Meta,
     shutdown: &CancellationToken,
-) {
+) -> (u64, u64) {
     if meta.seats.is_empty() || payload.len() >= MAX_DATAGRAM {
-        return;
+        return (0, 0);
     }
     let virt = select_seat(&meta.seats, None).virt.clone();
     let Some(_guard) = admit(&virt, peer.ip(), &HeaderMap::new()) else {
-        return;
+        return (0, 0);
     };
     let Some(upstream) = send_udp(&virt, payload).await else {
-        return;
+        return (0, 0);
     };
+    let bytes_tx = payload.len() as u64;
     let mut reply = vec![0u8; MAX_DATAGRAM];
     let n = tokio::select! {
-        () = shutdown.cancelled() => return,
+        () = shutdown.cancelled() => return (bytes_tx, 0),
         result = timeout(virt.session_timeout, upstream.recv(&mut reply)) => {
             match result {
                 Ok(Ok(n)) if n < reply.len() => n,
-                _ => return,
+                _ => return (bytes_tx, 0),
             }
         }
     };
-    let _ = socket.send_to(&reply[..n], peer).await;
+    let delivered = socket.send_to(&reply[..n], peer).await.is_ok();
+    (bytes_tx, if delivered { n as u64 } else { 0 })
 }
 
 fn protocol_wait(meta: &Meta) -> Duration {
@@ -473,7 +750,7 @@ fn admit(virt: &Virt, peer: IpAddr, headers: &HeaderMap) -> Option<access::SlotG
     access::acquire_conn(&virt.access, ip).ok()
 }
 
-async fn open_upstream(pass: &Pass, limit: Duration, next: bool) -> Option<Upstream> {
+async fn open_upstream(pass: &Pass, limit: Duration, next: bool) -> Result<Upstream, &'static str> {
     match pass {
         Pass::Direct(addr) => open_tcp(std::slice::from_ref(addr), limit, next)
             .await
@@ -486,35 +763,48 @@ async fn open_upstream(pass: &Pass, limit: Duration, next: bool) -> Option<Upstr
 }
 
 #[cfg(unix)]
-async fn open_unix_pass(path: &std::path::Path, limit: Duration) -> Option<Upstream> {
+async fn open_unix_pass(path: &std::path::Path, limit: Duration) -> Result<Upstream, &'static str> {
     open_unix(path, limit).await.map(Upstream::Unix)
 }
 
 #[cfg(not(unix))]
-async fn open_unix_pass(path: &std::path::Path, limit: Duration) -> Option<Upstream> {
+async fn open_unix_pass(path: &std::path::Path, limit: Duration) -> Result<Upstream, &'static str> {
     let _ = (path, limit);
-    None
+    Err("no_upstream")
 }
 
-async fn open_tcp(addrs: &[SocketAddr], limit: Duration, next: bool) -> Option<TcpStream> {
+async fn open_tcp(
+    addrs: &[SocketAddr],
+    limit: Duration,
+    next: bool,
+) -> Result<TcpStream, &'static str> {
     if addrs.is_empty() {
-        return None;
+        return Err("no_upstream");
     }
     let count = if next { addrs.len() } else { 1 };
+    let mut failure = "no_upstream";
     for addr in addrs.iter().take(count) {
-        if let Ok(Ok(stream)) = timeout(limit, TcpStream::connect(*addr)).await {
-            crate::http::disable_nagle(&stream);
-            return Some(stream);
+        match timeout(limit, TcpStream::connect(*addr)).await {
+            Ok(Ok(stream)) => {
+                crate::http::disable_nagle(&stream);
+                return Ok(stream);
+            }
+            Ok(Err(_)) => failure = "connect",
+            Err(_) => failure = "timeout",
         }
     }
-    None
+    Err(failure)
 }
 
 #[cfg(unix)]
-async fn open_unix(path: &std::path::Path, limit: Duration) -> Option<tokio::net::UnixStream> {
+async fn open_unix(
+    path: &std::path::Path,
+    limit: Duration,
+) -> Result<tokio::net::UnixStream, &'static str> {
     match timeout(limit, tokio::net::UnixStream::connect(path)).await {
-        Ok(Ok(stream)) => Some(stream),
-        _ => None,
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(_)) => Err("connect"),
+        Err(_) => Err("timeout"),
     }
 }
 
@@ -553,18 +843,65 @@ async fn splice<C, U>(
     mut upstream: U,
     session: Duration,
     shutdown: &CancellationToken,
-) where
-    C: AsyncRead + AsyncWrite + Unpin,
-    U: AsyncRead + AsyncWrite + Unpin,
+    recording: bool,
+) -> SessionReport
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    U: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mut client = Ahead {
         prefix,
         pos: 0,
         inner: client,
     };
-    tokio::select! {
-        () = shutdown.cancelled() => {}
-        _ = timeout(session, tokio::io::copy_bidirectional(&mut client, &mut upstream)) => {}
+    if recording {
+        let bytes_tx = Arc::new(AtomicU64::new(0));
+        let bytes_rx = Arc::new(AtomicU64::new(0));
+        let mut client = Counted {
+            inner: client,
+            read: Arc::clone(&bytes_tx),
+            written: Arc::clone(&bytes_rx),
+        };
+        let end = tokio::select! {
+            () = shutdown.cancelled() => End::aborted("cancel"),
+            result = timeout(session, tokio::io::copy_bidirectional(&mut client, &mut upstream)) => {
+                match result {
+                    Ok(Ok(_)) => End::complete(),
+                    Ok(Err(_)) => End::error("io"),
+                    Err(_) => End::error("timeout"),
+                }
+            }
+        };
+        SessionReport {
+            end,
+            bytes_tx: bytes_tx.load(Ordering::Relaxed),
+            bytes_rx: bytes_rx.load(Ordering::Relaxed),
+            upstream: None,
+        }
+    } else {
+        let end = tokio::select! {
+            () = shutdown.cancelled() => End::aborted("cancel"),
+            result = timeout(session, tokio::io::copy_bidirectional(&mut client, &mut upstream)) => {
+                match result {
+                    Ok(Ok((tx, rx))) => {
+                        return SessionReport {
+                            end: End::complete(),
+                            bytes_tx: tx,
+                            bytes_rx: rx,
+                            upstream: None,
+                        };
+                    }
+                    Ok(Err(_)) => End::error("io"),
+                    Err(_) => End::error("timeout"),
+                }
+            }
+        };
+        SessionReport {
+            end,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            upstream: None,
+        }
     }
 }
 
@@ -1190,5 +1527,134 @@ mod tests {
             "events {}\nhttp { upstream shared { server 127.0.0.1:9; } server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:9; } } }\nstream { server { listen 127.0.0.1:9; proxy_pass shared; } }\n",
         );
         assert!(err.contains("нет upstream shared"), "{err}");
+    }
+    #[tokio::test]
+    async fn trace_stream_session_children_are_safe() {
+        let echo = Echo::tcp(true).await;
+        let text = stream_conf(&format!(
+            "server {{ listen 127.0.0.1:0; proxy_pass {}; }}",
+            echo.addr
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        let config = crate::config::load(&path).unwrap();
+        let spec = config.stream.specs.into_iter().next().unwrap();
+        let meta = Meta {
+            proxy_protocol: spec.proxy_protocol,
+            preread: spec.preread,
+            seats: Arc::new(spec.seats),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"password=STREAM-CANARY-TOKEN\r\n".to_vec();
+        let sent = payload.clone();
+        let client = tokio::spawn(async move {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket.write_all(&sent).await.unwrap();
+            let mut got = vec![0u8; sent.len()];
+            socket.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, sent);
+        });
+        let (socket, peer) = listener.accept().await.unwrap();
+        let incoming = Incoming::Tcp { socket, peer, meta };
+        let shutdown = CancellationToken::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let (mut root, capture) =
+            crate::trace::build_test_root("stream.session", 0, None, true, 0, 64);
+        root.set_bool("background", true);
+        root.set_str("network", "tcp");
+        let root_span_id = root.context().span_id;
+        let context = root.context();
+        trace::in_context(context, async {
+            drive(incoming, shutdown, active).await;
+        })
+        .await;
+        root.finish_with("complete");
+        timeout(Duration::from_secs(2), client)
+            .await
+            .unwrap()
+            .unwrap();
+        let echo_addr = echo.addr.to_string();
+        echo.shutdown().await;
+        let batches = capture.lock().unwrap_or_else(|err| err.into_inner());
+        let spans = &batches[0].spans;
+        let connect = spans
+            .iter()
+            .find(|span| span.name == "stream.connect")
+            .expect("нет stream.connect");
+        assert_eq!(connect.parent_span_id, Some(root_span_id));
+        assert_eq!(connect.outcome, "complete");
+        assert!(connect.attributes.iter().any(|attribute| {
+            attribute.key == "upstream"
+                && attribute.value == crate::trace::AttributeValue::Str(echo_addr.clone())
+        }));
+        for span in spans {
+            for attribute in &span.attributes {
+                let rendered = format!("{:?}", attribute.value);
+                assert!(!rendered.contains("STREAM-CANARY"), "{attribute:?}");
+                assert!(!rendered.contains("password"), "{attribute:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_splice_counts_bytes_without_payload_attrs() {
+        let (client, mut client_peer) = tokio::io::duplex(256);
+        let (upstream, mut upstream_peer) = tokio::io::duplex(256);
+        let payload = b"password=SPLICE-CANARY-TOKEN".to_vec();
+        let stop = CancellationToken::new();
+        let (mut root, capture) =
+            crate::trace::build_test_root("stream.session", 0, None, true, 0, 64);
+        let context = root.context();
+        let result = trace::in_context(context, async {
+            let (report, _, _) = tokio::join!(
+                splice(
+                    client,
+                    Vec::new(),
+                    upstream,
+                    Duration::from_secs(2),
+                    &stop,
+                    true
+                ),
+                async {
+                    client_peer.write_all(&payload).await.unwrap();
+                    let mut got = vec![0u8; payload.len()];
+                    client_peer.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, payload);
+                    client_peer.shutdown().await.unwrap();
+                },
+                async {
+                    let mut got = vec![0u8; payload.len()];
+                    upstream_peer.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, payload);
+                    upstream_peer.write_all(&got).await.unwrap();
+                    upstream_peer.shutdown().await.unwrap();
+                }
+            );
+            report
+        })
+        .await;
+        assert_eq!(result.end.outcome, "complete");
+        assert_eq!(result.bytes_tx, payload.len() as u64);
+        assert_eq!(result.bytes_rx, payload.len() as u64);
+        root.set_i64("bytes_tx", result.bytes_tx as i64);
+        root.set_i64("bytes_rx", result.bytes_rx as i64);
+        root.finish_with(result.end.outcome);
+        let batches = capture.lock().unwrap_or_else(|err| err.into_inner());
+        let spans = &batches[0].spans;
+        assert!(spans.iter().any(|span| {
+            span.name == "stream.session"
+                && span.attributes.iter().any(|attribute| {
+                    attribute.key == "bytes_tx"
+                        && attribute.value
+                            == crate::trace::AttributeValue::Int(payload.len() as i64)
+                })
+        }));
+        for span in spans {
+            for attribute in &span.attributes {
+                assert!(!format!("{:?}", attribute.value).contains("SPLICE-CANARY"));
+            }
+        }
     }
 }

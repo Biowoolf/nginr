@@ -385,9 +385,24 @@ async fn drive(
     } = job;
     http::disable_nagle(&socket);
     if let Some(setup) = tls {
+        let mut handshake = crate::trace::start_root("tls.handshake", 0);
+        let mtls = setup.client_auth;
+        if handshake.is_recording() {
+            handshake.set_str("network", "tcp");
+            handshake.set_bool("mtls", mtls);
+        }
         let acceptor = tokio_rustls::TlsAcceptor::from(setup.config);
         match timeout(config.read_timeout, acceptor.accept(socket)).await {
             Ok(Ok(stream)) => {
+                if handshake.is_recording() {
+                    let connection = stream.get_ref().1;
+                    handshake.set_str(
+                        "version",
+                        crate::tls::version_name(connection.protocol_version()),
+                    );
+                    handshake.set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
+                }
+                handshake.finish_with("complete");
                 let chosen = stream
                     .get_ref()
                     .1
@@ -444,9 +459,17 @@ async fn drive(
                 }
             }
             Ok(Err(err)) => {
+                if handshake.is_recording() {
+                    handshake.record_error("tls");
+                }
+                handshake.finish_with("error");
                 tracing::debug!(%peer, %err, "tls");
             }
             Err(_) => {
+                if handshake.is_recording() {
+                    handshake.record_error("timeout");
+                }
+                handshake.finish_with("error");
                 tracing::debug!(%peer, "tls таймаут");
             }
         }
@@ -515,9 +538,20 @@ async fn drive_quic(
     shutdown: CancellationToken,
     live: Arc<extra::Live>,
 ) {
+    let mut handshake = crate::trace::start_root("tls.handshake", 0);
+    if handshake.is_recording() {
+        handshake.set_str("network", "udp");
+        handshake.set_str("version", "TLSv1.3");
+        handshake.set_str("alpn", "h3");
+        handshake.set_bool("mtls", false);
+    }
     let connecting = match incoming.accept() {
         Ok(connecting) => connecting,
         Err(err) => {
+            if handshake.is_recording() {
+                handshake.record_error("tls");
+            }
+            handshake.finish_with("error");
             tracing::debug!(%peer, ?err, "quic");
             return;
         }
@@ -525,14 +559,23 @@ async fn drive_quic(
     let connection = match timeout(handshake_timeout, connecting).await {
         Ok(Ok(connection)) => connection,
         Ok(Err(err)) => {
+            if handshake.is_recording() {
+                handshake.record_error("tls");
+            }
+            handshake.finish_with("error");
             tracing::debug!(%peer, ?err, "quic");
             return;
         }
         Err(_) => {
+            if handshake.is_recording() {
+                handshake.record_error("timeout");
+            }
+            handshake.finish_with("error");
             tracing::debug!(%peer, "quic таймаут");
             return;
         }
     };
+    handshake.finish_with("complete");
     http::serve_h3(connection, peer, &config, &sites, shutdown, live).await;
 }
 

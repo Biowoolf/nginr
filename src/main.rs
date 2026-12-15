@@ -2,6 +2,7 @@
 
 use std::env;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -33,10 +34,14 @@ async fn main() -> ExitCode {
         )
         .init();
 
+    // Читает NGINR_TRACE_* и при NGINR_TRACE_SAMPLE_PERCENT > 0 запускает
+    // экспортёр в текущем Tokio runtime. По умолчанию — no-op.
+    nginr::trace::init();
     let server = match nginr::Server::bind(config).await {
         Ok(server) => server,
         Err(err) => {
             tracing::error!("{err}");
+            let _ = nginr::trace::shutdown(Duration::from_secs(2)).await;
             return ExitCode::from(1);
         }
     };
@@ -48,7 +53,11 @@ async fn main() -> ExitCode {
         signal_shutdown.cancel();
     });
 
-    if let Err(err) = server.serve(shutdown).await {
+    let served = server.serve(shutdown).await;
+    // Штатная остановка: закрыть очередь и дождаться отправки накопленных
+    // трейсов, но не дольше двух секунд.
+    let _ = nginr::trace::shutdown(Duration::from_secs(2)).await;
+    if let Err(err) = served {
         tracing::error!("{err}");
         return ExitCode::from(1);
     }

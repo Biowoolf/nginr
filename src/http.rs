@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ use crate::config::{
 };
 use crate::extra;
 use crate::reply::{self, OutMeta, Ranges};
+use crate::trace;
 use crate::vars::{self, Effect, HttpVars, Op};
 
 pub(crate) type RespBody = BoxBody<Bytes, io::Error>;
@@ -315,9 +316,34 @@ async fn answer_h3(
     sites: &[Site],
     live: &extra::Live,
 ) -> Response<AccessBody> {
+    let request_id = live.request();
+    let root = start_http_root(
+        &request,
+        request_id,
+        peer,
+        true,
+        protocol_version(Version::HTTP_3),
+    );
+    let context = root.context();
+    let (response, mut fields) = trace::in_context(
+        context,
+        answer_h3_inner(request, request_id, peer, config, sites, live),
+    )
+    .await;
+    fields.trace_root = Some(root);
+    access_body(response, fields, AccessMode::H3)
+}
+
+async fn answer_h3_inner(
+    request: Request<()>,
+    request_id: u64,
+    peer: SocketAddr,
+    config: &Config,
+    sites: &[Site],
+    live: &extra::Live,
+) -> (Response<RespBody>, AccessFields) {
     let acme_on = !config.acme.is_empty();
     let started = Instant::now();
-    let request_id = live.request();
     let method = request.method().clone();
     let version = Version::HTTP_3;
     let path = request.uri().path().to_string();
@@ -327,13 +353,28 @@ async fn answer_h3(
         uri: request.uri().clone(),
         headers: headers.clone(),
     };
-    let routed = match check_limits(&headers, config.max_body_bytes) {
-        Err(status) => Routed {
+    let mut limits = trace::start_child("http.limits", trace::SpanKind::Internal);
+    if limits.is_recording() {
+        limits.set_i64(
+            "limit.max_body",
+            i64::try_from(config.max_body_bytes).unwrap_or(i64::MAX),
+        );
+    }
+    let limited = check_limits(&headers, config.max_body_bytes).err();
+    if let Some(status) = limited {
+        if limits.is_recording() {
+            limits.set_i64("http.response.status_code", i64::from(status.as_u16()));
+        }
+        limits.record_error("limit");
+    }
+    limits.finish();
+    let routed = match limited {
+        Some(status) => Routed {
             response: text_response(status),
             reply: reply_for(&headers, sites, &path),
             proxied: false,
         },
-        Ok(()) => match crate::acme::challenge(&config.challenges, &method, &path) {
+        None => match acme_challenge_lookup(&config.challenges, &method, &path) {
             Some(body) => Routed {
                 response: challenge_response(&method, body),
                 reply: reply_for(&headers, sites, &path),
@@ -364,7 +405,7 @@ async fn answer_h3(
         },
     };
     let reply = routed.reply;
-    let response = reply::polish(
+    let mut response = reply::polish(
         routed.response,
         &OutMeta {
             method: &method,
@@ -377,6 +418,7 @@ async fn answer_h3(
     )
     .await;
     let status = response.status().as_u16();
+    let static_stream = take_static_stream(&mut response);
     live.response(status);
     let span = note_span(Noted {
         sites,
@@ -398,8 +440,10 @@ async fn answer_h3(
         status,
         started,
         span,
+        trace_root: None,
+        static_stream,
     };
-    access_body(response, fields, AccessMode::H3)
+    (response, fields)
 }
 
 fn access_path(path: &str) -> &str {
@@ -483,6 +527,100 @@ impl AccessPath {
     }
 }
 
+/// Входящий W3C-родитель. Заголовок не читается и не разбирается при
+/// выключенной трассировке; несколько `traceparent` по W3C невалидны.
+fn incoming_parent(headers: &HeaderMap) -> Option<trace::TraceContext> {
+    if !trace::enabled() {
+        return None;
+    }
+    parse_incoming_parent(headers)
+}
+
+fn parse_incoming_parent(headers: &HeaderMap) -> Option<trace::TraceContext> {
+    let mut values = headers.get_all("traceparent").iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (trace_id, parent_span_id, flags) = trace::parse_traceparent(value)?;
+    trace::TraceContext::from_remote(trace_id, parent_span_id, flags)
+}
+
+fn protocol_version(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_09 => "0.9",
+        Version::HTTP_10 => "1.0",
+        Version::HTTP_11 => "1.1",
+        Version::HTTP_2 => "2",
+        Version::HTTP_3 => "3",
+        _ => "unknown",
+    }
+}
+
+/// Host из заголовка попадает в атрибут только в безопасном для имени хоста
+/// виде; произвольные значения и порт туда не проходят.
+fn safe_server_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+}
+
+/// Root HTTP-запроса: создаётся до любого route/static/ACME-кода и живёт в
+/// `AccessFields` до фактического завершения тела. При выключенной трассировке
+/// возвращается no-op Span.
+fn start_http_root<B>(
+    request: &Request<B>,
+    request_id: u64,
+    peer: SocketAddr,
+    https: bool,
+    protocol: &'static str,
+) -> trace::Span {
+    let parent = incoming_parent(request.headers());
+    let mut root = trace::start_root_with_parent("http.request", request_id, parent);
+    if !root.is_recording() {
+        return root;
+    }
+    root.set_str("http.request.method", request.method().as_str().to_string());
+    root.set_str("url.path", access_path(request.uri().path()).to_string());
+    root.set_str("url.scheme", if https { "https" } else { "http" });
+    root.set_str("network.protocol.version", protocol);
+    root.set_str("client.address", peer.ip().to_string());
+    if let Some(host) = host_name(request.headers()) {
+        if safe_server_name(&host) {
+            root.set_str("server.address", host);
+        }
+    }
+    root
+}
+
+/// `Span` не `Clone`, а `http::Extensions` требует `Clone + Send + Sync`.
+/// Слот делит владение одного `static.stream` между `file_response` и
+/// `AccessBody`; `take` забирает его ровно один раз.
+#[derive(Clone)]
+struct StaticStreamSlot(Arc<Mutex<Option<trace::Span>>>);
+
+impl StaticStreamSlot {
+    fn new(span: trace::Span) -> Self {
+        Self(Arc::new(Mutex::new(Some(span))))
+    }
+
+    fn take(&self) -> Option<trace::Span> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+fn take_static_stream(response: &mut Response<RespBody>) -> Option<trace::Span> {
+    response
+        .extensions_mut()
+        .remove::<StaticStreamSlot>()
+        .and_then(|slot| slot.take())
+}
+
 struct AccessFields {
     request_id: u64,
     peer: SocketAddr,
@@ -493,6 +631,11 @@ struct AccessFields {
     /// Owned-данные OTel-спана, подготовленные на заголовках, если trace включён.
     /// `duration_ms` заполняется в `AccessBody::finish` по фактическому завершению.
     span: Option<extra::SpanNote>,
+    /// Корневой спан HTTP-запроса; завершается вместе с телом.
+    trace_root: Option<trace::Span>,
+    /// `static.stream`, если ответ отдаёт статический файл. Фактические байты
+    /// и исход становятся известны только в `AccessBody::finish`.
+    static_stream: Option<trace::Span>,
 }
 
 /// Кто определяет конец тела. hyper (H1/H2) после последнего data-кадра может
@@ -569,10 +712,19 @@ impl AccessBody {
         if !self.stats.finish(outcome) {
             return;
         }
-        let Some(fields) = self.fields.take() else {
+        let Some(mut fields) = self.fields.take() else {
             return;
         };
         let duration_ms = u64::try_from(fields.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (trace_id, span_id) = fields
+            .trace_root
+            .as_ref()
+            .filter(|root| root.is_recording())
+            .map(|root| {
+                let context = root.context();
+                (context.trace_id_hex(), context.span_id_hex())
+            })
+            .unwrap_or_default();
         tracing::info!(
             target: "access",
             request_id = fields.request_id,
@@ -583,11 +735,32 @@ impl AccessBody {
             bytes_sent = self.stats.bytes_sent,
             duration_ms,
             outcome = outcome.as_str(),
+            trace_id = %trace_id,
+            span_id = %span_id,
             "доступ"
         );
         if let Some(mut span) = fields.span {
             span.duration_ms = duration_ms;
             extra::emit_span(span);
+        }
+        if let Some(mut stream) = fields.static_stream.take() {
+            if stream.is_recording() {
+                stream.set_i64(
+                    "bytes_sent",
+                    i64::try_from(self.stats.bytes_sent).unwrap_or(i64::MAX),
+                );
+            }
+            stream.finish_with(outcome.as_str());
+        }
+        if let Some(mut root) = fields.trace_root.take() {
+            if root.is_recording() {
+                root.set_i64("http.response.status_code", i64::from(fields.status));
+                root.set_i64(
+                    "bytes_sent",
+                    i64::try_from(self.stats.bytes_sent).unwrap_or(i64::MAX),
+                );
+            }
+            root.finish_with(outcome.as_str());
         }
     }
 }
@@ -814,6 +987,23 @@ struct Call<'a> {
 }
 
 async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody> {
+    let root = start_http_root(
+        &request,
+        call.request_id,
+        call.peer,
+        call.https,
+        protocol_version(request.version()),
+    );
+    let context = root.context();
+    let (response, mut fields) = trace::in_context(context, handle_inner(request, call)).await;
+    fields.trace_root = Some(root);
+    access_logged(response, fields)
+}
+
+async fn handle_inner(
+    request: Request<Incoming>,
+    call: Call<'_>,
+) -> (Response<RespBody>, AccessFields) {
     let Call {
         request_id,
         peer,
@@ -841,49 +1031,90 @@ async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody
         uri: request.uri().clone(),
         headers: headers.clone(),
     };
-    let routed = if max_field > 0 && field_over(request.headers(), request.uri(), max_field) {
+    let mut limits = trace::start_child("http.limits", trace::SpanKind::Internal);
+    if limits.is_recording() {
+        limits.set_i64(
+            "limit.max_body",
+            i64::try_from(max_body).unwrap_or(i64::MAX),
+        );
+        limits.set_i64(
+            "limit.max_header",
+            i64::try_from(max_header).unwrap_or(i64::MAX),
+        );
+        limits.set_i64(
+            "limit.max_field",
+            i64::try_from(max_field).unwrap_or(i64::MAX),
+        );
+    }
+    let field_limited = max_field > 0 && field_over(request.headers(), request.uri(), max_field);
+    let status_limited = if field_limited {
+        None
+    } else {
+        check_limits(request.headers(), max_body).err()
+    };
+    if field_limited || status_limited.is_some() {
+        let status = if field_limited {
+            StatusCode::BAD_REQUEST
+        } else {
+            status_limited.unwrap_or(StatusCode::BAD_REQUEST)
+        };
+        if limits.is_recording() {
+            limits.set_i64("http.response.status_code", i64::from(status.as_u16()));
+            limits.set_str(
+                "limit.reason",
+                if field_limited {
+                    "field"
+                } else {
+                    "content_length"
+                }
+                .to_string(),
+            );
+        }
+        limits.record_error("limit");
+    }
+    limits.finish();
+    let routed = if field_limited {
         drop(request);
         Routed {
             response: text_response(StatusCode::BAD_REQUEST),
             reply: reply_for(&headers, sites, &path),
             proxied: false,
         }
+    } else if let Some(status) = status_limited {
+        Routed {
+            response: text_response(status),
+            reply: reply_for(&headers, sites, &path),
+            proxied: false,
+        }
     } else {
-        match check_limits(request.headers(), max_body) {
-            Err(status) => Routed {
-                response: text_response(status),
+        match acme_challenge_lookup(challenges, &method, &path) {
+            Some(body) => Routed {
+                response: challenge_response(&method, body),
                 reply: reply_for(&headers, sites, &path),
                 proxied: false,
             },
-            Ok(()) => match crate::acme::challenge(challenges, &method, &path) {
-                Some(body) => Routed {
-                    response: challenge_response(&method, body),
-                    reply: reply_for(&headers, sites, &path),
-                    proxied: false,
-                },
-                None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
-                    response: text_response(StatusCode::NOT_FOUND),
-                    reply: reply_for(&headers, sites, &path),
-                    proxied: false,
-                },
-                None => {
-                    route(
-                        &ask,
-                        Some(request),
-                        Scope {
-                            peer,
-                            sites,
-                            max_body,
-                            max_header,
-                            https,
-                            http_vars,
-                            files_only: false,
-                            live,
-                        },
-                    )
-                    .await
-                }
+            None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
+                response: text_response(StatusCode::NOT_FOUND),
+                reply: reply_for(&headers, sites, &path),
+                proxied: false,
             },
+            None => {
+                route(
+                    &ask,
+                    Some(request),
+                    Scope {
+                        peer,
+                        sites,
+                        max_body,
+                        max_header,
+                        https,
+                        http_vars,
+                        files_only: false,
+                        live,
+                    },
+                )
+                .await
+            }
         }
     };
     let reply = routed.reply;
@@ -913,6 +1144,7 @@ async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody
     pace.idle_ms.store(idle_ms, Ordering::Relaxed);
     pace.epoch.fetch_add(1, Ordering::Relaxed);
     let status = response.status().as_u16();
+    let static_stream = take_static_stream(&mut response);
     live.response(status);
     let span = note_span(Noted {
         sites,
@@ -934,8 +1166,10 @@ async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody
         status,
         started,
         span,
+        trace_root: None,
+        static_stream,
     };
-    access_logged(response, fields)
+    (response, fields)
 }
 
 struct Routed {
@@ -1014,6 +1248,26 @@ fn header_has_token(headers: &HeaderMap, name: header::HeaderName, token: &str) 
     })
 }
 
+/// Один lookup ACME-challenge с дочерним спаном. Токен и содержимое ответа
+/// в атрибуты не попадают: только метод и нормализованный путь.
+fn acme_challenge_lookup(
+    challenges: &crate::acme::ChallengeBoard,
+    method: &Method,
+    path: &str,
+) -> Option<String> {
+    let mut span = trace::start_child("acme.challenge", trace::SpanKind::Internal);
+    if span.is_recording() {
+        span.set_str("http.request.method", method.as_str().to_string());
+        span.set_str("url.path", access_path(path).to_string());
+    }
+    let body = crate::acme::challenge(challenges, method, path);
+    if span.is_recording() {
+        span.set_bool("acme.found", body.is_some());
+    }
+    span.finish();
+    body
+}
+
 fn challenge_response(method: &Method, body: String) -> Response<RespBody> {
     let len = body.len();
     let bytes = if *method == Method::HEAD {
@@ -1082,6 +1336,17 @@ struct Scope<'a> {
     live: &'a extra::Live,
 }
 
+fn effect_kind(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::Last => "last",
+        Effect::Break => "break",
+        Effect::Fallthrough => "fallthrough",
+        Effect::BadRequest => "bad_request",
+        Effect::Redirect { .. } => "redirect",
+        Effect::Body { .. } => "body",
+    }
+}
+
 async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'_>) -> Routed {
     let Scope {
         peer,
@@ -1116,13 +1381,25 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         }
     };
     let host = host_name(&ask.headers);
-    let Some(site) = select_site(sites, host.as_deref()) else {
+    let mut site_span = trace::start_child("http.site_select", trace::SpanKind::Internal);
+    let selected = select_site(sites, host.as_deref());
+    let Some(site) = selected else {
+        site_span.record_error("not_found");
+        site_span.finish();
         return plain(
             text_response(StatusCode::NOT_FOUND),
             Reply::default(),
             false,
         );
     };
+    if site_span.is_recording() {
+        site_span.set_bool("site.found", true);
+        site_span.set_bool("site.default", site.default);
+        if let Some(name) = site.names.first() {
+            site_span.set_str("server.address", name.clone());
+        }
+    }
+    site_span.finish();
     let gate = Gate {
         sites,
         max_body,
@@ -1156,7 +1433,24 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         let response = effect_response(effect, &req);
         return finish(response, reply, false, screened.guard);
     }
+    let mut server_rewrite = (!site.script.is_empty())
+        .then(|| trace::start_child("vars.rewrite", trace::SpanKind::Internal));
+    if let Some(span) = server_rewrite.as_mut() {
+        if span.is_recording() {
+            span.set_str("rewrite.scope", "server".to_string());
+            span.set_i64(
+                "rewrite.rules",
+                i64::try_from(site.script.len()).unwrap_or(i64::MAX),
+            );
+        }
+    }
     let server_effect = vars::run_ops(&site.script, &mut req, site.rewrite_log);
+    if let Some(mut span) = server_rewrite.take() {
+        if span.is_recording() {
+            span.set_str("rewrite.effect", effect_kind(&server_effect).to_string());
+        }
+        span.finish();
+    }
     if matches!(
         server_effect,
         Effect::Redirect { .. } | Effect::Body { .. } | Effect::BadRequest
@@ -1212,11 +1506,29 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
     loop {
         req.extra.truncate(server_headers);
         let location = &site.locations[index];
+        let mut rewrite = (!location.script.is_empty())
+            .then(|| trace::start_child("vars.rewrite", trace::SpanKind::Internal));
+        if let Some(span) = rewrite.as_mut() {
+            if span.is_recording() {
+                span.set_str("rewrite.scope", "location".to_string());
+                span.set_i64("rewrite.hop", i64::from(hops));
+                span.set_i64(
+                    "rewrite.rules",
+                    i64::try_from(location.script.len()).unwrap_or(i64::MAX),
+                );
+            }
+        }
         let effect = vars::run_ops(
             &location.script,
             &mut req,
             location.rewrite_log || site.rewrite_log,
         );
+        if let Some(mut span) = rewrite.take() {
+            if span.is_recording() {
+                span.set_str("rewrite.effect", effect_kind(&effect).to_string());
+            }
+            span.finish();
+        }
         match effect {
             Effect::Last => {
                 hops = hops.saturating_add(1);
@@ -2072,6 +2384,45 @@ async fn open_mapped(
     reply: &Reply,
     headers: &HeaderMap,
 ) -> Response<RespBody> {
+    let mut open = trace::start_child("static.open", trace::SpanKind::Internal);
+    if open.is_recording() {
+        open.set_str("url.path", relative.to_string());
+    }
+    let response = open_mapped_inner(files, relative, spec, uri, read, reply, headers).await;
+    let status = response.status();
+    if open.is_recording() {
+        open.set_i64("http.response.status_code", i64::from(status.as_u16()));
+        if let Some(len) = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+        {
+            open.set_i64("http.response.body.size", len);
+        }
+        if status == StatusCode::NOT_FOUND {
+            open.record_error("not_found");
+        } else if status.is_server_error() {
+            open.record_error("static_open");
+        } else if status.is_client_error() {
+            open.record_error("bad_request");
+        } else {
+            open.set_bool("static.found", true);
+        }
+    }
+    open.finish();
+    response
+}
+
+async fn open_mapped_inner(
+    files: &Files,
+    relative: &str,
+    spec: &extra::Extra,
+    uri: &str,
+    read: FileRead<'_>,
+    reply: &Reply,
+    headers: &HeaderMap,
+) -> Response<RespBody> {
     let FileRead {
         head,
         query,
@@ -2740,6 +3091,44 @@ fn bytes_response(
     response
 }
 
+/// Прикрепить `static.stream` к успешному файловому ответу: завершится он
+/// только вместе с `AccessBody`, когда станут известны фактические байты.
+/// Для ошибочного ответа (файл не доехал до тела) спан закрывается сразу.
+fn attach_static_stream(
+    mut stream: trace::Span,
+    mut response: Response<RespBody>,
+    range: Option<(u64, u64)>,
+    gzip: bool,
+) -> Response<RespBody> {
+    let status = response.status();
+    // Файл мог быть прочитан и для error_page с кодом 4xx: тело у него есть
+    // и байты считает AccessBody. 5xx здесь — ошибка чтения/проверки файла,
+    // до фактической отдачи такого тела дело не дошло.
+    let transfer = !status.is_server_error();
+    if transfer {
+        if stream.is_recording() {
+            stream.set_i64("http.response.status_code", i64::from(status.as_u16()));
+            if let Some((start, end)) = range {
+                stream.set_i64("range.start", i64::try_from(start).unwrap_or(i64::MAX));
+                stream.set_i64("range.end", i64::try_from(end).unwrap_or(i64::MAX));
+            }
+            if gzip {
+                stream.set_str("content.encoding", "gzip".to_string());
+            }
+            response
+                .extensions_mut()
+                .insert(StaticStreamSlot::new(stream));
+        }
+    } else {
+        if stream.is_recording() {
+            stream.set_i64("http.response.status_code", i64::from(status.as_u16()));
+            stream.record_error("static_stream");
+        }
+        stream.finish();
+    }
+    response
+}
+
 async fn file_response(
     base: &Path,
     path: PathBuf,
@@ -2762,19 +3151,39 @@ async fn file_response(
             return text_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
+    let mut stream = trace::start_child("static.stream", trace::SpanKind::Internal);
+    if stream.is_recording() {
+        stream.set_i64("file.size", i64::try_from(len).unwrap_or(i64::MAX));
+    }
     let range_text = request_headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
     if range_text.is_none() {
         if let Some(response) = static_gzip(base, &path, head, status, reply, request_headers).await
         {
-            return response;
+            return attach_static_stream(stream, response, None, true);
         }
     }
     match reply::classify_range(range_text, len, reply.max_ranges) {
-        Ranges::Unsatisfiable { len } => unsatisfiable(len),
-        Ranges::One { start, end } => ranged_file(file, &path, head, start, end, len).await,
-        Ranges::Absent | Ranges::Ignore => stream_file(file, &path, head, status, len).await,
+        Ranges::Unsatisfiable { len } => {
+            if stream.is_recording() {
+                stream.set_i64(
+                    "http.response.status_code",
+                    i64::from(StatusCode::RANGE_NOT_SATISFIABLE.as_u16()),
+                );
+                stream.record_error("range");
+            }
+            stream.finish();
+            unsatisfiable(len)
+        }
+        Ranges::One { start, end } => {
+            let response = ranged_file(file, &path, head, start, end, len).await;
+            attach_static_stream(stream, response, Some((start, end)), false)
+        }
+        Ranges::Absent | Ranges::Ignore => {
+            let response = stream_file(file, &path, head, status, len).await;
+            attach_static_stream(stream, response, None, false)
+        }
     }
 }
 
@@ -3875,6 +4284,8 @@ mod tests {
             status: status.as_u16(),
             started: Instant::now(),
             span: None,
+            trace_root: None,
+            static_stream: None,
         }
     }
 
@@ -4823,5 +5234,333 @@ mod tests {
         assert_eq!(field(&event, "message"), "span");
         assert_eq!(field(&event, "status"), "200");
         assert!(field(&event, "duration_ms").parse::<u64>().is_ok());
+    }
+
+    fn trace_spans(capture: &trace::Capture) -> Vec<trace::SpanData> {
+        capture
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.spans.iter().cloned())
+            .collect()
+    }
+
+    fn trace_i64(span: &trace::SpanData, key: &str) -> Option<i64> {
+        span.attributes.iter().find_map(|attribute| {
+            match (attribute.key == key, &attribute.value) {
+                (true, trace::AttributeValue::Int(value)) => Some(*value),
+                _ => None,
+            }
+        })
+    }
+
+    #[test]
+    fn access_body_finishes_trace_root_with_final_status_bytes_and_ids() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
+        let context = root.context();
+        let body: RespBody =
+            TestBody::new([TestFrame::Data(b"abc"), TestFrame::Data(b"xy")]).boxed();
+        let (response, mut fields) = test_access_response(StatusCode::CREATED, Method::POST, body);
+        fields.trace_root = Some(root);
+        let mut response = access_logged(response, fields);
+
+        assert!(trace_spans(&trace_capture).is_empty());
+        assert!(next_frame(&mut response)
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .is_ok());
+        assert!(next_frame(&mut response)
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .is_ok());
+        assert!(
+            trace_spans(&trace_capture).is_empty(),
+            "root не должен завершаться до конца тела"
+        );
+        assert!(next_frame(&mut response).is_none());
+
+        let event = capture.one();
+        assert_eq!(field(&event, "trace_id"), context.trace_id_hex());
+        assert_eq!(field(&event, "span_id"), context.span_id_hex());
+        assert_eq!(field(&event, "outcome"), "complete");
+        assert_eq!(field(&event, "bytes_sent"), "5");
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.name, "http.request");
+        assert_eq!(span.outcome, "complete");
+        assert_eq!(span.parent_span_id, None);
+        assert_eq!(span.trace_id, context.trace_id);
+        assert_eq!(span.span_id, context.span_id);
+        assert_eq!(trace_i64(span, "request_id"), Some(7));
+        assert_eq!(trace_i64(span, "http.response.status_code"), Some(201));
+        assert_eq!(trace_i64(span, "bytes_sent"), Some(5));
+    }
+
+    #[test]
+    fn access_body_finishes_trace_root_once_on_error() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
+        let body: RespBody = TestBody::new([TestFrame::Data(b"xy"), TestFrame::Error]).boxed();
+        let (response, mut fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        fields.trace_root = Some(root);
+        let mut response = access_logged(response, fields);
+        assert!(next_frame(&mut response)
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .is_ok());
+        assert!(next_frame(&mut response).unwrap().is_err());
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].outcome, "error");
+        assert_eq!(trace_i64(&spans[0], "bytes_sent"), Some(2));
+        drop(response);
+        assert_eq!(trace_spans(&trace_capture).len(), 1);
+    }
+
+    #[test]
+    fn access_body_finishes_trace_root_once_on_aborted_drop() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
+        let body: RespBody = TestBody::new([TestFrame::Data(b"xy"), TestFrame::Pending]).boxed();
+        let (response, mut fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        fields.trace_root = Some(root);
+        let mut response = access_logged(response, fields);
+        assert!(next_frame(&mut response)
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .is_ok());
+        assert!(trace_spans(&trace_capture).is_empty());
+        drop(response);
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].outcome, "aborted");
+        assert_eq!(trace_i64(&spans[0], "bytes_sent"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn h3_access_body_finishes_trace_root_only_after_explicit_finish() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
+        let context = root.context();
+        let body: RespBody = TestBody::new([TestFrame::Data(b"abc")]).boxed();
+        let (response, mut fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        fields.trace_root = Some(root);
+        let mut response = access_body(response, fields, AccessMode::H3);
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
+        assert!(response.body_mut().frame().await.is_none());
+        assert!(
+            trace_spans(&trace_capture).is_empty(),
+            "H3 не закрывает root до успешного FIN"
+        );
+        response.body_mut().finish(AccessOutcome::Complete);
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].outcome, "complete");
+        assert_eq!(trace_i64(&spans[0], "bytes_sent"), Some(3));
+        let event = capture.one();
+        assert_eq!(field(&event, "trace_id"), context.trace_id_hex());
+        assert_eq!(field(&event, "span_id"), context.span_id_hex());
+        drop(response);
+        assert_eq!(trace_spans(&trace_capture).len(), 1);
+    }
+
+    #[test]
+    fn access_body_finishes_static_stream_with_same_outcome_and_bytes() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
+        let context = root.context();
+        let child = root.start_child("static.stream", trace::SpanKind::Internal);
+        let body: RespBody =
+            TestBody::new([TestFrame::Data(b"abc"), TestFrame::Data(b"xy")]).boxed();
+        let (response, mut fields) = test_access_response(StatusCode::OK, Method::GET, body);
+        fields.trace_root = Some(root);
+        fields.static_stream = Some(child);
+        let mut response = access_logged(response, fields);
+        assert!(next_frame(&mut response)
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .is_ok());
+        assert!(next_frame(&mut response)
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .is_ok());
+        assert!(trace_spans(&trace_capture).is_empty());
+        assert!(next_frame(&mut response).is_none());
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 2);
+        let root_span = spans
+            .iter()
+            .find(|span| span.name == "http.request")
+            .unwrap();
+        let stream_span = spans
+            .iter()
+            .find(|span| span.name == "static.stream")
+            .unwrap();
+        assert_eq!(stream_span.parent_span_id, Some(root_span.span_id));
+        assert_eq!(stream_span.trace_id, context.trace_id);
+        assert_eq!(stream_span.outcome, "complete");
+        assert_eq!(trace_i64(stream_span, "bytes_sent"), Some(5));
+    }
+
+    #[test]
+    fn access_log_omits_trace_ids_as_empty_without_a_recording_root() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        drop(access_logged(
+            Response::new(empty_body()),
+            test_access_fields(Method::GET, StatusCode::OK),
+        ));
+        let event = capture.one();
+        assert_eq!(field(&event, "trace_id"), "");
+        assert_eq!(field(&event, "span_id"), "");
+    }
+
+    #[test]
+    fn incoming_traceparent_parser_accepts_only_one_valid_header() {
+        const VALID: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", header::HeaderValue::from_static(VALID));
+        let parent = parse_incoming_parent(&headers).expect("валидный traceparent");
+        assert_eq!(parent.trace_id_hex(), "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(parent.span_id_hex(), "00f067aa0ba902b7");
+        assert!(!parent.is_recording());
+
+        headers.append("traceparent", header::HeaderValue::from_static(VALID));
+        assert!(parse_incoming_parent(&headers).is_none());
+
+        let invalid = [
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0",
+        ];
+        for value in invalid {
+            let mut headers = HeaderMap::new();
+            headers.insert("traceparent", header::HeaderValue::from_static(value));
+            assert!(parse_incoming_parent(&headers).is_none(), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn in_context_parents_http_children_under_the_root() {
+        let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
+        let context = root.context();
+        trace::in_context(context, async {
+            let mut child = trace::start_child("http.limits", trace::SpanKind::Internal);
+            child.set_i64("limit.max_body", 10);
+            child.finish();
+        })
+        .await;
+        root.finish_with("complete");
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 2);
+        let root_span = spans
+            .iter()
+            .find(|span| span.name == "http.request")
+            .unwrap();
+        let child_span = spans
+            .iter()
+            .find(|span| span.name == "http.limits")
+            .unwrap();
+        assert_eq!(child_span.parent_span_id, Some(root_span.span_id));
+        assert_eq!(child_span.trace_id, root_span.trace_id);
+        assert_eq!(child_span.outcome, "complete");
+        assert_eq!(trace_i64(child_span, "limit.max_body"), Some(10));
+    }
+
+    #[test]
+    fn root_auxiliary_formatters_are_bounded() {
+        assert_eq!(protocol_version(Version::HTTP_10), "1.0");
+        assert_eq!(protocol_version(Version::HTTP_11), "1.1");
+        assert_eq!(protocol_version(Version::HTTP_2), "2");
+        assert_eq!(protocol_version(Version::HTTP_3), "3");
+        assert!(safe_server_name("example.com"));
+        assert!(safe_server_name("::1"));
+        assert!(!safe_server_name("bad host"));
+        assert!(!safe_server_name("bad\r\nhost"));
+    }
+
+    #[tokio::test]
+    async fn file_response_static_stream_slot_reaches_access_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("slot.txt");
+        tokio::fs::write(&file, b"hello").await.unwrap();
+        let base = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let file = base.join("slot.txt");
+        let (root, trace_capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 8);
+        let context = root.context();
+        let reply = Reply::default();
+        let request_headers = HeaderMap::new();
+        let (response, child) = trace::in_context(context, async move {
+            let mut response =
+                file_response(&base, file, false, StatusCode::OK, &reply, &request_headers).await;
+            let child = take_static_stream(&mut response);
+            (response, child)
+        })
+        .await;
+        let child = child.expect("file_response должен прикрепить static.stream");
+        assert!(trace_spans(&trace_capture).is_empty());
+        let mut fields = test_access_fields(Method::GET, StatusCode::OK);
+        fields.trace_root = Some(root);
+        fields.static_stream = Some(child);
+        let mut tracked = access_logged(response, fields);
+        loop {
+            match next_frame(&mut tracked) {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("тело файла: {error}"),
+                None => break,
+            }
+        }
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 2);
+        let root_span = spans
+            .iter()
+            .find(|span| span.name == "http.request")
+            .unwrap();
+        let stream_span = spans
+            .iter()
+            .find(|span| span.name == "static.stream")
+            .unwrap();
+        assert_eq!(stream_span.parent_span_id, Some(root_span.span_id));
+        assert_eq!(stream_span.outcome, "complete");
+        assert_eq!(trace_i64(stream_span, "bytes_sent"), Some(5));
+        assert_eq!(trace_i64(stream_span, "file.size"), Some(5));
+        assert_eq!(trace_i64(root_span, "bytes_sent"), Some(5));
+        assert_eq!(trace_i64(root_span, "http.response.status_code"), Some(200));
+    }
+
+    #[test]
+    fn access_body_tail_keeps_unsampled_5xx_root_with_complete_outcome() {
+        let capture = AccessCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let (root, trace_capture) =
+            trace::build_test_root("http.request", 7, None, false, 1_000, 8);
+        let mut fields = test_access_fields(Method::GET, StatusCode::BAD_GATEWAY);
+        fields.trace_root = Some(root);
+        let response = Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(empty_body())
+            .unwrap();
+        drop(access_logged(response, fields));
+        let event = capture.one();
+        assert_eq!(field(&event, "outcome"), "complete");
+        let spans = trace_spans(&trace_capture);
+        assert_eq!(spans.len(), 1, "unsampled 5xx должен сохраняться tail");
+        assert_eq!(spans[0].outcome, "complete");
+        assert_eq!(trace_i64(&spans[0], "http.response.status_code"), Some(502));
     }
 }

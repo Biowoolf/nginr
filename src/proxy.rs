@@ -24,6 +24,7 @@ use tokio::time::{sleep, Sleep};
 
 use crate::config::LocationKind;
 use crate::http::{text_response, RespBody};
+use crate::trace::{self, Span, SpanKind, TraceContext};
 use crate::vars::Template;
 
 /// Обратный прокси одного location. Тело запроса и ответ идут потоком.
@@ -619,15 +620,20 @@ impl Group {
         None
     }
 
-    fn release(&self, addr: SocketAddr, sender: hyper::client::conn::http1::SendRequest<ReqBody>) {
+    fn release(
+        &self,
+        addr: SocketAddr,
+        sender: hyper::client::conn::http1::SendRequest<ReqBody>,
+    ) -> bool {
         if self.keepalive == 0 || sender.is_closed() || !sender.is_ready() {
-            return;
+            return false;
         }
         let mut pool = lock(&self.pool);
         if pool.len() >= self.keepalive as usize {
-            return;
+            return false;
         }
         pool.push_back(Idle { addr, sender });
+        true
     }
 }
 
@@ -1151,6 +1157,7 @@ struct Delivered {
     addr: SocketAddr,
     guard: Option<ConnGuard>,
     closer: Option<Shut>,
+    trace: Option<AttemptTrace>,
 }
 
 struct Shut {
@@ -1370,13 +1377,11 @@ async fn drive(
         &input.headers
     };
     let mut stale = None;
-    if !slice_on {
-        if let Some(found) = lookup_cache(proxy, &ctx, &input.method).await {
-            if found.fresh {
-                return response_from_cache(found, &input.method);
-            }
-            stale = Some(found);
+    if let Some(found) = lookup_cache(proxy, &ctx, &input.method, slice_on).await {
+        if found.fresh {
+            return response_from_cache(found, &input.method);
         }
+        stale = Some(found);
     }
     let allows = allows_retry(proxy, &input.method);
     let mut tried = Vec::new();
@@ -1385,6 +1390,7 @@ async fn drive(
     let mut last_status: Option<Delivered> = None;
     let mut last_timeout = false;
     let mut attempted = false;
+    let mut attempt_seq = 0u64;
     loop {
         let held = match &proxy.target {
             Target::Addr(addr) => {
@@ -1428,12 +1434,14 @@ async fn drive(
             ProxyStats::add(&proxy.stats.retries_total, 1);
         }
         attempted = true;
+        attempt_seq = attempt_seq.saturating_add(1);
         match send_once(
             Once {
                 method: &input.method,
                 headers: upstream_headers,
                 path: &path,
                 choice: &choice,
+                attempt: attempt_seq,
             },
             &mut input.carry,
             input.replay.clone(),
@@ -1490,7 +1498,15 @@ async fn drive(
                 }
                 mark(&choice, true);
                 if slice_on {
-                    return finish_slice(delivered, proxy, &ctx, path, input.headers.clone()).await;
+                    return finish_slice(
+                        delivered,
+                        proxy,
+                        &ctx,
+                        path,
+                        input.headers.clone(),
+                        attempt_seq,
+                    )
+                    .await;
                 }
                 return finish_response(
                     delivered,
@@ -1550,6 +1566,119 @@ struct Once<'a> {
     headers: &'a HeaderMap,
     path: &'a str,
     choice: &'a Choice,
+    attempt: u64,
+}
+
+struct AttemptTrace {
+    span: Option<Span>,
+    body: Option<Span>,
+    body_bytes: u64,
+    reused: Option<bool>,
+}
+
+impl AttemptTrace {
+    fn start(attempt: u64, addr: SocketAddr) -> Self {
+        let mut span = trace::start_child("upstream.proxy.attempt", SpanKind::Client);
+        span.set_i64("attempt", i64::try_from(attempt).unwrap_or(i64::MAX));
+        if span.is_recording() {
+            span.set_str("upstream.peer", proxy_host(addr));
+        }
+        Self {
+            span: Some(span),
+            body: None,
+            body_bytes: 0,
+            reused: None,
+        }
+    }
+
+    fn child(&self, name: &'static str, kind: SpanKind) -> Span {
+        match &self.span {
+            Some(span) => span.start_child(name, kind),
+            None => trace::start_child(name, kind),
+        }
+    }
+
+    fn note_reused(&mut self, reused: bool) {
+        self.reused = Some(reused);
+    }
+
+    fn traceparent(&self) -> Option<String> {
+        let span = self.span.as_ref()?;
+        if !span.is_recording() {
+            return None;
+        }
+        let traceparent = span.context().traceparent();
+        (!traceparent.is_empty()).then_some(traceparent)
+    }
+
+    fn begin_body(&mut self) {
+        self.body = Some(self.child("upstream.response_body", SpanKind::Client));
+    }
+
+    fn add_body_bytes(&mut self, bytes: u64) {
+        self.body_bytes = self.body_bytes.saturating_add(bytes);
+    }
+
+    fn finish_inner(
+        &mut self,
+        outcome: &'static str,
+        error_kind: Option<&'static str>,
+        release: Option<&'static str>,
+    ) {
+        if let (Some(release), Some(parent)) = (release, self.span.as_ref()) {
+            let mut span = parent.start_child("upstream.release_connection", SpanKind::Client);
+            if release == "error" {
+                span.record_error(error_kind.unwrap_or("upstream_reset"));
+            } else {
+                span.set_outcome(release);
+            }
+            span.finish();
+        }
+        if let Some(mut body) = self.body.take() {
+            if let Some(kind) = error_kind {
+                body.record_error(kind);
+            } else {
+                body.set_outcome(outcome);
+            }
+            body.set_i64(
+                "body_len",
+                i64::try_from(self.body_bytes).unwrap_or(i64::MAX),
+            );
+            body.finish_with(outcome);
+        }
+        if let Some(mut span) = self.span.take() {
+            span.set_bool("reused_connection", self.reused.unwrap_or(false));
+            if let Some(kind) = error_kind {
+                span.record_error(kind);
+            } else {
+                span.set_outcome(outcome);
+            }
+            span.finish_with(outcome);
+        }
+    }
+
+    fn complete(self, release: &'static str) {
+        let mut this = self;
+        this.finish_inner("complete", None, Some(release));
+    }
+
+    fn error(self, kind: &'static str, release: Option<&'static str>) {
+        let mut this = self;
+        this.finish_inner("error", Some(kind), release);
+    }
+
+    fn aborted(self, release: Option<&'static str>) {
+        let mut this = self;
+        this.finish_inner("aborted", None, release);
+    }
+}
+
+impl Drop for AttemptTrace {
+    fn drop(&mut self) {
+        if self.span.is_some() || self.body.is_some() {
+            self.finish_inner("aborted", None, Some("closed"));
+        }
+    }
 }
 
 async fn send_once(
@@ -1565,14 +1694,17 @@ async fn send_once(
         headers,
         path,
         choice,
+        attempt,
     } = once;
     let addr = choice.addr();
     let group = choice.group();
+    let mut trace = AttemptTrace::start(attempt, addr);
     let reusable = carry.is_none();
     if reusable && proxy.http_11 {
         if let Some(group) = &group {
             if let Some(sender) = group.acquire(addr) {
-                let attempt = dispatch(
+                trace.note_reused(true);
+                let result = dispatch(
                     sender,
                     Outgoing {
                         method,
@@ -1585,15 +1717,18 @@ async fn send_once(
                     },
                     carry,
                     replay.clone(),
+                    &mut trace,
                 )
                 .await;
-                match attempt {
+                match result {
                     Attempt::SendReset | Attempt::SendTimeout => {}
-                    other => return other,
+                    other => return attach_attempt_result(other, trace),
                 }
             }
         }
     }
+    trace.note_reused(false);
+    let mut connect = trace.child("upstream.connect", SpanKind::Client);
     let connect_started = Instant::now();
     let connected = tokio::time::timeout(proxy.connect_timeout, TcpStream::connect(addr)).await;
     ProxyStats::add_duration(
@@ -1603,15 +1738,22 @@ async fn send_once(
     );
     let stream = match connected {
         Ok(Ok(stream)) => {
+            connect.finish();
             crate::http::disable_nagle(&stream);
             stream
         }
         Ok(Err(_)) => {
+            connect.record_error("connect_reset");
+            connect.finish_with("error");
             ProxyStats::add(&proxy.stats.connect_failures, 1);
+            trace.error("connect_reset", None);
             return Attempt::ConnectReset;
         }
         Err(_) => {
+            connect.record_error("timeout");
+            connect.finish_with("error");
             ProxyStats::add(&proxy.stats.connect_timeouts, 1);
+            trace.error("timeout", None);
             return Attempt::ConnectTimeout;
         }
     };
@@ -1626,6 +1768,7 @@ async fn send_once(
         Err(_) => {
             shut_upstream(&shared);
             ProxyStats::add(&proxy.stats.connect_failures, 1);
+            trace.error("connect_reset", Some("error"));
             return Attempt::ConnectReset;
         }
     };
@@ -1634,7 +1777,7 @@ async fn send_once(
             tracing::debug!(%err, "апстрим закрыт");
         }
     });
-    let attempt = dispatch(
+    let result = dispatch(
         sender,
         Outgoing {
             method,
@@ -1647,19 +1790,50 @@ async fn send_once(
         },
         carry,
         replay,
+        &mut trace,
     )
     .await;
-    match attempt {
-        Attempt::Response(delivered) => {
-            let mut delivered = *delivered;
+    match result {
+        Attempt::Response(mut delivered) => {
             delivered.closer = Some(Shut {
                 socket: shared,
                 armed: true,
             });
-            Attempt::Response(Box::new(delivered))
+            delivered.trace = Some(trace);
+            Attempt::Response(delivered)
         }
         other => {
             shut_upstream(&shared);
+            let kind = match &other {
+                Attempt::Limit => "limit",
+                Attempt::ConnectTimeout => "timeout",
+                Attempt::ConnectReset => "connect_reset",
+                Attempt::SendTimeout => "send_timeout",
+                Attempt::SendReset => "send_reset",
+                Attempt::Response(_) => "internal",
+            };
+            trace.error(kind, Some("error"));
+            other
+        }
+    }
+}
+
+fn attach_attempt_result(result: Attempt, trace: AttemptTrace) -> Attempt {
+    match result {
+        Attempt::Response(mut delivered) => {
+            delivered.trace = Some(trace);
+            Attempt::Response(delivered)
+        }
+        other => {
+            let kind = match &other {
+                Attempt::Limit => "limit",
+                Attempt::ConnectTimeout => "timeout",
+                Attempt::ConnectReset => "connect_reset",
+                Attempt::SendTimeout => "send_timeout",
+                Attempt::SendReset => "send_reset",
+                Attempt::Response(_) => "internal",
+            };
+            trace.error(kind, Some("error"));
             other
         }
     }
@@ -1680,8 +1854,10 @@ async fn dispatch(
     outgoing: Outgoing<'_>,
     carry: &mut Option<Incoming>,
     replay: Option<Bytes>,
+    attempt: &mut AttemptTrace,
 ) -> Attempt {
     let headers_started = Instant::now();
+    let mut send_headers = attempt.child("upstream.send_headers", SpanKind::Client);
     let Outgoing {
         method,
         headers,
@@ -1724,34 +1900,58 @@ async fn dispatch(
     {
         Ok(request) => request,
         Err(_) => {
+            send_headers.record_error("bad_request");
+            send_headers.finish_with("error");
             ProxyStats::add(&proxy.stats.send_failures, 1);
             return Attempt::SendReset;
         }
     };
     *outgoing.headers_mut() = outgoing_headers(headers, proxy, ctx, addr);
-    match tokio::time::timeout(proxy.read_timeout, sender.send_request(outgoing)).await {
+    if let Some(traceparent) = attempt.traceparent() {
+        if let Ok(value) = HeaderValue::from_str(&traceparent) {
+            outgoing
+                .headers_mut()
+                .insert(HeaderName::from_static("traceparent"), value);
+        }
+    }
+    let response = sender.send_request(outgoing);
+    send_headers.finish();
+    let mut response_headers = attempt.child("upstream.response_headers", SpanKind::Client);
+    match tokio::time::timeout(proxy.read_timeout, response).await {
         Err(_) => {
+            response_headers.record_error("send_timeout");
+            response_headers.finish_with("error");
             ProxyStats::add(&proxy.stats.send_timeouts, 1);
             Attempt::SendTimeout
         }
         Ok(Err(err)) => match classify(&err) {
-            FailKind::Limit => Attempt::Limit,
+            FailKind::Limit => {
+                response_headers.record_error("limit");
+                response_headers.finish_with("error");
+                Attempt::Limit
+            }
             FailKind::Timeout => {
+                response_headers.record_error("send_timeout");
+                response_headers.finish_with("error");
                 ProxyStats::add(&proxy.stats.send_timeouts, 1);
                 Attempt::SendTimeout
             }
             FailKind::Reset => {
+                response_headers.record_error("send_reset");
+                response_headers.finish_with("error");
                 ProxyStats::add(&proxy.stats.send_failures, 1);
                 Attempt::SendReset
             }
         },
         Ok(Ok(response)) => {
+            response_headers.finish();
             ProxyStats::add_duration(
                 &proxy.stats.headers_micros_total,
                 &proxy.stats.headers_count,
                 headers_started,
             );
             ProxyStats::add(&proxy.stats.responses_total, 1);
+            attempt.begin_body();
             Attempt::Response(Box::new(Delivered {
                 response,
                 sender,
@@ -1759,6 +1959,7 @@ async fn dispatch(
                 addr,
                 guard: None,
                 closer: None,
+                trace: None,
             }))
         }
     }
@@ -1779,6 +1980,9 @@ async fn finish_response(
             let upstream_up = hyper::upgrade::on(&mut delivered.response);
             let sender = delivered.sender;
             let guard = delivered.guard.take();
+            if let Some(trace) = delivered.trace.take() {
+                trace.complete("closed");
+            }
             tokio::spawn(async move {
                 let client = client_up.await;
                 let upstream = upstream_up.await;
@@ -1804,6 +2008,7 @@ async fn finish_response(
         addr,
         guard,
         mut closer,
+        trace,
     } = delivered;
     let left = content_length(response.headers()).ok().flatten();
     let headers = strip_response(response.headers(), &proxy.hide, false);
@@ -1835,6 +2040,7 @@ async fn finish_response(
         recycle,
         guard,
         closer,
+        trace,
     };
     let body = match cache_plan(proxy, ctx, method, status, &headers) {
         Some(plan) => StoreBody::new(body, plan).boxed(),
@@ -2224,6 +2430,7 @@ struct UpstreamBody {
     recycle: Option<Recycle>,
     guard: Option<ConnGuard>,
     closer: Option<Shut>,
+    trace: Option<AttemptTrace>,
 }
 
 impl Drop for UpstreamBody {
@@ -2236,15 +2443,22 @@ impl Drop for UpstreamBody {
         }
         self.guard.take();
         self.closer.take();
+        if let Some(trace) = self.trace.take() {
+            trace.aborted(Some("closed"));
+        }
     }
 }
 
 impl UpstreamBody {
     fn release(&mut self) {
+        let mut reused = false;
         if let Some(mut recycle) = self.recycle.take() {
             if let Some(sender) = recycle.sender.take() {
-                recycle.group.release(recycle.addr, sender);
+                reused = recycle.group.release(recycle.addr, sender);
             }
+        }
+        if let Some(trace) = self.trace.take() {
+            trace.complete(if reused { "reused" } else { "closed" });
         }
     }
 }
@@ -2263,6 +2477,9 @@ impl Body for UpstreamBody {
         }
         if let Some(sleep) = this.sleep.as_mut() {
             if sleep.as_mut().poll(cx).is_ready() {
+                if let Some(trace) = this.trace.take() {
+                    trace.error("timeout", Some("error"));
+                }
                 return Poll::Ready(Some(Err(io::Error::new(ErrorKind::TimedOut, "таймаут"))));
             }
         }
@@ -2276,6 +2493,9 @@ impl Body for UpstreamBody {
             Poll::Ready(Some(Ok(frame))) => {
                 this.sleep = None;
                 if let Some(data) = frame.data_ref() {
+                    if let Some(trace) = this.trace.as_mut() {
+                        trace.add_body_bytes(data.len() as u64);
+                    }
                     if let Some(left) = this.left.as_mut() {
                         *left = left.saturating_sub(data.len() as u64);
                         if *left == 0 {
@@ -2292,6 +2512,14 @@ impl Body for UpstreamBody {
             }
             Poll::Ready(Some(Err(err))) => {
                 this.sleep = None;
+                let kind = if matches!(classify(&err), FailKind::Timeout) {
+                    "timeout"
+                } else {
+                    "upstream_reset"
+                };
+                if let Some(trace) = this.trace.take() {
+                    trace.error(kind, Some("error"));
+                }
                 Poll::Ready(Some(Err(io::Error::other(err))))
             }
         }
@@ -2323,6 +2551,7 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         mirror_hop: true,
         slice: dest.slice,
     };
+    let trace_context = trace::current();
     tokio::spawn(async move {
         let drive_input = Drive {
             method,
@@ -2335,7 +2564,11 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
             empty,
             client_up: None,
         };
-        let _ = drive(drive_input, &kind, &proxy, None, ctx, &decoded).await;
+        let _ = with_optional_context(
+            trace_context,
+            drive(drive_input, &kind, &proxy, None, ctx, &decoded),
+        )
+        .await;
     });
 }
 
@@ -2379,6 +2612,13 @@ struct Found {
     headers: HeaderMap,
     body: FoundBody,
     body_len: u64,
+    source: FoundSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoundSource {
+    Hot,
+    Disk,
 }
 
 /// Поток тела cache-файла. Читает из уже открытого handle и отдаёт ровно
@@ -2456,13 +2696,39 @@ impl Body for CacheFileBody {
     }
 }
 
-async fn lookup_cache(proxy: &Proxy, ctx: &Ctx, method: &Method) -> Option<Found> {
+async fn lookup_cache(proxy: &Proxy, ctx: &Ctx, method: &Method, bypass: bool) -> Option<Found> {
     let zone = proxy.cache.as_ref()?;
-    let key = ctx.cache_key.as_deref()?;
-    if !proxy.cache_methods.iter().any(|item| item == method) {
+    let mut span = trace::start_child("cache.lookup", SpanKind::Internal);
+    if span.is_recording() {
+        span.set_str("cache_zone", zone.name());
+    }
+    if bypass {
+        span.finish_with("bypass");
         return None;
     }
-    zone.lookup(key, method != Method::HEAD).await
+    let Some(key) = ctx.cache_key.as_deref() else {
+        span.finish_with("bypass");
+        return None;
+    };
+    if !proxy.cache_methods.iter().any(|item| item == method) {
+        span.finish_with("bypass");
+        return None;
+    }
+    let found = zone.lookup(key, method != Method::HEAD).await;
+    let outcome = match &found {
+        None => "miss",
+        Some(found) if !found.fresh => "stale",
+        Some(found) if found.source == FoundSource::Hot => "hit_hot",
+        Some(_) => "hit_disk",
+    };
+    if let Some(found) = &found {
+        span.set_i64(
+            "body_len",
+            i64::try_from(found.body_len).unwrap_or(i64::MAX),
+        );
+    }
+    span.finish_with(outcome);
+    found
 }
 
 fn response_from_cache(found: Found, method: &Method) -> Response<RespBody> {
@@ -2472,6 +2738,7 @@ fn response_from_cache(found: Found, method: &Method) -> Response<RespBody> {
         headers,
         body,
         body_len,
+        source: _,
     } = found;
     let body = if method == Method::HEAD {
         empty_body()
@@ -2572,6 +2839,56 @@ fn uncacheable(headers: &HeaderMap) -> bool {
 }
 
 const STREAM_WRITE_QUEUE: usize = 4;
+
+struct StoreTrace {
+    span: Option<Span>,
+}
+
+impl StoreTrace {
+    fn start(zone: &str) -> Self {
+        let mut span = trace::start_child("cache.store", SpanKind::Internal);
+        if span.is_recording() {
+            span.set_str("cache_zone", zone);
+        }
+        Self { span: Some(span) }
+    }
+
+    fn context(&self) -> Option<TraceContext> {
+        self.span
+            .as_ref()
+            .filter(|span| span.is_recording())
+            .map(Span::context)
+    }
+
+    fn finish(
+        mut self,
+        outcome: &'static str,
+        error_kind: Option<&'static str>,
+        body_len: Option<u64>,
+        streamed: bool,
+    ) {
+        let Some(mut span) = self.span.take() else {
+            return;
+        };
+        if let Some(kind) = error_kind {
+            span.record_error(kind);
+        } else {
+            span.set_outcome(outcome);
+        }
+        if let Some(body_len) = body_len {
+            span.set_i64("body_len", i64::try_from(body_len).unwrap_or(i64::MAX));
+        }
+        span.set_bool("streamed", streamed);
+        span.finish_with(outcome);
+    }
+}
+
+async fn with_optional_context<F: Future>(context: Option<TraceContext>, fut: F) -> F::Output {
+    match context {
+        Some(context) => trace::in_context(context, fut).await,
+        None => fut.await,
+    }
+}
 
 type StreamReserve =
     Pin<Box<dyn Future<Output = Result<tokio::sync::mpsc::OwnedPermit<Bytes>, ()>> + Send + Sync>>;
@@ -2697,42 +3014,81 @@ async fn prepare_stream_store(setup: StreamSetup) -> io::Result<StreamFile> {
     })
 }
 
+#[allow(dead_code)]
 async fn run_stream_store(
+    setup: StreamSetup,
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    finalize: Arc<AtomicBool>,
+) {
+    run_stream_store_traced(setup, rx, finalize, None).await;
+}
+
+#[derive(Clone, Copy)]
+enum StreamStoreOutcome {
+    Complete,
+    Error(&'static str),
+    Aborted,
+}
+
+async fn run_stream_store_traced(
+    setup: StreamSetup,
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    finalize: Arc<AtomicBool>,
+    store_trace: Option<StoreTrace>,
+) {
+    let (outcome, body_len) = run_stream_store_inner(setup, rx, finalize).await;
+    let Some(store_trace) = store_trace else {
+        return;
+    };
+    match outcome {
+        StreamStoreOutcome::Complete => {
+            store_trace.finish("complete", None, body_len, true);
+        }
+        StreamStoreOutcome::Error(kind) => {
+            store_trace.finish("error", Some(kind), body_len, true);
+        }
+        StreamStoreOutcome::Aborted => {
+            store_trace.finish("aborted", None, body_len, true);
+        }
+    }
+}
+
+async fn run_stream_store_inner(
     setup: StreamSetup,
     mut rx: tokio::sync::mpsc::Receiver<Bytes>,
     finalize: Arc<AtomicBool>,
-) {
+) -> (StreamStoreOutcome, Option<u64>) {
     let Ok(mut store) = prepare_stream_store(setup).await else {
-        return;
+        return (StreamStoreOutcome::Error("io"), None);
     };
-    let mut ok = true;
+    let mut fail = None;
     while let Some(bytes) = rx.recv().await {
         let next = store.written.saturating_add(bytes.len() as u64);
         if let Some(expected) = store.expected {
             if next > expected {
-                ok = false;
+                fail = Some("limit");
                 break;
             }
         } else {
             let cap = store.zone.max_size.unwrap_or(8 * 1024 * 1024);
             let Some(ticket) = store.ticket.as_ref() else {
-                ok = false;
+                fail = Some("io");
                 break;
             };
             if ticket.size.saturating_add(bytes.len() as u64) > cap {
-                ok = false;
+                fail = Some("limit");
                 break;
             }
             let victims = match store.ticket.as_mut() {
                 Some(ticket) => match ticket.try_grow(bytes.len() as u64) {
                     Some(victims) => victims,
                     None => {
-                        ok = false;
+                        fail = Some("limit");
                         break;
                     }
                 },
                 None => {
-                    ok = false;
+                    fail = Some("io");
                     break;
                 }
             };
@@ -2741,31 +3097,35 @@ async fn run_stream_store(
             }
         }
         let Some(file) = store.file.as_mut() else {
-            ok = false;
+            fail = Some("io");
             break;
         };
         if file.write_all(&bytes).await.is_err() {
-            ok = false;
+            fail = Some("io");
             break;
         }
         store.written = next;
+    }
+    if let Some(kind) = fail {
+        store.file.take();
+        return (StreamStoreOutcome::Error(kind), Some(store.written));
     }
     let complete = match store.expected {
         Some(expected) => store.written == expected,
         None => true,
     };
-    if !ok || !finalize.load(std::sync::atomic::Ordering::Acquire) || !complete {
+    if !finalize.load(std::sync::atomic::Ordering::Acquire) || !complete {
         store.file.take();
-        return;
+        return (StreamStoreOutcome::Aborted, Some(store.written));
     }
     let rewrite = {
         let Some(file) = store.file.as_mut() else {
-            return;
+            return (StreamStoreOutcome::Error("io"), Some(store.written));
         };
         let mut good = true;
         if let Some(offset) = store.content_length_offset {
             let Ok(offset) = u64::try_from(offset) else {
-                return;
+                return (StreamStoreOutcome::Error("io"), Some(store.written));
             };
             let digits = format!("{:020}", store.written);
             good = digits.len() == 20
@@ -2781,15 +3141,15 @@ async fn run_stream_store(
     };
     if !rewrite {
         store.file.take();
-        return;
+        return (StreamStoreOutcome::Error("io"), Some(store.written));
     }
     store.file.take();
     if rename_over(&store.tmp, &store.path).await.is_err() {
-        return;
+        return (StreamStoreOutcome::Error("io"), Some(store.written));
     }
     store.tmp_active = false;
     let Some(ticket) = store.ticket.take() else {
-        return;
+        return (StreamStoreOutcome::Error("io"), Some(store.written));
     };
     let cleanup = ticket.commit(SystemTime::now());
     {
@@ -2800,14 +3160,17 @@ async fn run_stream_store(
         let _ = tokio::fs::remove_file(&victim).await;
     }
     store.zone.log_stats("store_stream");
+    (StreamStoreOutcome::Complete, Some(store.written))
 }
 
 struct StoreBody {
     inner: UpstreamBody,
     plan: Option<CachePlan>,
+    store_trace: Option<StoreTrace>,
     stream: Option<StreamStore>,
     buf: Vec<u8>,
     need: Option<u64>,
+    seen: u64,
     ended: bool,
     done: bool,
     write: Option<tokio::task::JoinHandle<()>>,
@@ -2817,12 +3180,15 @@ struct StoreBody {
 impl StoreBody {
     fn new(inner: UpstreamBody, plan: CachePlan) -> Self {
         let need = inner.left;
+        let store_trace = Some(StoreTrace::start(plan.zone.name()));
         let mut body = Self {
             inner,
             plan: Some(plan),
+            store_trace,
             stream: None,
             buf: Vec::new(),
             need,
+            seen: 0,
             ended: false,
             done: false,
             write: None,
@@ -2844,6 +3210,24 @@ impl StoreBody {
         body
     }
 
+    fn finish_store(
+        &mut self,
+        outcome: &'static str,
+        error_kind: Option<&'static str>,
+        body_len: Option<u64>,
+        streamed: bool,
+    ) {
+        if let Some(store_trace) = self.store_trace.take() {
+            store_trace.finish(outcome, error_kind, body_len, streamed);
+        }
+    }
+
+    fn start_stream_fail(&mut self, kind: &'static str) -> bool {
+        self.plan = None;
+        self.finish_store("error", Some(kind), None, true);
+        false
+    }
+
     fn start_stream(&mut self, body_len: Option<u64>) -> bool {
         let Some(plan) = self.plan.as_ref() else {
             return false;
@@ -2859,21 +3243,17 @@ impl StoreBody {
         let cap = zone.max_size.unwrap_or(8 * 1024 * 1024);
         let (header, total_size, content_length_offset) = if let Some(len) = body_len {
             let Ok(length) = HeaderValue::from_str(&len.to_string()) else {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("encode");
             };
             headers.insert(header::CONTENT_LENGTH, length);
             let Some(header) = encode_header(status, fresh, &headers) else {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("encode");
             };
             let Ok(header_len) = u64::try_from(header.len()) else {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("encode");
             };
             let Some(total_size) = header_len.checked_add(len) else {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("limit");
             };
             let fits = if zone.max_size.is_some() {
                 total_size <= cap
@@ -2881,8 +3261,7 @@ impl StoreBody {
                 len <= cap
             };
             if !fits {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("limit");
             }
             (header, total_size, None)
         } else {
@@ -2890,57 +3269,56 @@ impl StoreBody {
             let placeholder = HeaderValue::from_static(PLACEHOLDER);
             headers.insert(header::CONTENT_LENGTH, placeholder);
             let Some(header) = encode_header(status, fresh, &headers) else {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("encode");
             };
             let Some(offset) = content_length_value_offset(&header) else {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("encode");
             };
             let Ok(header_len) = u64::try_from(header.len()) else {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("encode");
             };
             if header_len > cap {
-                self.plan = None;
-                return false;
+                return self.start_stream_fail("limit");
             }
             (header, header_len, Some(offset))
         };
         let hash = cache_hash(&key);
         let Some(path) = zone.file_path(&hash) else {
-            self.plan = None;
-            return false;
+            return self.start_stream_fail("encode");
         };
         let Some(parent) = path.parent() else {
-            self.plan = None;
-            return false;
+            return self.start_stream_fail("encode");
         };
         let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = parent.join(format!(".{hash}.{}.{serial}.tmp", std::process::id()));
         if !tmp.starts_with(&zone.path) {
-            self.plan = None;
-            return false;
+            return self.start_stream_fail("encode");
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return false;
+            return self.start_stream_fail("no_runtime");
         };
         self.plan = None;
+        let store_trace = self.store_trace.take();
+        let trace_context = store_trace.as_ref().and_then(StoreTrace::context);
         let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_WRITE_QUEUE);
         let finalize = Arc::new(AtomicBool::new(false));
-        let handle = runtime.spawn(run_stream_store(
-            StreamSetup {
-                zone: Arc::clone(&zone),
-                path,
-                tmp,
-                header,
-                total_size,
-                expected: body_len,
-                content_length_offset,
-                ttl_ms: extra,
-            },
-            receiver,
-            Arc::clone(&finalize),
+        let handle = runtime.spawn(with_optional_context(
+            trace_context,
+            run_stream_store_traced(
+                StreamSetup {
+                    zone: Arc::clone(&zone),
+                    path,
+                    tmp,
+                    header,
+                    total_size,
+                    expected: body_len,
+                    content_length_offset,
+                    ttl_ms: extra,
+                },
+                receiver,
+                Arc::clone(&finalize),
+                store_trace,
+            ),
         ));
         self.stream = Some(StreamStore {
             sender: Some(sender),
@@ -2962,6 +3340,8 @@ impl StoreBody {
             self.done = true;
             self.plan = None;
             self.buf.clear();
+            let seen = self.seen;
+            self.finish_store("error", Some("limit"), Some(seen), false);
             return;
         }
         if !self.ended && !filled {
@@ -2970,10 +3350,14 @@ impl StoreBody {
         if self.need.is_some() && !filled {
             self.done = true;
             self.plan = None;
+            let seen = self.seen;
+            self.finish_store("error", Some("upstream_reset"), Some(seen), false);
             return;
         }
         let Some(plan) = self.plan.take() else {
             self.done = true;
+            let seen = self.seen;
+            self.finish_store("aborted", None, Some(seen), false);
             return;
         };
         self.done = true;
@@ -2988,15 +3372,36 @@ impl StoreBody {
             let bytes = Bytes::from(bytes);
             let zone = plan.zone;
             let key = plan.key;
+            let body_len = self.buf.len() as u64;
             // Запись идёт отдельной задачей через tokio::fs. Заголовок тела,
             // который её запустил, не отдаётся до завершения записи, поэтому
             // следующий запрос после полностью прочитанного ответа уже видит
             // cache hit, как и при прежнем синхронном store.
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                self.write = Some(runtime.spawn(async move {
-                    zone.store_encoded(&key, bytes).await;
-                }));
+                let store_trace = self.store_trace.take();
+                let trace_context = store_trace.as_ref().and_then(StoreTrace::context);
+                self.write = Some(runtime.spawn(with_optional_context(
+                    trace_context,
+                    async move {
+                        let result = zone.store_encoded_result(&key, bytes).await;
+                        if let Some(store_trace) = store_trace {
+                            match result {
+                                Ok(()) => {
+                                    store_trace.finish("complete", None, Some(body_len), false);
+                                }
+                                Err(kind) => {
+                                    store_trace.finish("error", Some(kind), Some(body_len), false);
+                                }
+                            }
+                        }
+                    },
+                )));
+            } else {
+                self.finish_store("error", Some("no_runtime"), Some(body_len), false);
             }
+        } else {
+            let body_len = self.buf.len() as u64;
+            self.finish_store("error", Some("encode"), Some(body_len), false);
         }
     }
 
@@ -3015,6 +3420,8 @@ impl StoreBody {
 impl Drop for StoreBody {
     fn drop(&mut self) {
         self.commit();
+        let seen = self.seen;
+        self.finish_store("aborted", None, Some(seen), false);
     }
 }
 
@@ -3109,6 +3516,7 @@ impl Body for StoreBody {
                 Poll::Ready(Some(Ok(frame))) => {
                     let data = frame.data_ref().cloned();
                     if let Some(data) = data {
+                        this.seen = this.seen.saturating_add(data.len() as u64);
                         let stream_send = this
                             .stream
                             .as_ref()
@@ -3132,6 +3540,8 @@ impl Body for StoreBody {
                             if this.buf.len() as u64 + data.len() as u64 > cap {
                                 this.plan = None;
                                 this.buf.clear();
+                                let seen = this.seen;
+                                this.finish_store("error", Some("limit"), Some(seen), false);
                             } else {
                                 this.buf.extend_from_slice(&data);
                             }
@@ -3149,6 +3559,8 @@ impl Body for StoreBody {
                     this.plan = None;
                     this.buf.clear();
                     this.done = true;
+                    let seen = this.seen;
+                    this.finish_store("aborted", None, Some(seen), false);
                     return Poll::Ready(Some(Err(err)));
                 }
             }
@@ -3162,6 +3574,7 @@ async fn finish_slice(
     ctx: &Ctx,
     path: String,
     client_headers: HeaderMap,
+    last_attempt: u64,
 ) -> Response<RespBody> {
     if delivered.response.status() != StatusCode::PARTIAL_CONTENT {
         return finish_response(delivered, proxy, None, &Method::GET, ctx).await;
@@ -3194,6 +3607,7 @@ async fn finish_slice(
                 slice: ctx.slice,
                 next,
                 total,
+                next_attempt: last_attempt.saturating_add(1),
             }),
             pending: None,
         }
@@ -3239,6 +3653,7 @@ fn take_body(delivered: Delivered, proxy: &Proxy) -> UpstreamBody {
         addr,
         guard,
         mut closer,
+        trace,
     } = delivered;
     let left = content_length(response.headers()).ok().flatten();
     let recycle = match group {
@@ -3265,6 +3680,7 @@ fn take_body(delivered: Delivered, proxy: &Proxy) -> UpstreamBody {
         recycle,
         guard,
         closer,
+        trace,
     }
 }
 
@@ -3278,9 +3694,10 @@ struct SliceCont {
     slice: u64,
     next: u64,
     total: u64,
+    next_attempt: u64,
 }
 
-type SliceFetch = Pin<Box<dyn Future<Output = io::Result<(UpstreamBody, u64)>> + Send + Sync>>;
+type SliceFetch = Pin<Box<dyn Future<Output = io::Result<(UpstreamBody, u64, u64)>> + Send + Sync>>;
 
 struct SliceBody {
     current: UpstreamBody,
@@ -3307,11 +3724,12 @@ impl Body for SliceBody {
                         this.cont = None;
                         return Poll::Ready(Some(Err(err)));
                     }
-                    Poll::Ready(Ok((body, next))) => {
+                    Poll::Ready(Ok((body, next, next_attempt))) => {
                         this.pending = None;
                         this.current = body;
                         if let Some(cont) = this.cont.as_mut() {
                             cont.next = next;
+                            cont.next_attempt = next_attempt;
                         }
                     }
                 }
@@ -3334,7 +3752,7 @@ impl Body for SliceBody {
     }
 }
 
-async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64)> {
+async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64, u64)> {
     let end = cont
         .next
         .saturating_add(cont.slice)
@@ -3352,6 +3770,7 @@ async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64)> {
             headers: &headers,
             path: &cont.path,
             choice: &choice,
+            attempt: cont.next_attempt,
         },
         &mut carry,
         None,
@@ -3371,7 +3790,11 @@ async fn pull_range(cont: SliceCont) -> io::Result<(UpstreamBody, u64)> {
             } else {
                 end.saturating_add(1)
             };
-            Ok((take_body(delivered, &cont.proxy), next))
+            Ok((
+                take_body(delivered, &cont.proxy),
+                next,
+                cont.next_attempt.saturating_add(1),
+            ))
         }
         Attempt::ConnectTimeout | Attempt::SendTimeout => {
             Err(io::Error::new(ErrorKind::TimedOut, "таймаут"))
@@ -3483,6 +3906,7 @@ impl CacheZone {
             headers,
             body: FoundBody::Bytes(body),
             body_len,
+            source: FoundSource::Hot,
         })
     }
 
@@ -3585,6 +4009,7 @@ impl CacheZone {
             headers,
             body,
             body_len,
+            source: FoundSource::Disk,
         })
     }
 
@@ -3594,14 +4019,23 @@ impl CacheZone {
         }
     }
 
+    #[allow(dead_code)]
     async fn store_encoded(self: &Arc<Self>, key: &str, entry: Bytes) {
+        let _ = self.store_encoded_result(key, entry).await;
+    }
+
+    async fn store_encoded_result(
+        self: &Arc<Self>,
+        key: &str,
+        entry: Bytes,
+    ) -> Result<(), &'static str> {
         let size = entry.len() as u64;
         if size == 0 || self.max_size.is_some_and(|max| size > max) {
-            return;
+            return Err("limit");
         }
         let hash = cache_hash(key);
         let Some(path) = self.file_path(&hash) else {
-            return;
+            return Err("encode");
         };
         // Метаданные и срез тела для hot-слоя берём из тех же Bytes, что
         // пишем на диск; тело не копируется. Кладём в RAM только после
@@ -3635,25 +4069,25 @@ impl CacheZone {
             let _ = tokio::fs::remove_file(&victim).await;
         }
         let Some(parent) = path.parent() else {
-            return;
+            return Err("encode");
         };
         if tokio::fs::create_dir_all(parent).await.is_err() {
-            return;
+            return Err("io");
         }
         // Уникальный временный файл: два одновременных store одного ключа не
         // должны писать в один и тот же tmp и портить друг другу запись.
         let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = parent.join(format!(".{hash}.{}.{serial}.tmp", std::process::id()));
         if !tmp.starts_with(&self.path) {
-            return;
+            return Err("encode");
         }
         if tokio::fs::write(&tmp, entry.as_ref()).await.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
-            return;
+            return Err("io");
         }
         if rename_over(&tmp, &path).await.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
-            return;
+            return Err("io");
         }
         let cleanup = ticket.commit(SystemTime::now());
         if let Some((status, fresh_until, headers, body_offset)) = hot_seed {
@@ -3677,6 +4111,7 @@ impl CacheZone {
             let _ = tokio::fs::remove_file(&victim).await;
         }
         self.log_stats("store");
+        Ok(())
     }
 
     #[cfg(test)]
@@ -8120,5 +8555,671 @@ mod tests {
         running.stop().await;
         drop(listener);
         drop(fillers);
+    }
+
+    fn trace_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn trace_spans(capture: &trace::Capture) -> Vec<trace::SpanData> {
+        lock(capture)
+            .iter()
+            .flat_map(|batch| batch.spans.iter().cloned())
+            .collect()
+    }
+
+    fn trace_str<'a>(span: &'a trace::SpanData, key: &str) -> Option<&'a str> {
+        span.attributes.iter().find_map(|attribute| {
+            (attribute.key == key).then_some(match &attribute.value {
+                trace::AttributeValue::Str(value) => value.as_str(),
+                _ => "",
+            })
+        })
+    }
+
+    fn trace_int(span: &trace::SpanData, key: &str) -> Option<i64> {
+        span.attributes.iter().find_map(|attribute| {
+            (attribute.key == key).then_some(match &attribute.value {
+                trace::AttributeValue::Int(value) => *value,
+                _ => i64::MIN,
+            })
+        })
+    }
+
+    fn trace_bool(span: &trace::SpanData, key: &str) -> Option<bool> {
+        span.attributes.iter().find_map(|attribute| {
+            (attribute.key == key).then_some(match &attribute.value {
+                trace::AttributeValue::Bool(value) => *value,
+                _ => false,
+            })
+        })
+    }
+
+    fn direct_proxy(text: &str) -> (Proxy, LocationKind) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        let config = crate::config::load(&path).unwrap();
+        let location = &config.sites[0].locations[0];
+        (
+            location.proxy.clone().expect("proxy location"),
+            location.kind.clone(),
+        )
+    }
+
+    fn direct_ctx(cache_key: Option<&str>) -> Ctx {
+        Ctx {
+            peer: "127.0.0.1:40000".parse().unwrap(),
+            max_body: 1024 * 1024,
+            max_header: 64 * 1024,
+            cache_key: cache_key.map(str::to_string),
+            mirror_hop: false,
+            slice: 0,
+        }
+    }
+
+    fn direct_headers(traceparent: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("test.invalid"));
+        if let Some(value) = traceparent {
+            headers.insert(
+                HeaderName::from_static("traceparent"),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn trace_cache_lookup_sources_and_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let (mut proxy, _kind) = direct_proxy(&conf(
+            &format!(
+                "proxy_cache_path {} keys_zone=tracezone:8k;",
+                cache_root.display()
+            ),
+            "proxy_cache tracezone;\nproxy_cache_valid 200 1m;\nproxy_pass http://127.0.0.1:1;",
+        ));
+        let zone = CacheZone::open(
+            "trace-zone".to_string(),
+            8 * 1024,
+            cache_root,
+            Some(1024 * 1024),
+            None,
+            vec![2, 2],
+        );
+        proxy.cache = Some(Arc::clone(&zone));
+
+        zone.store("disk", &cached_payload(b"diskbody")).await;
+        let disk_path = zone.file_path(&cache_hash("disk")).unwrap();
+        {
+            let mut state = lock(&zone.state);
+            state.remove_hot(&disk_path);
+        }
+        zone.store("hot", &cached_payload(b"hotbody")).await;
+        zone.store("stale", &cached_payload_with(200, 0, b"stalebody"))
+            .await;
+        let large = large_body(100 * 1024, 9);
+        zone.store("large", &cached_payload(&large)).await;
+
+        let (root, capture) = trace::build_test_root("http.request", 101, None, true, 1_000, 64);
+        trace::in_context(root.context(), async {
+            assert!(lookup_cache(
+                &proxy,
+                &direct_ctx(Some("secret-cache-key")),
+                &Method::GET,
+                true
+            )
+            .await
+            .is_none());
+            assert!(
+                lookup_cache(&proxy, &direct_ctx(Some("missing")), &Method::GET, false)
+                    .await
+                    .is_none()
+            );
+            let disk = lookup_cache(&proxy, &direct_ctx(Some("disk")), &Method::GET, false)
+                .await
+                .expect("cold disk hit");
+            assert_eq!(disk.source, FoundSource::Disk);
+            assert_eq!(found_bytes(&disk), b"diskbody");
+            let hot = lookup_cache(&proxy, &direct_ctx(Some("hot")), &Method::GET, false)
+                .await
+                .expect("hot hit");
+            assert_eq!(hot.source, FoundSource::Hot);
+            let head = lookup_cache(&proxy, &direct_ctx(Some("hot")), &Method::HEAD, false)
+                .await
+                .expect("HEAD hot hit");
+            assert!(found_bytes(&head).is_empty());
+            assert_eq!(head.body_len, 7);
+            let stale = lookup_cache(&proxy, &direct_ctx(Some("stale")), &Method::GET, false)
+                .await
+                .expect("stale hit");
+            assert!(!stale.fresh);
+            let large_found = lookup_cache(&proxy, &direct_ctx(Some("large")), &Method::GET, false)
+                .await
+                .expect("large disk hit");
+            assert!(matches!(large_found.body, FoundBody::File(_)));
+        })
+        .await;
+        root.finish();
+
+        let spans = trace_spans(&capture);
+        let lookups: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "cache.lookup")
+            .collect();
+        let outcomes: Vec<_> = lookups.iter().map(|span| span.outcome).collect();
+        assert_eq!(
+            outcomes,
+            vec!["bypass", "miss", "hit_disk", "hit_hot", "hit_hot", "stale", "hit_disk"]
+        );
+        let lengths = [
+            None,
+            None,
+            Some(8),
+            Some(7),
+            Some(7),
+            Some(9),
+            Some(large.len() as i64),
+        ];
+        for (span, expected_len) in lookups.iter().zip(lengths) {
+            assert_eq!(trace_str(span, "cache_zone"), Some("trace-zone"));
+            assert_eq!(trace_int(span, "body_len"), expected_len);
+            assert_eq!(span.kind, trace::SpanKind::Internal);
+        }
+        assert_eq!(trace_bool(lookups[0], "body_len"), None);
+        assert!(!format!("{lookups:?}").contains("secret-cache-key"));
+    }
+
+    #[tokio::test]
+    async fn trace_cache_store_buffered_late_and_across_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false).await;
+        let (proxy, kind) = direct_proxy(&conf(
+            &format!(
+                "proxy_cache_path {} keys_zone=tracezone:8k;",
+                cache_root.display()
+            ),
+            &format!(
+                "proxy_cache tracezone;\nproxy_cache_valid 200 1m;\nproxy_pass http://{};",
+                mock.addr
+            ),
+        ));
+
+        let (root, capture) = trace::build_test_root("http.request", 201, None, true, 1_000, 64);
+        let root_context = root.context();
+        let response = trace::in_context(
+            root_context.clone(),
+            forward_empty(
+                Method::GET,
+                "/first?token=SECRET_QUERY_CANARY",
+                direct_headers(None),
+                &kind,
+                &proxy,
+                direct_ctx(Some("secret-store-key")),
+                "/first",
+            ),
+        )
+        .await;
+        root.finish();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"hello");
+
+        let spans = trace_spans(&capture);
+        let stores: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "cache.store")
+            .collect();
+        assert_eq!(stores.len(), 1, "{spans:?}");
+        let store = stores[0];
+        assert_eq!(store.trace_id, root_context.trace_id);
+        assert_eq!(store.parent_span_id, Some(root_context.span_id));
+        assert_eq!(store.outcome, "complete");
+        assert_eq!(trace_bool(store, "streamed"), Some(false));
+        assert_eq!(trace_int(store, "body_len"), Some(5));
+        assert_eq!(trace_str(store, "cache_zone"), Some("tracezone"));
+        let rendered = format!("{spans:?}");
+        for secret in ["SECRET_QUERY_CANARY", "secret-store-key"] {
+            assert!(!rendered.contains(secret), "{secret}: {rendered}");
+        }
+        let attempts: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "upstream.proxy.attempt")
+            .collect();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "complete");
+
+        let (root2, capture2) = trace::build_test_root("http.request", 202, None, true, 1_000, 64);
+        let root2_context = root2.context();
+        let response2 = trace::in_context(
+            root2_context.clone(),
+            forward_empty(
+                Method::GET,
+                "/second",
+                direct_headers(None),
+                &kind,
+                &proxy,
+                direct_ctx(Some("second-store-key")),
+                "/second",
+            ),
+        )
+        .await;
+        root2.finish();
+        let body2 = response2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body2[..], b"hello");
+        let spans2 = trace_spans(&capture2);
+        let store2 = spans2
+            .iter()
+            .find(|span| span.name == "cache.store")
+            .expect("second cache.store");
+        assert_eq!(store2.outcome, "complete");
+        assert_eq!(store2.trace_id, root2_context.trace_id);
+        assert_eq!(store2.parent_span_id, Some(root2_context.span_id));
+        assert_ne!(store2.trace_id, store.trace_id);
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_cache_stream_store_completes_and_reports_streamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let body = large_body(12_000, 7);
+        let mut wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(&body);
+        let wire: &'static [u8] = Box::leak(wire.into_boxed_slice());
+        let mock = Mock::serve(wire, false).await;
+        let (proxy, kind) = direct_proxy(&conf(
+            &format!(
+                "proxy_cache_path {} keys_zone=tracezone:8k;",
+                cache_root.display()
+            ),
+            &format!(
+                "proxy_cache tracezone;\nproxy_cache_valid 200 1m;\nproxy_pass http://{};",
+                mock.addr
+            ),
+        ));
+        let (root, capture) = trace::build_test_root("http.request", 203, None, true, 1_000, 64);
+        let root_context = root.context();
+        let response = trace::in_context(
+            root_context.clone(),
+            forward_empty(
+                Method::GET,
+                "/stream",
+                direct_headers(None),
+                &kind,
+                &proxy,
+                direct_ctx(Some("stream-key")),
+                "/stream",
+            ),
+        )
+        .await;
+        let got = response.into_body().collect().await.unwrap().to_bytes();
+        root.finish();
+        assert_eq!(got.as_ref(), body.as_slice());
+        let spans = trace_spans(&capture);
+        let store = spans
+            .iter()
+            .find(|span| span.name == "cache.store")
+            .expect("stream cache.store");
+        assert_eq!(store.trace_id, root_context.trace_id);
+        assert_eq!(store.parent_span_id, Some(root_context.span_id));
+        assert_eq!(store.outcome, "complete");
+        assert_eq!(trace_bool(store, "streamed"), Some(true));
+        assert_eq!(trace_int(store, "body_len"), Some(body.len() as i64));
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_cache_store_io_error_and_early_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false).await;
+        let placeholder_cache = dir.path().join("placeholder-cache");
+        let (mut proxy, kind) = direct_proxy(&conf(
+            &format!(
+                "proxy_cache_path {} keys_zone=tracezone:8k;",
+                placeholder_cache.display()
+            ),
+            &format!(
+                "proxy_cache tracezone;\nproxy_cache_valid 200 1m;\nproxy_pass http://{};",
+                mock.addr
+            ),
+        ));
+        let bad_zone = CacheZone::open(
+            "tracezone".to_string(),
+            8 * 1024,
+            blocked,
+            Some(1024 * 1024),
+            None,
+            vec![2, 2],
+        );
+        proxy.cache = Some(Arc::clone(&bad_zone));
+        let (root, capture) = trace::build_test_root("http.request", 204, None, true, 1_000, 64);
+        let response = trace::in_context(
+            root.context(),
+            forward_empty(
+                Method::GET,
+                "/error",
+                direct_headers(None),
+                &kind,
+                &proxy,
+                direct_ctx(Some("error-key")),
+                "/error",
+            ),
+        )
+        .await;
+        let _ = response.into_body().collect().await;
+        root.finish();
+        let spans = trace_spans(&capture);
+        let store = spans
+            .iter()
+            .find(|span| span.name == "cache.store")
+            .expect("error cache.store");
+        assert_eq!(store.outcome, "error");
+        assert_eq!(trace_str(store, "error.kind"), Some("io"));
+        assert_eq!(trace_bool(store, "streamed"), Some(false));
+        assert_eq!(trace_int(store, "body_len"), Some(5));
+
+        let cache_root = dir.path().join("abort-cache");
+        let (proxy_abort, kind_abort) = direct_proxy(&conf(
+            &format!(
+                "proxy_cache_path {} keys_zone=tracezone:8k;",
+                cache_root.display()
+            ),
+            &format!(
+                "proxy_cache tracezone;\nproxy_cache_valid 200 1m;\nproxy_pass http://{};",
+                mock.addr
+            ),
+        ));
+        let (root_abort, capture_abort) =
+            trace::build_test_root("http.request", 205, None, true, 1_000, 64);
+        let response = trace::in_context(
+            root_abort.context(),
+            forward_empty(
+                Method::GET,
+                "/abort",
+                direct_headers(None),
+                &kind_abort,
+                &proxy_abort,
+                direct_ctx(Some("abort-key")),
+                "/abort",
+            ),
+        )
+        .await;
+        root_abort.finish();
+        drop(response);
+        let spans = trace_spans(&capture_abort);
+        let store = spans
+            .iter()
+            .find(|span| span.name == "cache.store")
+            .expect("aborted cache.store");
+        assert_eq!(store.outcome, "aborted");
+        assert_eq!(trace_bool(store, "streamed"), Some(false));
+        assert_eq!(trace_int(store, "body_len"), Some(0));
+        let attempt = spans
+            .iter()
+            .find(|span| span.name == "upstream.proxy.attempt")
+            .expect("aborted attempt");
+        assert_eq!(attempt.outcome, "aborted");
+        let body = spans
+            .iter()
+            .find(|span| span.name == "upstream.response_body")
+            .expect("aborted response_body");
+        assert_eq!(body.outcome, "aborted");
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_upstream_attempt_reuse_hierarchy_and_propagation() {
+        let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true).await;
+        let (proxy, kind) = direct_proxy(&conf(
+            &format!("upstream u {{ server {}; keepalive 2; }}", mock.addr),
+            "proxy_http_version 1.1;\nproxy_pass http://u;",
+        ));
+        let old_traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
+        let (root, capture) = trace::build_test_root("http.request", 301, None, true, 1_000, 64);
+        let root_context = root.context();
+        trace::in_context(root_context.clone(), async {
+            for path in ["/one", "/two"] {
+                let response = forward_empty(
+                    Method::GET,
+                    path,
+                    direct_headers(Some(old_traceparent)),
+                    &kind,
+                    &proxy,
+                    direct_ctx(None),
+                    path,
+                )
+                .await;
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(&body[..], b"ok");
+            }
+        })
+        .await;
+        root.finish();
+
+        let spans = trace_spans(&capture);
+        let mut attempts: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "upstream.proxy.attempt")
+            .collect();
+        attempts.sort_by_key(|span| span.start_unix_nanos);
+        assert_eq!(attempts.len(), 2, "{spans:?}");
+        let peer = mock.addr.to_string();
+        for (index, attempt) in attempts.iter().enumerate() {
+            assert_eq!(attempt.kind, trace::SpanKind::Client);
+            assert_eq!(attempt.parent_span_id, Some(root_context.span_id));
+            assert_eq!(attempt.trace_id, root_context.trace_id);
+            assert_eq!(attempt.outcome, "complete");
+            assert_eq!(trace_int(attempt, "attempt"), Some(1));
+            assert_eq!(trace_str(attempt, "upstream.peer"), Some(peer.as_str()));
+            assert_eq!(trace_bool(attempt, "reused_connection"), Some(index == 1));
+            let children: Vec<_> = spans
+                .iter()
+                .filter(|span| span.parent_span_id == Some(attempt.span_id))
+                .collect();
+            assert!(children
+                .iter()
+                .any(|span| span.name == "upstream.send_headers"));
+            assert!(children
+                .iter()
+                .any(|span| span.name == "upstream.response_headers"));
+            assert!(children
+                .iter()
+                .any(|span| span.name == "upstream.response_body"));
+            let release = children
+                .iter()
+                .find(|span| span.name == "upstream.release_connection")
+                .expect("release_connection");
+            assert_eq!(release.outcome, "reused");
+            assert_eq!(
+                children
+                    .iter()
+                    .filter(|span| span.name == "upstream.connect")
+                    .count(),
+                if index == 0 { 1 } else { 0 }
+            );
+        }
+
+        let (first, second) = {
+            let hits = lock(&mock.hits);
+            (hits[0].to_ascii_lowercase(), hits[1].to_ascii_lowercase())
+        };
+        let expected_first = format!(
+            "traceparent: 00-{}-{}-{:02x}",
+            trace_hex(&attempts[0].trace_id),
+            trace_hex(&attempts[0].span_id),
+            attempts[0].trace_flags
+        );
+        let expected_second = format!(
+            "traceparent: 00-{}-{}-{:02x}",
+            trace_hex(&attempts[1].trace_id),
+            trace_hex(&attempts[1].span_id),
+            attempts[1].trace_flags
+        );
+        assert_eq!(first.matches("traceparent:").count(), 1, "{first}");
+        assert!(first.contains(&expected_first), "{first}");
+        assert!(!first.contains(old_traceparent), "{first}");
+        assert_eq!(second.matches("traceparent:").count(), 1, "{second}");
+        assert!(second.contains(&expected_second), "{second}");
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_disabled_does_not_inject_traceparent() {
+        let mock = Mock::serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            false,
+        )
+        .await;
+        let (proxy, kind) = direct_proxy(&conf("", &format!("proxy_pass http://{};", mock.addr)));
+        let old = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+        let response = forward_empty(
+            Method::GET,
+            "/disabled",
+            direct_headers(Some(old)),
+            &kind,
+            &proxy,
+            direct_ctx(None),
+            "/disabled",
+        )
+        .await;
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"ok");
+        let head = {
+            let hits = lock(&mock.hits);
+            hits[0].to_ascii_lowercase()
+        };
+        assert_eq!(head.matches("traceparent:").count(), 1, "{head}");
+        assert!(head.contains(&format!("traceparent: {old}")), "{head}");
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_upstream_body_timeout_reports_error_kind() {
+        let mock = Mock::run(|mut socket, hits| async move {
+            if let Some((head, _)) = read_message(&mut socket).await {
+                hits.lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(head);
+            }
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789",
+                )
+                .await;
+            let mut tmp = [0u8; 1];
+            let _ = timeout(Duration::from_secs(2), socket.read(&mut tmp)).await;
+        })
+        .await;
+        let (mut proxy, kind) = direct_proxy(&conf_timeouts(
+            "2s",
+            "2s",
+            "2s",
+            &format!("proxy_pass http://{};", mock.addr),
+        ));
+        proxy.read_timeout = Duration::from_millis(100);
+        let (root, capture) = trace::build_test_root("http.request", 302, None, true, 1_000, 64);
+        let response = trace::in_context(
+            root.context(),
+            forward_empty(
+                Method::GET,
+                "/body-timeout",
+                direct_headers(None),
+                &kind,
+                &proxy,
+                direct_ctx(None),
+                "/body-timeout",
+            ),
+        )
+        .await;
+        assert!(response.into_body().collect().await.is_err());
+        root.finish();
+        let spans = trace_spans(&capture);
+        let attempt = spans
+            .iter()
+            .find(|span| span.name == "upstream.proxy.attempt")
+            .expect("attempt");
+        assert_eq!(attempt.outcome, "error");
+        assert_eq!(trace_str(attempt, "error.kind"), Some("timeout"));
+        let headers = spans
+            .iter()
+            .find(|span| span.name == "upstream.response_headers")
+            .expect("response_headers");
+        assert_eq!(headers.outcome, "complete");
+        let body = spans
+            .iter()
+            .find(|span| span.name == "upstream.response_body")
+            .expect("response_body");
+        assert_eq!(body.outcome, "error");
+        assert_eq!(trace_str(body, "error.kind"), Some("timeout"));
+        let release = spans
+            .iter()
+            .find(|span| span.name == "upstream.release_connection")
+            .expect("release_connection");
+        assert_eq!(release.outcome, "error");
+        assert_eq!(trace_str(release, "error.kind"), Some("timeout"));
+        mock.stop().await;
+    }
+
+    #[tokio::test]
+    async fn trace_upstream_ttfb_timeout_reports_send_timeout() {
+        let mock = Mock::run(|socket, _hits| async move {
+            let _socket = socket;
+            sleep(Duration::from_secs(2)).await;
+        })
+        .await;
+        let (mut proxy, kind) = direct_proxy(&conf_timeouts(
+            "2s",
+            "2s",
+            "2s",
+            &format!("proxy_pass http://{};", mock.addr),
+        ));
+        proxy.read_timeout = Duration::from_millis(100);
+        let (root, capture) = trace::build_test_root("http.request", 303, None, true, 1_000, 64);
+        let response = trace::in_context(
+            root.context(),
+            forward_empty(
+                Method::GET,
+                "/ttfb-timeout",
+                direct_headers(None),
+                &kind,
+                &proxy,
+                direct_ctx(None),
+                "/ttfb-timeout",
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        root.finish();
+        let spans = trace_spans(&capture);
+        let attempt = spans
+            .iter()
+            .find(|span| span.name == "upstream.proxy.attempt")
+            .expect("attempt");
+        assert_eq!(attempt.outcome, "error");
+        assert_eq!(trace_str(attempt, "error.kind"), Some("send_timeout"));
+        let headers = spans
+            .iter()
+            .find(|span| span.name == "upstream.response_headers")
+            .expect("response_headers");
+        assert_eq!(headers.outcome, "error");
+        assert_eq!(trace_str(headers, "error.kind"), Some("send_timeout"));
+        assert!(!spans
+            .iter()
+            .any(|span| span.name == "upstream.response_body"));
+        let release = spans
+            .iter()
+            .find(|span| span.name == "upstream.release_connection")
+            .expect("release_connection");
+        assert_eq!(release.outcome, "error");
+        mock.stop().await;
     }
 }

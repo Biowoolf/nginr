@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,9 +17,157 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+use crate::trace::{self, SpanKind};
+
 const MAX_COMMAND: usize = 8 * 1024;
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_PEM: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct End {
+    outcome: &'static str,
+    kind: Option<&'static str>,
+}
+
+impl End {
+    fn complete() -> Self {
+        Self {
+            outcome: "complete",
+            kind: None,
+        }
+    }
+
+    fn error(kind: &'static str) -> Self {
+        Self {
+            outcome: "error",
+            kind: Some(kind),
+        }
+    }
+
+    fn aborted(kind: &'static str) -> Self {
+        Self {
+            outcome: "aborted",
+            kind: Some(kind),
+        }
+    }
+}
+
+struct TunnelReport {
+    end: End,
+    bytes_tx: u64,
+    bytes_rx: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AuthOutcome {
+    backend: Option<SocketAddr>,
+    status: Option<u16>,
+    error_kind: Option<&'static str>,
+}
+
+impl AuthOutcome {
+    fn success(backend: SocketAddr, status: u16) -> Self {
+        Self {
+            backend: Some(backend),
+            status: Some(status),
+            error_kind: None,
+        }
+    }
+
+    fn failure(kind: &'static str) -> Self {
+        Self {
+            backend: None,
+            status: None,
+            error_kind: Some(kind),
+        }
+    }
+
+    fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
+    }
+}
+
+enum ConnectAttempt {
+    Cancelled,
+    Timeout,
+    Failed,
+    Connected(TcpStream),
+}
+
+fn apply_end(span: &mut trace::Span, end: End) {
+    if !span.is_recording() {
+        return;
+    }
+    if let Some(kind) = end.kind {
+        span.set_str("error.kind", kind);
+        if end.outcome == "error" {
+            span.set_bool("error", true);
+        }
+    }
+}
+
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Счётчик байтов обоих направлений туннеля. Создаётся только при
+/// записываемом span; при выключенной трассировке используется старый путь.
+struct Counted<T> {
+    inner: T,
+    read: Arc<AtomicU64>,
+    written: Arc<AtomicU64>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll {
+            let added = buf.filled().len().saturating_sub(before);
+            if added > 0 {
+                this.read.fetch_add(added as u64, Ordering::Relaxed);
+            }
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(added)) = &poll {
+            if *added > 0 {
+                this.written.fetch_add(*added as u64, Ordering::Relaxed);
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -149,20 +297,19 @@ struct State {
 
 enum Command {
     Line(String),
-    TooLong,
-    End,
+    TooLong(End),
+    End(End),
 }
 
-#[derive(PartialEq, Eq)]
 enum Talk {
     Upgrade,
-    Stop,
+    Stop(End),
 }
 
 enum Action {
     Continue,
     Upgrade,
-    Stop,
+    Stop(End),
 }
 
 pub(crate) fn server_tls(
@@ -271,22 +418,85 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
         peer,
         session,
     } = incoming;
-    tracing::debug!(%peer, protocol = session.protocol.as_str(), "почта");
-    if talk(&mut socket, false, true, &session, peer, &shutdown).await == Talk::Upgrade {
-        let Some(config) = session.tls.clone() else {
-            return;
-        };
-        let acceptor = tokio_rustls::TlsAcceptor::from(config);
-        let accepted = tokio::select! {
-            () = shutdown.cancelled() => return,
-            result = timeout(session.command_timeout, acceptor.accept(socket)) => result,
-        };
-        let Ok(Ok(mut tls)) = accepted else {
-            tracing::debug!(%peer, "starttls");
-            return;
-        };
-        let _ = talk(&mut tls, true, false, &session, peer, &shutdown).await;
+    let mut span = trace::start_root("mail.session", 0);
+    if span.is_recording() {
+        span.set_bool("background", true);
+        span.set_str("protocol", session.protocol.as_str());
+        span.set_str("client.addr", peer.to_string());
     }
+    let context = span.context();
+    let (end, starttls) = trace::in_context(context, async {
+        tracing::debug!(%peer, protocol = session.protocol.as_str(), "почта");
+        let mut starttls = false;
+        let end = match talk(&mut socket, false, true, &session, peer, &shutdown).await {
+            Talk::Upgrade => {
+                let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
+                if handshake.is_recording() {
+                    handshake.set_bool("mtls", false);
+                }
+                let Some(config) = session.tls.clone() else {
+                    if handshake.is_recording() {
+                        handshake.record_error("tls");
+                    }
+                    handshake.finish_with("error");
+                    return (End::error("tls"), false);
+                };
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                let accepted = tokio::select! {
+                    () = shutdown.cancelled() => {
+                        if handshake.is_recording() {
+                            handshake.set_str("error.kind", "cancel");
+                        }
+                        handshake.finish_with("aborted");
+                        return (End::aborted("cancel"), false);
+                    }
+                    result = timeout(session.command_timeout, acceptor.accept(socket)) => result,
+                };
+                let mut tls = match accepted {
+                    Ok(Ok(tls)) => tls,
+                    Ok(Err(_)) => {
+                        if handshake.is_recording() {
+                            handshake.record_error("tls");
+                        }
+                        handshake.finish_with("error");
+                        tracing::debug!(%peer, "starttls");
+                        return (End::error("tls"), false);
+                    }
+                    Err(_) => {
+                        if handshake.is_recording() {
+                            handshake.record_error("timeout");
+                        }
+                        handshake.finish_with("error");
+                        tracing::debug!(%peer, "starttls");
+                        return (End::error("timeout"), false);
+                    }
+                };
+                if handshake.is_recording() {
+                    let connection = tls.get_ref().1;
+                    handshake.set_str(
+                        "version",
+                        crate::tls::version_name(connection.protocol_version()),
+                    );
+                    handshake.set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
+                }
+                handshake.finish_with("complete");
+                starttls = true;
+                match talk(&mut tls, true, false, &session, peer, &shutdown).await {
+                    Talk::Stop(end) => end,
+                    Talk::Upgrade => End::aborted("protocol"),
+                }
+            }
+            Talk::Stop(end) => end,
+        };
+        (end, starttls)
+    })
+    .await;
+    if span.is_recording() {
+        span.set_bool("starttls", starttls);
+        span.set_bool("tls", starttls);
+    }
+    apply_end(&mut span, end);
+    span.finish_with(end.outcome);
 }
 
 async fn talk<S>(
@@ -301,13 +511,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if greet {
-        let greeting = match session.protocol {
+        let mut greeting = trace::start_child("mail.greeting", SpanKind::Internal);
+        let greeting_text = match session.protocol {
             Protocol::Smtp => smtp_greeting(session.server_name.as_deref()),
             other => other.greeting().to_string(),
         };
-        if !send(io, &greeting, session.command_timeout).await {
-            return Talk::Stop;
+        let sent = send(io, &greeting_text, session.command_timeout).await;
+        if greeting.is_recording() && !sent {
+            greeting.record_error("io");
         }
+        if !sent {
+            greeting.finish_with("error");
+            return Talk::Stop(End::error("io"));
+        }
+        greeting.finish_with("complete");
     }
     let mut state = State {
         errors: 0,
@@ -317,16 +534,16 @@ where
     };
     loop {
         if shutdown.is_cancelled() {
-            return Talk::Stop;
+            return Talk::Stop(End::aborted("cancel"));
         }
         let line = match read_command(io, session.command_timeout, shutdown).await {
             Command::Line(text) => text,
-            Command::TooLong | Command::End => return Talk::Stop,
+            Command::TooLong(end) | Command::End(end) => return Talk::Stop(end),
         };
         match dispatch(io, &line, secure, session, peer, shutdown, &mut state).await {
             Action::Continue => {}
             Action::Upgrade => return Talk::Upgrade,
-            Action::Stop => return Talk::Stop,
+            Action::Stop(end) => return Talk::Stop(end),
         }
     }
 }
@@ -399,12 +616,12 @@ where
             if send(io, &format!("{tag} OK\r\n"), session.command_timeout).await {
                 Action::Continue
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         Some("LOGOUT") if tokens.len() == 2 => {
             let _ = send(io, &format!("{tag} OK\r\n"), session.command_timeout).await;
-            Action::Stop
+            Action::Stop(End::complete())
         }
         _ => fail_line(io, state, session, &format!("{tag} BAD\r\n")).await,
     }
@@ -426,7 +643,7 @@ where
     if send(io, &format!("{tag} OK\r\n"), session.command_timeout).await {
         Action::Upgrade
     } else {
-        Action::Stop
+        Action::Stop(End::error("io"))
     }
 }
 
@@ -451,7 +668,7 @@ where
             if send(io, "+OK\r\n", session.command_timeout).await {
                 Action::Upgrade
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         "USER" if !rest.is_empty() => {
@@ -463,7 +680,7 @@ where
             if send(io, "+OK\r\n", session.command_timeout).await {
                 Action::Continue
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         "PASS" => {
@@ -489,12 +706,12 @@ where
             if send(io, "+OK\r\n", session.command_timeout).await {
                 Action::Continue
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         "QUIT" if rest.is_empty() => {
             let _ = send(io, "+OK\r\n", session.command_timeout).await;
-            Action::Stop
+            Action::Stop(End::complete())
         }
         _ => fail_line(io, state, session, "-ERR\r\n").await,
     }
@@ -520,7 +737,7 @@ where
             if send(io, &text, session.command_timeout).await {
                 Action::Continue
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         "STARTTLS" if rest.is_empty() => {
@@ -533,7 +750,7 @@ where
             if send(io, "220 nginr\r\n", session.command_timeout).await {
                 Action::Upgrade
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         "AUTH" => {
@@ -549,19 +766,19 @@ where
             if send(io, "250 nginr\r\n", session.command_timeout).await {
                 Action::Continue
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         "RSET" if state.hello => {
             if send(io, "250 nginr\r\n", session.command_timeout).await {
                 Action::Continue
             } else {
-                Action::Stop
+                Action::Stop(End::error("io"))
             }
         }
         "QUIT" => {
             let _ = send(io, "221 nginr\r\n", session.command_timeout).await;
-            Action::Stop
+            Action::Stop(End::complete())
         }
         _ => fail_line(io, state, session, "500 nginr\r\n").await,
     }
@@ -607,10 +824,11 @@ where
     let user_b64 = if let Some(initial) = initial {
         initial
     } else if !send(io, "334 VXNlcm5hbWU6\r\n", session.command_timeout).await {
-        return Action::Stop;
+        return Action::Stop(End::error("io"));
     } else {
-        let Command::Line(line) = read_command(io, session.command_timeout, shutdown).await else {
-            return Action::Stop;
+        let line = match read_command(io, session.command_timeout, shutdown).await {
+            Command::Line(line) => line,
+            Command::TooLong(end) | Command::End(end) => return Action::Stop(end),
         };
         line
     };
@@ -619,10 +837,11 @@ where
         return fail_line(io, state, session, "535 nginr\r\n").await;
     };
     if !send(io, "334 UGFzc3dvcmQ6\r\n", session.command_timeout).await {
-        return Action::Stop;
+        return Action::Stop(End::error("io"));
     }
-    let Command::Line(pass_b64) = read_command(io, session.command_timeout, shutdown).await else {
-        return Action::Stop;
+    let pass_b64 = match read_command(io, session.command_timeout, shutdown).await {
+        Command::Line(line) => line,
+        Command::TooLong(end) | Command::End(end) => return Action::Stop(end),
     };
     let Some(pass) = crate::access::base64_decode(&pass_b64).and_then(|bytes| utf8_clean(&bytes))
     else {
@@ -652,10 +871,11 @@ where
     let raw = if let Some(initial) = initial {
         initial
     } else if !send(io, "334\r\n", session.command_timeout).await {
-        return Action::Stop;
+        return Action::Stop(End::error("io"));
     } else {
-        let Command::Line(line) = read_command(io, session.command_timeout, shutdown).await else {
-            return Action::Stop;
+        let line = match read_command(io, session.command_timeout, shutdown).await {
+            Command::Line(line) => line,
+            Command::TooLong(end) | Command::End(end) => return Action::Stop(end),
         };
         line
     };
@@ -683,19 +903,70 @@ async fn login<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(backend) = auth_exchange(session, peer, &attempt, shutdown).await else {
-        let _ = send(io, reject, session.command_timeout).await;
-        return Action::Stop;
-    };
-    let connected = tokio::select! {
-        () = shutdown.cancelled() => None,
-        result = timeout(session.command_timeout, TcpStream::connect(backend)) => {
-            result.ok().and_then(Result::ok)
+    let mut auth_span = trace::start_child("mail.auth_backend", SpanKind::Client);
+    let auth = auth_exchange(session, peer, &attempt, shutdown).await;
+    if auth_span.is_recording() {
+        if let Some(status) = auth.status {
+            auth_span.set_i64("http.response.status_code", i64::from(status));
         }
-    };
-    let Some(mut upstream) = connected else {
+    }
+    let Some(backend) = auth.backend else {
+        let kind = auth.error_kind.unwrap_or("auth");
+        if auth_span.is_recording() {
+            if kind == "cancel" {
+                auth_span.set_str("error.kind", kind);
+            } else {
+                auth_span.record_error(kind);
+            }
+        }
+        if kind == "cancel" {
+            auth_span.finish_with("aborted");
+            let _ = send(io, reject, session.command_timeout).await;
+            return Action::Stop(End::aborted("cancel"));
+        }
+        auth_span.finish_with("error");
         let _ = send(io, reject, session.command_timeout).await;
-        return Action::Stop;
+        return Action::Stop(End::error(kind));
+    };
+    auth_span.finish_with("complete");
+    let mut connect_span = trace::start_child("mail.backend_connect", SpanKind::Client);
+    let connected = tokio::select! {
+        () = shutdown.cancelled() => ConnectAttempt::Cancelled,
+        result = timeout(session.command_timeout, TcpStream::connect(backend)) => match result {
+            Err(_) => ConnectAttempt::Timeout,
+            Ok(Err(_)) => ConnectAttempt::Failed,
+            Ok(Ok(stream)) => ConnectAttempt::Connected(stream),
+        },
+    };
+    let mut upstream = match connected {
+        ConnectAttempt::Connected(stream) => {
+            connect_span.finish_with("complete");
+            stream
+        }
+        ConnectAttempt::Cancelled => {
+            if connect_span.is_recording() {
+                connect_span.set_str("error.kind", "cancel");
+            }
+            connect_span.finish_with("aborted");
+            let _ = send(io, reject, session.command_timeout).await;
+            return Action::Stop(End::aborted("cancel"));
+        }
+        ConnectAttempt::Timeout => {
+            if connect_span.is_recording() {
+                connect_span.record_error("timeout");
+            }
+            connect_span.finish_with("error");
+            let _ = send(io, reject, session.command_timeout).await;
+            return Action::Stop(End::error("timeout"));
+        }
+        ConnectAttempt::Failed => {
+            if connect_span.is_recording() {
+                connect_span.record_error("connect");
+            }
+            connect_span.finish_with("error");
+            let _ = send(io, reject, session.command_timeout).await;
+            return Action::Stop(End::error("connect"));
+        }
     };
     crate::http::disable_nagle(&upstream);
     let wrote = timeout(
@@ -703,12 +974,32 @@ where
         upstream.write_all(&attempt.prelude),
     )
     .await;
-    if !matches!(wrote, Ok(Ok(()))) {
+    let failed = match wrote {
+        Ok(Ok(())) => None,
+        Err(_) => Some("timeout"),
+        Ok(Err(_)) => Some("io"),
+    };
+    if let Some(kind) = failed {
         let _ = send(io, reject, session.command_timeout).await;
-        return Action::Stop;
+        return Action::Stop(End::error(kind));
     }
-    splice(io, &mut upstream, session.proxy_timeout, shutdown).await;
-    Action::Stop
+    let mut tunnel_span = trace::start_child("mail.tunnel", SpanKind::Client);
+    let recording = trace::current().is_some_and(|context| context.is_recording());
+    let report = splice(
+        io,
+        &mut upstream,
+        session.proxy_timeout,
+        shutdown,
+        recording,
+    )
+    .await;
+    if tunnel_span.is_recording() {
+        tunnel_span.set_i64("bytes_tx", saturating_i64(report.bytes_tx));
+        tunnel_span.set_i64("bytes_rx", saturating_i64(report.bytes_rx));
+    }
+    apply_end(&mut tunnel_span, report.end);
+    tunnel_span.finish_with(report.end.outcome);
+    Action::Stop(report.end)
 }
 
 async fn auth_exchange(
@@ -716,39 +1007,61 @@ async fn auth_exchange(
     peer: SocketAddr,
     attempt: &Attempt,
     shutdown: &CancellationToken,
-) -> Option<SocketAddr> {
-    if shutdown.is_cancelled() || !header_safe(&attempt.user) || !header_safe(&attempt.pass) {
-        return None;
+) -> AuthOutcome {
+    if shutdown.is_cancelled() {
+        return AuthOutcome::failure("cancel");
     }
-    let request = auth_request(session, peer, attempt)?;
+    if !header_safe(&attempt.user) || !header_safe(&attempt.pass) {
+        return AuthOutcome::failure("invalid");
+    }
+    let Some(request) = auth_request(session, peer, attempt) else {
+        return AuthOutcome::failure("invalid");
+    };
     let deadline = tokio::time::Instant::now() + session.auth_timeout;
     let mut stream = tokio::select! {
-        () = shutdown.cancelled() => return None,
+        () = shutdown.cancelled() => return AuthOutcome::failure("cancel"),
         result = timeout_at(deadline, TcpStream::connect(session.auth_addr)) => {
-            result.ok()?.ok()?
+            match result {
+                Err(_) => return AuthOutcome::failure("timeout"),
+                Ok(Err(_)) => return AuthOutcome::failure("connect"),
+                Ok(Ok(stream)) => stream,
+            }
         }
     };
     crate::http::disable_nagle(&stream);
-    timeout_at(deadline, stream.write_all(&request))
-        .await
-        .ok()?
-        .ok()?;
-    let head = read_http_head(&mut stream, deadline).await?;
-    let (status, headers) = parse_status(&head)?;
+    match timeout_at(deadline, stream.write_all(&request)).await {
+        Err(_) => return AuthOutcome::failure("timeout"),
+        Ok(Err(_)) => return AuthOutcome::failure("io"),
+        Ok(Ok(())) => {}
+    }
+    let Some(head) = read_http_head(&mut stream, deadline).await else {
+        return AuthOutcome::failure("protocol");
+    };
+    let Some((status, headers)) = parse_status(&head) else {
+        return AuthOutcome::failure("protocol");
+    };
     if status != 200 {
-        return None;
+        return AuthOutcome::failure("auth_rejected").with_status(status);
     }
-    if header_value(&headers, "Auth-Status")? != "OK" {
-        return None;
+    if header_value(&headers, "Auth-Status") != Some("OK") {
+        return AuthOutcome::failure("auth_rejected").with_status(status);
     }
-    let server = header_value(&headers, "Auth-Server")?;
-    let port = header_value(&headers, "Auth-Port")?;
-    let ip: IpAddr = server.parse().ok()?;
-    let port: u16 = port.parse().ok()?;
+    let Some(server) = header_value(&headers, "Auth-Server") else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
+    let Some(port) = header_value(&headers, "Auth-Port") else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
+    let Ok(ip) = server.parse::<IpAddr>() else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return AuthOutcome::failure("protocol").with_status(status);
+    };
     if port == 0 {
-        return None;
+        return AuthOutcome::failure("protocol").with_status(status);
     }
-    Some(SocketAddr::new(ip, port))
+    AuthOutcome::success(SocketAddr::new(ip, port), status)
 }
 
 fn auth_request(session: &Session, peer: SocketAddr, attempt: &Attempt) -> Option<Vec<u8>> {
@@ -838,13 +1151,53 @@ async fn splice<C, U>(
     upstream: &mut U,
     limit: Duration,
     shutdown: &CancellationToken,
-) where
+    recording: bool,
+) -> TunnelReport
+where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::select! {
-        () = shutdown.cancelled() => {}
-        _ = timeout(limit, tokio::io::copy_bidirectional(client, upstream)) => {}
+    if recording {
+        let bytes_tx = Arc::new(AtomicU64::new(0));
+        let bytes_rx = Arc::new(AtomicU64::new(0));
+        let mut client = Counted {
+            inner: client,
+            read: Arc::clone(&bytes_tx),
+            written: Arc::clone(&bytes_rx),
+        };
+        let end = tokio::select! {
+            () = shutdown.cancelled() => End::aborted("cancel"),
+            result = timeout(limit, tokio::io::copy_bidirectional(&mut client, upstream)) => {
+                match result {
+                    Ok(Ok(_)) => End::complete(),
+                    Ok(Err(_)) => End::error("io"),
+                    Err(_) => End::error("timeout"),
+                }
+            }
+        };
+        TunnelReport {
+            end,
+            bytes_tx: bytes_tx.load(Ordering::Relaxed),
+            bytes_rx: bytes_rx.load(Ordering::Relaxed),
+        }
+    } else {
+        let end = tokio::select! {
+            () = shutdown.cancelled() => End::aborted("cancel"),
+            result = timeout(limit, tokio::io::copy_bidirectional(client, upstream)) => {
+                match result {
+                    Ok(Ok((tx, rx))) => {
+                        return TunnelReport { end: End::complete(), bytes_tx: tx, bytes_rx: rx };
+                    }
+                    Ok(Err(_)) => End::error("io"),
+                    Err(_) => End::error("timeout"),
+                }
+            }
+        };
+        TunnelReport {
+            end,
+            bytes_tx: 0,
+            bytes_rx: 0,
+        }
     }
 }
 
@@ -867,8 +1220,10 @@ where
 {
     let wrote = send(io, line, session.command_timeout).await;
     state.errors = state.errors.saturating_add(1);
-    if !wrote || state.errors >= session.max_errors {
-        Action::Stop
+    if !wrote {
+        Action::Stop(End::error("io"))
+    } else if state.errors >= session.max_errors {
+        Action::Stop(End::error("protocol"))
     } else {
         Action::Continue
     }
@@ -882,7 +1237,7 @@ where
     let mut byte = [0u8; 1];
     loop {
         let read = tokio::select! {
-            () = shutdown.cancelled() => return Command::End,
+            () = shutdown.cancelled() => return Command::End(End::aborted("cancel")),
             result = timeout(limit, io.read(&mut byte)) => result,
         };
         match read {
@@ -891,7 +1246,7 @@ where
                 if buf.ends_with(b"\r\n") {
                     buf.truncate(buf.len() - 2);
                     if buf.len() > MAX_COMMAND {
-                        return Command::TooLong;
+                        return Command::TooLong(End::error("bad_request"));
                     }
                     return match String::from_utf8(buf) {
                         Ok(text) => Command::Line(text),
@@ -900,10 +1255,13 @@ where
                 }
                 // 8 КиБ текста и ещё один `\r`, пока не пришёл `\n`.
                 if buf.len() > MAX_COMMAND + 1 {
-                    return Command::TooLong;
+                    return Command::TooLong(End::error("bad_request"));
                 }
             }
-            _ => return Command::End,
+            Ok(Ok(0)) => return Command::End(End::aborted("client_closed")),
+            Ok(Ok(_)) => return Command::End(End::aborted("client_closed")),
+            Ok(Err(_)) => return Command::End(End::error("io")),
+            Err(_) => return Command::End(End::error("timeout")),
         }
     }
 }
@@ -1545,5 +1903,102 @@ mod tests {
             "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol smtp; server_name compare.local; auth_http http://127.0.0.1:9/a; } }\n",
         );
         assert!(loaded.is_empty(), "{loaded}");
+    }
+    #[tokio::test]
+    async fn trace_mail_session_children_are_safe() {
+        let lab = Lab::open("OK").await;
+        let session = Arc::new(Session {
+            protocol: Protocol::Imap,
+            auth_addr: lab.auth_addr,
+            auth_host: "auth.local".into(),
+            auth_path: "/auth".into(),
+            auth_timeout: Duration::from_secs(2),
+            command_timeout: Duration::from_secs(2),
+            proxy_timeout: Duration::from_millis(500),
+            max_errors: 3,
+            starttls: StartTls::Off,
+            tls: None,
+            server_name: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pass = pass_sample();
+        let client = tokio::spawn(async move {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(read_line(&mut socket).await, "* OK nginr");
+            socket
+                .write_all(format!("a1 LOGIN alice {pass}\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(read_line(&mut socket).await, "READY");
+        });
+        let (socket, peer) = listener.accept().await.unwrap();
+        let incoming = Incoming {
+            socket,
+            peer,
+            session,
+        };
+        let shutdown = CancellationToken::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let (mut root, capture) =
+            crate::trace::build_test_root("mail.session", 0, None, true, 0, 64);
+        root.set_bool("background", true);
+        root.set_str("protocol", "imap");
+        let root_span_id = root.context().span_id;
+        let context = root.context();
+        let driven = timeout(
+            Duration::from_secs(4),
+            trace::in_context(context, async {
+                drive(incoming, shutdown, active).await;
+            }),
+        )
+        .await;
+        assert!(driven.is_ok(), "mail.session не завершилась");
+        root.finish_with("complete");
+        timeout(Duration::from_secs(2), client)
+            .await
+            .unwrap()
+            .unwrap();
+        lab.shutdown().await;
+        let batches = capture.lock().unwrap_or_else(|err| err.into_inner());
+        let spans = &batches[0].spans;
+        for name in [
+            "mail.greeting",
+            "mail.auth_backend",
+            "mail.backend_connect",
+            "mail.tunnel",
+        ] {
+            let span = spans
+                .iter()
+                .find(|span| span.name == name)
+                .unwrap_or_else(|| panic!("нет {name}"));
+            assert_eq!(span.parent_span_id, Some(root_span_id), "{name}");
+            assert_eq!(span.outcome, "complete", "{name}");
+            for attribute in &span.attributes {
+                let rendered = format!("{:?}", attribute.value);
+                assert!(!rendered.contains("alice"), "{attribute:?}");
+                assert!(!rendered.contains(pass), "{attribute:?}");
+                assert!(!rendered.contains("s3cret"), "{attribute:?}");
+            }
+        }
+        let auth = spans
+            .iter()
+            .find(|span| span.name == "mail.auth_backend")
+            .unwrap();
+        assert!(auth.attributes.iter().any(|attribute| {
+            attribute.key == "http.response.status_code"
+                && attribute.value == crate::trace::AttributeValue::Int(200)
+        }));
+        let tunnel = spans
+            .iter()
+            .find(|span| span.name == "mail.tunnel")
+            .unwrap();
+        assert!(tunnel.attributes.iter().any(|attribute| {
+            attribute.key == "bytes_rx"
+                && matches!(
+                    attribute.value,
+                    crate::trace::AttributeValue::Int(bytes) if bytes >= 7
+                )
+        }));
     }
 }

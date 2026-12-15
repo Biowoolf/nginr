@@ -14,6 +14,8 @@ use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
 pub struct TlsSetup {
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) slots: Arc<CertSlots>,
+    /// Для этого listener настроена проверка клиентского сертификата.
+    pub(crate) client_auth: bool,
 }
 
 impl std::fmt::Debug for TlsSetup {
@@ -114,6 +116,28 @@ pub(crate) fn quic_rustls(setup: &TlsSetup) -> Result<ServerConfig, String> {
     Ok(config)
 }
 
+/// Безопасная метка версии TLS для атрибутов спанов. Не печатает ошибки,
+/// сертификаты или другие данные рукопожатия.
+pub(crate) fn version_name(version: Option<rustls::ProtocolVersion>) -> &'static str {
+    match version {
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        _ => "unknown",
+    }
+}
+
+/// ALPN только из короткого allowlist; произвольные байты сервера не попадают
+/// в атрибуты.
+pub(crate) fn alpn_name(protocol: Option<&[u8]>) -> &'static str {
+    match protocol {
+        Some(b"h2") => "h2",
+        Some(b"http/1.1") => "http/1.1",
+        Some(b"h3") => "h3",
+        Some(_) => "other",
+        None => "none",
+    }
+}
+
 fn finish(
     slots: Arc<CertSlots>,
     tls12: bool,
@@ -151,6 +175,7 @@ fn finish(
     Ok(TlsSetup {
         config: Arc::new(config),
         slots,
+        client_auth: client_ca.is_some(),
     })
 }
 

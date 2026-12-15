@@ -13,6 +13,7 @@ h3-quinn = "0.0.12"
 http-body-util = { version = "0.1.5", features = ["full"] }
 hyper = { version = "1.13.1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+h2 = "0.4.16"
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
 rcgen = { version = "0.14.12", features = ["x509-parser"] }
 md-5 = "0.10"
@@ -41,5 +42,4 @@ maxminddb = { version = "0.34", default-features = false }
 unsafe_code = "forbid"
 
 [dev-dependencies]
-h2 = "0.4.16"
 tempfile = "3.27.0"
