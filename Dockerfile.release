@@ -1,0 +1,91 @@
+# syntax=docker/dockerfile:1
+#
+# Release image for nginr. This is deliberately separate from the bench image
+# under docker/bench: only the release binary, CA certificates, a non-root
+# account and the default config/site end up in the runtime layer.
+#
+# Build with scripts/build-oci.ps1 (Windows) or scripts/build-oci.sh (Linux),
+# or see packaging/oci/README.md for direct docker buildx commands.
+
+ARG VERSION=0.0.0-dev
+ARG NGINR_BUILD_COMMIT=unknown
+
+FROM rust:1.100.1-bookworm AS builder
+ARG VERSION
+ARG NGINR_BUILD_COMMIT
+
+WORKDIR /build
+
+# rust-toolchain.toml asks for Rust 1.100.1 (the same version as the image
+# tag). Resolve it once in its own layer so cargo does not have to sync
+# components again whenever src/ changes. No digest is invented here: pin the
+# image by tag until release engineering adds a reviewed digest.
+COPY rust-toolchain.toml ./
+RUN rustup show active-toolchain
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+# --locked guarantees that the checked-in Cargo.lock is used. The commit is
+# embedded at compile time by cli.rs via option_env!("NGINR_BUILD_COMMIT");
+# only 7..64 hexadecimal characters are accepted by the binary.
+RUN NGINR_BUILD_COMMIT="${NGINR_BUILD_COMMIT}" \
+    cargo build --locked --release --bin nginr
+
+FROM debian:bookworm-slim AS runtime
+ARG VERSION
+ARG NGINR_BUILD_COMMIT
+
+LABEL org.opencontainers.image.title="nginr" \
+      org.opencontainers.image.description="nginx-compatible web server and reverse proxy" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${NGINR_BUILD_COMMIT}" \
+      org.opencontainers.image.source="https://gitlab.biowoolf.ru/pet-projects/system-soft/nginr"
+
+# ca-certificates is needed for outbound TLS (rustls uses the bundled
+# webpki-roots, but system roots are still useful for tools/tests). It is the
+# only package installed explicitly; apt pulls its Debian dependencies. No
+# package lists, compiler or toolchain are left behind.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Fixed non-root identity. The home directory is /var/lib/nginr but is not
+# created by useradd here; the explicit install below sets its ownership.
+RUN groupadd --gid 10001 nginr \
+ && useradd --uid 10001 --gid 10001 --no-create-home \
+      --home-dir /var/lib/nginr --shell /usr/sbin/nologin nginr \
+ && install -d -o root -g root -m 0755 /etc/nginr \
+ && install -d -o 10001 -g 10001 -m 0750 /var/lib/nginr \
+ && install -d -o 10001 -g 10001 -m 0750 /var/lib/nginr/www \
+ && install -d -o 10001 -g 10001 -m 0750 /var/lib/nginr/cache
+
+COPY --from=builder /build/target/release/nginr /usr/sbin/nginr
+COPY --chown=root:root --chmod=0644 packaging/oci/nginr.conf /etc/nginr/nginr.conf
+COPY --chown=10001:10001 --chmod=0644 packaging/oci/www/index.html /var/lib/nginr/www/index.html
+
+RUN chmod 0755 /usr/sbin/nginr
+
+# The server does not need the root filesystem: log files are stdout/stderr,
+# the pid is managed by Docker, and mutable site/cache data lives on this
+# volume. /tmp can be mounted as tmpfs by the runtime. /var/lib/nginr is also
+# used as the container home directory for applications that need $HOME.
+ENV HOME=/var/lib/nginr
+# Keep tracing output plain (no ANSI escapes) when logs are collected from
+# stdout/stderr by Docker, systemd or a Kubernetes runtime.
+ENV NO_COLOR=1
+VOLUME ["/var/lib/nginr"]
+
+EXPOSE 8080/tcp
+# Optional: configure a TLS/HTTP3 listener before publishing these ports.
+EXPOSE 8443/tcp 8443/udp
+
+USER 10001:10001
+STOPSIGNAL SIGTERM
+
+# The binary is PID 1 and handles SIGTERM itself (graceful shutdown). There is
+# intentionally no default HEALTHCHECK: metrics/health are opt-in via
+# NGINR_METRICS_LISTEN and NGINR_METRICS_TOKEN, and the image deliberately
+# contains no curl/wget. See packaging/oci/README.md.
+ENTRYPOINT ["/usr/sbin/nginr"]
+CMD ["/etc/nginr/nginr.conf"]

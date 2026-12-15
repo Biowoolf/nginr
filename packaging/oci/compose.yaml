@@ -1,0 +1,37 @@
+# Example for the prebuilt release image:
+#   docker compose -f packaging/oci/compose.yaml up -d
+#
+# Build the image first with scripts/build-oci.* (or set NGINR_IMAGE to an
+# image reference you already built/pulled). No registry credentials are
+# stored here; use `docker login` separately.
+name: nginr-oci-example
+
+services:
+  nginr:
+    image: ${NGINR_IMAGE:-nginr:dev}
+    # The entrypoint is /usr/sbin/nginr; CMD already points at this file.
+    command: ["/etc/nginr/nginr.conf"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - nginr-data:/var/lib/nginr
+      # Optional read-only override for the default config:
+      # - ./nginr.conf:/etc/nginr/nginr.conf:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s
+    restart: unless-stopped
+    # Logs are emitted on stdout/stderr; read them with:
+    #   docker compose -f packaging/oci/compose.yaml logs -f nginr
+    #
+    # /healthz is opt-in. See packaging/oci/README.md for the
+    # NGINR_METRICS_LISTEN + NGINR_METRICS_TOKEN example. Do not bake a token
+    # into this file or into the image.
+
+volumes:
+  nginr-data:

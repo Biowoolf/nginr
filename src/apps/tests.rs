@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use super::fastcgi::{fcgi_record, FCGI_END, FCGI_STDOUT};
+use super::fastcgi::{fcgi_record, FCGI_END, FCGI_STDIN, FCGI_STDOUT};
 use super::scgi::build_scgi;
 use super::uwsgi::build_uwsgi;
 use super::{Kind, Param, Spec};
@@ -240,6 +240,225 @@ fn fcgi_stdout(text: &str) -> Vec<u8> {
     out
 }
 
+const FCGI_PAGE: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\npool-ok";
+const FCGI_FAILOVER: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nfailover-ok";
+
+/// Читает один FastCGI-запрос из постоянного соединения: все записи до
+/// пустого FCGI_STDIN включительно. None — EOF/ошибка (сервер закрыл conn).
+async fn read_fcgi_request(socket: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut raw = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        socket.read_exact(&mut header).await.ok()?;
+        let kind = header[1];
+        let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
+        let pad = usize::from(header[6]);
+        let mut rest = vec![0u8; len + pad];
+        socket.read_exact(&mut rest).await.ok()?;
+        raw.extend_from_slice(&header);
+        raw.extend_from_slice(&rest);
+        if kind == FCGI_STDIN && len == 0 {
+            return Some(raw);
+        }
+    }
+}
+
+/// Собрать содержимое FCGI_STDIN-записей запроса.
+fn fcgi_stdin(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= raw.len() {
+        let kind = raw[pos + 1];
+        let len = usize::from(u16::from_be_bytes([raw[pos + 4], raw[pos + 5]]));
+        let pad = usize::from(raw[pos + 6]);
+        let start = pos + 8;
+        let Some(end) = start.checked_add(len).filter(|end| *end <= raw.len()) else {
+            break;
+        };
+        if kind == FCGI_STDIN {
+            out.extend_from_slice(&raw[start..end]);
+        }
+        pos = end + pad;
+    }
+    out
+}
+
+fn fcgi_param_value(raw: &[u8], name: &str) -> String {
+    fcgi_params(raw)
+        .into_iter()
+        .find_map(|(key, value)| (key == name).then_some(value))
+        .unwrap_or_default()
+}
+
+/// FastCGI-заглушка, которая держит TCP-соединение и обслуживает
+/// последовательные запросы на нём (как настоящий keepalive-сервер).
+struct Keeper {
+    addr: SocketAddr,
+    accepts: Arc<AtomicU32>,
+    requests: Arc<AtomicU32>,
+    hits: Arc<Mutex<Vec<Vec<u8>>>>,
+    closed: Arc<AtomicU32>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Keeper {
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+
+    fn raw(&self, index: usize) -> Vec<u8> {
+        self.hits
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(index)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+async fn keepalive_door<F, Fut>(reply: F) -> Keeper
+where
+    F: Fn(usize, Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<u8>> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicU32::new(0));
+    let requests = Arc::new(AtomicU32::new(0));
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let closed = Arc::new(AtomicU32::new(0));
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    let opened = Arc::clone(&accepts);
+    let handled = Arc::clone(&requests);
+    let seen_hits = Arc::clone(&hits);
+    let ended = Arc::clone(&closed);
+    let reply = Arc::new(reply);
+    let task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop.cancelled() => break,
+                result = listener.accept() => result,
+            };
+            let Ok((mut socket, _)) = accepted else { break };
+            opened.fetch_add(1, Ordering::SeqCst);
+            let reply = Arc::clone(&reply);
+            let stop = stop.clone();
+            let handled = Arc::clone(&handled);
+            let seen_hits = Arc::clone(&seen_hits);
+            let ended = Arc::clone(&ended);
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = async move {
+                        while let Some(raw) = read_fcgi_request(&mut socket).await {
+                            let n = handled.fetch_add(1, Ordering::SeqCst) as usize;
+                            seen_hits
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .push(raw.clone());
+                            let response = reply(n, raw).await;
+                            if socket.write_all(&response).await.is_err() {
+                                break;
+                            }
+                        }
+                        ended.fetch_add(1, Ordering::SeqCst);
+                    } => {}
+                }
+            });
+        }
+    });
+    Keeper {
+        addr,
+        accepts,
+        requests,
+        hits,
+        closed,
+        shutdown,
+        task,
+    }
+}
+
+/// Конфиг с произвольным набором location (для тестов маршрутизации по
+/// разным upstream-блокам).
+fn conf_locations(extra: &str, locations: &str) -> String {
+    format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nfastcgi_connect_timeout 2s;\nfastcgi_read_timeout 2s;\nfastcgi_send_timeout 2s;\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\n{extra}\nserver {{\nlisten 127.0.0.1:0;\n{locations}\n}}\n}}\n"
+    )
+}
+
+/// Одноразовый HTTP-сервер с приложением (для тестов отмены future):
+/// обслуживает ровно одно клиентское соединение в возвращаемой задаче.
+async fn one_app_server(app: super::App) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (socket, _peer) = listener.accept().await.unwrap();
+        let io = hyper_util::rt::TokioIo::new(socket);
+        let service =
+            hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let app = app.clone();
+                async move {
+                    let http_vars = crate::vars::HttpVars::default();
+                    let mut req = crate::vars::Req::from_parts(
+                        test_parts(),
+                        hyper::HeaderMap::new(),
+                        &http_vars,
+                    );
+                    let response = super::forward(request, &app, &mut req, 1_048_576).await;
+                    Ok::<_, std::convert::Infallible>(response)
+                }
+            });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(io, service)
+            .await;
+    });
+    (addr, task)
+}
+
+/// App с FastCGI-пулом, собранный напрямую (в обход парсера), чтобы
+/// проверить отмену future и состояние пула.
+fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::proxy::Group>) {
+    let group = crate::proxy::Group::new(
+        vec![crate::proxy::Peer {
+            addr,
+            weight: 1,
+            max_fails: 0,
+            fail_timeout: Duration::from_secs(30),
+            backup: false,
+            down: false,
+            route: None,
+        }],
+        keepalive,
+        Duration::from_secs(60),
+        crate::proxy::Balance::RoundRobin,
+        None,
+    );
+    let app = super::open(Spec {
+        kind: Kind::Fastcgi,
+        addrs: vec![addr],
+        params: Vec::new(),
+        hide: Vec::new(),
+        key: None,
+        index: None,
+        split: None,
+        root: None,
+        connect_timeout: Duration::from_secs(2),
+        read_timeout: Duration::from_secs(2),
+        send_timeout: Duration::from_secs(2),
+        next_error: false,
+        next_timeout: false,
+        next_non_idempotent: false,
+        keep_conn: true,
+        group: Some(Arc::clone(&group)),
+    });
+    (app, group)
+}
+
 /// Разобрать FCGI_PARAMS из записанного запроса в пары имя/значение.
 fn fcgi_params(raw: &[u8]) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
@@ -324,6 +543,8 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         next_error: false,
         next_timeout: false,
         next_non_idempotent: false,
+        keep_conn: false,
+        group: None,
     })
 }
 
@@ -1784,4 +2005,579 @@ async fn trace_no_upstream_reports_error_kind() {
     assert_eq!(forwards[0].outcome, "error");
     assert_eq!(attr_str(forwards[0], "error.kind"), Some("no_upstream"));
     assert!(named(&spans, "app.uwsgi.attempt").is_empty(), "{spans:?}");
+}
+
+#[tokio::test]
+async fn fastcgi_keep_conn_pools_only_with_upstream_keepalive() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let addr = door.addr;
+
+    // on + upstream keepalive N: sequential requests share one TCP connection.
+    let running = Running::boot(&conf(
+        &format!("upstream u {{ server {addr}; keepalive 2; }}\nfastcgi_keep_conn on;"),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("200"), "{response}");
+        assert_eq!(response.matches("pool-ok").count(), 1, "{response}");
+    }
+    running.stop().await;
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+
+    // default off: upstream keepalive alone does not pool FastCGI connections.
+    let running = Running::boot(&conf(
+        &format!("upstream u {{ server {addr}; keepalive 2; }}"),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("200"), "{response}");
+    }
+    running.stop().await;
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 3);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 4);
+
+    // on, but upstream block has no keepalive N -> no pool.
+    let running = Running::boot(&conf(
+        &format!("upstream u {{ server {addr}; }}\nfastcgi_keep_conn on;"),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("200"), "{response}");
+    }
+    running.stop().await;
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 5);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 6);
+
+    // direct fastcgi_pass addr: there is no upstream keepalive module, so
+    // even keep_conn on closes after the response (as nginx).
+    let running = Running::boot(&conf(
+        "",
+        &format!("fastcgi_keep_conn on;\nfastcgi_pass {addr};"),
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("200"), "{response}");
+    }
+    running.stop().await;
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 7);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 8);
+    // BEGIN_REQUEST.flags (байт 10 записи BEGIN): FCGI_KEEP_CONN = 1
+    // только при fastcgi_keep_conn on, независимо от наличия пула.
+    assert_eq!(door.raw(0)[10], 1, "on + upstream keepalive");
+    assert_eq!(door.raw(2)[10], 0, "default off");
+    assert_eq!(door.raw(4)[10], 1, "on without upstream keepalive");
+    assert_eq!(door.raw(6)[10], 1, "on with direct fastcgi_pass");
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_keepalive_idle_timeout_expires_pooled_connection() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 2; keepalive_timeout 150ms; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("200"), "{first}");
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let third = ask(running.addr, &get("/app")).await;
+    assert!(third.contains("200"), "{third}");
+    assert_eq!(third.matches("pool-ok").count(), 1, "{third}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_server_closed_idle_connection_reconnects() {
+    let door = accept_loop(|mut socket: TcpStream| {
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() {
+                let _ = socket.write_all(&fcgi_stdout(FCGI_PAGE)).await;
+            }
+            // Сервер закрывает соединение сразу после ответа, как
+            // FastCGI-сервер без keep_conn.
+        });
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("200"), "{first}");
+    // Дать FIN дойти до пула: acquire/release увидят EOF и не переиспользуют.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(second.matches("pool-ok").count(), 1, "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_stale_pooled_connection_is_retried_once() {
+    let next_conn = Arc::new(AtomicU32::new(0));
+    let stale_hit = Arc::new(AtomicU32::new(0));
+    let opened = Arc::clone(&next_conn);
+    let saw = Arc::clone(&stale_hit);
+    let door = accept_loop(move |mut socket: TcpStream| {
+        let index = opened.fetch_add(1, Ordering::SeqCst);
+        let saw = Arc::clone(&saw);
+        tokio::spawn(async move {
+            if index == 0 {
+                if read_fcgi_request(&mut socket).await.is_some() {
+                    let _ = socket.write_all(&fcgi_stdout(FCGI_PAGE)).await;
+                }
+                // Соединение лежит в пуле. Когда клиент переиспользует его
+                // и пришлёт следующий запрос, сервер закроет сокет, не
+                // ответив (сервер закрыл idle-соединение в гонке с запросом).
+                let mut probe = [0u8; 1];
+                if matches!(socket.read(&mut probe).await, Ok(n) if n > 0) {
+                    saw.fetch_add(1, Ordering::SeqCst);
+                }
+            } else if read_fcgi_request(&mut socket).await.is_some() {
+                let _ = socket.write_all(&fcgi_stdout(FCGI_FAILOVER)).await;
+            }
+        });
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("200"), "{first}");
+    assert_eq!(first.matches("pool-ok").count(), 1, "{first}");
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(
+        second.matches("failover-ok").count(),
+        1,
+        "second request must be retried on a fresh connection: {second}"
+    );
+    assert_eq!(
+        stale_hit.load(Ordering::SeqCst),
+        1,
+        "second request must first be sent on the pooled connection"
+    );
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_incomplete_response_is_error_and_not_pooled() {
+    let requests = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&requests);
+    let door = accept_loop(move |mut socket: TcpStream| {
+        let count = Arc::clone(&count);
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let page = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\npartial";
+                let record = fcgi_record(FCGI_STDOUT, page.as_bytes()).unwrap();
+                let _ = socket.write_all(&record).await;
+                // Нет FCGI_END_REQUEST: соединение просто закрывается.
+            }
+        });
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("502"), "{response}");
+        assert!(!response.contains("partial"), "{response}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_error_end_or_bad_cgi_head_is_not_pooled() {
+    // END_REQUEST с protocolStatus != REQUEST_COMPLETE: ошибка протокола,
+    // соединение не возвращается в пул.
+    let door = keepalive_door(|n, _raw| async move {
+        if n == 0 {
+            let mut out = fcgi_record(
+                FCGI_STDOUT,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\npool-ok",
+            )
+            .unwrap();
+            out.extend(fcgi_record(FCGI_END, &[0, 0, 0, 0, 1, 0, 0, 0]).unwrap());
+            out
+        } else {
+            fcgi_stdout(FCGI_PAGE)
+        }
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("502"), "{first}");
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(second.matches("pool-ok").count(), 1, "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+
+    // Валидный END_REQUEST, но битый CGI-заголовок: 502 и тоже без пула.
+    let door = keepalive_door(|n, _raw| async move {
+        if n == 0 {
+            fcgi_stdout("NOT-A-STATUS-LINE 200 OK\r\nContent-Length: 2\r\n\r\nno")
+        } else {
+            fcgi_stdout(FCGI_PAGE)
+        }
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("502"), "{first}");
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(second.matches("pool-ok").count(), 1, "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_keepalive_max_idle_evicts_oldest() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let waiting = Arc::clone(&barrier);
+    let door = keepalive_door(move |n, _raw| {
+        let barrier = Arc::clone(&waiting);
+        async move {
+            if n < 2 {
+                // Оба первых запроса должны попасть на разные соединения.
+                let _ = timeout(Duration::from_secs(3), barrier.wait()).await;
+            }
+            fcgi_stdout(FCGI_PAGE)
+        }
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 1; keepalive_timeout 30s; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let request = get("/app");
+    let (first, second) = timeout(Duration::from_secs(8), async {
+        tokio::join!(ask(running.addr, &request), ask(running.addr, &request))
+    })
+    .await
+    .unwrap();
+    assert!(first.contains("200"), "{first}");
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    // keepalive 1: после двух параллельных ответов в пуле остаётся только
+    // одно соединение, самое старое вытеснено и закрыто.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while door.closed.load(Ordering::SeqCst) < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "вытесненное idle-соединение не закрыто"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let third = ask(running.addr, &get("/app")).await;
+    assert!(third.contains("200"), "{third}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_concurrent_requests_use_separate_connections() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let waiting = Arc::clone(&barrier);
+    let door = keepalive_door(move |n, _raw| {
+        let barrier = Arc::clone(&waiting);
+        async move {
+            if n < 2 {
+                let _ = timeout(Duration::from_secs(3), barrier.wait()).await;
+            }
+            fcgi_stdout(FCGI_PAGE)
+        }
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let request = get("/app");
+    let (first, second) = timeout(Duration::from_secs(8), async {
+        tokio::join!(ask(running.addr, &request), ask(running.addr, &request))
+    })
+    .await
+    .unwrap();
+    assert!(first.contains("200"), "{first}");
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+    // После завершения оба соединения idle и переиспользуются по очереди.
+    let third = ask(running.addr, &get("/app")).await;
+    let fourth = ask(running.addr, &get("/app")).await;
+    assert!(third.contains("200"), "{third}");
+    assert!(fourth.contains("200"), "{fourth}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 4);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_upstream_pools_are_isolated_by_group_and_addr() {
+    // Разные upstream-блоки -> разные mock-серверы: каждый пул свой.
+    let door_a = keepalive_door(|_n, _raw| async {
+        fcgi_stdout("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nfrom-a")
+    })
+    .await;
+    let door_b = keepalive_door(|_n, _raw| async {
+        fcgi_stdout("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nfrom-b")
+    })
+    .await;
+    let running = Running::boot(&conf_locations(
+        &format!(
+            "upstream a {{ server {}; keepalive 4; }}\nupstream b {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door_a.addr, door_b.addr
+        ),
+        "location /a { fastcgi_pass a; }\nlocation /b { fastcgi_pass b; }",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/a")).await;
+        assert!(response.contains("200"), "{response}");
+        assert_eq!(response.matches("from-a").count(), 1, "{response}");
+        let response = ask(running.addr, &get("/b")).await;
+        assert!(response.contains("200"), "{response}");
+        assert_eq!(response.matches("from-b").count(), 1, "{response}");
+    }
+    assert_eq!(door_a.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(door_b.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(door_a.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(door_b.requests.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door_a.stop().await;
+    door_b.stop().await;
+
+    // Два upstream-блока на один и тот же адрес не делят пул: ключ включает
+    // владельца (Group), иначе второй location получил бы чужое соединение.
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf_locations(
+        &format!(
+            "upstream a {{ server {}; keepalive 4; }}\nupstream b {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr, door.addr
+        ),
+        "location /a { fastcgi_pass a; }\nlocation /b { fastcgi_pass b; }",
+    ))
+    .await;
+    assert!(ask(running.addr, &get("/a")).await.contains("200"));
+    assert!(ask(running.addr, &get("/b")).await.contains("200"));
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert!(ask(running.addr, &get("/a")).await.contains("200"));
+    assert!(ask(running.addr, &get("/b")).await.contains("200"));
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 4);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_head_post_and_chunked_requests_reuse_the_pool() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let post = ask(
+        running.addr,
+        "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nping",
+    )
+    .await;
+    assert!(post.contains("200"), "{post}");
+    assert!(post.contains("pool-ok"), "{post}");
+    let chunked = ask(
+        running.addr,
+        "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nchunk!\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(chunked.contains("200"), "{chunked}");
+    assert!(chunked.contains("pool-ok"), "{chunked}");
+    let head = ask(
+        running.addr,
+        "HEAD /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.contains("200"), "{head}");
+    assert!(!head.contains("pool-ok"), "{head}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 3);
+
+    let post_raw = door.raw(0);
+    assert_eq!(fcgi_param_value(&post_raw, "REQUEST_METHOD"), "POST");
+    assert_eq!(fcgi_param_value(&post_raw, "CONTENT_LENGTH"), "4");
+    assert_eq!(fcgi_stdin(&post_raw), b"ping");
+    let chunked_raw = door.raw(1);
+    assert_eq!(fcgi_param_value(&chunked_raw, "REQUEST_METHOD"), "POST");
+    assert_eq!(fcgi_param_value(&chunked_raw, "CONTENT_LENGTH"), "6");
+    assert_eq!(fcgi_stdin(&chunked_raw), b"chunk!");
+    let head_raw = door.raw(2);
+    assert_eq!(fcgi_param_value(&head_raw, "REQUEST_METHOD"), "HEAD");
+    assert_eq!(fcgi_param_value(&head_raw, "CONTENT_LENGTH"), "0");
+    assert!(fcgi_stdin(&head_raw).is_empty());
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cancellation_does_not_pollute_pool() {
+    let accepted = Arc::new(AtomicU32::new(0));
+    let requests_seen = Arc::new(AtomicU32::new(0));
+    let closed = Arc::new(AtomicU32::new(0));
+    let accepted_counter = Arc::clone(&accepted);
+    let request_counter = Arc::clone(&requests_seen);
+    let closed_counter = Arc::clone(&closed);
+    let door = accept_loop(move |mut socket: TcpStream| {
+        let index = accepted_counter.fetch_add(1, Ordering::SeqCst);
+        let requests_seen = Arc::clone(&request_counter);
+        let closed = Arc::clone(&closed_counter);
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_none() {
+                return;
+            }
+            requests_seen.fetch_add(1, Ordering::SeqCst);
+            match index {
+                // Отмена до первых байт ответа.
+                0 => {}
+                // Отмена посреди ответа: заголовок и часть тела уже ушли.
+                1 => {
+                    let partial = fcgi_record(
+                        FCGI_STDOUT,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\npo",
+                    )
+                    .unwrap();
+                    let _ = socket.write_all(&partial).await;
+                }
+                _ => {
+                    let _ = socket.write_all(&fcgi_stdout(FCGI_PAGE)).await;
+                }
+            }
+            // Держим сокет открытым, пока клиент не закроет его (idle или
+            // отмена). Для index == 2 это позволяет вернуть conn в пул.
+            let mut probe = [0u8; 1];
+            if matches!(socket.read(&mut probe).await, Ok(0)) {
+                closed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    })
+    .await;
+    let (app, group) = pooled_test_app(door.addr, 4);
+    for phase in 0..2 {
+        let (addr, server) = one_app_server(app.clone()).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(get("/app").as_bytes()).await.unwrap();
+        let want = phase + 1;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while requests_seen.load(Ordering::SeqCst) < want {
+            assert!(Instant::now() < deadline, "апстрим не получил запрос");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Дать mock-серверу дописать частичный ответ (для phase == 1).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        server.abort();
+        let _ = server.await;
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let empty = group
+                .fcgi_pool
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .is_empty();
+            if empty && closed.load(Ordering::SeqCst) >= want {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "отменённый запрос оставил соединение в пуле"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    // После двух отмен следующее обращение открывает новое соединение.
+    let (response, _) = ask_forward(app.clone(), &get("/app")).await;
+    assert!(response.contains("200"), "{response}");
+    assert_eq!(response.matches("pool-ok").count(), 1, "{response}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        group
+            .fcgi_pool
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len(),
+        1
+    );
+    door.stop().await;
 }

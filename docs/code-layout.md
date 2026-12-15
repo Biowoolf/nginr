@@ -17,7 +17,7 @@
 | [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация, лимиты, тело ответа, access log и интеграция с трассировкой. | ~8,3 тыс. строк, ~304 КБ |
 | [reply/mod.rs](../src/reply/mod.rs) | Постобработка ответа: заголовки/expires, диапазоны, правки тела (sub_filter, SSI, charset, add_before/after_body), gzip/gunzip и ограничение скорости отдачи; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
-| [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси; каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests`. | ~10,9 тыс. строк в каталоге |
+| [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси; каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests` (тесты — фасад `tests.rs` и тематические файлы `tests/`, см. ниже). | ~10,9 тыс. строк в каталоге |
 | [grpc/mod.rs](../src/grpc/mod.rs) | gRPC-апстрим: публичный API/оркестрация, пул HTTP/2-соединений, транспорт/TLS, метаданные, тела/трейлеры, спаны и тесты; каталог уже разбит на подмодули, подробности ниже. | ~4,1 тыс. строк в каталоге |
 | [apps/mod.rs](../src/apps/mod.rs) | Адаптеры FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к прокси; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
 | [extra/mod.rs](../src/extra/mod.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex/stub_status, image/XSLT, secure link, FLV/MP4 и OTel-спаны; каталог уже разбит на подмодули, подробности ниже. | ~4,6 тыс. строк в каталоге |
@@ -196,7 +196,7 @@
 Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::apps::...` сохранены
 определениями/реэкспортами в [apps/mod.rs](../src/apps/mod.rs): `Kind`, `Param`, `App`,
 `Spec`, `open`, `forward`, `connect` и `App::fastcgi_policy`. `apps::tests` остаётся
-модулем модульных тестов (25 тестов, сценарии и количество перенесены из старого файла).
+модулем модульных тестов (36 тестов: 25 перенесённых + FCGI-01 pool).
 
 | Файл | Ответственность | Строк |
 |---|---|---|
@@ -204,13 +204,14 @@
 | [policy.rs](../src/apps/policy.rs) | Политика параметров запроса: `build_outgoing`, `merged_params`, `default_params` (FastCGI/SCGI/uwsgi) и `memcached_key`. | 114 |
 | [observe.rs](../src/apps/observe.rs) | Трассировка приложений: `AppOutcome`, `AttemptTrace`, `ResponseTrace`, `finish_traced`, классификация ошибок/таймаутов и атрибуты спанов. | 231 |
 | [transport.rs](../src/apps/transport.rs) | Транспорт и попытки: `Fail`/`Miss`/`Outgoing`, приём тела (`content_length`, `read_body`), `try_one`, дедлайны чтения/записи, решение о повторе (`may_retry`), `ReadFailure`. | 374 |
+| [pool.rs](../src/apps/pool.rs) | Пул idle FastCGI-соединений в `Group.fcgi_pool`: ключ `Kind::Fastcgi`+peer, FIFO/LRU до `keepalive`, lazy expiry `keepalive_timeout`, очистка чужих байт/EOF, `fcgi_acquire`/`fcgi_release`. | 101 |
 | [fastcgi.rs](../src/apps/fastcgi.rs) | FastCGI: константы записей, кодирование `BEGIN`/`PARAMS`/`STDIN` (`build_fastcgi`, `fcgi_record`), чтение `FCGI_STDOUT` (`read_fcgi`) и разбор ответа (`fastcgi_response`). | 203 |
 | [scgi.rs](../src/apps/scgi.rs) | SCGI: кодирование запроса (`build_scgi`). | 26 |
 | [uwsgi.rs](../src/apps/uwsgi.rs) | uwsgi: бинарное кодирование параметров и запроса (`build_uwsgi`). | 28 |
 | [memcached.rs](../src/apps/memcached.rs) | memcached: чтение ответа `VALUE`/`END` (`read_memcached`), `value_size` и построчный `read_line`. | 88 |
 | [response.rs](../src/apps/response.rs) | Общий разбор ответа FastCGI/SCGI/uwsgi: `find_split`, `parse_response_head`/`push_header`, чтение HTTP-подобного ответа (`read_http`), `bytes_response`/`full_body`. | 183 |
 | [tunnel.rs](../src/apps/tunnel.rs) | Туннель CONNECT к адресу настроенного прокси: `connect`, `proxy_addrs` и двусторонний `pipe` с таймаутами. | 87 |
-| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (25 тестов, сценарии перенесены без изменений). | 1 787 |
+| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (36 тестов; 25 перенесённых и FCGI-01 pool). | 1 787 |
 
 ## Каталог `extra/`
 
@@ -235,6 +236,36 @@
 | [xslt.rs](../src/extra/xslt.rs) | XSLT: `xslt_values`, `transform_xml`/`transform_xml_blocking`, `XsltOut`/`XsltFail`, запрет внешних DOCTYPE/include/document() и список media type. | 398 |
 | [span.rs](../src/extra/span.rs) | OTel-спаны: `SpanNote`, `emit_span`, JSON (`span_json`) и POST на endpoint (`post_span`, `https_client`, `send_post`), общий `trace_len`. | 148 |
 | [tests.rs](../src/extra/tests.rs) | Модульные тесты `extra::tests` (34 теста, сценарии перенесены из монолитного `extra/` без изменений). | 1 908 |
+
+## Каталог `proxy/tests/`
+
+Тесты `proxy::tests` разнесены по тематическим файлам без изменения сценариев.
+[tests.rs](../src/proxy/tests.rs) остался фасадом: общие `use` и `include!("tests/<group>.rs")`.
+Фрагменты включаются в тот же модуль, поэтому путь `proxy::tests` и полные имена всех
+139 тестов сохранены. `common.rs` содержит общие помощники (`Mock`, `Running`, `conf`, `ask`,
+`read_message`), остальные файлы — тесты и их локальные помощники.
+
+| Файл | Ответственность | Строк | Тестов |
+|---|---|---|---:|---:|
+| [tests.rs](../src/proxy/tests.rs) | Фасад модуля `proxy::tests`: общие импорты и `include!` тематических файлов. | 35 | — |
+| [common.rs](../src/proxy/tests/common.rs) | Общие помощники: `Mock`/`Running`, `conf`, `ask`, `read_message`. | 232 | — |
+| [upstream.rs](../src/proxy/tests/upstream.rs) | Базовое поведение upstream, ретраи, websocket, `https_proxy_pass`; балансировка hash/ip_hash/least_conn/random/least_time/sticky. | 501 | 17 |
+| [cache_basics.rs](../src/proxy/tests/cache_basics.rs) | Базовые хиты кэша и `max_size`; некэшируемые ответы, HEAD из GET, ревалидация без валидаторов. | 269 | 4 |
+| [mirror_slice.rs](../src/proxy/tests/mirror_slice.rs) | Зеркалирование (в том числе drop body) и slice-диапазоны. | 295 | 4 |
+| [cache_stale.rs](../src/proxy/tests/cache_stale.rs) | `use_stale` по статусам/`off`, stale error и inactive. | 271 | 2 |
+| [cache_lock_config.rs](../src/proxy/tests/cache_lock_config.rs) | Разбор/наследование/значения по умолчанию/валидация `proxy_cache_lock` и `proxy_cache_refresh`. | 354 | 2 |
+| [cache_lock.rs](../src/proxy/tests/cache_lock.rs) | Поведение lock: cold stampede, таймаут, age takeover, ошибки держателя, ключи/bypass, min_uses, отмена/обрыв. | 665 | 10 |
+| [timeouts_pool.rs](../src/proxy/tests/timeouts_pool.rs) | Таймауты connect/read/send, обрыв клиента и half-close, переиспользование keep-alive и таймауты тела. | 545 | 10 |
+| [cache_storage.rs](../src/proxy/tests/cache_storage.rs) | `CacheZone`: async store/lookup, конкурентность, скан существующих файлов, большие/потоковые выдачи. | 671 | 10 |
+| [cache_hot_tier.rs](../src/proxy/tests/cache_hot_tier.rs) | Hot-tier: LRU, бюджеты и лимиты, перезапись, HEAD, истечение, конкурентный учёт. | 708 | 11 |
+| [cache_streaming_store.rs](../src/proxy/tests/cache_streaming_store.rs) | Потоковая запись больших miss: commit/abort/truncate, лимит размера, конкурентность. | 403 | 6 |
+| [cache_streaming_chunked.rs](../src/proxy/tests/cache_streaming_chunked.rs) | Chunked-miss: переписывание Content-Length, большие/малые тела, усечение/обрыв/лимит/конкурентность. | 484 | 7 |
+| [phase_stats.rs](../src/proxy/tests/phase_stats.rs) | Статистика фаз proxy и её отражение в metrics JSON. | 217 | 4 |
+| [trace.rs](../src/proxy/tests/trace.rs) | Трассировка cache lookup/store и upstream-попыток/заголовков/таймаутов. | 785 | 9 |
+| [tls_upstream.rs](../src/proxy/tests/tls_upstream.rs) | HTTPS-upstream: CA/verify, SNI и Host, TLS-имя группы, mTLS, ALPN, handshake timeout, пул профилей и resumption. | 845 | 11 |
+| [rewrite.rs](../src/proxy/tests/rewrite.rs) | Host для plain HTTP, `proxy_redirect`/Refresh, cookie domain/path/flags, наследование/валидация, rewrite заголовков в HTTP/2. | 684 | 13 |
+| [cache_policy.rs](../src/proxy/tests/cache_policy.rs) | Политика кэша: разбор, bypass/no-cache, методы и HEAD→GET, min_uses, статус кэша. | 696 | 11 |
+| [cache_refresh.rs](../src/proxy/tests/cache_refresh.rs) | Ревалидация 304/200, background update/use_stale updating, single-flight, refresh-слоты, HEAD. | 871 | 8 |
 
 ## Куда добавлять код
 
@@ -300,7 +331,8 @@
   заголовки и тела, подключение/TLS живёт в `transport.rs`; тела только собирают replay, а
   решение о повторе принимает `attempt.rs`; метаданные не знают о пуле. В TLS сборка
   серверного профиля, клиентский профиль, сессии и QUIC не смешиваются. Тесты держать в
-  `tests.rs` соответствующего каталога, а не в соседних производственных файлах. В ACME
+  `tests.rs` соответствующего каталога (в proxy — фасад `tests.rs` и группы `tests/*.rs`), а не
+  в соседних производственных файлах. В ACME
   HTTP-клиент не знает про заказ, а account/order не ходят в сеть напрямую; в почте протоколы
   не открывают auth- или backend-соединения сами; в stream `ssl_preread` только возвращает
   прочитанные байты, а UDP/TCP не смешиваются с выбором seat и доступом. В reply заголовочные
@@ -329,12 +361,11 @@
 |---|---|---|
 | [nginx_conf.rs](../src/nginx_conf.rs) | ~11,5 тыс. строк, ~419 КБ | Самый крупный файл: парсер и сборка конфига. Естественны `nginx_conf/` с тонким диспетчером `build` и группами по контекстам/семействам директив (http/upstream, mail, stream, reply/static, access/tls/acme/extra). |
 | [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
-| [proxy/tests.rs](../src/proxy/tests.rs) | ~6,1 тыс. строк, ~222 КБ | Продовый proxy уже разбит; крупнейший остаток — тесты. Делить по сценариям (кэш, протокол, транспорт, ретраи/зеркало), не смешивая с кодом. |
 | [vars.rs](../src/vars.rs), [config.rs](../src/config.rs) | ~1,8 и ~1,5 тыс. строк | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
 
-`server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/` и `stream/` уже
-разбиты на каталоги (см. выше), поэтому в списке оставшихся крупных файлов их больше нет. В
-таблице выше по-прежнему остаются крупные `nginx_conf.rs`, `http.rs`, `proxy/tests.rs`,
+`server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/` и `stream/`, а также
+тесты `proxy/tests/` уже разбиты на каталоги (см. выше), поэтому в списке оставшихся крупных
+файлов их больше нет. В таблице выше по-прежнему остаются крупные `nginx_conf.rs`, `http.rs`,
 `vars.rs` и `config.rs` — это следующие кандидаты.
 
 ## Рекомендации по следующим шагам

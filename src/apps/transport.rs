@@ -133,172 +133,229 @@ pub(super) async fn try_one(
         .saturating_add(outgoing.body.len())
         .saturating_add(outgoing.epilogue.len());
     let mut attempt = AttemptTrace::start(app, index, addrs_count, request_bytes);
-
-    let connect = attempt.child("app.connect");
-    let mut stream = match timeout(app.connect_timeout, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => {
-            crate::http::disable_nagle(&stream);
-            finish_traced(connect, AppOutcome::Complete);
-            stream
-        }
-        Ok(Err(_)) => {
-            finish_traced(connect, AppOutcome::Error("connect"));
-            attempt.finish(AppOutcome::Error("connect"));
-            return Err(Miss {
-                fail: Fail::Error,
-                sent: false,
-                saw_response: false,
-            });
-        }
-        Err(_) => {
-            finish_traced(connect, AppOutcome::Timeout("timeout"));
-            attempt.finish(AppOutcome::Timeout("timeout"));
-            return Err(Miss {
-                fail: Fail::Timeout,
-                sent: false,
-                saw_response: false,
-            });
-        }
+    let key = super::pool::Key {
+        kind: app.kind,
+        addr,
     };
-    let mut send = attempt.child("app.send_request");
-    if send.is_recording() {
-        send.set_i64("request.bytes", usize_i64(request_bytes));
-    }
-    let send_deadline = Instant::now() + app.send_timeout;
-    if let Err(fail) = write_deadline(&mut stream, &outgoing.prelude, send_deadline).await {
-        let outcome = outcome_for_io_fail(fail);
-        finish_traced(send, outcome);
-        attempt.finish(outcome);
-        return Err(Miss {
-            fail,
-            sent: false,
-            saw_response: false,
-        });
-    }
-    let mut sent = false;
-    if !outgoing.body.is_empty() {
-        sent = true;
-        if let Err(fail) = write_deadline(&mut stream, &outgoing.body, send_deadline).await {
-            let outcome = outcome_for_io_fail(fail);
-            finish_traced(send, outcome);
-            attempt.finish(outcome);
-            return Err(Miss {
-                fail,
-                sent,
-                saw_response: false,
-            });
-        }
-    }
-    if let Err(fail) = write_deadline(&mut stream, &outgoing.epilogue, send_deadline).await {
-        let outcome = outcome_for_io_fail(fail);
-        finish_traced(send, outcome);
-        attempt.finish(outcome);
-        return Err(Miss {
-            fail,
-            sent,
-            saw_response: false,
-        });
-    }
-    finish_traced(send, AppOutcome::Complete);
-    let mut response_trace = ResponseTrace::start(&attempt);
-    let read_deadline = Instant::now() + app.read_timeout;
-    match app.kind {
-        Kind::Fastcgi => {
-            match read_fcgi(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
-                Ok(stdout) => {
-                    let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
-                    let status = response.status();
-                    let bytes = response
-                        .body()
-                        .size_hint()
-                        .exact()
-                        .and_then(|len| usize::try_from(len).ok())
-                        .unwrap_or(0);
-                    let outcome = if head_ok {
-                        AppOutcome::Complete
-                    } else {
-                        AppOutcome::Error("protocol")
-                    };
-                    attempt.record_response(status, bytes);
-                    response_trace.finish(outcome, Some(status), Some(bytes));
-                    attempt.finish(outcome);
-                    Ok(response)
-                }
-                Err((error, saw_response)) => {
-                    let outcome = outcome_for_failure(error.fail, error.kind);
-                    response_trace.finish(outcome, None, None);
-                    attempt.finish(outcome);
-                    Err(Miss {
-                        fail: error.fail,
-                        sent,
-                        saw_response,
-                    })
+    let group = app.fastcgi_pool_group(addr);
+    let mut recycled = match group {
+        Some(group) => group.fcgi_acquire(key),
+        None => None,
+    };
+    let mut retried_fresh = false;
+    let body_sent = !outgoing.body.is_empty();
+    loop {
+        let was_reused = recycled.is_some();
+        let mut stream = match recycled.take() {
+            Some(stream) => stream,
+            None => {
+                let connect = attempt.child("app.connect");
+                match timeout(app.connect_timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => {
+                        crate::http::disable_nagle(&stream);
+                        finish_traced(connect, AppOutcome::Complete);
+                        stream
+                    }
+                    Ok(Err(_)) => {
+                        finish_traced(connect, AppOutcome::Error("connect"));
+                        attempt.finish(AppOutcome::Error("connect"));
+                        return Err(Miss {
+                            fail: Fail::Error,
+                            sent: false,
+                            saw_response: false,
+                        });
+                    }
+                    Err(_) => {
+                        finish_traced(connect, AppOutcome::Timeout("timeout"));
+                        attempt.finish(AppOutcome::Timeout("timeout"));
+                        return Err(Miss {
+                            fail: Fail::Timeout,
+                            sent: false,
+                            saw_response: false,
+                        });
+                    }
                 }
             }
+        };
+        let mut send = attempt.child("app.send_request");
+        if send.is_recording() {
+            send.set_i64("request.bytes", usize_i64(request_bytes));
         }
-        Kind::Scgi | Kind::Uwsgi => {
-            match read_http(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
-                Ok((head, body)) => match parse_response_head(&head, &app.hide) {
-                    Ok((status, headers)) => {
+        let send_deadline = Instant::now() + app.send_timeout;
+        match send_outgoing(&mut stream, outgoing, send_deadline).await {
+            Ok(()) => finish_traced(send, AppOutcome::Complete),
+            Err((fail, sent)) => {
+                let outcome = outcome_for_io_fail(fail);
+                finish_traced(send, outcome);
+                drop(stream);
+                // Idle-соединение могло быть закрыто сервером прямо перед
+                // отправкой (гонка с FIN). Ровно один раз пробуем свежее
+                // соединение к тому же адресу.
+                if was_reused && !retried_fresh && fail == Fail::Error {
+                    retried_fresh = true;
+                    continue;
+                }
+                attempt.finish(outcome);
+                return Err(Miss {
+                    fail,
+                    sent,
+                    saw_response: false,
+                });
+            }
+        }
+        let mut response_trace = ResponseTrace::start(&attempt);
+        let read_deadline = Instant::now() + app.read_timeout;
+        return match app.kind {
+            Kind::Fastcgi => {
+                match read_fcgi(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                    Ok(stdout) => {
+                        let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
+                        let status = response.status();
+                        let bytes = response
+                            .body()
+                            .size_hint()
+                            .exact()
+                            .and_then(|len| usize::try_from(len).ok())
+                            .unwrap_or(0);
+                        let outcome = if head_ok {
+                            AppOutcome::Complete
+                        } else {
+                            AppOutcome::Error("protocol")
+                        };
+                        attempt.record_response(status, bytes);
+                        response_trace.finish(outcome, Some(status), Some(bytes));
+                        let pooled = if head_ok {
+                            match group {
+                                Some(group) => group.fcgi_release(key, stream),
+                                None => {
+                                    drop(stream);
+                                    false
+                                }
+                            }
+                        } else {
+                            // Битый CGI-заголовок: ответ невалиден, соединение
+                            // не возвращаем в пул.
+                            drop(stream);
+                            false
+                        };
+                        attempt
+                            .finish_with_release(outcome, if pooled { "pooled" } else { "closed" });
+                        Ok(response)
+                    }
+                    Err((error, saw_response)) => {
+                        let outcome = outcome_for_failure(error.fail, error.kind);
+                        response_trace.finish(outcome, None, None);
+                        drop(stream);
+                        // Закрытое сервером idle-соединение упало до первых
+                        // байтов ответа: одна попытка на свежем соединении.
+                        if was_reused
+                            && !retried_fresh
+                            && !saw_response
+                            && error.fail == Fail::Error
+                        {
+                            retried_fresh = true;
+                            continue;
+                        }
+                        attempt.finish(outcome);
+                        Err(Miss {
+                            fail: error.fail,
+                            sent: body_sent,
+                            saw_response,
+                        })
+                    }
+                }
+            }
+            Kind::Scgi | Kind::Uwsgi => {
+                match read_http(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                    Ok((head, body)) => match parse_response_head(&head, &app.hide) {
+                        Ok((status, headers)) => {
+                            drop(stream);
+                            let bytes = body.len();
+                            attempt.record_response(status, bytes);
+                            response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
+                            attempt.finish(AppOutcome::Complete);
+                            Ok(bytes_response(status, headers, Bytes::from(body)))
+                        }
+                        Err(()) => {
+                            drop(stream);
+                            let outcome = AppOutcome::Error("protocol");
+                            response_trace.finish(outcome, None, None);
+                            attempt.finish(outcome);
+                            Err(Miss {
+                                fail: Fail::Error,
+                                sent: body_sent,
+                                saw_response: true,
+                            })
+                        }
+                    },
+                    Err((error, saw_response)) => {
+                        drop(stream);
+                        let outcome = outcome_for_failure(error.fail, error.kind);
+                        response_trace.finish(outcome, None, None);
+                        attempt.finish(outcome);
+                        Err(Miss {
+                            fail: error.fail,
+                            sent: body_sent,
+                            saw_response,
+                        })
+                    }
+                }
+            }
+            Kind::Memcached => {
+                match read_memcached(&mut stream, read_deadline, &mut response_trace).await {
+                    Ok(Some(body)) => {
+                        drop(stream);
+                        let status = StatusCode::OK;
                         let bytes = body.len();
                         attempt.record_response(status, bytes);
                         response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
                         attempt.finish(AppOutcome::Complete);
-                        Ok(bytes_response(status, headers, Bytes::from(body)))
+                        Ok(bytes_response(status, HeaderMap::new(), body))
                     }
-                    Err(()) => {
-                        let outcome = AppOutcome::Error("protocol");
+                    Ok(None) => {
+                        drop(stream);
+                        let status = StatusCode::NOT_FOUND;
+                        attempt.record_response(status, 0);
+                        response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
+                        attempt.finish(AppOutcome::Complete);
+                        Ok(text_response(status))
+                    }
+                    Err((error, saw_response)) => {
+                        drop(stream);
+                        let outcome = outcome_for_failure(error.fail, error.kind);
                         response_trace.finish(outcome, None, None);
                         attempt.finish(outcome);
                         Err(Miss {
-                            fail: Fail::Error,
-                            sent,
-                            saw_response: true,
+                            fail: error.fail,
+                            sent: body_sent,
+                            saw_response,
                         })
                     }
-                },
-                Err((error, saw_response)) => {
-                    let outcome = outcome_for_failure(error.fail, error.kind);
-                    response_trace.finish(outcome, None, None);
-                    attempt.finish(outcome);
-                    Err(Miss {
-                        fail: error.fail,
-                        sent,
-                        saw_response,
-                    })
                 }
             }
-        }
-        Kind::Memcached => {
-            match read_memcached(&mut stream, read_deadline, &mut response_trace).await {
-                Ok(Some(body)) => {
-                    let status = StatusCode::OK;
-                    let bytes = body.len();
-                    attempt.record_response(status, bytes);
-                    response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
-                    attempt.finish(AppOutcome::Complete);
-                    Ok(bytes_response(status, HeaderMap::new(), body))
-                }
-                Ok(None) => {
-                    let status = StatusCode::NOT_FOUND;
-                    attempt.record_response(status, 0);
-                    response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
-                    attempt.finish(AppOutcome::Complete);
-                    Ok(text_response(status))
-                }
-                Err((error, saw_response)) => {
-                    let outcome = outcome_for_failure(error.fail, error.kind);
-                    response_trace.finish(outcome, None, None);
-                    attempt.finish(outcome);
-                    Err(Miss {
-                        fail: error.fail,
-                        sent,
-                        saw_response,
-                    })
-                }
-            }
+        };
+    }
+}
+
+async fn send_outgoing(
+    stream: &mut TcpStream,
+    outgoing: &Outgoing,
+    send_deadline: Instant,
+) -> Result<(), (Fail, bool)> {
+    if let Err(fail) = write_deadline(stream, &outgoing.prelude, send_deadline).await {
+        return Err((fail, false));
+    }
+    let mut sent = false;
+    if !outgoing.body.is_empty() {
+        sent = true;
+        if let Err(fail) = write_deadline(stream, &outgoing.body, send_deadline).await {
+            return Err((fail, sent));
         }
     }
+    if let Err(fail) = write_deadline(stream, &outgoing.epilogue, send_deadline).await {
+        return Err((fail, sent));
+    }
+    Ok(())
 }
 
 async fn write_deadline(

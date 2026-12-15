@@ -24,7 +24,7 @@ pub(super) fn build_outgoing(
     req.set_fastcgi(app.fastcgi_policy());
     let pairs = merged_params(app, req, body.len())?;
     match app.kind {
-        Kind::Fastcgi => build_fastcgi(&pairs, body),
+        Kind::Fastcgi => build_fastcgi(&pairs, body, app.keep_conn),
         Kind::Scgi => build_scgi(&pairs, body),
         Kind::Uwsgi => build_uwsgi(&pairs, body),
         Kind::Memcached => Err(()),

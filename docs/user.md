@@ -110,6 +110,12 @@ Runtime: `secure_link` разворачивает выражение (напри
 
 Новые builtins `$fastcgi_script_name` и `$fastcgi_path_info` доступны в FastCGI default/custom params, location rewrite/set/return/add_header/access_log; в server-level rewrite они не доступны. Default-параметры FastCGI: `REQUEST_METHOD`, `SCRIPT_NAME`, `SCRIPT_FILENAME=root+script`, `PATH_INFO`, `REQUEST_URI`, `DOCUMENT_ROOT`, `QUERY_STRING`, `CONTENT_LENGTH`; `fastcgi_param` переопределяет defaults. `root` разрешён вместе с `fastcgi_pass`; `alias`/`index`/`try_files`/`error_page` с app по-прежнему отвергаются; `$document_root` остаётся недоступным. Реальные FastCGI mock-тесты покрывают `/` → `/index.php`, `/app.php/extra?x=1` → script/path/extra query, no match и custom params.
 
+## FastCGI keepalive (FCGI-01)
+
+`fastcgi_keep_conn on|off` (default off) работает в `http`/`server`/`location` с наследованием/override; дубли — ошибка; только для FastCGI. Пул включается только при `fastcgi_keep_conn on` и `fastcgi_pass` в `upstream` с `keepalive N>0`; direct, off или upstream без keepalive закрывают соединение после ответа. `src/apps/pool.rs` (`Group.fcgi_pool`) держит ключ kind Fastcgi + peer addr, разные upstream-группы изолированы, FIFO/LRU максимум N. В `upstream` добавлен `keepalive_timeout` (default 60s, `0` — бесконечно), expired idle удаляются лениво, `Drop` группы закрывает idle.
+
+Соединение возвращается в пул только после валидного полного `FCGI_END_REQUEST` (version1, id1, body8, protocolStatus COMPLETE) и валидного CGI-заголовка; ошибки/timeout/partial/bad-head/leftover/EOF не пулятся, STDERR вычитывается, stdout полностью буферизуется до этого. EOF до `END` теперь protocol error 502. В `BEGIN_REQUEST` выставляется `FCGI_KEEP_CONN` при on. Stale idle: EOF/лишние байты отбрасываются, при ошибке до первого байта ответа один прозрачный retry к тому же peer даже для POST; span `release_connection` различает pooled/closed. Ограничения: `keepalive_timeout` принимается во всех upstream-блоках, но исполняет его только FastCGI (HTTP-пул — UPSTREAM-01); нет `keepalive_time`/`keepalive_requests`/unix/TLS FastCGI/пулов других приложений; stdout по-прежнему буферизуется до `MAX_REPLY`; несовпадение CGI `Content-Length` не проверяется; фоновых таймеров нет. +13 тестов.
+
 ## Переписывание заголовков upstream (PROXY-01)
 
 `proxy_redirect default|off|redirect replacement` работает в `http`, `server`, `location`: несколько правил проверяются по первому совпадению; собственные правила контекста заменяют унаследованные, `off` наследуется. `default` выводится из `proxy_pass` (для upstream-группы — логическое имя); `redirect replacement` — текст или regex `~`/`~*`, но `$1..$9` в replacement не поддерживаются (ошибка конфига). В pattern/replacement допустимы `$host`, `$scheme`, `$server_port`, `$request_uri`. Переписываются `Location` и `Refresh` при любом статусе, до кэша; relative/unmatched остаются как есть.
@@ -253,7 +259,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter26`; числа сняты на release-образах итераций 3–26. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter27`; числа сняты на release-образах итераций 3–27. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

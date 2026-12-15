@@ -36,11 +36,18 @@ pub enum HeaderVal {
 #[derive(Debug)]
 pub struct Group {
     pub(super) peers: Vec<Peer>,
-    pub(super) keepalive: u32,
+    pub(crate) keepalive: u32,
+    /// `keepalive_timeout` из upstream-блока (nginx default 60s, 0 — без
+    /// таймаута). Сейчас используется FastCGI-пулом; HTTP-пул прокси пока
+    /// хранит только счётчик `keepalive`.
+    pub(crate) keepalive_timeout: Duration,
     pub(super) balance: Balance,
     pub(super) sticky: Option<Sticky>,
     pub(super) inner: Mutex<Inner>,
     pub(super) pool: Mutex<VecDeque<Idle>>,
+    /// Idle-соединения FastCGI этого upstream-блока. Отдельно от HTTP-пула:
+    /// протоколы и владельцы соединений не смешиваются.
+    pub(crate) fcgi_pool: Mutex<VecDeque<crate::apps::pool::Idle>>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +109,7 @@ impl Group {
     pub(crate) fn new(
         peers: Vec<Peer>,
         keepalive: u32,
+        keepalive_timeout: Duration,
         balance: Balance,
         sticky: Option<Sticky>,
     ) -> Arc<Self> {
@@ -114,6 +122,7 @@ impl Group {
         Arc::new(Self {
             peers,
             keepalive,
+            keepalive_timeout,
             balance,
             sticky,
             inner: Mutex::new(Inner {
@@ -132,6 +141,7 @@ impl Group {
                 rng: seed,
             }),
             pool: Mutex::new(VecDeque::new()),
+            fcgi_pool: Mutex::new(VecDeque::new()),
         })
     }
 

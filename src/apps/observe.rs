@@ -112,12 +112,23 @@ impl AttemptTrace {
         }
     }
 
-    pub(super) fn finish(mut self, outcome: AppOutcome) {
+    pub(super) fn finish(self, outcome: AppOutcome) {
+        self.finish_with_release(outcome, "closed");
+    }
+
+    /// Завершить попытку, явно указав исход освобождения соединения:
+    /// `closed` для закрытых/ошибочных попыток, `pooled` для возвращённого в
+    /// idle-пул FastCGI-соединения.
+    pub(super) fn finish_with_release(
+        mut self,
+        outcome: AppOutcome,
+        release_outcome: &'static str,
+    ) {
         if self.completed {
             return;
         }
         let release = self.child("app.release_connection");
-        release.finish_with("closed");
+        release.finish_with(release_outcome);
         self.completed = true;
         if let Some(mut span) = self.span.take() {
             apply_outcome(&mut span, outcome);

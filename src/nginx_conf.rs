@@ -4543,6 +4543,24 @@ fn cache_lock_time(name: &str, args: &[String], placed: &Placed) -> Result<Durat
     Ok(value)
 }
 
+/// `keepalive_timeout` внутри upstream — msec-слот nginx
+/// (`ngx_conf_set_msec_slot` в keepalive-модуле): допускает `0`
+/// (без таймаута), миллисекунды и единицы `parse_time`. Потолок 365 дней —
+/// защита таймеров, не ограничение nginx.
+fn upstream_keepalive_time(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<Duration, ConfigError> {
+    let text = one_string(args, placed)?;
+    let value =
+        parse_time(&text).map_err(|_| placed.invalid(format!("{name}: не время ({text})")))?;
+    if value > Duration::from_secs(365 * 24 * 60 * 60) {
+        return Err(placed.invalid(format!("{name}: время больше 365 дней")));
+    }
+    Ok(value)
+}
+
 fn header_token(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -4599,6 +4617,7 @@ fn parse_upstream(
     let mut peers = Vec::new();
     let mut keepalive = 0u32;
     let mut keepalive_set = false;
+    let mut keepalive_timeout = None;
     let mut balance = None;
     let mut sticky = None;
     for stmt in body {
@@ -4616,6 +4635,12 @@ fn parse_upstream(
                 if keepalive == 0 || keepalive > MAX_CONNECTIONS {
                     return Err(placed.invalid("keepalive вне диапазона"));
                 }
+            }
+            Stmt::Dir { name, args, .. } if name == "keepalive_timeout" => {
+                if keepalive_timeout.is_some() {
+                    return Err(placed.invalid("keepalive_timeout повторяется"));
+                }
+                keepalive_timeout = Some(upstream_keepalive_time(name, args, &placed)?);
             }
             Stmt::Dir { name, args, .. } if name == "hash" => {
                 set_balance(&mut balance, parse_hash(args, &placed)?, &placed)?;
@@ -4655,6 +4680,7 @@ fn parse_upstream(
         Group::new(
             peers,
             keepalive,
+            keepalive_timeout.unwrap_or(Duration::from_secs(60)),
             balance.unwrap_or(Balance::RoundRobin),
             sticky,
         ),
@@ -5436,6 +5462,8 @@ struct ProtoDraft {
     split: Option<regex::Regex>,
     index_local: bool,
     split_local: bool,
+    keep_conn: Option<bool>,
+    keep_conn_local: bool,
 }
 
 #[derive(Clone)]
@@ -5467,6 +5495,8 @@ fn fresh_proto() -> ProtoDraft {
         split: None,
         index_local: false,
         split_local: false,
+        keep_conn: None,
+        keep_conn_local: false,
     }
 }
 
@@ -5483,6 +5513,7 @@ fn child_apps(parent: &AppsDraft) -> AppsDraft {
     let mut child = parent.clone();
     child.fastcgi.index_local = false;
     child.fastcgi.split_local = false;
+    child.fastcgi.keep_conn_local = false;
     child
 }
 
@@ -5613,6 +5644,14 @@ fn apply_app(
             }
             draft.split = Some(pattern);
             draft.split_local = true;
+            Ok(())
+        }
+        "keep_conn" if family == "fastcgi" => {
+            if draft.keep_conn_local {
+                return Err(placed.invalid("fastcgi_keep_conn повторяется"));
+            }
+            draft.keep_conn = Some(on_off(args, placed, name)?);
+            draft.keep_conn_local = true;
             Ok(())
         }
         _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
@@ -5757,14 +5796,15 @@ fn build_app(
         crate::apps::Kind::Uwsgi => &draft.uwsgi,
         crate::apps::Kind::Memcached => &draft.memcached,
     };
-    let addrs = match parsed.target {
-        PassTarget::Addr(addr) => vec![addr],
+    let (addrs, group) = match parsed.target {
+        PassTarget::Addr(addr) => (vec![addr], None),
         PassTarget::Name(name) => {
             let group = upstreams
                 .get(name.as_str())
                 .cloned()
                 .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
-            group.live_addrs()
+            let addrs = group.live_addrs();
+            (addrs, Some(group))
         }
     };
     let seconds = Duration::from_secs(60);
@@ -5791,6 +5831,8 @@ fn build_app(
         next_error: proto.next_error,
         next_timeout: proto.next_timeout,
         next_non_idempotent: proto.next_non_idempotent,
+        keep_conn: proto.keep_conn.unwrap_or(false),
+        group,
     }))
 }
 
@@ -12524,5 +12566,141 @@ mod tests {
         );
         let duplicate = config_with_location("location /a { internal; internal; }").unwrap_err();
         assert!(duplicate.to_string().contains("повторяется"), "{duplicate}");
+    }
+
+    #[test]
+    fn fastcgi_keep_conn_inherits_overrides_and_is_validated() {
+        let default = config_with_location("location /a { fastcgi_pass 127.0.0.1:9; }").unwrap();
+        assert!(!default.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_keep_conn());
+
+        // http on -> server inherits -> location inherits; location off
+        // overrides only its own location; server off overrides http.
+        let config = text_config(
+            "events {} http { fastcgi_keep_conn on; server { listen 127.0.0.1:9; root t; location /on { fastcgi_pass 127.0.0.1:9; } location /off { fastcgi_keep_conn off; fastcgi_pass 127.0.0.1:9; } } server { listen 127.0.0.1:9; root t; fastcgi_keep_conn off; location /srv { fastcgi_pass 127.0.0.1:9; } location /back { fastcgi_keep_conn on; fastcgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        let first = &config.sites[0].locations;
+        assert!(first[0].app.as_ref().unwrap().test_keep_conn());
+        assert!(!first[1].app.as_ref().unwrap().test_keep_conn());
+        let second = &config.sites[1].locations;
+        assert!(!second[0].app.as_ref().unwrap().test_keep_conn());
+        assert!(second[1].app.as_ref().unwrap().test_keep_conn());
+
+        // Value syntax, arity and per-block duplicate.
+        for location in [
+            "fastcgi_pass 127.0.0.1:9; fastcgi_keep_conn;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_keep_conn on off;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_keep_conn maybe;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_keep_conn on; fastcgi_keep_conn off;",
+        ] {
+            let error = config_with_location(&format!("location /a {{ {location} }}")).unwrap_err();
+            assert!(!error.to_string().is_empty(), "{location}");
+        }
+
+        // Explicit values at different levels are inheritance, not duplicate.
+        let nested = text_config(
+            "events {} http { fastcgi_keep_conn on; server { listen 127.0.0.1:9; root t; fastcgi_keep_conn on; location /a { fastcgi_keep_conn on; fastcgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        assert!(nested.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_keep_conn());
+
+        // Not valid inside upstream; only the fastcgi family owns the flag.
+        assert!(text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; fastcgi_keep_conn on; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .is_err());
+        assert!(
+            config_with_location("location /a { scgi_keep_conn on; scgi_pass 127.0.0.1:9; }")
+                .is_err()
+        );
+        assert!(config_with_location(
+            "location /a { uwsgi_keep_conn on; uwsgi_pass 127.0.0.1:9; }"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn upstream_keepalive_timeout_defaults_and_is_validated() {
+        let config = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; keepalive 4; keepalive_timeout 250ms; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } location /b { fastcgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            config.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_pool_settings(),
+            Some((4, Duration::from_millis(250)))
+        );
+        assert!(config.sites[0].locations[1]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_pool_settings()
+            .is_none());
+
+        let default = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; keepalive 2; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            default.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_pool_settings(),
+            Some((2, Duration::from_secs(60)))
+        );
+
+        // 0 disables the idle timeout (nginx msec slot accepts zero).
+        let zero = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; keepalive 2; keepalive_timeout 0; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            zero.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_pool_settings(),
+            Some((2, Duration::ZERO))
+        );
+
+        // Accepted without a keepalive directive (pool simply stays off).
+        let no_keepalive = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; keepalive_timeout 5s; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            no_keepalive.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_pool_settings(),
+            Some((0, Duration::from_secs(5)))
+        );
+
+        for upstream in [
+            "upstream u { server 127.0.0.1:9; keepalive_timeout 1s; keepalive_timeout 2s; }",
+            "upstream u { server 127.0.0.1:9; keepalive_timeout; }",
+            "upstream u { server 127.0.0.1:9; keepalive_timeout 2s 3s; }",
+            "upstream u { server 127.0.0.1:9; keepalive_timeout nope; }",
+            "upstream u { server 127.0.0.1:9; keepalive_timeout -1s; }",
+        ] {
+            let error = text_config(&format!(
+                "events {{}} http {{ {upstream} server {{ listen 127.0.0.1:9; root t; location /a {{ fastcgi_pass u; }} }} }}"
+            ))
+            .unwrap_err();
+            assert!(!error.to_string().is_empty(), "{upstream}");
+        }
     }
 }

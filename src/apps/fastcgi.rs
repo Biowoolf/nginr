@@ -17,8 +17,12 @@ pub(super) const FCGI_PARAMS: u8 = 4;
 pub(super) const FCGI_STDIN: u8 = 5;
 pub(super) const FCGI_STDOUT: u8 = 6;
 pub(super) const FCGI_STDERR: u8 = 7;
-pub(super) fn build_fastcgi(pairs: &[(String, String)], body: &[u8]) -> Result<Outgoing, ()> {
-    let mut prelude = fcgi_record(FCGI_BEGIN, &begin_body())?;
+pub(super) fn build_fastcgi(
+    pairs: &[(String, String)],
+    body: &[u8],
+    keep_conn: bool,
+) -> Result<Outgoing, ()> {
+    let mut prelude = fcgi_record(FCGI_BEGIN, &begin_body(keep_conn))?;
     prelude.extend(encode_params(pairs)?);
     Ok(Outgoing {
         prelude,
@@ -27,8 +31,12 @@ pub(super) fn build_fastcgi(pairs: &[(String, String)], body: &[u8]) -> Result<O
     })
 }
 
-fn begin_body() -> [u8; 8] {
-    [0, 1, 0, 0, 0, 0, 0, 0]
+fn begin_body(keep_conn: bool) -> [u8; 8] {
+    // appRole = RESPONDER (1), flags = FCGI_KEEP_CONN (1) при
+    // `fastcgi_keep_conn on` — как nginx: флаг уходит в BEGIN_REQUEST даже
+    // без upstream keepalive (пул тогда всё равно не создаётся, и nginx
+    // закроет соединение сам).
+    [0, 1, u8::from(keep_conn), 0, 0, 0, 0, 0]
 }
 
 fn encode_params(pairs: &[(String, String)]) -> Result<Vec<u8>, ()> {
@@ -124,13 +132,20 @@ pub(super) async fn read_fcgi(
                     true,
                 ));
             }
-            if !stdout.is_empty() {
-                return Ok(stdout);
-            }
-            return Err((read_failure(fail), saw));
+            // Обрыв до FCGI_END_REQUEST — неполный ответ. Его нельзя ни
+            // отдавать как успешный, ни возвращать соединение в пул.
+            return Err((
+                ReadFailure {
+                    fail: Fail::Error,
+                    kind: "protocol",
+                },
+                true,
+            ));
         }
         saw = true;
-        if header[0] != 1 {
+        // version = 1, requestId = 1: записи чужого запроса не должны
+        // попасть в этот ответ (и тем более в переиспользуемое соединение).
+        if header[0] != 1 || header[2] != 0 || header[3] != 1 {
             return Err((ReadFailure::protocol(), true));
         }
         let kind = header[1];
@@ -164,6 +179,14 @@ pub(super) async fn read_fcgi(
             }
             FCGI_STDERR => {}
             FCGI_END => {
+                // END_REQUEST body: appStatus(4) + protocolStatus(1) +
+                // reserved(3). Только REQUEST_COMPLETE (0) означает, что
+                // поток ответа завершён корректно и соединение можно
+                // переиспользовать. appStatus — прикладной код, nginx его не
+                // трактует как ошибку протокола.
+                if content.len() != 8 || content[4] != 0 {
+                    return Err((ReadFailure::protocol(), true));
+                }
                 match body_start {
                     Some(body_at) => trace.body_ready(stdout.len().saturating_sub(body_at)),
                     None => {

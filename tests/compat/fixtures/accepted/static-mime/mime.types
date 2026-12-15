@@ -1,0 +1,21 @@
+# Trimmed copy of nginx's stock mime.types shape: a single `types` block.
+types {
+    text/html                             html htm shtml;
+    text/css                              css;
+    text/xml                              xml;
+    text/plain                            txt;
+    application/javascript                js mjs;
+    application/json                      json;
+    application/manifest+json             webmanifest;
+    application/pdf                       pdf;
+    application/wasm                      wasm;
+    application/xml                       xsl;
+    image/gif                             gif;
+    image/jpeg                            jpeg jpg;
+    image/png                             png;
+    image/svg+xml                         svg svgz;
+    image/webp                            webp;
+    image/x-icon                          ico;
+    font/woff                             woff;
+    font/woff2                            woff2;
+}

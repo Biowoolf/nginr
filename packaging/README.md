@@ -1,11 +1,14 @@
-# Сборка пакетов nginr (deb/rpm)
+# Сборка пакетов и OCI-образа nginr (deb/rpm/OCI)
 
 Статус: **шаблоны и инструменты, не готовый релиз**. Это практический шаг по
 D0/D1 из [docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие
 D1. Публичный релиз по-прежнему заблокирован выбором лицензии владельцем
 (`LICENSE`/`NOTICE`/copyright), подписью и полным Linux smoke с systemd.
-`.gitlab-ci.yml` в этом изменении не менялся; CI-задания для упаковки ещё не
-подключены.
+Отдельная OCI-часть D2 реализована для `linux/amd64` и проверена smoke-тестами
+(см. [packaging/oci/README.md](oci/README.md)), но D2 не принят: arm64,
+публикация с digest pin, cosign-подпись и CI не подтверждены.
+`.gitlab-ci.yml` в этом изменении не менялся; CI-задания для упаковки и OCI
+ещё не подключены.
 
 ## Состав
 
@@ -21,6 +24,9 @@ D1. Публичный релиз по-прежнему заблокирован
 | `scripts/sbom.py` | Детерминированный CycloneDX 1.5 SBOM из `Cargo.lock`/`Cargo.toml`, только stdlib, Python ≥ 3.11 (`tomllib`). |
 | `scripts/release_checksums.py` | Детерминированные SHA-256 checksums для каталога артефактов, только stdlib. |
 | `scripts/test_release_tools.py` | `unittest` для обоих инструментов; внешних зависимостей нет. |
+| `Dockerfile.release` (корень) | Отдельный multi-stage release-образ: `rust:1.100.1-bookworm` → `debian:bookworm-slim`, только runtime-бинарник и CA-сертификаты, UID/GID `10001`, конфиг `/etc/nginr/nginr.conf`, volume `/var/lib/nginr`. |
+| `packaging/oci/*` | Default-конфиг и стартовая страница контейнера, `compose.yaml`, подробный [README OCI](oci/README.md) с командами и результатами проверки. |
+| `scripts/build-oci.ps1`, `scripts/build-oci.sh` | Обёртки `docker buildx build` для Windows PowerShell и POSIX sh: `--load` по умолчанию, multiarch/push/attest по явным флагам. |
 
 Устанавливаемые пути согласованы с планом: `/usr/sbin/nginr`,
 `/etc/nginr/nginr.conf`, `/etc/nginr/conf.d/`,
@@ -218,10 +224,10 @@ done
 CI в `.gitlab-ci.yml` эти команды пока не запускает — подключение остаётся
 задачей отдельного изменения.
 
-## tar.gz и OCI — позже, не реализовано
+## tar.gz — позже, не реализовано
 
-Сборщика tar.gz и `Dockerfile.release` в репозитории нет; команды ниже —
-**план, а не проверенная часть этого изменения**.
+Сборщика tar.gz в репозитории нет; команда ниже — **план, а не проверенная
+часть этого изменения**.
 
 - tar.gz (после выбора `LICENSE`/`NOTICE`, чтобы архив не нарушал требования
   плана; пример для `x86_64`):
@@ -239,16 +245,70 @@ CI в `.gitlab-ci.yml` эти команды пока не запускает �
       "dist/nginr-v${NGINR_VERSION}-linux-x86_64-gnu.tar.gz" .
   ```
 
-- OCI (после появления отдельного `Dockerfile.release` с non-root runtime,
-  `/etc/nginr/nginr.conf`, `ENTRYPOINT ["/usr/sbin/nginr"]`, корректным
-  SIGTERM и SBOM/provenance):
+## OCI — практическая часть D2 (частично проверено)
 
-  ```sh
-  # черновик, не работает без Dockerfile.release:
-  docker buildx build --platform linux/amd64,linux/arm64 \
-      -f Dockerfile.release -t REGISTRY/nginr:v"${NGINR_VERSION}" \
-      --metadata-file dist/oci-metadata.json --push .
-  ```
+`Dockerfile.release` в корне — отдельный release-образ (не bench):
+multi-stage сборка `rust:1.100.1-bookworm` (точный тег, совпадает с
+`rust-toolchain.toml`) → `debian:bookworm-slim`; в runtime
+`/usr/sbin/nginr`, `/etc/nginr/nginr.conf`, стартовая страница в
+`/var/lib/nginr/www`, non-root UID/GID `10001:10001`, `VOLUME
+["/var/lib/nginr"]`, `ENTRYPOINT ["/usr/sbin/nginr"]`,
+`CMD ["/etc/nginr/nginr.conf"]`, `STOPSIGNAL SIGTERM`, `EXPOSE
+8080/tcp 8443/tcp 8443/udp` (по умолчанию слушается только HTTP 8080).
+Конфиг не пишет файловых логов: `access_log off; error_log stderr info;`,
+stdout-tracing продублирован в stderr; `NO_COLOR=1`. HEALTHCHECK в образе
+нет: `/healthz` и `/metrics` включаются только явными
+`NGINR_METRICS_LISTEN`/`NGINR_METRICS_TOKEN`; не-loopback listener без
+токена не стартует, но основной HTTP-сервер продолжает работать.
+Скрипты сборки: `scripts/build-oci.ps1` (Windows PowerShell 5.1+) и
+`scripts/build-oci.sh` (POSIX sh); они не содержат ключей и не читают
+registry credentials. Точные команды сборки, multiarch/attest, cosign и
+digest pin — в [packaging/oci/README.md](oci/README.md).
+
+**Проверено (Windows-хост, Docker Desktop 4.98.0 / Engine 29.9.2 /
+BuildKit 0.34.0, `linux/amd64`, 2026-12-15; исходники HEAD `1074256...`):**
+
+- `scripts/build-oci.ps1 -ImageTag nginr:release-d2 -Arch amd64` реально
+  собрал образ (`--load`, `cargo build --locked --release`), `--check`
+  Dockerfile без предупреждений. `docker image inspect` подтвердил
+  `User=10001:10001`, entrypoint/cmd, EXPOSE, VOLUME, labels `version=0.1.0`
+  и `revision=1074256974f71138968ac1fe4c82751057350429`, отсутствие
+  Healthcheck и отсутствие cargo/rustc/python3/curl/wget в runtime.
+- `IMAGE --version` → `nginr 0.1.0 (commit 1074256...)` (commit встроен на
+  этапе компиляции); `IMAGE --test /etc/nginr/nginr.conf` → exit 0 от UID
+  10001; битый конфиг в `--test` и в run-mode → exit 1, сервер не стартует.
+- Read-only rootfs + tmpfs `/tmp` + named volume `/var/lib/nginr`:
+  `GET /` → `200 OK` (стартовая страница), запись в volume и `/tmp` от UID
+  10001 работает, `GET /probe.txt` → `200`, запись в `/etc/nginr` получает
+  read-only error; `docker stop` (SIGTERM) → `ExitCode=0` за ~0.4 с, не 137.
+  Стартовые info-логи видны в stdout и stderr без ANSI.
+- С `NGINR_METRICS_LISTEN=0.0.0.0:9100` + случайным
+  `NGINR_METRICS_TOKEN`: `/healthz` → `200 ok` без токена; `/metrics` без
+  токена/с неверным → `401`, с `Authorization: Bearer` → `200` JSON;
+  `/metrics/prometheus` с токеном → `200`; токен в `docker logs` не найден;
+  остановка → exit 0. Без токена на не-loopback: основной `GET /` → 200,
+  в логе ERROR об отключённом metrics endpoint, штатная остановка → exit 0.
+- `docker compose ... config --quiet` → exit 0; compose-пример реально
+  запущен с временным override порта `127.0.0.1:18081:8080` (хост-порт 8080
+  был занят): `GET /` → 200, UID 10001, rootfs read-only, `/tmp` и volume
+  writable; `down -v` → exit 0.
+- Raw `docker buildx build --load --sbom=true --provenance=mode=max` в этой
+  среде создал локальный attestation-манифест: при `docker save` в OCI
+  индексе найдены in-toto слои SPDX-2.3 SBOM (92 пакета, 2 361 477 байт) и
+  SLSA provenance v1 (22 332 байта). Это локальная генерация, **не** push в
+  registry, не получение из registry и не подпись cosign.
+- `sh -n scripts/build-oci.sh` и `--help` — OK; stub-`docker` подтвердил
+  аргументы локальной и multiarch/attest сборки и exit 2 для запрещённых
+  комбинаций. Реальный `.sh`-билд на Linux не запускался.
+
+**Ещё pending для D2:** фактическая сборка/запуск `linux/arm64` (в индексах
+базовых образов arm64 есть, но образ не собирался; QEMU/эмуляция не
+тестировались); push в настоящий registry, получение и фиксация registry
+digest в примерах; проверка attestations после публикации; cosign-подпись и
+её проверка (подписей и ключей нет); CI-задания, release notes и
+автоматизация публикации; TLS/8443/HTTP3, rootless Docker/Podman,
+Kubernetes/OpenShift; сканирование уязвимостей и фиксация digest базовых
+образов. **D2 не считать принятым до закрытия этих пунктов.**
 
 ## Что проверено, а что ещё нет
 
@@ -294,6 +354,10 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   официальной CycloneDX 1.5 JSON Schema без ошибок; повторный вывод
   побайтно совпал. Checksums: повторный запуск совпал, `sha256sum -c`
   подтвердил deb/rpm/SBOM.
+- OCI `linux/amd64`: release-образ, non-root/read-only/tmpfs/volume,
+  HTTP, SIGTERM, битый конфиг, `/healthz` и token-protected metrics,
+  compose-пример, локальные BuildKit SPDX/SLSA attestations — подробности
+  и точные результаты в [packaging/oci/README.md](oci/README.md).
 
 **Ещё не проверено / не сделано:**
 
@@ -315,8 +379,9 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 - `arm64`/`aarch64` сборка и smoke; воспроизводимость байт-в-байт (deb/rpm
   diffoscope, повторная сборка Cargo с `--remap-path-prefix`), подпись и
   `SOURCE_DATE_EPOCH` для всех артефактов.
-- tar.gz, OCI/multi-arch, `.gitlab-ci.yml` и CI-матрица, публикация.
+- tar.gz, OCI `arm64`/публикация/digest pin/cosign-подпись, `.gitlab-ci.yml`
+  и CI-матрица, публикация.
 
-До закрытия этих пунктов D1 не считать принятым; документация и шаблоны
-выше дают воспроизводимую отправную точку, но не заменяют приёмку на
-подписанном Linux-релизе.
+До закрытия этих пунктов D1 и D2 не считать принятыми; документация и
+шаблоны выше дают воспроизводимую отправную точку, но не заменяют приёмку
+на подписанном Linux-релизе.

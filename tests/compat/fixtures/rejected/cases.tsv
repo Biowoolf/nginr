@@ -1,0 +1,14 @@
+# case<TAB>expected_error_contains
+# The substring must occur in both the nginr::load error and `nginr --test` stderr.
+brotli	brotli
+fastcgi-cache	fastcgi_cache
+fastcgi-document-root-variable	$document_root
+hint-invalid-value	sendfile
+http2-push	http2_push
+included-unknown	client_body_buffer_size
+mail-smtp-auth	smtp_auth
+proxy-buffering	proxy_buffering
+stream-ssl	ssl:
+tls-missing-certificate	ssl_certificate
+tls-missing-key	ssl_certificate_key
+tls-stapling	ssl_stapling

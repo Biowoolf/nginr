@@ -4,6 +4,7 @@ mod fastcgi;
 mod memcached;
 mod observe;
 mod policy;
+pub(crate) mod pool;
 mod response;
 mod scgi;
 mod transport;
@@ -14,12 +15,14 @@ mod uwsgi;
 mod tests;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 
 use crate::http::{text_response, RespBody};
+use crate::proxy::Group;
 use crate::trace::{self, SpanKind};
 use crate::vars::{self, Template};
 
@@ -82,6 +85,11 @@ pub struct App {
     next_error: bool,
     next_timeout: bool,
     next_non_idempotent: bool,
+    /// `fastcgi_keep_conn on` для этого location (nginx default off).
+    keep_conn: bool,
+    /// `upstream`-блок, на который смотрит `fastcgi_pass u`. Только он даёт
+    /// пул: прямой `fastcgi_pass host:port` в nginx пула не имеет.
+    group: Option<Arc<Group>>,
 }
 
 impl std::fmt::Debug for App {
@@ -112,6 +120,8 @@ pub(crate) struct Spec {
     pub next_error: bool,
     pub next_timeout: bool,
     pub next_non_idempotent: bool,
+    pub keep_conn: bool,
+    pub group: Option<Arc<Group>>,
 }
 
 pub(crate) fn open(spec: Spec) -> App {
@@ -130,6 +140,8 @@ pub(crate) fn open(spec: Spec) -> App {
         next_error: spec.next_error,
         next_timeout: spec.next_timeout,
         next_non_idempotent: spec.next_non_idempotent,
+        keep_conn: spec.keep_conn,
+        group: spec.group,
     }
 }
 
@@ -140,6 +152,33 @@ impl App {
             index: self.index.clone(),
             split: self.split.clone(),
         })
+    }
+
+    /// Upstream-блок для пула FastCGI. Пул включается только при
+    /// `fastcgi_keep_conn on` и `keepalive N` в этом блоке (N > 0). Прямой
+    /// адрес, `fastcgi_keep_conn off` и upstream без `keepalive` дают None:
+    /// соединение закрывается после ответа, как в nginx.
+    pub(super) fn fastcgi_pool_group(&self, addr: SocketAddr) -> Option<&Arc<Group>> {
+        if self.kind != Kind::Fastcgi || !self.keep_conn {
+            return None;
+        }
+        let group = self.group.as_ref()?;
+        if group.keepalive == 0 || !self.addrs.contains(&addr) {
+            return None;
+        }
+        Some(group)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_keep_conn(&self) -> bool {
+        self.keep_conn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pool_settings(&self) -> Option<(u32, Duration)> {
+        self.group
+            .as_ref()
+            .map(|group| (group.keepalive, group.keepalive_timeout))
     }
 }
 
