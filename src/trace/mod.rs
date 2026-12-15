@@ -78,9 +78,18 @@
 //! `nginr_trace_queue_depth`, `nginr_trace_queue_high_water`,
 //! `nginr_trace_batches_total` и остальные `nginr_trace_*` серии.
 //!
-//! Атрибуты передаются инструментаторами явно; ядро не читает тела, заголовки
-//! и не логирует значения атрибутов. Оно добавляет только `request_id` (root),
-//! `outcome` и `duration_ms`.
+//! Политика атрибутов централизована в [`attributes`]: через `Span::set_*` и
+//! `record_error` принимаются только ключи из [`ALLOWED_ATTRIBUTE_KEYS`]
+//! ([`is_allowed_attribute`]). Неизвестные и чувствительные имена
+//! (`authorization`, `cookie`, `set-cookie`, `token`, `secret`, `password`,
+//! `api_key`, `query`, `args`, `userinfo`, ...) отбрасываются до попадания в
+//! `SpanData`; строковые значения с управляющими символами, сырым
+//! query/fragment, URL userinfo или очевидными credential-паттернами тоже не
+//! экспортируются. Значения не логируются, не обрезаются и не заменяются
+//! заглушкой — неподходящий атрибут отбрасывается целиком. `outcome` и
+//! `duration_ms` — канонические поля OTLP, их добавляет только кодировщик;
+//! root дополнительно получает `request_id`. Новый ключ инструментатора
+//! обязан попасть в allowlist: это проверяет тест по литералам `src/**`.
 //!
 //! Типичное использование HTTP-агентом:
 //!
@@ -97,6 +106,7 @@
 //! `Drop`), используйте `trace::start_child_with(&parent_ctx, name, kind)` или
 //! `parent_span.start_child(name, kind)`.
 
+mod attributes;
 mod config;
 mod export;
 mod model;
@@ -107,6 +117,7 @@ mod tests;
 mod transport;
 mod util;
 
+pub use attributes::{is_allowed_attribute, ALLOWED_ATTRIBUTE_KEYS};
 pub use config::{TraceConfig, TraceEndpoint, TraceProtocol, TraceTail};
 pub use export::{buffered_batches, init, shutdown, stats, TraceStats};
 pub use model::{

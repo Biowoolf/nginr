@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3313,6 +3313,68 @@ fn parse_socket(text: &str) -> Result<SocketAddr, ConfigError> {
     )))
 }
 
+/// Статический `proxy_bind address[:port]` (без `off` и без параметров):
+/// литеральный IPv4 либо IPv6 в квадратных скобках и необязательный порт
+/// 0..=65535. Переменные относятся к динамическому bind и не принимаются.
+fn parse_proxy_bind(text: &str, placed: &Placed) -> Result<crate::proxy::ProxyBind, ConfigError> {
+    let invalid = || {
+        placed.invalid(format!(
+            "proxy_bind: нужен литеральный IP с необязательным портом ({text})"
+        ))
+    };
+    if text.contains('$') {
+        return Err(placed.invalid(format!(
+            "proxy_bind: переменные не принимаются (динамический bind не поддерживается): {text}"
+        )));
+    }
+    if let Some(rest) = text.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(invalid());
+        };
+        let (address, after) = (&rest[..end], &rest[end + 1..]);
+        let ip: Ipv6Addr = address.parse().map_err(|_| invalid())?;
+        let port = if after.is_empty() {
+            0
+        } else if let Some(port) = after.strip_prefix(':') {
+            parse_proxy_bind_port(port, placed)?
+        } else {
+            return Err(invalid());
+        };
+        return Ok(crate::proxy::ProxyBind {
+            ip: IpAddr::V6(ip),
+            port,
+        });
+    }
+    if let Some((address, port)) = text.rsplit_once(':') {
+        if address.is_empty() || address.contains(':') {
+            if text.parse::<Ipv6Addr>().is_ok() {
+                return Err(placed.invalid(format!(
+                    "proxy_bind: IPv6-адрес указывается в квадратных скобках ({text})"
+                )));
+            }
+            return Err(invalid());
+        }
+        let ip: Ipv4Addr = address.parse().map_err(|_| invalid())?;
+        return Ok(crate::proxy::ProxyBind {
+            ip: IpAddr::V4(ip),
+            port: parse_proxy_bind_port(port, placed)?,
+        });
+    }
+    let ip: Ipv4Addr = text.parse().map_err(|_| invalid())?;
+    Ok(crate::proxy::ProxyBind {
+        ip: IpAddr::V4(ip),
+        port: 0,
+    })
+}
+
+fn parse_proxy_bind_port(text: &str, placed: &Placed) -> Result<u16, ConfigError> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(placed.invalid(format!("proxy_bind: неверный порт ({text})")));
+    }
+    text.parse::<u16>()
+        .map_err(|_| placed.invalid(format!("proxy_bind: порт вне 0..65535 ({text})")))
+}
+
 fn server_names(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
     let concrete: Vec<String> = args
         .iter()
@@ -3498,6 +3560,15 @@ struct ProxyDraft {
     ignore_client_abort_local: bool,
     force_ranges: Option<bool>,
     force_ranges_local: bool,
+    /// `proxy_bind`: `None` — директива не задана (наследуется),
+    /// `Some(None)` — явный `off` (локальный адрес выбирает ОС),
+    /// `Some(Some(bind))` — статический локальный адрес для новых
+    /// соединений с апстримом.
+    bind: Option<Option<crate::proxy::ProxyBind>>,
+    bind_local: bool,
+    /// `proxy_socket_keepalive` (по умолчанию off).
+    socket_keepalive: Option<bool>,
+    socket_keepalive_local: bool,
     /// `proxy_next_upstream_timeout` (0 — без ограничения), `_tries`
     /// (0 — без ограничения), `proxy_limit_rate` (байт/с, 0 — off).
     next_upstream_timeout: Option<Duration>,
@@ -3662,6 +3733,10 @@ fn fresh_draft() -> ProxyDraft {
         ignore_client_abort_local: false,
         force_ranges: None,
         force_ranges_local: false,
+        bind: None,
+        bind_local: false,
+        socket_keepalive: None,
+        socket_keepalive_local: false,
         next_upstream_timeout: None,
         next_upstream_timeout_local: false,
         next_upstream_tries: None,
@@ -3749,6 +3824,8 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.intercept_errors_local = false;
     draft.ignore_client_abort_local = false;
     draft.force_ranges_local = false;
+    draft.bind_local = false;
+    draft.socket_keepalive_local = false;
     draft.next_upstream_timeout_local = false;
     draft.next_upstream_tries_local = false;
     draft.limit_rate_local = false;
@@ -3823,6 +3900,8 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_ignore_client_abort"
             | "proxy_limit_rate"
             | "proxy_force_ranges"
+            | "proxy_bind"
+            | "proxy_socket_keepalive"
             | "proxy_cache"
             | "proxy_cache_valid"
             | "proxy_cache_key"
@@ -4285,6 +4364,36 @@ fn apply_proxy(
             }
             draft.force_ranges = Some(on_off(args, placed, name)?);
             draft.force_ranges_local = true;
+        }
+        "proxy_bind" => {
+            if draft.bind_local {
+                return Err(placed.invalid("proxy_bind: директива уже задана"));
+            }
+            if args.is_empty() {
+                return Err(placed.invalid("proxy_bind: адрес или off"));
+            }
+            if args[0] == "off" {
+                if args.len() != 1 {
+                    return Err(placed.invalid("proxy_bind: off без параметров"));
+                }
+                draft.bind = Some(None);
+            } else {
+                if args.len() > 1 {
+                    return Err(placed.invalid(format!(
+                        "proxy_bind: параметр {} не поддерживается (transparent, notransparent, accept_filter, ipv6only, freebind не реализованы)",
+                        args[1]
+                    )));
+                }
+                draft.bind = Some(Some(parse_proxy_bind(&args[0], placed)?));
+            }
+            draft.bind_local = true;
+        }
+        "proxy_socket_keepalive" => {
+            if draft.socket_keepalive_local {
+                return Err(placed.invalid("proxy_socket_keepalive: директива уже задана"));
+            }
+            draft.socket_keepalive = Some(on_off(args, placed, name)?);
+            draft.socket_keepalive_local = true;
         }
         "proxy_limit_rate" => {
             if draft.limit_rate_local {
@@ -6070,6 +6179,8 @@ fn build_proxy(
         next_upstream_tries: draft.next_upstream_tries.unwrap_or(0),
         limit_rate: draft.limit_rate.unwrap_or(0),
         force_ranges: draft.force_ranges.unwrap_or(false),
+        bind: draft.bind.flatten(),
+        socket_keepalive: draft.socket_keepalive.unwrap_or(false),
         host_label,
         cache,
         cache_key: draft
@@ -15284,5 +15395,162 @@ mod tests {
         assert!(proxy.next_invalid_header);
         assert_eq!(proxy.next_status, vec![500, 599]);
         assert!(!proxy.next_error && !proxy.next_timeout);
+    }
+
+    #[test]
+    fn proxy_bind_and_socket_keepalive_inherit_override_and_validate() {
+        let bind = |ip: &str, port: u16| {
+            Some(crate::proxy::ProxyBind {
+                ip: ip.parse().unwrap(),
+                port,
+            })
+        };
+
+        // Defaults: OS-selected source address, SO_KEEPALIVE untouched.
+        let default =
+            config_with_location("location / { proxy_pass http://127.0.0.1:9; }").unwrap();
+        let proxy = default.sites[0].locations[0].proxy.as_ref().unwrap();
+        assert_eq!(proxy.bind, None);
+        assert!(!proxy.socket_keepalive);
+
+        let config = text_config(
+            r#"events {} http {
+                proxy_bind 127.0.0.2;
+                proxy_socket_keepalive on;
+                server {
+                    listen 127.0.0.1:9; root t;
+                    location /inherit { proxy_pass http://127.0.0.1:9; }
+                    location /v6 {
+                        proxy_bind [::1]:0;
+                        proxy_pass http://127.0.0.1:9;
+                    }
+                    location /v6full {
+                        proxy_bind [2001:db8::2]:65535;
+                        proxy_pass http://127.0.0.1:9;
+                    }
+                }
+                server {
+                    listen 127.0.0.1:9; root t;
+                    proxy_bind 127.0.0.3:8123;
+                    proxy_socket_keepalive off;
+                    location /server { proxy_pass http://127.0.0.1:9; }
+                    location /off {
+                        proxy_bind off;
+                        proxy_socket_keepalive on;
+                        proxy_pass http://127.0.0.1:9;
+                    }
+                    location /override {
+                        proxy_bind 127.0.0.4:0;
+                        proxy_pass http://127.0.0.1:9;
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let inherit = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        assert_eq!(inherit.bind, bind("127.0.0.2", 0));
+        assert!(inherit.socket_keepalive);
+
+        let v6 = config.sites[0].locations[1].proxy.as_ref().unwrap();
+        assert_eq!(v6.bind, bind("::1", 0));
+        assert!(v6.socket_keepalive, "флаг наследуется из http");
+
+        let v6full = config.sites[0].locations[2].proxy.as_ref().unwrap();
+        assert_eq!(v6full.bind, bind("2001:db8::2", 65535));
+
+        let server = config.sites[1].locations[0].proxy.as_ref().unwrap();
+        assert_eq!(server.bind, bind("127.0.0.3", 8123));
+        assert!(!server.socket_keepalive);
+
+        // `off` in a location cancels the inherited bind only there, while
+        // the flag can be turned back on independently.
+        let off = config.sites[1].locations[1].proxy.as_ref().unwrap();
+        assert_eq!(off.bind, None);
+        assert!(off.socket_keepalive);
+
+        let over = config.sites[1].locations[2].proxy.as_ref().unwrap();
+        assert_eq!(over.bind, bind("127.0.0.4", 0));
+        assert!(!over.socket_keepalive, "флаг наследуется из server");
+
+        // Explicit port 0 and 65535 are valid; a trailing/leading zero in a
+        // decimal port is fine too. Bracketed IPv4-mapped IPv6 is IPv6.
+        let accepted = config_with_location(
+            "location /a { proxy_bind 127.0.0.1:0; proxy_pass http://127.0.0.1:9; } \
+             location /b { proxy_bind 127.0.0.1:65535; proxy_pass http://127.0.0.1:9; } \
+             location /c { proxy_bind [::ffff:127.0.0.1]; proxy_pass http://127.0.0.1:9; }",
+        )
+        .unwrap();
+        assert_eq!(
+            accepted.sites[0].locations[0].proxy.as_ref().unwrap().bind,
+            bind("127.0.0.1", 0)
+        );
+        assert_eq!(
+            accepted.sites[0].locations[1].proxy.as_ref().unwrap().bind,
+            bind("127.0.0.1", 65535)
+        );
+        assert_eq!(
+            accepted.sites[0].locations[2].proxy.as_ref().unwrap().bind,
+            bind("::ffff:127.0.0.1", 0)
+        );
+
+        for directive in [
+            "proxy_bind;",
+            "proxy_bind off extra;",
+            "proxy_bind transparent;",
+            "proxy_bind 127.0.0.1 transparent;",
+            "proxy_bind 127.0.0.1 notransparent;",
+            "proxy_bind 127.0.0.1 accept_filter=dataready;",
+            "proxy_bind 127.0.0.1 ipv6only=on;",
+            "proxy_bind 127.0.0.1 freebind;",
+            "proxy_bind 127.0.0.1 bind;",
+            "proxy_bind 127.0.0.1 bogus;",
+            "proxy_bind localhost;",
+            "proxy_bind localhost:8080;",
+            "proxy_bind example.com:80;",
+            "proxy_bind $remote_addr;",
+            "proxy_bind 127.0.0.1:$port;",
+            "proxy_bind 127.0.0.1:;",
+            "proxy_bind 127.0.0.1:65536;",
+            "proxy_bind 127.0.0.1:-1;",
+            "proxy_bind 127.0.0.1:abc;",
+            "proxy_bind 127.0.0.1:80x;",
+            "proxy_bind 127.0.0.1:80:90;",
+            "proxy_bind 127.0.0.256;",
+            "proxy_bind 127.0.0;",
+            "proxy_bind ::1;",
+            "proxy_bind [::1;",
+            "proxy_bind [::1]:;",
+            "proxy_bind [::1]:65536;",
+            "proxy_bind [127.0.0.1];",
+            "proxy_bind 127.0.0.1:80 transparent;",
+            "proxy_bind 127.0.0.1; proxy_bind off;",
+            "proxy_bind off; proxy_bind 127.0.0.1;",
+            "proxy_socket_keepalive;",
+            "proxy_socket_keepalive on off;",
+            "proxy_socket_keepalive maybe;",
+            "proxy_socket_keepalive 1;",
+            "proxy_socket_keepalive on; proxy_socket_keepalive off;",
+        ] {
+            let text = format!("location / {{ {directive} proxy_pass http://127.0.0.1:9; }}");
+            assert!(
+                config_with_location(&text).is_err(),
+                "должно быть отклонено: {directive}"
+            );
+        }
+
+        // Duplicates are rejected at every context level; an inherited value
+        // does not count as a local duplicate (covered above).
+        for text in [
+            "events {} http { proxy_bind 127.0.0.1; proxy_bind 127.0.0.2; \
+             server { listen 127.0.0.1:9; } }",
+            "events {} http { proxy_socket_keepalive on; proxy_socket_keepalive off; \
+             server { listen 127.0.0.1:9; } }",
+            "events {} http { server { listen 127.0.0.1:9; proxy_bind 127.0.0.1; \
+             proxy_bind 127.0.0.2; } }",
+            "events {} http { server { listen 127.0.0.1:9; proxy_socket_keepalive on; \
+             proxy_socket_keepalive off; } }",
+        ] {
+            assert!(text_config(text).is_err(), "должен быть duplicate: {text}");
+        }
     }
 }

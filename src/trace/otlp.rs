@@ -1,5 +1,6 @@
 //! Кодирование OTLP: JSON и ручной protobuf wire-encoder.
 
+use super::attributes::is_exportable_attribute;
 use super::model::{
     has_server_error_status, outcome_is_error, AttributeValue, SpanData, TraceBatch,
 };
@@ -39,8 +40,10 @@ fn otlp_span(span: &SpanData) -> serde_json::Value {
     use serde_json::{json, Map, Value};
     let mut attributes: Vec<Value> = Vec::with_capacity(span.attributes.len() + 2);
     for attribute in &span.attributes {
-        // outcome и duration_ms — канонические, добавляются ядром ниже.
-        if matches!(attribute.key, "outcome" | "duration_ms") {
+        // Defense-in-depth: даже прямое заполнение публичного SpanData не
+        // протащит unknown/чувствительный ключ, небезопасное значение или
+        // пользовательские подделки канонических outcome/duration_ms.
+        if !is_exportable_attribute(attribute) {
             continue;
         }
         let value = match &attribute.value {
@@ -165,8 +168,8 @@ fn pb_span(span: &SpanData) -> Vec<u8> {
     pb_fixed64_field(&mut out, 7, span.start_unix_nanos);
     pb_fixed64_field(&mut out, 8, span.end_unix_nanos);
     for attribute in &span.attributes {
-        // outcome и duration_ms — канонические, добавляются ядром ниже.
-        if matches!(attribute.key, "outcome" | "duration_ms") {
+        // Та же allowlist-политика, что и в JSON-кодировщике.
+        if !is_exportable_attribute(attribute) {
             continue;
         }
         pb_bytes_field(&mut out, 9, &pb_key_value(attribute.key, &attribute.value));

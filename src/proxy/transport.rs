@@ -1,5 +1,51 @@
 use super::*;
 
+/// Static local endpoint for outgoing upstream connections (`proxy_bind`).
+/// `port == 0` asks the operating system for an ephemeral port — the same as
+/// omitting `:port` in the directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProxyBind {
+    pub ip: IpAddr,
+    pub port: u16,
+}
+
+/// Open a new plain TCP connection to `addr`. With a static `proxy_bind`
+/// address the local socket is bound before connect and its family is chosen
+/// from the bind address: a peer of the other family, an unavailable local
+/// address, or an already-used fixed source port becomes an ordinary
+/// per-attempt connect error (502, or a retry through `proxy_next_upstream` to
+/// another resolved address/peer). Without `bind` the OS default source
+/// selection is left untouched. `proxy_socket_keepalive` is applied here,
+/// before any TLS handshake, so plain and HTTPS upstreams share the same
+/// behaviour.
+pub(crate) async fn connect_upstream(
+    addr: SocketAddr,
+    bind: Option<ProxyBind>,
+    socket_keepalive: bool,
+) -> io::Result<TcpStream> {
+    let stream = match bind {
+        None => TcpStream::connect(addr).await?,
+        Some(local) => {
+            if local.ip.is_ipv4() != addr.is_ipv4() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "proxy_bind address family differs from upstream peer",
+                ));
+            }
+            let socket = match local.ip {
+                IpAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+                IpAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+            };
+            socket.bind(SocketAddr::new(local.ip, local.port))?;
+            socket.connect(addr).await?
+        }
+    };
+    if socket_keepalive {
+        socket2::SockRef::from(&stream).set_keepalive(true)?;
+    }
+    Ok(stream)
+}
+
 impl Proxy {
     /// Ключ keepalive-пула: выбранный адрес плюс схема и полный TLS-профиль
     /// (id профиля покрывает версии, доверие/verifier, ALPN, SNI и mTLS;
@@ -13,6 +59,8 @@ impl Proxy {
                 server_name: tls.name_label.clone(),
                 verify: tls.verify,
                 mtls: tls.mtls,
+                bind: self.bind,
+                socket_keepalive: self.socket_keepalive,
             },
             None => PoolKey {
                 addr,
@@ -21,6 +69,8 @@ impl Proxy {
                 server_name: String::new(),
                 verify: false,
                 mtls: false,
+                bind: self.bind,
+                socket_keepalive: self.socket_keepalive,
             },
         }
     }
@@ -50,6 +100,11 @@ pub(super) struct PoolKey {
     pub(super) server_name: String,
     pub(super) verify: bool,
     pub(super) mtls: bool,
+    /// Static source bind of the proxy location that created the connection.
+    /// `None` is the OS default and is kept distinct from every explicit bind.
+    pub(super) bind: Option<ProxyBind>,
+    /// Whether SO_KEEPALIVE was enabled on this connection.
+    pub(super) socket_keepalive: bool,
 }
 
 impl Group {
@@ -313,7 +368,11 @@ pub(super) async fn send_once(
     let connect_started = Instant::now();
     // Один deadline на TCP connect и TLS handshake.
     let deadline = tokio::time::Instant::now() + proxy.connect_timeout;
-    let connected = tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await;
+    let connected = tokio::time::timeout_at(
+        deadline,
+        connect_upstream(addr, proxy.bind, proxy.socket_keepalive),
+    )
+    .await;
     let connect_micros = ProxyStats::add_duration(
         &proxy.stats.connect_micros_total,
         &proxy.stats.connect_count,

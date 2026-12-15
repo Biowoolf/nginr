@@ -37,3 +37,4 @@ include!("tests/dns.rs");
 include!("tests/buffering.rs");
 include!("tests/request_controls.rs");
 include!("tests/error_policy.rs");
+include!("tests/bind_keepalive.rs");

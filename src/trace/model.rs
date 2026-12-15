@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
+use super::attributes::{attr_bool, attr_i64, attr_str};
 use super::config::TraceTail;
 use super::export::{enqueue_batch, CONFIG, COUNTERS, ENABLED};
 use super::propagation::{merge_tracestate, validate_tracestate_vendor, BaggageEntry, RemoteState};
@@ -507,33 +508,31 @@ impl Span {
         }
     }
 
-    /// Строковый атрибут. Ключ статический; значение — явно безопасное.
+    /// Строковый атрибут. Ключ статический; unknown/чувствительные ключи и
+    /// небезопасные значения отбрасываются (см. [`super::attributes`]).
     pub fn set_str(&mut self, key: &'static str, value: impl Into<String>) {
         if let Some(inner) = &mut self.inner {
-            inner.data.attributes.push(Attribute {
-                key,
-                value: AttributeValue::Str(value.into()),
-            });
+            if let Some(attribute) = attr_str(key, value) {
+                inner.data.attributes.push(attribute);
+            }
         }
     }
 
-    /// Целочисленный атрибут (OTLP `intValue`).
+    /// Целочисленный атрибут (OTLP `intValue`). Ключ обязан быть в allowlist.
     pub fn set_i64(&mut self, key: &'static str, value: i64) {
         if let Some(inner) = &mut self.inner {
-            inner.data.attributes.push(Attribute {
-                key,
-                value: AttributeValue::Int(value),
-            });
+            if let Some(attribute) = attr_i64(key, value) {
+                inner.data.attributes.push(attribute);
+            }
         }
     }
 
-    /// Булев атрибут.
+    /// Булев атрибут. Ключ обязан быть в allowlist.
     pub fn set_bool(&mut self, key: &'static str, value: bool) {
         if let Some(inner) = &mut self.inner {
-            inner.data.attributes.push(Attribute {
-                key,
-                value: AttributeValue::Bool(value),
-            });
+            if let Some(attribute) = attr_bool(key, value) {
+                inner.data.attributes.push(attribute);
+            }
         }
     }
 
@@ -743,11 +742,8 @@ pub(super) fn root_span(
         }))
     };
     let request_id = i64::try_from(request_id).unwrap_or(i64::MAX);
-    let attributes = if recording {
-        vec![Attribute {
-            key: "request_id",
-            value: AttributeValue::Int(request_id),
-        }]
+    let attributes: Vec<Attribute> = if recording {
+        attr_i64("request_id", request_id).into_iter().collect()
     } else {
         Vec::new()
     };

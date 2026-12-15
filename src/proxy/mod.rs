@@ -15,6 +15,8 @@ pub use rewrite::{
     COOKIE_HTTPONLY_ON, COOKIE_SAMESITE_LAX, COOKIE_SAMESITE_NONE, COOKIE_SAMESITE_OFF,
     COOKIE_SAMESITE_STRICT, COOKIE_SECURE_OFF, COOKIE_SECURE_ON,
 };
+pub(crate) use transport::connect_upstream;
+pub use transport::ProxyBind;
 pub use upstream::{
     ignore_header_bit, Group, HeaderVal, HostTarget, Peer, ProxyBody, ProxyMethod, SetHeader,
     Target, DEFAULT_HIDE_HEADERS, IGNORE_CACHE_CONTROL, IGNORE_EXPIRES, IGNORE_SET_COOKIE,
@@ -115,6 +117,14 @@ pub struct Proxy {
     pub limit_rate: u64,
     /// `proxy_force_ranges on` (default off).
     pub force_ranges: bool,
+    /// `proxy_bind`: static local IP address and optional port (0 = ephemeral)
+    /// for every new upstream TCP connection. `None` lets the OS choose the
+    /// source address, exactly like an absent directive or explicit `off`.
+    /// Dynamic (variable) bindings are not supported.
+    pub bind: Option<ProxyBind>,
+    /// `proxy_socket_keepalive on` (default off): set SO_KEEPALIVE on new
+    /// upstream TCP sockets (plain HTTP and HTTPS).
+    pub socket_keepalive: bool,
     pub host_label: String,
     pub cache: Option<Arc<CacheZone>>,
     pub cache_key: Template,

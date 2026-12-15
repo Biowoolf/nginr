@@ -7,11 +7,10 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::http::{text_response, RespBody};
-use crate::proxy::{Proxy, Target};
+use crate::proxy::{connect_upstream, Proxy, Target};
 
 use super::response::full_body;
 use super::transport::content_length;
@@ -29,7 +28,16 @@ pub(crate) async fn connect(
     let Some(addr) = proxy_addrs(proxy).into_iter().next() else {
         return text_response(StatusCode::BAD_GATEWAY);
     };
-    let upstream = match timeout(proxy.connect_timeout, TcpStream::connect(addr)).await {
+    // Same timeout and first-address-only contract as before, but the socket
+    // now honours `proxy_bind` and `proxy_socket_keepalive` through the shared
+    // upstream transport. A bind/peer family mismatch is a per-attempt connect
+    // error here (502); the tunnel historically does not retry another address.
+    let upstream = match timeout(
+        proxy.connect_timeout,
+        connect_upstream(addr, proxy.bind, proxy.socket_keepalive),
+    )
+    .await
+    {
         Ok(Ok(stream)) => {
             crate::http::disable_nagle(&stream);
             stream

@@ -576,7 +576,7 @@ async fn unfinished_children_are_recorded_as_aborted_once() {
     let root_span_id = scope.span_id;
     in_context(scope, async {
         let mut finished = start_child("finished", SpanKind::Internal);
-        finished.set_str("note", "ok");
+        finished.set_str("side", "ok");
         finished.finish();
         let abandoned = start_child("abandoned", SpanKind::Client);
         drop(abandoned);
@@ -593,7 +593,7 @@ async fn unfinished_children_are_recorded_as_aborted_once() {
     let finished = spans.iter().find(|s| s.name == "finished").unwrap();
     assert_eq!(finished.outcome, "complete");
     assert_eq!(
-        attr(finished, "note"),
+        attr(finished, "side"),
         Some(&AttributeValue::Str("ok".into()))
     );
     let abandoned = spans.iter().find(|s| s.name == "abandoned").unwrap();
@@ -618,7 +618,7 @@ async fn recorder_bounds_spans_and_exports_late_children() {
     in_context(scope, async {
         for index in 0..4 {
             let mut child = start_child("child", SpanKind::Internal);
-            child.set_i64("index", index);
+            child.set_i64("attempt", index);
             child.finish();
         }
     })
@@ -633,7 +633,7 @@ async fn recorder_bounds_spans_and_exports_late_children() {
         assert_eq!(batches[0].dropped_spans, 2);
         let indices: Vec<i64> = spans
             .iter()
-            .filter_map(|span| match attr(span, "index") {
+            .filter_map(|span| match attr(span, "attempt") {
                 Some(AttributeValue::Int(index)) => Some(*index),
                 _ => None,
             })
@@ -692,7 +692,7 @@ async fn otlp_json_matches_otlp_http_shape() {
     assert_eq!(root_ctx.flags, 0);
     root.set_str("http.request.method", "GET");
     root.set_i64("http.response.status_code", 502);
-    root.set_bool("smoke", true);
+    root.set_bool("background", true);
     root.record_error("upstream_reset");
     let scope = root.context();
     in_context(scope, async {
@@ -700,7 +700,7 @@ async fn otlp_json_matches_otlp_http_shape() {
         child.set_str("upstream.peer", "127.0.0.1:9000");
         child.set_i64("http.response.status_code", 502);
         child.set_bool("reused_connection", false);
-        child.set_str("canary", "a\"b\\c\nline");
+        child.set_str("domain", "a\"b\\c");
         child.finish_with("timeout");
     })
     .await;
@@ -764,7 +764,10 @@ async fn otlp_json_matches_otlp_http_shape() {
         find(attrs, "http.response.status_code").unwrap()["value"]["intValue"],
         "502"
     );
-    assert_eq!(find(attrs, "smoke").unwrap()["value"]["boolValue"], true);
+    assert_eq!(
+        find(attrs, "background").unwrap()["value"]["boolValue"],
+        true
+    );
     assert_eq!(
         find(attrs, "http.request.method").unwrap()["value"]["stringValue"],
         "GET"
@@ -785,8 +788,8 @@ async fn otlp_json_matches_otlp_http_shape() {
     );
     let child_attrs = child_json["attributes"].as_array().unwrap();
     assert_eq!(
-        find(child_attrs, "canary").unwrap()["value"]["stringValue"],
-        "a\"b\\c\nline"
+        find(child_attrs, "domain").unwrap()["value"]["stringValue"],
+        "a\"b\\c"
     );
     assert_eq!(
         find(child_attrs, "reused_connection").unwrap()["value"]["boolValue"],
@@ -992,7 +995,7 @@ async fn otlp_protobuf_encodes_resource_scope_and_span_fields() {
     let root_ctx = root.context();
     root.set_str("http.request.method", "GET");
     root.set_i64("http.response.status_code", 502);
-    root.set_bool("smoke", true);
+    root.set_bool("background", true);
     // Пользовательские outcome/duration_ms должны игнорироваться.
     root.set_str("outcome", "user-outcome");
     root.set_i64("duration_ms", 777_777);
@@ -1003,9 +1006,9 @@ async fn otlp_protobuf_encodes_resource_scope_and_span_fields() {
         child.set_str("upstream.peer", "127.0.0.1:9000");
         child.set_i64("http.response.status_code", 502);
         child.set_bool("reused_connection", false);
-        child.set_bool("disabled_flag", false);
-        child.set_i64("delta", -5);
-        child.set_str("canary", "a\"b\\c\nline");
+        child.set_bool("background", false);
+        child.set_i64("attempt", -5);
+        child.set_str("domain", "a\"b\\c");
         child.finish_with("timeout");
     })
     .await;
@@ -1109,7 +1112,10 @@ async fn otlp_protobuf_encodes_resource_scope_and_span_fields() {
         pb_attr(&root_attrs, "http.response.status_code"),
         Some(PBValue::Int(502))
     );
-    assert_eq!(pb_attr(&root_attrs, "smoke"), Some(PBValue::Bool(true)));
+    assert_eq!(
+        pb_attr(&root_attrs, "background"),
+        Some(PBValue::Bool(true))
+    );
     assert_eq!(pb_attr(&root_attrs, "error"), Some(PBValue::Bool(true)));
     assert_eq!(
         pb_attr(&root_attrs, "error.kind"),
@@ -1155,13 +1161,13 @@ async fn otlp_protobuf_encodes_resource_scope_and_span_fields() {
         Some(PBValue::Bool(false))
     );
     assert_eq!(
-        pb_attr(&child_attrs, "disabled_flag"),
+        pb_attr(&child_attrs, "background"),
         Some(PBValue::Bool(false))
     );
-    assert_eq!(pb_attr(&child_attrs, "delta"), Some(PBValue::Int(-5)));
+    assert_eq!(pb_attr(&child_attrs, "attempt"), Some(PBValue::Int(-5)));
     assert_eq!(
-        pb_attr(&child_attrs, "canary"),
-        Some(PBValue::Str("a\"b\\c\nline".to_string()))
+        pb_attr(&child_attrs, "domain"),
+        Some(PBValue::Str("a\"b\\c".to_string()))
     );
     assert_eq!(
         pb_attr(&child_attrs, "outcome"),
@@ -3596,5 +3602,533 @@ fn baggage_values_and_properties_never_reach_attributes_or_logs() {
     assert!(
         logs.is_empty(),
         "чтение baggage не должно логировать значения: {logs}"
+    );
+}
+
+/// Строковый литерал Rust, начинающийся с кавычки в позиции `start`.
+fn string_literal_at(source: &str, start: usize) -> Option<String> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut literal = String::new();
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index >= bytes.len() {
+                    return None;
+                }
+                literal.push(char::from(bytes[index]));
+                index += 1;
+            }
+            b'"' => return Some(literal),
+            byte => {
+                literal.push(char::from(byte));
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+fn key_literal_from(source: &str, start: usize) -> Option<String> {
+    let tail = &source[start..];
+    let trimmed = tail.trim_start();
+    let skipped = tail.len() - trimmed.len();
+    trimmed
+        .starts_with('"')
+        .then(|| string_literal_at(source, start + skipped))
+        .flatten()
+}
+
+/// Все литералы ключей в `set_str`/`set_i64`/`set_bool` и `Attribute { key: ... }`.
+fn attribute_key_literals(source: &str) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for method in [".set_str", ".set_i64", ".set_bool"] {
+        for (position, _) in source.match_indices(method) {
+            let tail = &source[position + method.len()..];
+            let trimmed = tail.trim_start();
+            if !trimmed.starts_with('(') {
+                continue;
+            }
+            let parenthesis = tail.len() - trimmed.len();
+            let argument = position + method.len() + parenthesis + 1;
+            if let Some(key) = key_literal_from(source, argument) {
+                keys.insert(key);
+            }
+        }
+    }
+    // Централизованные конструкторы атрибутов (root request_id и будущие
+    // прямые вызовы из trace::model) тоже считаются точками эмиссии.
+    for helper in ["attr_str(", "attr_i64(", "attr_bool("] {
+        for (position, _) in source.match_indices(helper) {
+            if let Some(key) = key_literal_from(source, position + helper.len()) {
+                keys.insert(key);
+            }
+        }
+    }
+    for (position, _) in source.match_indices("Attribute {") {
+        let body_start = position + "Attribute {".len();
+        let body = &source[body_start..];
+        let Some(close) = body.find('}') else {
+            continue;
+        };
+        let Some(key_field) = body[..close].find("key:") else {
+            continue;
+        };
+        if let Some(key) = key_literal_from(source, body_start + key_field + "key:".len()) {
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
+fn collect_attribute_source_files(
+    directory: &std::path::Path,
+    files: &mut Vec<std::path::PathBuf>,
+) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_attribute_source_files(&path, files);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+fn emitted_attribute_keys() -> std::collections::BTreeSet<String> {
+    let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_attribute_source_files(&source_root, &mut files);
+    let mut keys = std::collections::BTreeSet::new();
+    for path in files {
+        let relative = path.strip_prefix(&source_root).unwrap();
+        let is_test_file = relative.file_name().is_some_and(|name| name == "tests.rs")
+            || relative
+                .components()
+                .any(|component| component.as_os_str() == "tests");
+        if is_test_file {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        keys.extend(attribute_key_literals(&source));
+    }
+    keys
+}
+
+#[test]
+fn attribute_allowlist_covers_all_emitters() {
+    let allowed: std::collections::BTreeSet<&str> =
+        ALLOWED_ATTRIBUTE_KEYS.iter().copied().collect();
+    assert_eq!(
+        allowed.len(),
+        ALLOWED_ATTRIBUTE_KEYS.len(),
+        "дубликаты в ALLOWED_ATTRIBUTE_KEYS"
+    );
+    assert!(
+        ALLOWED_ATTRIBUTE_KEYS
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]),
+        "ALLOWED_ATTRIBUTE_KEYS должен быть строго отсортирован"
+    );
+    for key in ALLOWED_ATTRIBUTE_KEYS {
+        assert!(
+            is_allowed_attribute(key),
+            "ключ из allowlist отвергнут: {key}"
+        );
+        assert!(
+            !super::attributes::is_sensitive_attribute_name(key),
+            "чувствительное имя в allowlist: {key}"
+        );
+    }
+
+    let emitted = emitted_attribute_keys();
+    let missing: Vec<&String> = emitted
+        .iter()
+        .filter(|key| !allowed.contains(key.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "литералы ключей атрибутов отсутствуют в ALLOWED_ATTRIBUTE_KEYS: {missing:?}"
+    );
+    assert!(
+        emitted.contains("request_id"),
+        "сканер должен видеть атрибут root-спана request_id"
+    );
+    let unused: Vec<&str> = ALLOWED_ATTRIBUTE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !emitted.contains(*key))
+        .collect();
+    assert_eq!(
+        unused,
+        vec!["http.status_code"],
+        "в allowlist есть неиспользуемые ключи (кроме исторического http.status_code)"
+    );
+}
+
+#[test]
+fn sensitive_attribute_names_are_rejected_in_any_spelling() {
+    const NAMES: &[&str] = &[
+        "authorization",
+        "Authorization",
+        "AUTHORIZATION",
+        "proxy-authorization",
+        "http.request.header.authorization",
+        "cookie",
+        "Cookie",
+        "set-cookie",
+        "Set-Cookie",
+        "http.request.cookie",
+        "token",
+        "access_token",
+        "access-token",
+        "id_token",
+        "jwt",
+        "secret",
+        "client.secret",
+        "password",
+        "passwd",
+        "pwd",
+        "api_key",
+        "api-key",
+        "apikey",
+        "x-api-key",
+        "credentials",
+        "query",
+        "url.query",
+        "query_string",
+        "args",
+        "url.args",
+        "userinfo",
+        "url.userinfo",
+    ];
+    for name in NAMES {
+        assert!(
+            super::attributes::is_sensitive_attribute_name(name),
+            "имя не распознано как чувствительное: {name}"
+        );
+        assert!(!is_allowed_attribute(name), "имя разрешено: {name}");
+    }
+
+    let canary = "CANARY-sensitive-attribute-42";
+    let (mut root, captured) = build_test_root("http.request", 77, None, true, 1_000, 8);
+    for name in NAMES {
+        root.set_str(name, canary);
+        root.set_i64(name, 1);
+        root.set_bool(name, true);
+    }
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    for span in &batches[0].spans {
+        for attribute in &span.attributes {
+            assert!(
+                !NAMES.contains(&attribute.key),
+                "чувствительный ключ записан в SpanData: {}",
+                attribute.key
+            );
+            assert!(
+                is_allowed_attribute(attribute.key),
+                "неразрешённый ключ записан в SpanData: {}",
+                attribute.key
+            );
+        }
+    }
+    let json = String::from_utf8(otlp_json(&batches, "svc")).unwrap();
+    assert!(!json.contains(canary), "canary утёк в OTLP JSON");
+    assert!(
+        find_subslice(&otlp_protobuf(&batches, "svc"), canary.as_bytes()).is_none(),
+        "canary утёк в OTLP protobuf"
+    );
+}
+
+#[test]
+fn unsafe_string_attribute_values_are_dropped_whole() {
+    const UNSAFE: &[(&str, &str)] = &[
+        ("url.path", "/search?token=CANARY-query-1"),
+        ("url.path", "/search#access_token=CANARY-fragment-1"),
+        ("url.path", "/line\nbreak-CANARY-control-1"),
+        ("url.path", "/carriage\rreturn-CANARY-control-2"),
+        (
+            "upstream.peer",
+            "http://user:CANARY-userinfo-1@example.test:80",
+        ),
+        ("upstream", "//user:CANARY-userinfo-2@example.test/x"),
+        ("domain", "authorization: Bearer CANARY-auth-value-1"),
+        ("domains", "Cookie: session=CANARY-cookie-value-1"),
+        ("error.kind", "password=CANARY-password-1"),
+        ("error.kind", "token CANARY-token-1"),
+        ("reason", "Basic CANARY-basic-1"),
+        ("side", "secret=CANARY-secret-1"),
+        ("operation", "Bearer CANARY-bearer-1"),
+        ("gzip.reason", "secret CANARY-secret-2"),
+    ];
+    for (key, value) in UNSAFE {
+        let (mut root, captured) = build_test_root("http.request", 78, None, true, 1_000, 8);
+        root.set_str(key, *value);
+        root.finish();
+        let batches = exported(&captured);
+        let span = &batches[0].spans[0];
+        assert!(
+            attr(span, key).is_none(),
+            "{key} принял небезопасное значение {value:?}"
+        );
+        let json = String::from_utf8(otlp_json(&batches, "svc")).unwrap();
+        assert!(
+            !json.contains("CANARY"),
+            "{key} пропустил canary в OTLP JSON: {value:?}"
+        );
+    }
+
+    const SAFE: &[(&str, &str)] = &[
+        ("http.request.method", "GET"),
+        ("url.path", "/user@example.test/safe"),
+        ("url.scheme", "https"),
+        ("network.protocol.version", "HTTP/1.1"),
+        ("client.address", "127.0.0.1"),
+        ("server.address", "example.test"),
+        ("upstream.peer", "127.0.0.1:8080"),
+        ("error.kind", "upstream_reset"),
+        ("domain", "example.test"),
+        ("gzip.reason", "accepted"),
+        ("side", "in"),
+        ("operation", "rotate90"),
+        ("rewrite.effect", "last"),
+    ];
+    let (mut root, captured) = build_test_root("http.request", 79, None, true, 1_000, 32);
+    for (key, value) in SAFE {
+        root.set_str(key, *value);
+    }
+    root.set_i64("http.response.status_code", 503);
+    root.set_bool("background", true);
+    // Зарезервированные/неизвестные ключи и неизвестные типы отбрасываются.
+    root.set_str("outcome", "user-outcome");
+    root.set_i64("duration_ms", 123);
+    root.set_i64("custom.counter", 1);
+    root.set_bool("custom.flag", true);
+    root.finish();
+    let batches = exported(&captured);
+    let span = &batches[0].spans[0];
+    for (key, value) in SAFE {
+        assert_eq!(
+            attr(span, key),
+            Some(&AttributeValue::Str((*value).to_string())),
+            "безопасный атрибут {key} потерян"
+        );
+    }
+    assert_eq!(
+        attr(span, "http.response.status_code"),
+        Some(&AttributeValue::Int(503))
+    );
+    assert_eq!(attr(span, "background"), Some(&AttributeValue::Bool(true)));
+    for key in ["outcome", "duration_ms", "custom.counter", "custom.flag"] {
+        assert!(attr(span, key).is_none(), "запрещённый ключ записан: {key}");
+    }
+    assert!(
+        span.attributes
+            .iter()
+            .all(super::attributes::is_exportable_attribute),
+        "SpanData содержит неэкспортируемый атрибут"
+    );
+
+    // Даже прямое заполнение публичного SpanData не обходит политику в OTLP.
+    let mut direct = batches[0].clone();
+    let mut span = direct.spans[0].clone();
+    span.attributes.extend([
+        Attribute {
+            key: "authorization",
+            value: AttributeValue::Str("Bearer CANARY-direct-auth".to_string()),
+        },
+        Attribute {
+            key: "url.path",
+            value: AttributeValue::Str("/x?token=CANARY-direct-query".to_string()),
+        },
+        Attribute {
+            key: "outcome",
+            value: AttributeValue::Str("CANARY-direct-outcome".to_string()),
+        },
+    ]);
+    assert!(!span
+        .attributes
+        .iter()
+        .all(super::attributes::is_exportable_attribute));
+    direct.spans = vec![span];
+    let json = String::from_utf8(otlp_json(&[direct.clone()], "svc")).unwrap();
+    assert!(
+        !json.contains("CANARY-direct"),
+        "OTLP JSON обошёл политику атрибутов"
+    );
+    assert!(
+        find_subslice(&otlp_protobuf(&[direct], "svc"), b"CANARY-direct").is_none(),
+        "OTLP protobuf обошёл политику атрибутов"
+    );
+}
+
+#[tokio::test]
+async fn secret_canaries_never_reach_exported_otlp() {
+    const CANARIES: &[&str] = &[
+        "CANARY-auth-91",
+        "CANARY-cookie-92",
+        "CANARY-query-93",
+        "CANARY-body-94",
+        "CANARY-password-95",
+        "CANARY-userinfo-96",
+        "CANARY-header-97",
+    ];
+    let state = RemoteState::new(
+        Some("other=CANARY-query-93"),
+        Some("session=CANARY-body-94"),
+    );
+    let (mut root, captured) = build_test_root_full_with_vendor(
+        "http.request",
+        80,
+        None,
+        state,
+        true,
+        1_000,
+        16,
+        TraceTail::Errors,
+        Some("nginr=CANARY-password-95"),
+    );
+    root.set_str("http.request.method", "POST");
+    root.set_str("authorization", "Bearer CANARY-auth-91");
+    root.set_str("cookie", "session=CANARY-cookie-92");
+    root.set_str("url.path", "/search?access_token=CANARY-query-93");
+    root.set_str("domain", "authorization: CANARY-header-97");
+    root.set_str("error.kind", "password=CANARY-password-95");
+    root.set_str("upstream", "http://user:CANARY-userinfo-96@example.test:80");
+    root.set_bool("background", true);
+    let scope = root.context();
+    in_context(scope, async {
+        let mut child = start_child("upstream.proxy.attempt", SpanKind::Client);
+        child.set_str("upstream.peer", "127.0.0.1:8080");
+        child.set_i64("http.response.status_code", 502);
+        child.set_str("authorization", "Bearer CANARY-auth-91");
+        child.set_str("cookie", "session=CANARY-cookie-92");
+        child.record_error("upstream_reset");
+        child.finish();
+    })
+    .await;
+    root.finish();
+
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].spans.len(), 2);
+    let mut exported_attributes = 0usize;
+    for span in &batches[0].spans {
+        for attribute in &span.attributes {
+            exported_attributes += 1;
+            assert!(
+                super::attributes::is_exportable_attribute(attribute),
+                "неэкспортируемый атрибут в SpanData: {}",
+                attribute.key
+            );
+        }
+    }
+    assert!(
+        exported_attributes >= 6,
+        "безопасные атрибуты должны были сохраниться"
+    );
+    let root_data = batches[0]
+        .spans
+        .iter()
+        .find(|span| span.name == "http.request")
+        .unwrap();
+    let child_data = batches[0]
+        .spans
+        .iter()
+        .find(|span| span.name == "upstream.proxy.attempt")
+        .unwrap();
+    assert_eq!(
+        attr(root_data, "http.request.method"),
+        Some(&AttributeValue::Str("POST".to_string()))
+    );
+    assert_eq!(
+        attr(child_data, "upstream.peer"),
+        Some(&AttributeValue::Str("127.0.0.1:8080".to_string()))
+    );
+
+    let json = String::from_utf8(otlp_json(&batches, "svc")).unwrap();
+    let protobuf = otlp_protobuf(&batches, "svc");
+    for canary in CANARIES {
+        assert!(!json.contains(canary), "canary утёк в OTLP JSON: {canary}");
+        assert!(
+            find_subslice(&protobuf, canary.as_bytes()).is_none(),
+            "canary утёк в OTLP protobuf: {canary}"
+        );
+    }
+}
+
+#[derive(Clone, Default)]
+struct TestLogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+struct TestLogWriter<'a>(std::sync::MutexGuard<'a, Vec<u8>>);
+
+impl std::io::Write for TestLogWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogCapture {
+    type Writer = TestLogWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TestLogWriter(self.0.lock().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn export_debug_logs_omit_collector_body_canaries() {
+    use tokio::io::AsyncWriteExt;
+    const CANARY: &str = "CANARY-collector-response-body-7a1f";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (_head, _body) = read_http_request(&mut stream).await;
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CANARY}",
+            CANARY.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    });
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    let log_capture = TestLogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log_capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_worker(rx, worker_config(address, counters)),
+    )
+    .await
+    .expect("worker не завершился по таймауту");
+    drop(guard);
+    server.await.unwrap();
+    let logs = String::from_utf8(log_capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("OTLP: экспорт не удался"),
+        "ожидался debug-лог отказа экспорта: {logs}"
+    );
+    assert!(
+        !logs.contains(CANARY),
+        "тело ответа коллектора не должно попадать в debug-лог: {logs}"
     );
 }
