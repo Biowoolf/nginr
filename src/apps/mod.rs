@@ -30,7 +30,8 @@ use crate::vars::{self, Template};
 use self::observe::usize_i64;
 use self::policy::build_outgoing;
 use self::transport::{
-    content_length, may_retry, method_not_allowed, read_body, status_of, try_one, Fail, RetryBudget,
+    body_status, content_length, drain_body, may_retry, method_not_allowed, read_body, status_of,
+    try_one, Fail, RetryBudget,
 };
 
 pub(crate) use self::tunnel::connect;
@@ -243,6 +244,7 @@ pub(crate) async fn forward(
     app: &App,
     req: &mut vars::Req<'_>,
     max_body: u64,
+    client_body: &crate::config::ClientBody,
 ) -> Response<RespBody> {
     match content_length(request.headers()) {
         Err(()) => return text_response(StatusCode::BAD_REQUEST),
@@ -253,17 +255,24 @@ pub(crate) async fn forward(
         return method_not_allowed();
     }
     let (parts, incoming) = request.into_parts();
-    // `fastcgi_pass_request_body off`: nginx does not attach the request body
-    // to the upstream request at all. We also do not wait for the client body:
-    // hyper drains (or closes) the unread body on its own, and the response
-    // must be sent even if the client is still sending a large/chunked body.
+    // `fastcgi_pass_request_body off`: тело не прикладывается к запросу
+    // приложения, но обязательно дочитывается с проверкой лимита: иначе
+    // chunked-тело сверх `client_max_body_size` не дало бы 413. Объявленный
+    // Content-Length проверен выше по заголовку, такое тело (как в nginx) не
+    // ждём: его можно не отправлять и получить ответ.
     let body = if app.kind == Kind::Fastcgi && !app.pass_request_body {
-        drop(incoming);
+        if !parts.headers.contains_key(hyper::header::CONTENT_LENGTH) {
+            if let Err(fail) = drain_body(incoming, max_body, app.send_timeout).await {
+                return text_response(body_status(fail));
+            }
+        } else {
+            drop(incoming);
+        }
         bytes::Bytes::new()
     } else {
-        match read_body(incoming, max_body, app.send_timeout).await {
+        match read_body(incoming, max_body, app.send_timeout, client_body).await {
             Ok(body) => body,
-            Err(fail) => return text_response(status_of(fail)),
+            Err(fail) => return text_response(body_status(fail)),
         }
     };
     let outgoing = match build_outgoing(app, req, &body, &parts.headers) {

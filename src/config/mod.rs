@@ -33,9 +33,9 @@ pub use logs::{
 #[allow(unused_imports)]
 pub use model::FALLBACK_CONTENT_TYPE;
 pub use model::{
-    AddHeader, BodyEdit, BodyJail, ContentTypes, DisableSymlinks, Endpoint, Expires, FileBase,
-    Files, Gzip, GzipStatic, Http2, Http3, HttpCore, IfModifiedSince, Location, LocationKind,
-    Reply, ReturnTo, ServerTokens, Site, TlsSetup, TryItem,
+    AddHeader, BodyEdit, BodyJail, ClientBody, ContentTypes, DisableSymlinks, Endpoint, Expires,
+    FileBase, Files, Gzip, GzipStatic, Http2, Http3, HttpCore, IfModifiedSince, Location,
+    LocationKind, Reply, ReturnTo, ServerTokens, Site, TlsSetup, TryItem,
 };
 
 #[derive(Debug, Clone)]
@@ -43,7 +43,12 @@ pub struct Config {
     pub listen: SocketAddr,
     pub max_connections: u32,
     pub max_header_bytes: u64,
+    /// Предел размера входного тела клиента (`client_max_body_size`).
     pub max_body_bytes: u64,
+    /// Отдельный предел буферизации/фильтрации тела ответа
+    /// (gunzip, sub_filter, XSLT, image_filter). Не зависит от отключения
+    /// лимита входного тела через `client_max_body_size 0`.
+    pub max_response_body_bytes: u64,
     pub read_timeout: Duration,
     pub write_timeout: Duration,
     pub shutdown_timeout: Duration,

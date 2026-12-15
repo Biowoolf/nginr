@@ -42,7 +42,7 @@ stderr `nginr --test`; CLI обязан вернуть код 1 и ничего 
 | `fastcgi-cache` | Кэш FastCGI вне текущего профиля (P2-03). | `fastcgi_cache` |
 | `hint-invalid-value` | Compatibility hint `sendfile` с неверным значением: no-op всё равно валидируется строго. | `sendfile` |
 | `http2-push` | `http2_push on` намеренно не поддержан (принимается только `off`). | `http2_push` |
-| `included-unknown` | Неподдерживаемая директива лежит во включаемом файле: include не обходит gate, ошибка указывает на включённый файл. | `client_body_buffer_size` |
+| `included-unknown` | Неподдерживаемая директива лежит во включаемом файле: include не обходит gate, ошибка указывает на включённый файл. | `client_body_in_file_only` |
 | `mail-smtp-auth` | `smtp_auth` относится к открытому P2-04. | `smtp_auth` |
 | `proxy-buffering` | Stock-директива не входит в P0-04 hint allowlist. | `proxy_buffering` |
 | `stream-ssl` | `listen ... ssl` в stream — открытый P2-04. | `ssl:` |

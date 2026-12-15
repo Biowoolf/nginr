@@ -53,6 +53,7 @@ fn direct_ctx(cache_key: Option<&str>) -> Ctx {
         peer: "127.0.0.1:40000".parse().unwrap(),
         max_body: 1024 * 1024,
         max_header: 64 * 1024,
+        client_body: crate::config::ClientBody::default(),
         cache_key: cache_key.map(str::to_string),
         mirror_hop: false,
         slice: 0,

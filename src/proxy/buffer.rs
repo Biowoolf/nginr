@@ -166,18 +166,18 @@ async fn ensure_dir(path: &Path) -> io::Result<()> {
 /// администратора: он может быть относительным/содержать `..`, это не
 /// пользовательский ввод. Подкаталоги уровней строятся только из случайного
 /// hex-имени, проверяются на симлинки и создаются по одному.
-async fn temp_dir(cfg: &ProxyBuffers, name: &str) -> io::Result<PathBuf> {
-    tokio::fs::create_dir_all(&cfg.temp_path).await?;
-    let mut dir = tokio::fs::canonicalize(&cfg.temp_path).await?;
+async fn temp_dir(path: &Path, levels: &[usize], name: &str) -> io::Result<PathBuf> {
+    tokio::fs::create_dir_all(path).await?;
+    let mut dir = tokio::fs::canonicalize(path).await?;
     let meta = tokio::fs::symlink_metadata(&dir).await?;
     if !meta.is_dir() {
         return Err(io::Error::other("temp-путь не каталог"));
     }
     let digits: Vec<char> = name.chars().rev().collect();
     let mut at = 0usize;
-    for level in &cfg.temp_levels {
+    for level in levels {
         if *level == 0 || at + *level > digits.len() {
-            return Err(io::Error::other("некорректные уровни proxy_temp_path"));
+            return Err(io::Error::other("некорректные уровни temp_path"));
         }
         let part: String = digits[at..at + *level].iter().collect();
         at += *level;
@@ -187,10 +187,13 @@ async fn temp_dir(cfg: &ProxyBuffers, name: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-async fn create_temp_file(cfg: &ProxyBuffers) -> io::Result<(Arc<TempFile>, tokio::fs::File)> {
+async fn create_temp_file(
+    path: &Path,
+    levels: &[usize],
+) -> io::Result<(Arc<TempFile>, tokio::fs::File)> {
     for _ in 0..16 {
         let name = random_hex(16)?;
-        let dir = temp_dir(cfg, &name).await?;
+        let dir = temp_dir(path, levels, &name).await?;
         let path = dir.join(format!("{name}.tmp"));
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -250,9 +253,12 @@ pub(super) async fn buffer_request(
     mut incoming: Incoming,
     max: u64,
     cfg: &ProxyBuffers,
+    client_body: &crate::config::ClientBody,
     limit: Duration,
 ) -> Result<(Replay, u64), BufferFail> {
-    let memory_limit = cfg.memory_limit();
+    // В nginx тело запроса буферизуется по client_body_buffer_size /
+    // client_body_temp_path, а не по proxy_buffers / proxy_temp_path.
+    let memory_limit = client_body.buffer_size;
     let write_chunk = cfg.temp_file_write_size.max(1);
     let work = async {
         let mut memory: Vec<u8> = Vec::new();
@@ -284,7 +290,9 @@ pub(super) async fn buffer_request(
                 memory.extend_from_slice(&data);
             } else {
                 let (temp_file, mut file) =
-                    create_temp_file(cfg).await.map_err(|_| BufferFail::Io)?;
+                    create_temp_file(&client_body.temp_path, &client_body.temp_levels)
+                        .await
+                        .map_err(|_| BufferFail::Io)?;
                 write_spill(&mut file, &memory, write_chunk)
                     .await
                     .map_err(|_| BufferFail::Io)?;
@@ -488,7 +496,7 @@ async fn append_chunk(
             Step::StartSpill(taken) => {
                 let capacity = cfg.max_temp_file_size;
                 let write_chunk = cfg.temp_file_write_size.max(1);
-                let (temp, mut file) = create_temp_file(cfg).await?;
+                let (temp, mut file) = create_temp_file(&cfg.temp_path, &cfg.temp_levels).await?;
                 let mut written = 0u64;
                 for part in taken.iter().chain(std::iter::once(&chunk)) {
                     write_spill(&mut file, part, write_chunk).await?;

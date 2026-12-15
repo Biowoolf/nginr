@@ -256,6 +256,9 @@ impl Default for HttpCore {
 pub struct Reply {
     /// Ядровые переключатели сервера/локации.
     pub core: HttpCore,
+    /// Буферизация входного тела клиента (`client_body_buffer_size` /
+    /// `client_body_temp_path`). Наследуется http → server → location.
+    pub client_body: ClientBody,
     pub gzip: Gzip,
     pub gzip_static: GzipStatic,
     pub expires: Expires,
@@ -282,6 +285,7 @@ impl Default for Reply {
     fn default() -> Self {
         Self {
             core: HttpCore::default(),
+            client_body: ClientBody::default(),
             gzip: Gzip::default(),
             gzip_static: GzipStatic::Off,
             expires: Expires::Off,
@@ -296,6 +300,35 @@ impl Default for Reply {
             types: ContentTypes::default(),
             access_logs: Vec::new(),
             error_log: None,
+        }
+    }
+}
+
+/// Параметры буферизации клиентского тела запроса.
+///
+/// `buffer_size` — сколько байт держать в памяти до вытеснения во временный
+/// файл. Каталог `temp_path` создаётся лениво только при вытеснении; вложенные
+/// каталоги `temp_levels` строятся из хвоста случайного имени файла.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientBody {
+    pub buffer_size: usize,
+    pub temp_path: PathBuf,
+    pub temp_levels: Vec<usize>,
+}
+
+impl Default for ClientBody {
+    fn default() -> Self {
+        Self {
+            // nginx: 16k на 64-bit, 8k на 32-bit.
+            buffer_size: if usize::BITS >= 64 {
+                16 * 1024
+            } else {
+                8 * 1024
+            },
+            // В nginx это путь относительно префикса; у нас префикса нет,
+            // поэтому по умолчанию берётся системный каталог временных файлов.
+            temp_path: std::env::temp_dir().join("nginr-client-temp"),
+            temp_levels: vec![1, 2],
         }
     }
 }

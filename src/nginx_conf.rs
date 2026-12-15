@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
-    AccessLogSink, AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes,
+    AccessLogSink, AddHeader, BodyEdit, BodyJail, ClientBody, Config, ConfigError, ContentTypes,
     DisableSymlinks, ErrorLog, ErrorLogTarget, Expires, Files, GzipStatic, HttpCore,
     IfModifiedSince, Location, LocationKind, LogFile, LogFormat, LogLevel, Reply, ServerTokens,
     Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
@@ -880,6 +880,16 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         .map(|name| compat_hint_warning(name))
         .collect();
     warnings.extend(limits.warnings.iter().cloned());
+    let configured_body = limits.body.unwrap_or(1024 * 1024);
+    let (max_body_bytes, max_response_body_bytes) = if configured_body == 0 {
+        // `client_max_body_size 0` отключает только лимит входного тела.
+        // Фильтры ответа (gunzip/sub_filter/XSLT/image_filter) остаются
+        // ограничены безопасным значением по умолчанию.
+        (u64::MAX, 1024 * 1024)
+    } else {
+        let limit = in_range("client_max_body_size", configured_body, 1, MAX_BODY_BYTES)?;
+        (limit, limit)
+    };
     Ok(Config {
         listen,
         max_connections: in_range(
@@ -889,12 +899,11 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
             MAX_CONNECTIONS,
         )?,
         max_header_bytes: in_range("заголовок", header, MIN_HEADER_BYTES, MAX_HEADER_BYTES)?,
-        max_body_bytes: in_range(
-            "client_max_body_size",
-            limits.body.unwrap_or(1024 * 1024),
-            1,
-            MAX_BODY_BYTES,
-        )?,
+        // nginx: `client_max_body_size 0` отключает проверку размера тела.
+        // Внутри используем u64::MAX, чтобы все сравнения `len > max_body`
+        // для запроса оставались корректными без особого случая.
+        max_body_bytes,
+        max_response_body_bytes,
         read_timeout: check_duration("таймаут чтения", read_timeout)?,
         write_timeout: check_duration(
             "send_timeout",
@@ -1293,7 +1302,7 @@ fn parse_http(
                 apply_server_core(name, args, &placed, &mut inherit.reply)?;
             }
             Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
-                apply_reply(name, args, &placed, &mut inherit.reply, &known)?;
+                apply_reply(name, args, &placed, &mut inherit.reply, &known, base)?;
             }
             Stmt::Dir { name, args, .. } if is_body_directive(name) => {
                 apply_body(name, args, &placed, &mut inherit.body, &known)?;
@@ -2146,7 +2155,7 @@ fn parse_server(
                 apply_server_core(name, args, &placed, &mut server.reply)?;
             }
             Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
-                apply_reply(name, args, &placed, &mut server.reply, known)?;
+                apply_reply(name, args, &placed, &mut server.reply, known, base)?;
             }
             Stmt::Dir { name, args, .. } if is_body_directive(name) => {
                 apply_body(name, args, &placed, &mut server.body, known)?;
@@ -2460,7 +2469,7 @@ fn parse_location_block(
                 apply_app(name, args, &placed, &mut apps_draft, script.known)?;
             }
             Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
-                apply_reply(name, args, &placed, &mut location.reply, script.known)?;
+                apply_reply(name, args, &placed, &mut location.reply, script.known, base)?;
             }
             Stmt::Dir { name, args, .. } if is_body_directive(name) => {
                 apply_body(name, args, &placed, &mut location.body, script.known)?;
@@ -7299,6 +7308,11 @@ struct ReplyDraft {
     chunked_transfer_encoding: Option<bool>,
     /// Биты CORE_* для этого уровня (сбрасываются в child_reply).
     core_set: u32,
+    /// `client_body_buffer_size` / `client_body_temp_path`; `None` наследуется.
+    client_body_buffer_size: Option<usize>,
+    client_body_temp_path: Option<(PathBuf, Vec<usize>)>,
+    /// Биты 1/2 — директивы тела уже заданы на этом уровне (duplicate).
+    client_body_seen: u8,
     gzip_on: Option<bool>,
     gzip_level: Option<u32>,
     gzip_min: Option<u64>,
@@ -7348,6 +7362,9 @@ fn fresh_reply() -> ReplyDraft {
         ignore_invalid_headers: None,
         chunked_transfer_encoding: None,
         core_set: 0,
+        client_body_buffer_size: None,
+        client_body_temp_path: None,
+        client_body_seen: 0,
         gzip_on: None,
         gzip_level: None,
         gzip_min: None,
@@ -7398,10 +7415,19 @@ fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
     child.expires_local = false;
     // Ядровые значения унаследованы, но на новом уровне их можно задать снова.
     child.core_set = 0;
+    child.client_body_seen = 0;
     child
 }
 
 fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
+    let client_body_defaults = ClientBody::default();
+    let (client_body_temp_path, client_body_temp_levels) =
+        draft.client_body_temp_path.clone().unwrap_or_else(|| {
+            (
+                client_body_defaults.temp_path.clone(),
+                client_body_defaults.temp_levels.clone(),
+            )
+        });
     let mut types = draft
         .gzip_types
         .clone()
@@ -7433,6 +7459,13 @@ fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
     };
     Reply {
         core,
+        client_body: ClientBody {
+            buffer_size: draft
+                .client_body_buffer_size
+                .unwrap_or(client_body_defaults.buffer_size),
+            temp_path: client_body_temp_path,
+            temp_levels: client_body_temp_levels,
+        },
         gzip: super::Gzip {
             on: draft.gzip_on.unwrap_or(false),
             gunzip: draft.gunzip.unwrap_or(false),
@@ -7503,6 +7536,8 @@ fn is_reply_directive(name: &str) -> bool {
             | "recursive_error_pages"
             | "disable_symlinks"
             | "chunked_transfer_encoding"
+            | "client_body_buffer_size"
+            | "client_body_temp_path"
     )
 }
 
@@ -7607,6 +7642,7 @@ fn apply_reply(
     placed: &Placed,
     draft: &mut ReplyDraft,
     known: &HashSet<String>,
+    base: &Path,
 ) -> Result<(), ConfigError> {
     match name {
         "server_tokens" => {
@@ -7669,6 +7705,49 @@ fn apply_reply(
             let value = on_off(args, placed, name)?;
             set_core_bit(draft, CORE_CHUNKED_TRANSFER_ENCODING, placed, name)?;
             draft.chunked_transfer_encoding = Some(value);
+        }
+        "client_body_buffer_size" => {
+            if draft.client_body_seen & 1 != 0 {
+                return Err(placed.invalid("client_body_buffer_size повторяется"));
+            }
+            let [text] = args else {
+                return Err(placed.invalid("client_body_buffer_size: один размер"));
+            };
+            let value = parse_size(text).map_err(|_| {
+                placed.invalid(format!("client_body_buffer_size: не размер ({text})"))
+            })?;
+            let size = usize::try_from(value)
+                .map_err(|_| placed.invalid("client_body_buffer_size: слишком большой размер"))?;
+            draft.client_body_buffer_size = Some(size);
+            draft.client_body_seen |= 1;
+        }
+        "client_body_temp_path" => {
+            if draft.client_body_seen & 2 != 0 {
+                return Err(placed.invalid("client_body_temp_path повторяется"));
+            }
+            if args.is_empty() || args.len() > 4 {
+                return Err(placed
+                    .invalid("client_body_temp_path: путь и до трёх уровней каталогов (1..3)"));
+            }
+            reject_var_path(&args[0], placed, name)?;
+            let path = config_file(base, &args[0], placed, name)?;
+            let mut levels = Vec::new();
+            for level in &args[1..] {
+                if level.is_empty() || !level.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(placed
+                        .invalid(format!("client_body_temp_path: неверный уровень ({level})")));
+                }
+                let value = parse_u32(level).map_err(|_| {
+                    placed.invalid(format!("client_body_temp_path: неверный уровень ({level})"))
+                })?;
+                if !(1..=3).contains(&value) {
+                    return Err(placed
+                        .invalid(format!("client_body_temp_path: уровень вне 1..3 ({level})")));
+                }
+                levels.push(value as usize);
+            }
+            draft.client_body_temp_path = Some((path, levels));
+            draft.client_body_seen |= 2;
         }
         "gzip" => draft.gzip_on = Some(on_off(args, placed, name)?),
         "gzip_comp_level" => {
@@ -11798,13 +11877,13 @@ mod tests {
             "{broken}"
         );
         let unknown = text_config(
-            "http { server { listen 127.0.0.1:9; root t; location / { client_body_buffer_size 8k; } } }",
+            "http { server { listen 127.0.0.1:9; root t; location / { client_body_in_file_only on; } } }",
         )
         .unwrap_err();
         assert!(
             unknown
                 .to_string()
-                .contains("неизвестная директива client_body_buffer_size"),
+                .contains("неизвестная директива client_body_in_file_only"),
             "{unknown}"
         );
         let backref =
@@ -13186,8 +13265,8 @@ mod tests {
             ("http", "gunzip_buffers 16 8k;", "gunzip_buffers"),
             (
                 "http",
-                "client_body_buffer_size 16k;",
-                "client_body_buffer_size",
+                "client_body_in_single_buffer on;",
+                "client_body_in_single_buffer",
             ),
         ];
         for (scope, line, name) in cases {
@@ -13489,6 +13568,212 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("proxy_busy_buffers_size"), "{err}");
+    }
+
+    #[test]
+    fn client_body_buffer_and_temp_inherit_and_override() {
+        let defaults =
+            text_config("events {} http { server { listen 127.0.0.1:9; root t; location / {} } }")
+                .unwrap();
+        let body = &defaults.sites[0].locations[0].reply.client_body;
+        let expected_buffer = if usize::BITS >= 64 {
+            16 * 1024
+        } else {
+            8 * 1024
+        };
+        assert_eq!(body.buffer_size, expected_buffer);
+        assert_eq!(
+            body.temp_path,
+            std::env::temp_dir().join("nginr-client-temp")
+        );
+        assert_eq!(body.temp_levels, vec![1, 2]);
+
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                client_body_buffer_size 32k;
+                client_body_temp_path /spool/client 2 3;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    client_body_buffer_size 8k;
+                    location /a { }
+                    location /b {
+                        client_body_buffer_size 4k;
+                        client_body_temp_path /other;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let site = &config.sites[0];
+        let a = &site.locations[0].reply.client_body;
+        assert_eq!(a.buffer_size, 8 * 1024, "server перекрывает http");
+        assert_eq!(a.temp_path, PathBuf::from("/spool/client"));
+        assert_eq!(a.temp_levels, vec![2, 3]);
+        let b = &site.locations[1].reply.client_body;
+        assert_eq!(b.buffer_size, 4 * 1024);
+        assert_eq!(b.temp_path, PathBuf::from("/other"));
+        assert!(
+            b.temp_levels.is_empty(),
+            "свой путь без уровней — без подкаталогов"
+        );
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
+    #[test]
+    fn client_body_temp_relative_path_is_config_dir_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            "events {} http { client_body_temp_path spool/client 3 2; server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap();
+        let config = load(&conf).unwrap();
+        let body = &config.sites[0].locations[0].reply.client_body;
+        assert_eq!(body.temp_path, dir.path().join("spool/client"));
+        assert_eq!(body.temp_levels, vec![3, 2]);
+    }
+
+    #[test]
+    fn client_max_body_size_zero_disables_the_limit() {
+        let config = text_config(
+            "events {} http { client_max_body_size 0; server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap();
+        assert_eq!(config.max_body_bytes, u64::MAX);
+        assert_eq!(
+            config.max_response_body_bytes,
+            1024 * 1024,
+            "отключение лимита запроса не снимает защиту фильтров ответа"
+        );
+        let limited = text_config(
+            "events {} http { client_max_body_size 2m; server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap();
+        assert_eq!(limited.max_body_bytes, 2 * 1024 * 1024);
+        assert_eq!(limited.max_response_body_bytes, 2 * 1024 * 1024);
+        let err = text_config(
+            "events {} http { client_max_body_size big; server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("не размер"), "{err}");
+    }
+
+    #[test]
+    fn client_body_directives_validate_context_duplicates_and_values() {
+        for line in [
+            "client_body_buffer_size 8k;",
+            "client_body_buffer_size 0;",
+            "client_body_temp_path /spool/client 1 2 3;",
+        ] {
+            for scope in ["http", "server", "location"] {
+                let config = hint_in(scope, line).unwrap_or_else(|err| {
+                    panic!("{scope}: {line} -> {err}");
+                });
+                assert!(config.warnings.is_empty(), "{scope}: {line}");
+            }
+            let err = hint_in("events", line).unwrap_err();
+            assert!(
+                err.to_string().contains("не в этом блоке"),
+                "events: {line} -> {err}"
+            );
+        }
+
+        for (scope, line) in [
+            (
+                "http",
+                "client_body_buffer_size 8k; client_body_buffer_size 8k;",
+            ),
+            (
+                "server",
+                "client_body_buffer_size 4k; client_body_buffer_size 8k;",
+            ),
+            (
+                "location",
+                "client_body_buffer_size 8k; client_body_buffer_size 4k;",
+            ),
+            (
+                "http",
+                "client_body_temp_path /a; client_body_temp_path /a;",
+            ),
+            (
+                "server",
+                "client_body_temp_path /a 1; client_body_temp_path /b;",
+            ),
+            (
+                "location",
+                "client_body_temp_path /a; client_body_temp_path /b;",
+            ),
+        ] {
+            let err = hint_in(scope, line).unwrap_err();
+            assert!(
+                err.to_string().contains("повторяется"),
+                "{scope}: {line} -> {err}"
+            );
+        }
+
+        // Одинаковая директива на разных уровнях — это наследование/override, не duplicate.
+        text_config(
+            "events {} http { client_body_buffer_size 8k; server { listen 127.0.0.1:9; root t; client_body_buffer_size 4k; location / { client_body_buffer_size 2k; } } }",
+        )
+        .unwrap();
+
+        for (scope, line, name) in [
+            (
+                "http",
+                "client_body_buffer_size big;",
+                "client_body_buffer_size",
+            ),
+            (
+                "http",
+                "client_body_buffer_size 8k 8k;",
+                "client_body_buffer_size",
+            ),
+            (
+                "http",
+                "client_body_buffer_size;",
+                "client_body_buffer_size",
+            ),
+            (
+                "http",
+                "client_body_buffer_size off;",
+                "client_body_buffer_size",
+            ),
+            ("http", "client_body_temp_path;", "client_body_temp_path"),
+            (
+                "http",
+                "client_body_temp_path /spool 1 2 3 4;",
+                "client_body_temp_path",
+            ),
+            (
+                "http",
+                "client_body_temp_path /spool 0;",
+                "client_body_temp_path",
+            ),
+            (
+                "http",
+                "client_body_temp_path /spool 4;",
+                "client_body_temp_path",
+            ),
+            (
+                "http",
+                "client_body_temp_path /spool abc;",
+                "client_body_temp_path",
+            ),
+            (
+                "http",
+                "client_body_temp_path $temp 1 2;",
+                "client_body_temp_path",
+            ),
+        ] {
+            let err = hint_in(scope, line).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(name), "{scope}: {line} -> {message}");
+        }
     }
 
     fn log_path(path: &Path) -> String {

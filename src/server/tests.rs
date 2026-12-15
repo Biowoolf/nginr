@@ -19,6 +19,7 @@ fn config(max_connections: u32, read_timeout: Duration, shutdown_timeout: Durati
         max_connections,
         max_header_bytes: 8192,
         max_body_bytes: 1024,
+        max_response_body_bytes: 1024,
         read_timeout,
         write_timeout: Duration::from_secs(60),
         shutdown_timeout,
@@ -181,6 +182,7 @@ where
     let site = Fixture::new();
     let mut cfg = config(4, Duration::from_secs(2), Duration::from_secs(2));
     cfg.max_body_bytes = body_limit;
+    cfg.max_response_body_bytes = body_limit;
     cfg.max_header_bytes = header_limit;
     cfg.sites = vec![Site {
         names: Vec::new(),

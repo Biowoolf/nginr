@@ -55,7 +55,7 @@ use tokio::io::{
 use tokio::net::TcpStream;
 use tokio::time::{sleep, Sleep};
 
-use crate::config::LocationKind;
+use crate::config::{ClientBody, LocationKind};
 use crate::http::{text_response, RespBody};
 use crate::trace::{self, Span, SpanKind, TraceContext};
 use crate::vars::Template;
@@ -298,6 +298,9 @@ pub struct Ctx {
     pub peer: SocketAddr,
     pub max_body: u64,
     pub max_header: usize,
+    /// Действующие `client_body_buffer_size` / `client_body_temp_path`
+    /// (наследуются http → server → location).
+    pub client_body: ClientBody,
     pub cache_key: Option<String>,
     pub mirror_hop: bool,
     pub slice: u64,
@@ -581,8 +584,14 @@ async fn drive_inner(
     if let Some(body) = set_body {
         if input.replay.is_none() && !input.empty {
             if let Some(incoming) = input.carry.take() {
-                if let Err(fail) =
-                    buffer_request(incoming, ctx.max_body, &proxy.buffers, proxy.send_timeout).await
+                if let Err(fail) = buffer_request(
+                    incoming,
+                    ctx.max_body,
+                    &proxy.buffers,
+                    &ctx.client_body,
+                    proxy.send_timeout,
+                )
+                .await
                 {
                     return text_response(match fail {
                         BufferFail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
@@ -596,10 +605,31 @@ async fn drive_inner(
         input.empty = body.is_empty();
         input.replay = Some(Replay::Memory(body));
     } else if !proxy.pass_request_body {
-        // `proxy_pass_request_body off`: оригинальное тело не уходит и не
-        // буферизуется. Incoming отпускается — hyper сам дренирует/закроет
-        // клиентское соединение; ответ не ждёт конца большого тела (как в
-        // FastCGI pass_request_body off).
+        // `proxy_pass_request_body off`: оригинальное тело не уходит на
+        // апстрим, но должно быть дочитано до конца с проверкой
+        // `client_max_body_size` (включая chunked). Без чтения hyper мог бы
+        // закрыть соединение, не дав 413 на тело сверх лимита.
+        // Объявленный Content-Length уже проверен по client_max_body_size
+        // (и body-off, как в nginx, не ждёт неотправленное клиентом тело).
+        // Без Content-Length размер известен только из потока (chunked
+        // HTTP/1.x или DATA HTTP/2) — его и дочитываем.
+        if input.replay.is_none()
+            && !input.empty
+            && !input.headers.contains_key(header::CONTENT_LENGTH)
+        {
+            if let Some(incoming) = input.carry.take() {
+                if let Err(error) =
+                    crate::client_body::drain(incoming, ctx.max_body, proxy.send_timeout).await
+                {
+                    return text_response(match error {
+                        crate::client_body::BodyError::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+                        crate::client_body::BodyError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                        crate::client_body::BodyError::Io => StatusCode::BAD_GATEWAY,
+                        crate::client_body::BodyError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+                    });
+                }
+            }
+        }
         input.carry = None;
         input.replay = None;
         input.empty = true;
@@ -617,8 +647,14 @@ async fn drive_inner(
             && !input.empty
         {
             if let Some(incoming) = input.carry.take() {
-                match buffer_request(incoming, ctx.max_body, &proxy.buffers, proxy.send_timeout)
-                    .await
+                match buffer_request(
+                    incoming,
+                    ctx.max_body,
+                    &proxy.buffers,
+                    &ctx.client_body,
+                    proxy.send_timeout,
+                )
+                .await
                 {
                     Ok((replay, len)) => {
                         input.empty = len == 0;
@@ -1445,6 +1481,7 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         peer: ctx.peer,
         max_body: ctx.max_body,
         max_header: ctx.max_header,
+        client_body: ctx.client_body.clone(),
         cache_key: dest.cache_key.clone(),
         cache_bypass: dest.cache_bypass,
         cache_no_cache: dest.cache_no_cache,

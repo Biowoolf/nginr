@@ -22,6 +22,8 @@ fn accepts_example_shape() {
     let config = parse(&valid()).unwrap();
     assert_eq!(config.max_connections, 1024);
     assert_eq!(config.max_header_bytes, 8192);
+    assert_eq!(config.max_body_bytes, 1_048_576);
+    assert_eq!(config.max_response_body_bytes, 1_048_576);
     assert_eq!(config.read_timeout, Duration::from_secs(60));
     assert_eq!(config.listen.port(), 9);
     assert!(config.sites.is_empty());

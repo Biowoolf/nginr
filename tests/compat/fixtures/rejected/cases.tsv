@@ -4,7 +4,7 @@ brotli	brotli
 fastcgi-cache	fastcgi_cache
 hint-invalid-value	sendfile
 http2-push	http2_push
-included-unknown	client_body_buffer_size
+included-unknown	client_body_in_file_only
 mail-smtp-auth	smtp_auth
 stream-ssl	ssl:
 tls-missing-certificate	ssl_certificate

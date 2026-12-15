@@ -6,7 +6,8 @@ fn temp_path_text(dir: &std::path::Path) -> String {
 
 fn small_buffers(temp: &std::path::Path) -> String {
     format!(
-        "proxy_buffers 2 1k;\nproxy_buffer_size 1k;\nproxy_busy_buffers_size 1k;\nproxy_temp_file_write_size 1k;\nproxy_temp_path \"{}\" 1 2;\n",
+        "proxy_buffers 2 1k;\nproxy_buffer_size 1k;\nproxy_busy_buffers_size 1k;\nproxy_temp_file_write_size 1k;\nproxy_temp_path \"{}\" 1 2;\nclient_body_buffer_size 1k;\nclient_body_temp_path \"{}\" 1 2;\n",
+        temp_path_text(temp),
         temp_path_text(temp)
     )
 }
@@ -933,6 +934,83 @@ async fn proxy_buffering_on_client_abort_cleans_temp_files() {
         "temp-файл не удалён после обрыва клиента",
     )
     .await;
+    running.stop().await;
+    mock.stop().await;
+}
+
+/// Обрыв клиента посреди входного тела после вытеснения в
+/// `client_body_temp_path`: временный файл удаляется, апстрим не вызывается.
+#[tokio::test]
+async fn client_body_buffer_client_abort_cleans_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().join("client-temp");
+    let mock = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "client_body_buffer_size 1k;\nclient_body_temp_path \"{}\" 1 2;",
+            temp_path_text(&temp)
+        ),
+        &format!("proxy_request_buffering on;\nproxy_pass http://{};", mock.addr),
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut request = b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n".to_vec();
+    request.extend(std::iter::repeat_n(b'a', 4096));
+    client.write_all(&request).await.unwrap();
+    wait_until(
+        || !files_under(&temp).is_empty(),
+        "temp-файл входного тела не создан до обрыва",
+    )
+    .await;
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 0);
+    drop(client);
+    wait_until(
+        || files_under(&temp).is_empty(),
+        "temp-файл входного тела не удалён после обрыва клиента",
+    )
+    .await;
+    running.stop().await;
+    mock.stop().await;
+}
+
+/// Запись во временный каталог невозможна (путь — обычный файл): запрос
+/// получает 500, апстрим не вызывается, новых файлов не появляется.
+#[tokio::test]
+async fn client_body_buffer_unwritable_temp_path_is_500_and_leaks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let mock = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "client_body_buffer_size 1k;\nclient_body_temp_path \"{}\" 1 2;",
+            temp_path_text(&blocked)
+        ),
+        &format!("proxy_request_buffering on;\nproxy_pass http://{};", mock.addr),
+    ))
+    .await;
+    let body = "a".repeat(4096);
+    let response = ask(
+        running.addr,
+        &format!(
+            "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    )
+    .await;
+    assert!(response.contains("500"), "{response}");
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 0);
+    assert!(blocked.is_file(), "путь temp не должен подменяться каталогом");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     running.stop().await;
     mock.stop().await;
 }

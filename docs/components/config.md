@@ -25,6 +25,8 @@ HTTP-CORE-01: new HttpCore in Reply model with inheritance http→server→locat
 
 VARS-01 remainder: include generic in map/geo/split_clients bodies (prefix-first main config dir, fallback including-file dir; glob/nesting/depth/cycle checks with file:line); map/geo/split_clients model in vars/{eval,runtime}.rs; map duplicate keys/default and geo conflicting/paling ranges are config errors; hostnames/volatile parameters parsed with nginx semantics.
 
+BODY-01: new `client_body_buffer_size` (default16k 64-bit/8k32), `client_body_temp_path` (default OS temp/nginr-client-temp levels[1,2], relative config dir, levels1..3) in http/server/location with inherit/override/duplicate validation. new `Config.max_response_body_bytes` decoupled from request max_body bytes: nginx nonzero client_max_body_size sets both request/response=N; zero sets request u64MAX/response safe1MiB; legacy TOML max_body_bytes sets both N. compat rejected unknown fixture switched from client_body_buffer_size to unsupported client_body_in_file_only.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

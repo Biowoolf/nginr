@@ -77,6 +77,7 @@ impl TryFrom<RawConfig> for Config {
         let listen = raw.listen.parse::<SocketAddr>().map_err(|_| {
             ConfigError::Invalid(format!("listen: не адрес сокета ({})", raw.listen))
         })?;
+        let max_body_bytes = in_range("max_body_bytes", raw.max_body_bytes, 1, MAX_BODY_BYTES)?;
         Ok(Self {
             listen,
             max_connections: in_range("max_connections", raw.max_connections, 1, MAX_CONNECTIONS)?,
@@ -86,7 +87,8 @@ impl TryFrom<RawConfig> for Config {
                 MIN_HEADER_BYTES,
                 MAX_HEADER_BYTES,
             )?,
-            max_body_bytes: in_range("max_body_bytes", raw.max_body_bytes, 1, MAX_BODY_BYTES)?,
+            max_body_bytes,
+            max_response_body_bytes: max_body_bytes,
             read_timeout: timeout("read_timeout_secs", raw.read_timeout_secs)?,
             write_timeout: timeout("write_timeout_secs", raw.write_timeout_secs)?,
             shutdown_timeout: timeout("shutdown_timeout_secs", raw.shutdown_timeout_secs)?,

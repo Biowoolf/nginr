@@ -12,7 +12,6 @@ pub(super) enum AppOutcome {
     Complete,
     Error(&'static str),
     Timeout(&'static str),
-    Aborted,
 }
 
 pub(super) fn apply_outcome(span: &mut Span, outcome: AppOutcome) {
@@ -23,7 +22,6 @@ pub(super) fn apply_outcome(span: &mut Span, outcome: AppOutcome) {
             span.record_error(kind);
             span.set_outcome("timeout");
         }
-        AppOutcome::Aborted => span.set_outcome("aborted"),
     }
 }
 
@@ -51,7 +49,6 @@ pub(super) fn outcome_for_failure(fail: Fail, kind: &'static str) -> AppOutcome 
     match fail {
         Fail::Timeout => AppOutcome::Timeout(kind),
         Fail::Error => AppOutcome::Error(kind),
-        Fail::Limit => AppOutcome::Aborted,
     }
 }
 

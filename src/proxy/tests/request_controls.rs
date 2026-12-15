@@ -652,6 +652,31 @@ async fn proxy_pass_request_body_off_sends_no_body_and_clears_automatic_length()
     mock.stop().await;
 }
 
+/// `proxy_pass_request_body off` не передаёт тело, но chunked-поток всё равно
+/// дочитывается до проверки `client_max_body_size`: сверх лимита — 413 без
+/// соединения с апстримом.
+#[tokio::test]
+async fn proxy_pass_request_body_off_chunked_over_limit_is_413() {
+    let mock = Mock::serve(RC_OK, false).await;
+    let running = Running::boot(&conf(
+        "client_max_body_size 4;",
+        &format!(
+            "proxy_pass_request_body off;\nproxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nabcde\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("413"), "{response}");
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    mock.stop().await;
+}
+
 #[tokio::test]
 async fn proxy_pass_request_body_off_does_not_wait_for_unread_client_body() {
     let mock = Mock::serve(RC_OK, false).await;

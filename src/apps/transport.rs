@@ -4,7 +4,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -29,7 +28,6 @@ pub(super) const MAX_REPLY: usize = 8 * 1024 * 1024;
 pub(super) enum Fail {
     Timeout,
     Error,
-    Limit,
 }
 
 pub(super) struct Miss {
@@ -164,7 +162,6 @@ pub(super) fn may_retry(miss: &Miss, app: &App) -> bool {
     let allowed = match miss.fail {
         Fail::Timeout => app.next_timeout,
         Fail::Error => app.next_error,
-        Fail::Limit => false,
     };
     if !allowed || miss.saw_response {
         return false;
@@ -179,7 +176,6 @@ pub(super) fn status_of(fail: Fail) -> StatusCode {
     match fail {
         Fail::Timeout => StatusCode::GATEWAY_TIMEOUT,
         Fail::Error => StatusCode::BAD_GATEWAY,
-        Fail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
     }
 }
 
@@ -207,36 +203,33 @@ pub(super) fn content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
 }
 
 pub(super) async fn read_body(
-    mut incoming: Incoming,
+    incoming: Incoming,
     max_body: u64,
     send_timeout: Duration,
-) -> Result<Bytes, Fail> {
-    let mut buf = Vec::new();
-    let deadline = Instant::now() + send_timeout;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Fail::Timeout);
-        }
-        match timeout(left, incoming.frame()).await {
-            Err(_) => return Err(Fail::Timeout),
-            Ok(None) => break,
-            Ok(Some(Ok(frame))) => {
-                let Some(data) = frame.data_ref() else {
-                    continue;
-                };
-                let next = u64::try_from(buf.len())
-                    .unwrap_or(u64::MAX)
-                    .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
-                if next > max_body {
-                    return Err(Fail::Limit);
-                }
-                buf.extend_from_slice(data);
-            }
-            Ok(Some(Err(_))) => return Err(Fail::Error),
-        }
+    client_body: &crate::config::ClientBody,
+) -> Result<Bytes, crate::client_body::BodyError> {
+    crate::client_body::collect(incoming, max_body, client_body, send_timeout).await
+}
+
+/// `fastcgi_pass_request_body off`: тело не уходит приложению, но дочитывается
+/// с проверкой `client_max_body_size` (chunked тоже).
+pub(super) async fn drain_body(
+    incoming: Incoming,
+    max_body: u64,
+    send_timeout: Duration,
+) -> Result<(), crate::client_body::BodyError> {
+    crate::client_body::drain(incoming, max_body, send_timeout)
+        .await
+        .map(|_| ())
+}
+
+pub(super) fn body_status(error: crate::client_body::BodyError) -> StatusCode {
+    match error {
+        crate::client_body::BodyError::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+        crate::client_body::BodyError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        crate::client_body::BodyError::Io => StatusCode::BAD_GATEWAY,
+        crate::client_body::BodyError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
     }
-    Ok(Bytes::from(buf))
 }
 pub(super) async fn try_one(
     app: &App,

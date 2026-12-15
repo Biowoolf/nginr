@@ -77,6 +77,8 @@ pub async fn serve_connection<IO>(
 {
     let header_limit = config.max_header_bytes as usize;
     let max_body = config.max_body_bytes;
+    let max_response_body = config.max_response_body_bytes;
+    let read_timeout = config.read_timeout;
     let sites = sites.to_vec();
     let pace = Arc::new(Pace {
         epoch: AtomicU64::new(0),
@@ -119,6 +121,8 @@ pub async fn serve_connection<IO>(
                     challenges: &board,
                     acme_on,
                     max_body,
+                    max_response_body,
+                    read_timeout,
                     max_header: header_limit,
                     request_number: n,
                     pace: &pace,
@@ -161,7 +165,9 @@ pub async fn serve_h2<IO>(
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let max_body = config.max_body_bytes;
+    let max_response_body = config.max_response_body_bytes;
     let header_limit = config.max_header_bytes as usize;
+    let read_timeout = config.read_timeout;
     let max_field = http2.max_field_size;
     let chunk = http2.chunk_size;
     let max_requests = http2.max_requests;
@@ -212,6 +218,8 @@ pub async fn serve_h2<IO>(
                             challenges: &board,
                             acme_on,
                             max_body,
+                            max_response_body,
+                            read_timeout,
                             max_header: header_limit,
                             request_number: n,
                             pace: &pace,
@@ -421,9 +429,10 @@ async fn answer_h3_inner(
                     auth_vars: HashMap::new(),
                 },
                 None => {
+                    let mut carried = None;
                     route(
                         &ask,
-                        None,
+                        &mut carried,
                         Scope {
                             peer,
                             local,
@@ -431,6 +440,7 @@ async fn answer_h3_inner(
                             version,
                             sites,
                             max_body: config.max_body_bytes,
+                            max_response_body: config.max_response_body_bytes,
                             max_header: config.max_header_bytes as usize,
                             https: true,
                             http_vars: &config.http_vars,
@@ -458,7 +468,7 @@ async fn answer_h3_inner(
             proxied: routed.proxied,
         },
         &reply,
-        config.max_body_bytes,
+        config.max_response_body_bytes,
     )
     .await;
     finalize_core_response(&mut response, &reply, &headers, true, local, sites);
@@ -1120,6 +1130,8 @@ struct Call<'a> {
     challenges: &'a crate::acme::ChallengeBoard,
     acme_on: bool,
     max_body: u64,
+    max_response_body: u64,
+    read_timeout: Duration,
     max_header: usize,
     request_number: u32,
     pace: &'a Pace,
@@ -1162,6 +1174,8 @@ async fn handle_inner(
         challenges,
         acme_on,
         max_body,
+        max_response_body,
+        read_timeout,
         max_header,
         request_number,
         pace,
@@ -1259,7 +1273,8 @@ async fn handle_inner(
             auth_vars: HashMap::new(),
         }
     } else {
-        match acme_challenge_lookup(challenges, &method, &path) {
+        let mut carried = Some(request);
+        let mut routed = match acme_challenge_lookup(challenges, &method, &path) {
             Some(body) => Routed {
                 response: challenge_response(&method, body),
                 reply: reply_for(&headers, sites, &path),
@@ -1275,7 +1290,7 @@ async fn handle_inner(
             None => {
                 route(
                     &ask,
-                    Some(request),
+                    &mut carried,
                     Scope {
                         peer,
                         local,
@@ -1283,6 +1298,7 @@ async fn handle_inner(
                         version,
                         sites,
                         max_body,
+                        max_response_body,
                         max_header,
                         https,
                         http_vars,
@@ -1292,7 +1308,43 @@ async fn handle_inner(
                 )
                 .await
             }
+        };
+        // Тело, которое content-обработчик (или ACME) не взял (static/return/
+        // error/method_not_allowed) всё равно дочитывается с проверкой лимита:
+        // h1 chunked не имеет Content-Length, поэтому проверка заголовков выше
+        // его не ловит. Для Expect: 100-continue hyper отправит 100 при первом
+        // опросе тела (т.е. только когда мы действительно начинаем его читать);
+        // при уже слишком большом Content-Length 413 отдаётся до чтения и без
+        // 100 Continue.
+        if let Some(pending) = carried.take() {
+            // Объявленный Content-Length уже проверен выше; если он в лимите,
+            // тело можно не ждать (nginx-поведение для deny/static/return:
+            // ответ не зависит от неотправленного тела). Без Content-Length
+            // (chunked HTTP/1.x или DATA HTTP/2) размер известен только при
+            // чтении — дочитываем.
+            if !pending.headers().contains_key(header::CONTENT_LENGTH) {
+                match crate::client_body::drain(pending.into_body(), max_body, read_timeout).await {
+                    Ok(_) => {}
+                    Err(error) => {
+                        let status = match error {
+                            crate::client_body::BodyError::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+                            crate::client_body::BodyError::Timeout => StatusCode::REQUEST_TIMEOUT,
+                            crate::client_body::BodyError::Io => StatusCode::BAD_REQUEST,
+                            crate::client_body::BodyError::Storage => {
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            }
+                        };
+                        routed = Routed {
+                            response: text_response(status),
+                            reply: routed.reply,
+                            proxied: false,
+                            auth_vars: routed.auth_vars,
+                        };
+                    }
+                }
+            }
         }
+        routed
     };
     let reply = routed.reply;
     let cache_status = routed
@@ -1309,7 +1361,7 @@ async fn handle_inner(
             proxied: routed.proxied,
         },
         &reply,
-        max_body,
+        max_response_body,
     )
     .await;
     finalize_core_response(&mut response, &reply, &headers, https, local, sites);
@@ -1904,6 +1956,7 @@ struct Scope<'a> {
     version: Version,
     sites: &'a [Site],
     max_body: u64,
+    max_response_body: u64,
     max_header: usize,
     https: bool,
     http_vars: &'a HttpVars,
@@ -1922,7 +1975,7 @@ fn effect_kind(effect: &Effect) -> &'static str {
     }
 }
 
-async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'_>) -> Routed {
+async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<'_>) -> Routed {
     let Scope {
         peer,
         local,
@@ -1930,6 +1983,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         version,
         sites,
         max_body,
+        max_response_body,
         max_header,
         https,
         http_vars,
@@ -1989,6 +2043,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
     let gate = Gate {
         sites,
         max_body,
+        max_response_body,
         max_header,
         live,
         https,
@@ -2374,6 +2429,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 peer: SocketAddr::new(client, peer.port()),
                 max_body,
                 max_header,
+                client_body: reply.client_body.clone(),
                 cache_key,
                 mirror_hop: false,
                 slice: location.reply.slice,
@@ -2542,7 +2598,8 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             if request.method() == Method::CONNECT {
                 return finish(method_not_allowed(), reply, false, guard, &req);
             }
-            let response = crate::apps::forward(request, app, &mut req, max_body).await;
+            let response =
+                crate::apps::forward(request, app, &mut req, max_body, &reply.client_body).await;
             // FCGI-02: nginx only intercepts a FastCGI response when
             // `fastcgi_intercept_errors on` and the effective error_page map has
             // an entry for the upstream status. Without a matching entry the
@@ -2576,7 +2633,6 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
         }
         let head = ask.method == Method::HEAD;
         if head || ask.method == Method::GET {
-            drop(carried);
             let xslt_values = extra::xslt_values(&location.extra, Some(&mut req));
             let response = static_answer(
                 location,
@@ -2584,7 +2640,7 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 FileRead {
                     head,
                     query: ask.uri.query(),
-                    max_body,
+                    max_body: max_response_body,
                     xslt: &xslt_values,
                 },
                 &ask.headers,
@@ -2596,10 +2652,10 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             return finish(response, reply, false, guard, &req);
         }
         if location.extra.dav.allows(ask.method.as_str()) {
-            let response = dav_answer(location, &target_uri, ask, carried, max_body, https).await;
+            let response =
+                dav_answer(location, &target_uri, ask, carried.take(), max_body, https).await;
             return finish(response, reply, false, guard, &req);
         }
-        drop(carried);
         return finish(method_denied(location.extra.dav), reply, false, guard, &req);
     }
 }
@@ -2683,6 +2739,7 @@ impl Body for Held {
 struct Gate<'a> {
     sites: &'a [Site],
     max_body: u64,
+    max_response_body: u64,
     max_header: usize,
     live: &'a extra::Live,
     https: bool,
@@ -3316,6 +3373,7 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
                 peer: client_peer,
                 max_body: gate.max_body,
                 max_header: gate.max_header,
+                client_body: location.reply.client_body.clone(),
                 cache_key: None,
                 mirror_hop: true,
                 slice: location.reply.slice,
@@ -3338,7 +3396,7 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
             &headers,
             gate.https,
             gate.live,
-            gate.max_body,
+            gate.max_response_body,
         )
         .await
     };
@@ -7938,6 +7996,7 @@ mod tests {
         let gate = Gate {
             sites,
             max_body: 1 << 20,
+            max_response_body: 1 << 20,
             max_header: 64 * 1024,
             live: &live,
             https: false,
@@ -8383,6 +8442,7 @@ mod tests {
         let gate = Gate {
             sites: &[],
             max_body: 1 << 20,
+            max_response_body: 1 << 20,
             max_header: 64 * 1024,
             live: &live,
             https: false,
@@ -13186,5 +13246,218 @@ mod tests {
 
         shutdown.cancel();
         serve.await.unwrap();
+    }
+
+    /// BODY-01: chunked-тело без Content-Length проверяется по фактически
+    /// прочитанным байтам на путях, которые тело не используют: статика,
+    /// `return` и ответ об ошибке (404). Content-Length проверяется по
+    /// заголовку до чтения (граница ровно `client_max_body_size` разрешена).
+    #[tokio::test]
+    async fn chunked_body_limit_is_enforced_on_static_return_and_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("static")).unwrap();
+        std::fs::write(root.join("static").join("plain.txt"), b"ok").unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    client_max_body_size 4;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{}";
+                        location /static/ {{ }}
+                        location /ret {{ return 200 "ok"; }}
+                    }}
+                }}
+                "#,
+                slash_text(&root)
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        for path in ["/static/plain.txt", "/ret", "/missing.txt"] {
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nabcde\r\n0\r\n\r\n"
+            );
+            let (status, _, body) = h1_parsed(addr, &request).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body:?}");
+        }
+
+        // Ровно лимит (4 байта) проходит, 5 — 413 ещё по Content-Length до чтения.
+        let exact = "GET /static/plain.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
+        let (status, _, body) = h1_parsed(addr, exact).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body, b"ok");
+
+        let over = "GET /ret HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
+        let (status, _, body) = h1_parsed(addr, over).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body:?}");
+
+        let chunked_exact = "GET /static/plain.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n";
+        let (status, _, body) = h1_parsed(addr, chunked_exact).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body, b"ok");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    /// `client_max_body_size 0` отключает проверку: большой chunked-поток
+    /// на пути `return` дочитывается и не даёт 413.
+    #[tokio::test]
+    async fn client_max_body_size_zero_disables_chunked_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            r#"
+            events { worker_connections 64; }
+            http {
+                client_max_body_size 0;
+                server {
+                    listen 127.0.0.1:0;
+                    root t;
+                    location /ret { return 200 "ok"; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        assert_eq!(config.max_body_bytes, u64::MAX);
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let body = "z".repeat(32 * 1024);
+        let request = format!(
+            "GET /ret HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        );
+        let (status, _, response_body) = h1_parsed(addr, &request).await;
+        assert_eq!(status, StatusCode::OK, "{response_body:?}");
+        assert_eq!(response_body, b"ok");
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    /// `client_max_body_size 0` отключает только лимит входного тела: фильтры
+    /// ответа (sub_filter/body edit и gunzip) остаются ограничены безопасным
+    /// `max_response_body_bytes` (1 MiB по умолчанию для этого случая).
+    #[tokio::test]
+    async fn client_max_body_size_zero_keeps_response_filter_cap() {
+        const CAP: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut page = vec![b'a'; usize::try_from(CAP + 1).unwrap()];
+        page[..3].copy_from_slice(b"foo");
+        std::fs::write(root.join("big.html"), &page).unwrap();
+
+        let plain = vec![b'a'; usize::try_from(CAP + 1).unwrap()];
+        let compressed = gzip_fixture(&plain);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let payload = compressed.clone();
+        let upstream_task = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let Ok(n) = socket.read(&mut tmp).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                head.extend_from_slice(&tmp[..n]);
+                if head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            wire.extend_from_slice(&payload);
+            let _ = socket.write_all(&wire).await;
+        });
+
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    client_max_body_size 0;
+                    proxy_connect_timeout 2s;
+                    proxy_read_timeout 5s;
+                    proxy_send_timeout 2s;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{}";
+                        location / {{
+                            sub_filter foo BAR;
+                            sub_filter_once on;
+                        }}
+                        location /gzip {{
+                            gunzip on;
+                            proxy_pass http://{upstream};
+                        }}
+                    }}
+                }}
+                "#,
+                slash_text(&root)
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        assert_eq!(config.max_body_bytes, u64::MAX);
+        assert_eq!(config.max_response_body_bytes, CAP);
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let (status, _, body) = h1_parsed(
+            addr,
+            "GET /big.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body_len={}", body.len());
+        assert_eq!(
+            body.len(),
+            page.len(),
+            "oversized ответ не должен буферизоваться"
+        );
+        assert!(
+            body.starts_with(b"foo"),
+            "sub_filter не должен применяться к ответу сверх безопасного cap"
+        );
+
+        let (status, _, body) = h1_parsed(
+            addr,
+            "GET /gzip HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "gunzip сверх cap должен отклоняться"
+        );
+        assert!(
+            body.len() < 1024,
+            "gunzip-бомба не должна разжиматься без ограничения: {} байт",
+            body.len()
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        upstream_task.await.unwrap();
     }
 }

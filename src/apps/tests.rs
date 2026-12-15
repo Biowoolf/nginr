@@ -108,6 +108,36 @@ fn get(path: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
 }
 
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    walk(dir, &mut out);
+    out
+}
+
+async fn wait_temp_empty(dir: &std::path::Path, what: &str) {
+    let started = Instant::now();
+    while !files_under(dir).is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "не дождались: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn load_err(text: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nginx.conf");
@@ -409,7 +439,14 @@ async fn one_app_server(app: super::App) -> (SocketAddr, tokio::task::JoinHandle
                         hyper::HeaderMap::new(),
                         &http_vars,
                     );
-                    let response = super::forward(request, &app, &mut req, 1_048_576).await;
+                    let response = super::forward(
+                        request,
+                        &app,
+                        &mut req,
+                        1_048_576,
+                        &crate::config::ClientBody::default(),
+                    )
+                    .await;
                     Ok::<_, std::convert::Infallible>(response)
                 }
             });
@@ -601,7 +638,14 @@ async fn ask_forward_parts(
                             hyper::HeaderMap::new(),
                             &http_vars,
                         );
-                        super::forward(request, &app, &mut req, 1_048_576).await
+                        super::forward(
+                            request,
+                            &app,
+                            &mut req,
+                            1_048_576,
+                            &crate::config::ClientBody::default(),
+                        )
+                        .await
                     })
                     .await;
                     Ok::<_, std::convert::Infallible>(response)
@@ -1853,7 +1897,14 @@ async fn trace_cancelled_attempt_is_aborted_and_releases_connection() {
                             hyper::HeaderMap::new(),
                             &http_vars,
                         );
-                        super::forward(request, &app, &mut req, 1_048_576).await
+                        super::forward(
+                            request,
+                            &app,
+                            &mut req,
+                            1_048_576,
+                            &crate::config::ClientBody::default(),
+                        )
+                        .await
                     })
                     .await;
                     Ok::<_, std::convert::Infallible>(response)
@@ -3089,6 +3140,131 @@ async fn fastcgi_pass_request_body_off_sends_empty_body_and_keeps_the_pool_clean
     assert_eq!(get_response.matches("pool-ok").count(), 1, "{get_response}");
     assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
     assert_eq!(door.requests.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    door.stop().await;
+}
+
+/// `fastcgi_pass_request_body off`: chunked-тело сверх `client_max_body_size`
+/// даёт 413 до соединения с приложением (при объявленном Content-Length
+/// лимит проверяется по заголовку ещё раньше).
+#[tokio::test]
+async fn fastcgi_pass_request_body_off_chunked_over_limit_is_413() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        "client_max_body_size 4;",
+        &format!(
+            "fastcgi_pass {};\nfastcgi_pass_request_body off;",
+            door.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("413"), "{response}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    door.stop().await;
+}
+
+/// Входное тело FastCGI больше `client_body_buffer_size` вытесняется в
+/// `client_body_temp_path`, затем целиком и побайтно уходит приложению;
+/// временный файл удаляется.
+#[tokio::test]
+async fn fastcgi_request_body_spills_to_client_temp_and_replays_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().join("client-temp");
+    let temp_text = temp.display().to_string().replace('\\', "/");
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "client_max_body_size 1m;\nclient_body_buffer_size 512;\nclient_body_temp_path \"{temp_text}\" 1 2;"
+        ),
+        &format!("fastcgi_pass {};", door.addr),
+    ))
+    .await;
+    let body: Vec<u8> = (0..4096).map(|i| b'a' + (i % 26) as u8).collect();
+    let (first, rest) = body.split_at(2048);
+    let mut socket = TcpStream::connect(running.addr).await.unwrap();
+    let mut head = format!(
+        "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        first.len()
+    )
+    .into_bytes();
+    head.extend_from_slice(first);
+    head.extend_from_slice(b"\r\n");
+    socket.write_all(&head).await.unwrap();
+    let started = Instant::now();
+    while files_under(&temp).is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "temp-файл входного тела не создан"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        door.accepts.load(Ordering::SeqCst),
+        0,
+        "апстрим не должен подключаться до полного тела"
+    );
+    let mut tail = format!("{:x}\r\n", rest.len()).into_bytes();
+    tail.extend_from_slice(rest);
+    tail.extend_from_slice(b"\r\n0\r\n\r\n");
+    socket.write_all(&tail).await.unwrap();
+    let raw = timeout(
+        Duration::from_secs(6),
+        crate::http::read_response(&mut socket),
+    )
+    .await
+    .expect("нет ответа после полного тела")
+    .unwrap();
+    let response = String::from_utf8_lossy(&raw);
+    assert!(
+        response.contains("200") && response.contains("pool-ok"),
+        "{response}"
+    );
+    let request = door.raw(0);
+    assert_eq!(
+        fcgi_stdin(&request),
+        body,
+        "тело FCGI_STDIN искажено при spill/replay"
+    );
+    wait_temp_empty(&temp, "temp-файл входного тела не удалён после успеха").await;
+    running.stop().await;
+    door.stop().await;
+}
+
+/// Недоступный `client_body_temp_path` при вытеснении тела FastCGI даёт 500
+/// до соединения с приложением и не оставляет файлов.
+#[tokio::test]
+async fn fastcgi_client_body_temp_unwritable_is_500_without_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let temp_text = blocked.display().to_string().replace('\\', "/");
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "client_max_body_size 1m;\nclient_body_buffer_size 512;\nclient_body_temp_path \"{temp_text}\" 1 2;"
+        ),
+        &format!("fastcgi_pass {};", door.addr),
+    ))
+    .await;
+    let body = "a".repeat(4096);
+    let response = ask(
+        running.addr,
+        &format!(
+            "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(response.contains("500"), "{response}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 0);
+    assert!(blocked.is_file());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     running.stop().await;
     door.stop().await;
 }
