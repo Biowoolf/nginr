@@ -1,0 +1,662 @@
+use super::*;
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    Addr(SocketAddr),
+    Group(Arc<Group>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Peer {
+    pub addr: SocketAddr,
+    pub weight: u32,
+    pub max_fails: u32,
+    pub fail_timeout: Duration,
+    pub backup: bool,
+    pub down: bool,
+    pub route: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SetHeader {
+    pub name: String,
+    pub value: HeaderVal,
+}
+
+#[derive(Debug, Clone)]
+pub enum HeaderVal {
+    Literal(String),
+    ProxyHost,
+    Host,
+    RemoteAddr,
+    Http(String),
+    ForwardedFor,
+}
+
+#[derive(Debug)]
+pub struct Group {
+    pub(super) peers: Vec<Peer>,
+    pub(super) keepalive: u32,
+    pub(super) balance: Balance,
+    pub(super) sticky: Option<Sticky>,
+    pub(super) inner: Mutex<Inner>,
+    pub(super) pool: Mutex<VecDeque<Idle>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Balance {
+    RoundRobin,
+    Hash { key: HashKey, consistent: bool },
+    IpHash,
+    LeastConn,
+    Random { two: RandomTwo },
+    LeastTime { last_byte: bool, inflight: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RandomTwo {
+    No,
+    Conn,
+    Header,
+    LastByte,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum HashKey {
+    RequestUri,
+    Uri,
+    RemoteAddr,
+    Arg(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Sticky {
+    pub(crate) name: String,
+    pub(crate) max_age: Option<u64>,
+    pub(crate) domain: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) httponly: bool,
+    pub(crate) secure: bool,
+    pub(crate) samesite: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct Inner {
+    pub(super) weights: Vec<i32>,
+    pub(super) fails: Vec<Fail>,
+    pub(super) conns: Vec<u32>,
+    pub(super) header_us: Vec<u64>,
+    pub(super) header_n: Vec<u32>,
+    pub(super) last_us: Vec<u64>,
+    pub(super) last_n: Vec<u32>,
+    pub(super) rng: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct Fail {
+    pub(super) count: u32,
+    pub(super) until: Option<Instant>,
+}
+
+impl Group {
+    pub(crate) fn new(
+        peers: Vec<Peer>,
+        keepalive: u32,
+        balance: Balance,
+        sticky: Option<Sticky>,
+    ) -> Arc<Self> {
+        let count = peers.len();
+        let seed = peers.iter().fold(0x9E37_79B9_7F4A_7C15u64, |acc, peer| {
+            acc.wrapping_mul(31)
+                .wrapping_add(u64::from(peer.addr.port()))
+                .wrapping_add(crc32(peer.addr.ip().to_string().as_bytes()) as u64)
+        });
+        Arc::new(Self {
+            peers,
+            keepalive,
+            balance,
+            sticky,
+            inner: Mutex::new(Inner {
+                weights: vec![0; count],
+                fails: (0..count)
+                    .map(|_| Fail {
+                        count: 0,
+                        until: None,
+                    })
+                    .collect(),
+                conns: vec![0; count],
+                header_us: vec![0; count],
+                header_n: vec![0; count],
+                last_us: vec![0; count],
+                last_n: vec![0; count],
+                rng: seed,
+            }),
+            pool: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    /// Живые адреса: сначала обычные, потом backup. Порядок — как в конфиге.
+    pub(crate) fn live_addrs(&self) -> Vec<SocketAddr> {
+        let mut primary = Vec::new();
+        let mut backup = Vec::new();
+        for peer in &self.peers {
+            if peer.down {
+                continue;
+            }
+            if peer.backup {
+                backup.push(peer.addr);
+            } else {
+                primary.push(peer.addr);
+            }
+        }
+        primary.extend(backup);
+        primary
+    }
+
+    pub(super) fn pick(
+        self: &Arc<Self>,
+        tried: &[usize],
+        relaxed: &mut bool,
+        key: &Pick<'_>,
+    ) -> Option<ConnGuard> {
+        let mut inner = lock(&self.inner);
+        let index = select(self, &mut inner, tried, relaxed, key)?;
+        inner.conns[index] = inner.conns[index].saturating_add(1);
+        drop(inner);
+        Some(ConnGuard {
+            group: Arc::clone(self),
+            index,
+            started: Instant::now(),
+            headers_seen: false,
+        })
+    }
+
+    pub(super) fn mark_fail(&self, index: usize) {
+        let peer = &self.peers[index];
+        if peer.max_fails == 0 {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let fail = &mut inner.fails[index];
+        fail.count += 1;
+        if fail.count >= peer.max_fails {
+            fail.count = 0;
+            fail.until = Some(Instant::now() + peer.fail_timeout);
+        }
+    }
+
+    pub(super) fn mark_ok(&self, index: usize) {
+        let mut inner = lock(&self.inner);
+        inner.fails[index].count = 0;
+        inner.fails[index].until = None;
+    }
+}
+
+pub(super) fn choose(
+    peers: &[Peer],
+    inner: &mut Inner,
+    tried: &[usize],
+    backup: bool,
+) -> Option<usize> {
+    let now = Instant::now();
+    let mut total = 0i32;
+    let mut best: Option<usize> = None;
+    let mut best_weight = i32::MIN;
+    for (index, peer) in peers.iter().enumerate() {
+        if tried.contains(&index) || peer.down || peer.backup != backup {
+            continue;
+        }
+        if let Some(until) = inner.fails[index].until {
+            if now < until {
+                continue;
+            }
+            inner.fails[index].until = None;
+            inner.fails[index].count = 0;
+        }
+        let weight = i32::try_from(peer.weight).unwrap_or(i32::MAX);
+        inner.weights[index] += weight;
+        total += weight;
+        if best.is_none() || inner.weights[index] > best_weight {
+            best = Some(index);
+            best_weight = inner.weights[index];
+        }
+    }
+    if let Some(index) = best {
+        inner.weights[index] -= total;
+    }
+    best
+}
+
+pub(super) struct Pick<'a> {
+    pub(super) client: IpAddr,
+    pub(super) path: &'a str,
+    pub(super) query: Option<&'a str>,
+    pub(super) cookie: Option<&'a str>,
+}
+
+pub(super) struct ConnGuard {
+    pub(super) group: Arc<Group>,
+    pub(super) index: usize,
+    pub(super) started: Instant,
+    pub(super) headers_seen: bool,
+}
+
+impl ConnGuard {
+    pub(super) fn saw_headers(&mut self) {
+        if self.headers_seen {
+            return;
+        }
+        self.headers_seen = true;
+        let micros = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.group.observe(self.index, true, micros);
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.headers_seen {
+            let micros = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.group.observe(self.index, false, micros);
+        }
+        self.group.release_conn(self.index);
+    }
+}
+
+pub(super) fn select(
+    group: &Group,
+    inner: &mut Inner,
+    tried: &[usize],
+    relaxed: &mut bool,
+    key: &Pick<'_>,
+) -> Option<usize> {
+    if let Some(index) = sticky_peer(group, inner, tried, key.cookie) {
+        return Some(index);
+    }
+    if let Some(index) = method_peer(group, inner, tried, false, key) {
+        return Some(index);
+    }
+    if let Some(index) = method_peer(group, inner, tried, true, key) {
+        return Some(index);
+    }
+    if *relaxed {
+        return None;
+    }
+    *relaxed = true;
+    for fail in &mut inner.fails {
+        fail.until = None;
+        fail.count = 0;
+    }
+    method_peer(group, inner, tried, false, key)
+        .or_else(|| method_peer(group, inner, tried, true, key))
+}
+
+pub(super) fn method_peer(
+    group: &Group,
+    inner: &mut Inner,
+    tried: &[usize],
+    backup: bool,
+    key: &Pick<'_>,
+) -> Option<usize> {
+    match &group.balance {
+        Balance::RoundRobin => choose(&group.peers, inner, tried, backup),
+        Balance::Hash {
+            key: hash_key,
+            consistent,
+        } => {
+            let eligible = eligible(&group.peers, inner, tried, backup);
+            let material = hash_material(hash_key, key);
+            let hash = crc32(material.as_bytes());
+            if *consistent {
+                consistent_peer(&group.peers, &eligible, hash)
+            } else {
+                by_weight(&group.peers, &eligible, hash)
+            }
+        }
+        Balance::IpHash => {
+            let eligible = eligible(&group.peers, inner, tried, backup);
+            by_weight(&group.peers, &eligible, ip_hash(key.client))
+        }
+        Balance::LeastConn => {
+            let eligible = eligible(&group.peers, inner, tried, backup);
+            least_loaded(&group.peers, &eligible, |index| {
+                u64::from(inner.conns[index])
+            })
+        }
+        Balance::Random { two } => {
+            let eligible = eligible(&group.peers, inner, tried, backup);
+            random_peer(&group.peers, inner, &eligible, *two)
+        }
+        Balance::LeastTime {
+            last_byte,
+            inflight,
+        } => {
+            let eligible = eligible(&group.peers, inner, tried, backup);
+            least_time_peer(&group.peers, inner, &eligible, *last_byte, *inflight)
+        }
+    }
+}
+
+pub(super) fn sticky_peer(
+    group: &Group,
+    inner: &mut Inner,
+    tried: &[usize],
+    cookie: Option<&str>,
+) -> Option<usize> {
+    group.sticky.as_ref()?;
+    let value = cookie?;
+    let now = Instant::now();
+    group.peers.iter().enumerate().find_map(|(index, peer)| {
+        if tried.contains(&index) || peer.down || peer.backup || peer_id(peer) != value {
+            return None;
+        }
+        if !fail_open(inner, index, now) {
+            return None;
+        }
+        Some(index)
+    })
+}
+
+pub(super) fn eligible(
+    peers: &[Peer],
+    inner: &mut Inner,
+    tried: &[usize],
+    backup: bool,
+) -> Vec<usize> {
+    let now = Instant::now();
+    peers
+        .iter()
+        .enumerate()
+        .filter(|(index, peer)| {
+            !tried.contains(index)
+                && !peer.down
+                && peer.backup == backup
+                && fail_open(inner, *index, now)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+pub(super) fn fail_open(inner: &mut Inner, index: usize, now: Instant) -> bool {
+    if let Some(until) = inner.fails[index].until {
+        if now < until {
+            return false;
+        }
+        inner.fails[index].until = None;
+        inner.fails[index].count = 0;
+    }
+    true
+}
+
+pub(super) fn by_weight(peers: &[Peer], eligible: &[usize], hash: u32) -> Option<usize> {
+    let total = eligible
+        .iter()
+        .map(|index| peers[*index].weight)
+        .sum::<u32>();
+    if total == 0 {
+        return None;
+    }
+    let mut slot = hash % total;
+    for index in eligible {
+        let weight = peers[*index].weight;
+        if slot < weight {
+            return Some(*index);
+        }
+        slot -= weight;
+    }
+    eligible.last().copied()
+}
+
+pub(super) fn consistent_peer(peers: &[Peer], eligible: &[usize], hash: u32) -> Option<usize> {
+    let mut points = Vec::new();
+    for index in eligible {
+        let count = (peers[*index].weight as usize).clamp(1, 32);
+        for point in 0..count {
+            let mark = crc32(format!("{}#{point}", peers[*index].addr).as_bytes());
+            points.push((mark, *index));
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    points.sort_by_key(|item| item.0);
+    let pos = points
+        .iter()
+        .position(|(mark, _)| *mark >= hash)
+        .unwrap_or(0);
+    Some(points[pos].1)
+}
+
+pub(super) fn least_loaded(
+    peers: &[Peer],
+    eligible: &[usize],
+    load: impl Fn(usize) -> u64,
+) -> Option<usize> {
+    eligible.iter().copied().min_by(|left, right| {
+        let left_score = load(*left).saturating_mul(u64::from(peers[*right].weight.max(1)));
+        let right_score = load(*right).saturating_mul(u64::from(peers[*left].weight.max(1)));
+        left_score.cmp(&right_score).then(left.cmp(right))
+    })
+}
+
+pub(super) fn least_time_peer(
+    peers: &[Peer],
+    inner: &Inner,
+    eligible: &[usize],
+    last_byte: bool,
+    inflight: bool,
+) -> Option<usize> {
+    let unsampled: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|index| sample_count(inner, *index, last_byte) == 0)
+        .collect();
+    if !unsampled.is_empty() {
+        return unsampled.first().copied();
+    }
+    least_loaded(peers, eligible, |index| {
+        let mut time = sample_time(inner, index, last_byte).max(1);
+        if inflight {
+            time = time.saturating_mul(u64::from(inner.conns[index].saturating_add(1)));
+        }
+        time
+    })
+}
+
+pub(super) fn sample_count(inner: &Inner, index: usize, last_byte: bool) -> u32 {
+    if last_byte {
+        inner.last_n[index]
+    } else {
+        inner.header_n[index]
+    }
+}
+
+pub(super) fn sample_time(inner: &Inner, index: usize, last_byte: bool) -> u64 {
+    if last_byte {
+        inner.last_us[index]
+    } else {
+        inner.header_us[index]
+    }
+}
+
+pub(super) fn random_peer(
+    peers: &[Peer],
+    inner: &mut Inner,
+    eligible: &[usize],
+    two: RandomTwo,
+) -> Option<usize> {
+    let first = weighted_random(peers, inner, eligible)?;
+    if two == RandomTwo::No || eligible.len() < 2 {
+        return Some(first);
+    }
+    let rest: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|index| *index != first)
+        .collect();
+    let second = weighted_random(peers, inner, &rest).unwrap_or(first);
+    let pair = [first, second];
+    match two {
+        RandomTwo::No => Some(first),
+        RandomTwo::Conn => least_loaded(peers, &pair, |index| u64::from(inner.conns[index])),
+        RandomTwo::Header => {
+            if sample_count(inner, first, false) == 0 || sample_count(inner, second, false) == 0 {
+                Some(first)
+            } else {
+                least_loaded(peers, &pair, |index| {
+                    sample_time(inner, index, false).max(1)
+                })
+            }
+        }
+        RandomTwo::LastByte => {
+            if sample_count(inner, first, true) == 0 || sample_count(inner, second, true) == 0 {
+                Some(first)
+            } else {
+                least_loaded(peers, &pair, |index| sample_time(inner, index, true).max(1))
+            }
+        }
+    }
+}
+
+pub(super) fn weighted_random(
+    peers: &[Peer],
+    inner: &mut Inner,
+    eligible: &[usize],
+) -> Option<usize> {
+    let roll = xorshift(&mut inner.rng);
+    by_weight(peers, eligible, roll)
+}
+
+pub(super) fn xorshift(state: &mut u64) -> u32 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    (x >> 32) as u32
+}
+
+pub(super) fn hash_material(key: &HashKey, pick: &Pick<'_>) -> String {
+    match key {
+        HashKey::RequestUri => match pick.query {
+            Some(query) if !query.is_empty() => format!("{}?{query}", pick.path),
+            _ => pick.path.to_string(),
+        },
+        HashKey::Uri => pick.path.to_string(),
+        HashKey::RemoteAddr => pick.client.to_string(),
+        HashKey::Arg(name) => query_arg(pick.query, name).unwrap_or_default(),
+    }
+}
+
+pub(super) fn query_arg(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == name).then(|| value.to_string())
+    })
+}
+
+pub(super) fn ip_hash(ip: IpAddr) -> u32 {
+    let bytes: Vec<u8> = match ip {
+        IpAddr::V4(ip) => ip.octets()[..3].to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    };
+    let mut hash = 89u32;
+    for byte in bytes {
+        hash = hash.wrapping_mul(113).wrapping_add(u32::from(byte)) % 6271;
+    }
+    hash
+}
+
+pub(super) fn peer_id(peer: &Peer) -> String {
+    if let Some(route) = &peer.route {
+        return route.clone();
+    }
+    format!("{:08x}", crc32(peer.addr.to_string().as_bytes()))
+}
+
+pub(super) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+pub(super) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().find_map(|value| {
+        let text = value.to_str().ok()?;
+        text.split(';').find_map(|part| {
+            let (key, raw) = part.trim().split_once('=')?;
+            (key == name).then(|| raw.trim().to_string())
+        })
+    })
+}
+
+pub(super) fn sticky_cookie(group: &Group, index: usize) -> Option<HeaderValue> {
+    let sticky = group.sticky.as_ref()?;
+    let peer = group.peers.get(index)?;
+    let mut text = format!("{}={}", sticky.name, peer_id(peer));
+    if let Some(path) = &sticky.path {
+        text.push_str("; Path=");
+        text.push_str(path);
+    }
+    if let Some(domain) = &sticky.domain {
+        text.push_str("; Domain=");
+        text.push_str(domain);
+    }
+    if let Some(max_age) = sticky.max_age {
+        text.push_str("; Max-Age=");
+        text.push_str(&max_age.to_string());
+    }
+    if sticky.httponly {
+        text.push_str("; HttpOnly");
+    }
+    if sticky.secure {
+        text.push_str("; Secure");
+    }
+    if let Some(samesite) = &sticky.samesite {
+        text.push_str("; SameSite=");
+        text.push_str(samesite);
+    }
+    HeaderValue::from_str(&text).ok()
+}
+
+pub(super) fn blend(current: u64, count: u32, sample: u64) -> u64 {
+    if count == 0 {
+        sample
+    } else {
+        current.saturating_mul(3).saturating_add(sample) / 4
+    }
+}
+
+impl Group {
+    pub(super) fn observe(&self, index: usize, header: bool, micros: u64) {
+        let mut inner = lock(&self.inner);
+        let sample = micros.max(1);
+        if header {
+            let count = inner.header_n[index];
+            inner.header_us[index] = blend(inner.header_us[index], count, sample);
+            inner.header_n[index] = count.saturating_add(1);
+        } else {
+            let count = inner.last_n[index];
+            inner.last_us[index] = blend(inner.last_us[index], count, sample);
+            inner.last_n[index] = count.saturating_add(1);
+        }
+    }
+
+    pub(super) fn release_conn(&self, index: usize) {
+        let mut inner = lock(&self.inner);
+        inner.conns[index] = inner.conns[index].saturating_sub(1);
+    }
+}
+
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}

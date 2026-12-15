@@ -1448,7 +1448,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
     let host = host_option.clone().unwrap_or_default();
     let site = select_site(sites, host_option.as_deref());
     let decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
-    let (server_name, remote_ip) = match site {
+    let (server_name, remote_ip, secure, fastcgi) = match site {
         Some(site) => {
             let server_name = if site.names.iter().any(|name| name == &host) {
                 host.clone()
@@ -1457,12 +1457,22 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
             };
             // Как и при разборе location, real_ip выбирается по уровню
             // выбранного location, а не только server.
-            let real_ip = select_location(&site.locations, &decoded)
+            let location = select_location(&site.locations, &decoded);
+            let real_ip = location
                 .map(|location| &location.access.real_ip)
                 .unwrap_or(&site.access.real_ip);
-            (server_name, access::client_ip(peer.ip(), real_ip, headers))
+            let secure = location.and_then(|location| location.extra.secure_link.clone());
+            let fastcgi = location
+                .and_then(|location| location.app.as_ref())
+                .and_then(crate::apps::App::fastcgi_policy);
+            (
+                server_name,
+                access::client_ip(peer.ip(), real_ip, headers),
+                secure,
+                fastcgi,
+            )
         }
-        None => (String::new(), peer.ip()),
+        None => (String::new(), peer.ip(), None, None),
     };
     let args = target
         .split_once('?')
@@ -1496,6 +1506,8 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         headers: headers.clone(),
         sent_headers: sent_headers.clone(),
         http_vars: Arc::clone(http_vars),
+        secure,
+        fastcgi,
     }
 }
 
@@ -1745,7 +1757,9 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
             );
         }
         req.set_remote(screened.client.to_string());
-        let effect = vars::run_ops(&[Op::Return(target.clone())], &mut req, site.rewrite_log);
+        let mut ops = site.script.clone();
+        ops.push(Op::Return(target.clone()));
+        let effect = vars::run_ops(&ops, &mut req, site.rewrite_log);
         let reply = bake_reply(&site.reply, &mut req);
         let response = effect_response(effect, &req);
         return finish(response, reply, false, screened.guard);
@@ -1823,6 +1837,13 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
     loop {
         req.extra.truncate(server_headers);
         let location = &site.locations[index];
+        req.set_secure(location.extra.secure_link.clone());
+        req.set_fastcgi(
+            location
+                .app
+                .as_ref()
+                .and_then(crate::apps::App::fastcgi_policy),
+        );
         let mut rewrite = (!location.script.is_empty())
             .then(|| trace::start_child("vars.rewrite", trace::SpanKind::Internal));
         if let Some(span) = rewrite.as_mut() {
@@ -7603,6 +7624,8 @@ mod tests {
             headers: HeaderMap::new(),
             sent_headers,
             http_vars: Arc::new(HttpVars::default()),
+            secure: None,
+            fastcgi: None,
         }
     }
 

@@ -1,0 +1,1967 @@
+//! Модульные тесты трассировки (перенесены из старого `trace.rs` без изменения логики).
+
+use super::export::{offer, run_worker, Counters, WorkerConfig};
+use super::model::remote_from_parent;
+use super::util::{hex, lock};
+use super::*;
+use serde_json::Value;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+const ZERO_TRACE: &str = "00-00000000000000000000000000000000-00f067aa0ba902b7-01";
+const ZERO_SPAN: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01";
+
+fn attr<'a>(span: &'a SpanData, key: &str) -> Option<&'a AttributeValue> {
+    span.attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .map(|attribute| &attribute.value)
+}
+
+fn exported(capture: &Capture) -> Vec<TraceBatch> {
+    lock(capture).clone()
+}
+
+#[test]
+fn traceparent_parses_strictly() {
+    let (trace, span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+    assert_eq!(hex(&trace), "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(hex(&span), "00f067aa0ba902b7");
+    assert_eq!(flags, 0x01);
+
+    // Верхний регистр, другая версия, лишние символы/пробелы, неверная длина.
+    assert!(parse_traceparent(&TRACEPARENT.to_uppercase()).is_none());
+    assert!(parse_traceparent(&TRACEPARENT.replacen("00-", "01-", 1)).is_none());
+    assert!(parse_traceparent(&TRACEPARENT.replacen("00-", "ff-", 1)).is_none());
+    assert!(parse_traceparent(&format!("{TRACEPARENT}-extra")).is_none());
+    assert!(parse_traceparent(&format!(" {TRACEPARENT}")).is_none());
+    assert!(parse_traceparent(&TRACEPARENT.replace('-', "")).is_none());
+    assert!(parse_traceparent("").is_none());
+    // Нулевые trace_id/span_id запрещены.
+    assert!(parse_traceparent(ZERO_TRACE).is_none());
+    assert!(parse_traceparent(ZERO_SPAN).is_none());
+    // Не hex-символы.
+    assert!(parse_traceparent(&TRACEPARENT.replacen("4bf9", "4bfg", 1)).is_none());
+    // sampled=0 допустим, неизвестные биты flags сохраняются.
+    let (_, _, flags) = parse_traceparent(&TRACEPARENT.replacen("-01", "-00", 1)).unwrap();
+    assert_eq!(flags, 0);
+    let (_, _, flags) = parse_traceparent(&TRACEPARENT.replacen("-01", "-09", 1)).unwrap();
+    assert_eq!(flags, 0x09);
+    // from_remote отклоняет нули и хранит span_id удалённого родителя.
+    assert!(TraceContext::from_remote([0; 16], span, 1).is_none());
+    assert!(TraceContext::from_remote(trace, [0; 8], 1).is_none());
+    let remote = TraceContext::from_remote(trace, span, 1).unwrap();
+    assert_eq!(remote.span_id, span);
+    assert_eq!(remote.traceparent(), TRACEPARENT);
+}
+
+#[test]
+fn tracestate_validates_normalizes_and_bounds() {
+    assert_eq!(
+        validate_tracestate("rojo=1, congo=t61rcWkgMzE").as_deref(),
+        Some("rojo=1,congo=t61rcWkgMzE")
+    );
+    assert_eq!(
+        validate_tracestate("  a=1\t,\tb=2  ").as_deref(),
+        Some("a=1,b=2")
+    );
+    assert_eq!(
+        validate_tracestate("tenant@system=v_1-2/3").as_deref(),
+        Some("tenant@system=v_1-2/3")
+    );
+    assert_eq!(
+        validate_tracestate("rojo=hello world").as_deref(),
+        Some("rojo=hello world")
+    );
+    assert_eq!(
+        validate_tracestate("a/b*c-d_e=1").as_deref(),
+        Some("a/b*c-d_e=1")
+    );
+    for bad in [
+        "",
+        "   ",
+        "a",
+        "=1",
+        "a=",
+        "a=1,",
+        ",a=1",
+        "a=1,,b=2",
+        "A=1",
+        "1a=1",
+        "a=1,b=2,a=3",
+        "a=1=2",
+        "a=x,y",
+        "a=tab\tvalue",
+        "a=1\nb=2",
+        "a=1\rb=2",
+        "a=\u{00e9}",
+        "a=b=c",
+        "tenant@=1",
+        "@system=1",
+        "Tenant@sys=1",
+        "a=1;b=2",
+    ] {
+        assert!(
+            validate_tracestate(bad).is_none(),
+            "tracestate должен быть отклонён: {bad:?}"
+        );
+    }
+    // Значение >256 байт и заголовок >512 байт отклоняются.
+    let long_value = format!("a={}", "b".repeat(257));
+    assert!(validate_tracestate(&long_value).is_none());
+    let thirty_two = (0..32)
+        .map(|index| format!("k{index}=v"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        validate_tracestate(&thirty_two).as_deref(),
+        Some(thirty_two.as_str())
+    );
+    let thirty_three = format!("{thirty_two},k32=v");
+    assert!(validate_tracestate(&thirty_three).is_none());
+    let too_long = (0..32)
+        .map(|index| format!("k{index:02}=abcdefghijkl"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(too_long.len() > 512);
+    assert!(validate_tracestate(&too_long).is_none());
+}
+
+#[test]
+fn baggage_validates_normalizes_and_bounds() {
+    assert_eq!(
+        validate_baggage("userId=alice%20smith, serverNode=DF%2028;prop=1").as_deref(),
+        Some("userId=alice%20smith,serverNode=DF%2028;prop=1")
+    );
+    assert_eq!(validate_baggage("key=value").as_deref(), Some("key=value"));
+    assert_eq!(validate_baggage("key=").as_deref(), Some("key="));
+    assert_eq!(validate_baggage("a=b;flag").as_deref(), Some("a=b;flag"));
+    assert_eq!(
+        validate_baggage("a = b ; prop = x%2Fy ").as_deref(),
+        Some("a=b;prop=x%2Fy")
+    );
+    assert_eq!(
+        validate_baggage("a=hello%20world").as_deref(),
+        Some("a=hello%20world")
+    );
+    for bad in [
+        "",
+        "   ",
+        "a",
+        "=b",
+        "a=b,",
+        ",a=b",
+        "a=b,,c=d",
+        "a=hello world",
+        "a=%",
+        "a=%2",
+        "a=%ZZ",
+        "a=b;",
+        "a=b;;c=d",
+        "a b=c",
+        "a=b\nc=d",
+        "a=b\rc=d",
+        "a=\u{00e9}",
+        "a=b;prop=%GG",
+    ] {
+        assert!(
+            validate_baggage(bad).is_none(),
+            "baggage должен быть отклонён: {bad:?}"
+        );
+    }
+    let long = format!("a={}", "b".repeat(4096));
+    assert!(long.len() > 4096);
+    assert!(validate_baggage(&long).is_none());
+    let too_many = (0..181)
+        .map(|index| format!("k{index}=v"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(too_many.len() < 4096);
+    assert!(validate_baggage(&too_many).is_none());
+    let max_members = (0..180)
+        .map(|index| format!("k{index}=v"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        validate_baggage(&max_members).as_deref(),
+        Some(max_members.as_str())
+    );
+    // RemoteState: валидный tracestate сохраняется, невалидный baggage отбрасывается.
+    let state = RemoteState::new(Some("rojo=1"), Some("a=%ZZ"));
+    assert_eq!(state.tracestate(), Some("rojo=1"));
+    assert_eq!(state.baggage(), None);
+    assert!(!state.is_empty());
+    assert!(RemoteState::new(Some("A=1"), Some("bad value")).is_empty());
+    assert_eq!(RemoteState::default(), RemoteState::new(None, None));
+}
+
+#[tokio::test]
+async fn trace_state_and_baggage_are_preserved_and_inherited() {
+    let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+    let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+    let state = RemoteState::new(Some("rojo=1, congo=2"), Some("userId=alice%20smith;prop=1"));
+    assert_eq!(state.tracestate(), Some("rojo=1,congo=2"));
+    assert_eq!(state.baggage(), Some("userId=alice%20smith;prop=1"));
+    let with_state =
+        TraceContext::from_remote_with_state(trace_id, remote_span, flags, state.clone()).unwrap();
+    assert_eq!(with_state.tracestate.as_deref(), Some("rojo=1,congo=2"));
+    assert_eq!(
+        with_state.baggage.as_deref(),
+        Some("userId=alice%20smith;prop=1")
+    );
+    // start_root_with_parent наследует состояние из parent-контекста.
+    assert_eq!(remote_from_parent(&Some(with_state.clone())), state);
+    assert_eq!(remote_from_parent(&None), RemoteState::default());
+
+    let (root, captured) = build_test_root_remote(
+        "http.request",
+        7,
+        Some(remote),
+        state.clone(),
+        true,
+        1_000,
+        8,
+    );
+    let root_ctx = root.context();
+    assert_eq!(root_ctx.tracestate.as_deref(), Some("rojo=1,congo=2"));
+    assert_eq!(
+        root_ctx.baggage.as_deref(),
+        Some("userId=alice%20smith;prop=1")
+    );
+    let scope_ctx = root_ctx.clone();
+    let grandchild_ctx = in_context(scope_ctx, async move {
+        let mut child = start_child("upstream.proxy.attempt", SpanKind::Client);
+        let child_ctx = child.context();
+        assert_eq!(child_ctx.tracestate, root_ctx.tracestate);
+        assert_eq!(child_ctx.baggage, root_ctx.baggage);
+        let grandchild = start_child_with(&child_ctx, "upstream.connect", SpanKind::Client);
+        let grandchild_ctx = grandchild.context();
+        assert_eq!(grandchild_ctx.tracestate.as_deref(), Some("rojo=1,congo=2"));
+        assert_eq!(
+            grandchild_ctx.baggage.as_deref(),
+            Some("userId=alice%20smith;prop=1")
+        );
+        grandchild.finish();
+        child.set_str("upstream.peer", "127.0.0.1:9");
+        child.finish();
+        grandchild_ctx
+    })
+    .await;
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].spans.len(), 3);
+    assert_eq!(grandchild_ctx.tracestate.as_deref(), Some("rojo=1,congo=2"));
+    // tracestate/baggage не попадают в OTLP-атрибуты.
+    for span in &batches[0].spans {
+        assert!(span.attributes.iter().all(|attribute| {
+            !matches!(&attribute.value, AttributeValue::Str(text)
+                    if text.contains("alice") || text.contains("rojo"))
+        }));
+    }
+    // Без входящего состояния поля остаются None.
+    let (root, _captured) = build_test_root("http.request", 9, None, true, 1_000, 8);
+    let context = root.context();
+    assert!(context.tracestate.is_none());
+    assert!(context.baggage.is_none());
+    drop(root);
+}
+
+#[tokio::test]
+async fn tail_off_is_head_only_but_keeps_context_ids() {
+    let (mut root, captured) =
+        build_test_root_tail("http.request", 10, None, false, 0, 8, TraceTail::Off);
+    let context = root.context();
+    assert!(context.is_valid());
+    assert_ne!(context.trace_id, [0; 16]);
+    assert_ne!(context.span_id, [0; 8]);
+    assert!(!context.sampled);
+    assert_eq!(context.flags, 0);
+    assert!(!root.is_recording());
+    assert!(!context.is_recording());
+    assert!(parse_traceparent(&context.traceparent()).is_some());
+    root.set_i64("http.response.status_code", 500);
+    let scope_ctx = context.clone();
+    let context_for_scope = context.clone();
+    let returned_ctx = in_context(scope_ctx, async move {
+        // in_context с контекстом без recorder прозрачен: CURRENT не появляется.
+        assert!(current().is_none());
+        let mut child = start_child("ignored.child", SpanKind::Internal);
+        assert!(!child.is_recording());
+        child.record_error("timeout");
+        child.finish_with("error");
+        let explicit = start_child_with(&context_for_scope, "ignored.explicit", SpanKind::Internal);
+        assert!(!explicit.is_recording());
+        explicit.finish();
+        context_for_scope
+    })
+    .await;
+    assert_eq!(returned_ctx.span_id, context.span_id);
+    let ignored = root.start_child("ignored.in_hand", SpanKind::Client);
+    assert!(!ignored.is_recording());
+    ignored.finish();
+    root.set_outcome("error");
+    root.finish();
+    assert!(
+        exported(&captured).is_empty(),
+        "tail=off не экспортирует не-sampled трейсы даже при ошибке"
+    );
+
+    // Head-sampled root в tail=off записывает детей и экспортируется.
+    let (root, captured) =
+        build_test_root_tail("http.request", 11, None, true, 1_000, 8, TraceTail::Off);
+    assert!(root.is_recording());
+    let scope_ctx = root.context();
+    in_context(scope_ctx, async {
+        let child = start_child("recorded.child", SpanKind::Internal);
+        assert!(child.is_recording());
+        child.finish();
+    })
+    .await;
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].spans.len(), 2);
+
+    // sampled=1 удалённого родителя включает запись даже при local=false.
+    let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+    let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+    let (root, captured) = build_test_root_tail(
+        "http.request",
+        12,
+        Some(remote),
+        false,
+        1_000,
+        8,
+        TraceTail::Off,
+    );
+    assert!(root.is_recording());
+    root.finish();
+    assert_eq!(exported(&captured).len(), 1);
+
+    // Дефолтный tail=errors по-прежнему сохраняет не-sampled ошибки.
+    let (mut root, captured) =
+        build_test_root_tail("http.request", 13, None, false, 1_000, 8, TraceTail::Errors);
+    assert!(root.is_recording());
+    root.set_outcome("error");
+    root.finish();
+    assert_eq!(exported(&captured).len(), 1);
+}
+
+#[tokio::test]
+async fn roundtrip_and_parent_child_contexts() {
+    let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+    let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+    let (mut root, captured) = build_test_root("http.request", 7, Some(remote), false, 1_000, 8);
+    let root_ctx = root.context();
+    assert_eq!(root_ctx.trace_id, trace_id);
+    assert_ne!(root_ctx.span_id, remote_span);
+    assert_eq!(root_ctx.parent_span_id, Some(remote_span));
+    assert_eq!(root_ctx.flags, 0x01);
+    assert!(root_ctx.sampled);
+    assert!(root_ctx.is_recording());
+    assert!(root.is_recording());
+    let parsed = parse_traceparent(&root_ctx.traceparent()).unwrap();
+    assert_eq!(
+        (parsed.0, parsed.1, parsed.2),
+        (trace_id, root_ctx.span_id, 0x01)
+    );
+    assert!(current().is_none());
+
+    let root_span_id = root_ctx.span_id;
+    let scope_ctx = root_ctx.clone();
+    let (attempt_ctx, connect_ctx, send_ctx) = in_context(scope_ctx, async move {
+        let now = current().expect("CURRENT внутри scope");
+        assert_eq!(now.span_id, root_span_id);
+        assert_eq!(now.trace_id, trace_id);
+        // Нулевой контекст не затирает внешний CURRENT.
+        let preserved = in_context(TraceContext::disabled(), async {
+            current().map(|context| context.span_id)
+        })
+        .await;
+        assert_eq!(preserved, Some(root_span_id));
+
+        let attempt = start_child("upstream.proxy.attempt", SpanKind::Client);
+        let attempt_ctx = attempt.context();
+        assert_eq!(attempt_ctx.parent_span_id, Some(root_span_id));
+        assert_eq!(attempt_ctx.trace_id, trace_id);
+        assert_ne!(attempt_ctx.span_id, root_span_id);
+        assert!(attempt_ctx.sampled);
+        // Синхронный явный родитель (как в Body::poll_frame).
+        let connect = attempt.start_child("upstream.connect", SpanKind::Client);
+        let connect_ctx = connect.context();
+        assert_eq!(connect_ctx.parent_span_id, Some(attempt_ctx.span_id));
+        connect.finish();
+        // Вложенный in_context: CURRENT — attempt.
+        let attempt_for_scope = attempt_ctx.clone();
+        let send_ctx = in_context(attempt_ctx.clone(), async move {
+            let send = start_child("upstream.send_headers", SpanKind::Client);
+            let context = send.context();
+            assert_eq!(context.parent_span_id, Some(attempt_for_scope.span_id));
+            assert_eq!(current().unwrap().span_id, attempt_for_scope.span_id);
+            send.finish();
+            context
+        })
+        .await;
+        attempt.finish();
+        (attempt_ctx, connect_ctx, send_ctx)
+    })
+    .await;
+    assert!(current().is_none());
+    root.set_outcome("complete");
+    root.finish();
+
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    let spans = &batches[0].spans;
+    assert_eq!(spans.len(), 4);
+    let root_data = spans.iter().find(|s| s.name == "http.request").unwrap();
+    let attempt = spans
+        .iter()
+        .find(|s| s.name == "upstream.proxy.attempt")
+        .unwrap();
+    let connect = spans.iter().find(|s| s.name == "upstream.connect").unwrap();
+    let send = spans
+        .iter()
+        .find(|s| s.name == "upstream.send_headers")
+        .unwrap();
+    assert_eq!(root_data.span_id, root_span_id);
+    assert_eq!(root_data.parent_span_id, Some(remote_span));
+    assert_eq!(root_data.trace_flags, 0x01);
+    assert_eq!(attempt.parent_span_id, Some(root_span_id));
+    assert_eq!(attempt.span_id, attempt_ctx.span_id);
+    assert_eq!(attempt.kind, SpanKind::Client);
+    assert_eq!(connect.parent_span_id, Some(attempt_ctx.span_id));
+    assert_eq!(connect.span_id, connect_ctx.span_id);
+    assert_eq!(send.parent_span_id, Some(attempt_ctx.span_id));
+    assert_eq!(send.span_id, send_ctx.span_id);
+    assert_ne!(connect_ctx.span_id, send_ctx.span_id);
+    assert!(spans.iter().all(|span| span.trace_id == trace_id));
+}
+
+#[test]
+fn sampling_and_should_export_are_deterministic() {
+    assert!(!head_sampled(0, 0));
+    assert!(head_sampled(1, 0));
+    assert!(!head_sampled(1, 1));
+    assert!(head_sampled(50, 49));
+    assert!(!head_sampled(50, 50));
+    assert!(head_sampled(99, 98));
+    assert!(!head_sampled(99, 99));
+    assert!(head_sampled(100, 12_345));
+
+    let slow = 1_000;
+    assert!(should_export(true, "complete", 0, slow));
+    assert!(!should_export(false, "complete", 999, slow));
+    assert!(should_export(false, "complete", 1_000, slow));
+    assert!(should_export(false, "complete", 5_000, slow));
+    assert!(should_export(false, "error", 0, slow));
+    assert!(should_export(false, "aborted", 0, slow));
+    assert!(should_export(false, "timeout", 1, slow));
+    assert!(!should_export(false, "", 1, slow));
+    assert!(should_export(false, "complete", 0, 0));
+}
+
+#[test]
+fn root_finish_and_drop_export_outcomes() {
+    // Head-sampled complete.
+    let (root, captured) = build_test_root("http.request", 7, None, true, 1_000, 8);
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].spans.len(), 1);
+    let data = &batches[0].spans[0];
+    assert_eq!(data.outcome, "complete");
+    assert_eq!(data.kind, SpanKind::Server);
+    assert!(matches!(
+        attr(data, "request_id"),
+        Some(AttributeValue::Int(7))
+    ));
+    assert!(attr(data, "outcome").is_none());
+    assert!(data.end_unix_nanos >= data.start_unix_nanos);
+
+    // set_outcome + finish сохраняет исход.
+    let (mut root, captured) = build_test_root("http.request", 7, None, true, 1_000, 8);
+    root.set_outcome("error");
+    root.finish();
+    assert_eq!(exported(&captured)[0].spans[0].outcome, "error");
+
+    // finish_with перекрывает ранее заданный исход.
+    let (mut root, captured) = build_test_root("http.request", 7, None, true, 1_000, 8);
+    root.set_outcome("complete");
+    root.finish_with("error");
+    assert_eq!(exported(&captured)[0].spans[0].outcome, "error");
+
+    // Drop незавершённого — ровно один aborted (даже если исход был задан).
+    let (mut root, captured) = build_test_root("http.request", 7, None, true, 1_000, 8);
+    root.set_outcome("error");
+    drop(root);
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].spans.len(), 1);
+    assert_eq!(batches[0].spans[0].outcome, "aborted");
+
+    // Не sampled, complete и быстро — не экспортируется.
+    let (root, captured) = build_test_root("http.request", 8, None, false, 1_000, 8);
+    root.finish();
+    assert!(exported(&captured).is_empty());
+
+    // Не sampled, но error — tail-сохранение.
+    let (mut root, captured) = build_test_root("http.request", 8, None, false, 1_000, 8);
+    root.set_outcome("error");
+    root.finish();
+    assert_eq!(exported(&captured).len(), 1);
+    assert_eq!(exported(&captured)[0].spans[0].outcome, "error");
+
+    // Не sampled, но Drop/aborted — тоже экспортируется.
+    let (root, captured) = build_test_root("http.request", 8, None, false, 1_000, 8);
+    drop(root);
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].spans[0].outcome, "aborted");
+
+    // Медленный: порог 0 => любой трейс считается медленным.
+    let (root, captured) = build_test_root("http.request", 8, None, false, 0, 8);
+    root.finish();
+    assert_eq!(exported(&captured).len(), 1);
+}
+
+#[tokio::test]
+async fn server_error_status_is_exported_even_when_complete() {
+    let (mut root, captured) = build_test_root("http.request", 21, None, false, 1_000, 8);
+    root.set_i64("http.response.status_code", 502);
+    root.set_outcome("complete");
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    let value: Value = serde_json::from_slice(&otlp_json(&batches, "svc")).unwrap();
+    let span = &value["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["status"]["code"], 2);
+
+    // 4xx и посторонние ключи не считаются ошибкой для tail-сэмплирования.
+    let (mut root, captured) = build_test_root("http.request", 21, None, false, 1_000, 8);
+    root.set_i64("http.response.status_code", 404);
+    root.finish();
+    assert!(exported(&captured).is_empty());
+    let (mut root, captured) = build_test_root("http.request", 21, None, false, 1_000, 8);
+    root.set_i64("status", 503);
+    root.finish();
+    assert!(exported(&captured).is_empty());
+    // Историческое имя атрибута тоже понимаем.
+    let (mut root, captured) = build_test_root("http.request", 21, None, false, 1_000, 8);
+    root.set_i64("http.status_code", 500);
+    root.finish();
+    assert_eq!(exported(&captured).len(), 1);
+    // Атрибут ребёнка не влияет на решение по root.
+    let (root, captured) = build_test_root("http.request", 21, None, false, 1_000, 8);
+    let scope = root.context();
+    in_context(scope, async {
+        let mut child = start_child("child", SpanKind::Client);
+        child.set_i64("http.response.status_code", 503);
+        child.finish();
+    })
+    .await;
+    root.finish();
+    assert!(exported(&captured).is_empty());
+}
+
+#[tokio::test]
+async fn unfinished_children_are_recorded_as_aborted_once() {
+    let (root, captured) = build_test_root("http.request", 1, None, true, 1_000, 8);
+    let scope = root.context();
+    let root_span_id = scope.span_id;
+    in_context(scope, async {
+        let mut finished = start_child("finished", SpanKind::Internal);
+        finished.set_str("note", "ok");
+        finished.finish();
+        let abandoned = start_child("abandoned", SpanKind::Client);
+        drop(abandoned);
+        let mut error = start_child("failed", SpanKind::Client);
+        error.record_error("timeout");
+        error.finish();
+    })
+    .await;
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    let spans = &batches[0].spans;
+    assert_eq!(spans.len(), 4);
+    let finished = spans.iter().find(|s| s.name == "finished").unwrap();
+    assert_eq!(finished.outcome, "complete");
+    assert_eq!(
+        attr(finished, "note"),
+        Some(&AttributeValue::Str("ok".into()))
+    );
+    let abandoned = spans.iter().find(|s| s.name == "abandoned").unwrap();
+    assert_eq!(abandoned.outcome, "aborted");
+    let failed = spans.iter().find(|s| s.name == "failed").unwrap();
+    assert_eq!(failed.outcome, "error");
+    assert_eq!(attr(failed, "error"), Some(&AttributeValue::Bool(true)));
+    assert_eq!(
+        attr(failed, "error.kind"),
+        Some(&AttributeValue::Str("timeout".into()))
+    );
+    assert_eq!(abandoned.parent_span_id, Some(root_span_id));
+    // Ровно по одному span на имя — Drop не записал abandoned дважды.
+    assert_eq!(spans.iter().filter(|s| s.name == "abandoned").count(), 1);
+}
+
+#[tokio::test]
+async fn recorder_bounds_spans_and_exports_late_children() {
+    let dropped_before = stats().dropped_spans;
+    let (root, captured) = build_test_root("http.request", 3, None, true, 1_000, 3);
+    let scope = root.context();
+    in_context(scope, async {
+        for index in 0..4 {
+            let mut child = start_child("child", SpanKind::Internal);
+            child.set_i64("index", index);
+            child.finish();
+        }
+    })
+    .await;
+    root.finish();
+    {
+        let batches = exported(&captured);
+        assert_eq!(batches.len(), 1);
+        let spans = &batches[0].spans;
+        // Лимит 3 включает root: root + два первых ребёнка.
+        assert_eq!(spans.len(), 3);
+        assert_eq!(batches[0].dropped_spans, 2);
+        let indices: Vec<i64> = spans
+            .iter()
+            .filter_map(|span| match attr(span, "index") {
+                Some(AttributeValue::Int(index)) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, vec![0, 1]);
+    }
+    assert_eq!(stats().dropped_spans - dropped_before, 2);
+
+    // Поздний ребёнок после root.finish => отдельная пачка с тем же trace_id.
+    let (root, captured) = build_test_root("http.request", 4, None, true, 1_000, 8);
+    let scope = root.context();
+    let root_span_id = scope.span_id;
+    let trace_id = scope.trace_id;
+    root.finish();
+    assert_eq!(exported(&captured).len(), 1);
+    in_context(scope.clone(), async {
+        let mut late = start_child("background.task", SpanKind::Internal);
+        late.set_bool("background", true);
+        late.finish();
+    })
+    .await;
+    let late_direct = start_child_with(&scope, "background.direct", SpanKind::Internal);
+    late_direct.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 3);
+    for batch in &batches[1..] {
+        assert_eq!(batch.spans.len(), 1);
+        let late = &batch.spans[0];
+        assert_eq!(late.trace_id, trace_id);
+        assert_eq!(late.parent_span_id, Some(root_span_id));
+        assert!(matches!(late.name, "background.task" | "background.direct"));
+    }
+
+    // Если root не был экспортирован, поздние дети отбрасываются.
+    let (root, captured) = build_test_root("http.request", 5, None, false, 1_000, 8);
+    let scope = root.context();
+    root.finish();
+    in_context(scope.clone(), async {
+        let late = start_child("late", SpanKind::Internal);
+        late.finish();
+    })
+    .await;
+    let late = start_child_with(&scope, "late.direct", SpanKind::Internal);
+    late.finish();
+    assert!(exported(&captured).is_empty());
+}
+
+#[tokio::test]
+async fn otlp_json_matches_otlp_http_shape() {
+    let remote_line = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
+    let (trace_id, remote_span, flags) = parse_traceparent(remote_line).unwrap();
+    let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+    let (mut root, captured) = build_test_root("http.request", 42, Some(remote), false, 1_000, 8);
+    let root_ctx = root.context();
+    assert!(!root_ctx.sampled);
+    assert_eq!(root_ctx.flags, 0);
+    root.set_str("http.request.method", "GET");
+    root.set_i64("http.response.status_code", 502);
+    root.set_bool("smoke", true);
+    root.record_error("upstream_reset");
+    let scope = root.context();
+    in_context(scope, async {
+        let mut child = start_child("upstream.proxy.attempt", SpanKind::Client);
+        child.set_str("upstream.peer", "127.0.0.1:9000");
+        child.set_i64("http.response.status_code", 502);
+        child.set_bool("reused_connection", false);
+        child.set_str("canary", "a\"b\\c\nline");
+        child.finish_with("timeout");
+    })
+    .await;
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].spans.len(), 2);
+
+    let bytes = otlp_json(&batches, "my-service");
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let resource_spans = value["resourceSpans"].as_array().unwrap();
+    assert_eq!(resource_spans.len(), 1);
+    let resource_attrs = resource_spans[0]["resource"]["attributes"]
+        .as_array()
+        .unwrap();
+    assert!(resource_attrs
+        .iter()
+        .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == "my-service"));
+    let scopes = resource_spans[0]["scopeSpans"].as_array().unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0]["scope"]["name"], "nginr");
+    assert_eq!(scopes[0]["scope"]["version"], env!("CARGO_PKG_VERSION"));
+    let spans = scopes[0]["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), 2);
+    let root_json = spans.iter().find(|s| s["name"] == "http.request").unwrap();
+    let child_json = spans
+        .iter()
+        .find(|s| s["name"] == "upstream.proxy.attempt")
+        .unwrap();
+    assert_eq!(root_json["traceId"], hex(&trace_id));
+    assert_eq!(root_json["traceId"].as_str().unwrap().len(), 32);
+    assert_eq!(root_json["spanId"], hex(&root_ctx.span_id));
+    assert_eq!(root_json["spanId"].as_str().unwrap().len(), 16);
+    assert_eq!(root_json["parentSpanId"], hex(&remote_span));
+    assert_eq!(root_json["kind"], 2);
+    assert_eq!(child_json["kind"], 3);
+    assert_eq!(child_json["traceId"], hex(&trace_id));
+    assert_eq!(child_json["parentSpanId"], hex(&root_ctx.span_id));
+    assert_eq!(child_json["flags"], 0);
+    let start = root_json["startTimeUnixNano"].as_str().unwrap();
+    let end = root_json["endTimeUnixNano"].as_str().unwrap();
+    assert!(start.parse::<u64>().unwrap() > 0);
+    assert!(end.parse::<u64>().unwrap() >= start.parse::<u64>().unwrap());
+    assert_eq!(root_json["status"]["code"], 2);
+    assert_eq!(root_json["status"]["message"], "error");
+    assert_eq!(child_json["status"]["code"], 2);
+    assert_eq!(child_json["status"]["message"], "timeout");
+
+    let attrs = root_json["attributes"].as_array().unwrap();
+    let find = |attrs: &Vec<Value>, key: &str| {
+        attrs
+            .iter()
+            .find(|attribute| attribute["key"] == key)
+            .cloned()
+    };
+    assert_eq!(
+        find(attrs, "request_id").unwrap()["value"]["intValue"],
+        "42"
+    );
+    assert_eq!(
+        find(attrs, "http.response.status_code").unwrap()["value"]["intValue"],
+        "502"
+    );
+    assert_eq!(find(attrs, "smoke").unwrap()["value"]["boolValue"], true);
+    assert_eq!(
+        find(attrs, "http.request.method").unwrap()["value"]["stringValue"],
+        "GET"
+    );
+    assert_eq!(
+        find(attrs, "outcome").unwrap()["value"]["stringValue"],
+        "error"
+    );
+    assert!(find(attrs, "duration_ms").unwrap()["value"]["intValue"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .is_ok());
+    assert_eq!(attrs.iter().filter(|a| a["key"] == "outcome").count(), 1);
+    assert_eq!(
+        attrs.iter().filter(|a| a["key"] == "duration_ms").count(),
+        1
+    );
+    let child_attrs = child_json["attributes"].as_array().unwrap();
+    assert_eq!(
+        find(child_attrs, "canary").unwrap()["value"]["stringValue"],
+        "a\"b\\c\nline"
+    );
+    assert_eq!(
+        find(child_attrs, "reused_connection").unwrap()["value"]["boolValue"],
+        false
+    );
+    assert_eq!(
+        find(child_attrs, "upstream.peer").unwrap()["value"]["stringValue"],
+        "127.0.0.1:9000"
+    );
+    assert_eq!(
+        find(child_attrs, "outcome").unwrap()["value"]["stringValue"],
+        "timeout"
+    );
+
+    // Root без родителя: parentSpanId отсутствует, complete => OK, kind=2.
+    let (root, captured) = build_test_root("http.request", 43, None, true, 1_000, 8);
+    root.finish();
+    let ok_batches = exported(&captured);
+    let ok_value: Value = serde_json::from_slice(&otlp_json(&ok_batches, "svc")).unwrap();
+    let ok_span = &ok_value["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert!(ok_span.get("parentSpanId").is_none());
+    assert_eq!(ok_span["status"]["code"], 1);
+    assert_eq!(ok_span["kind"], 2);
+    assert_eq!(
+        ok_span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["key"] == "outcome")
+            .count(),
+        1
+    );
+    // Несколько пачек => несколько resourceSpans.
+    let mut all = batches.clone();
+    all.extend(ok_batches);
+    let combined: Value = serde_json::from_slice(&otlp_json(&all, "svc")).unwrap();
+    assert_eq!(combined["resourceSpans"].as_array().unwrap().len(), 2);
+    // Пустой набор => пустой resourceSpans, валидный JSON.
+    let empty: Value = serde_json::from_slice(&otlp_json(&[], "svc")).unwrap();
+    assert_eq!(empty["resourceSpans"].as_array().unwrap().len(), 0);
+}
+
+/// Значение protobuf-поля, декодированное маленьким тестовым декодером.
+#[derive(Debug, Clone, PartialEq)]
+enum PB {
+    Varint(u64),
+    Fixed64(u64),
+    Fixed32(u32),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PBValue {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+}
+
+fn pb_read_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let mut value = 0u64;
+    for (index, &byte) in bytes.iter().enumerate() {
+        assert!(index < 10, "varint длиннее 10 байт");
+        value |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some((value, &bytes[index + 1..]));
+        }
+    }
+    None
+}
+
+/// Полный wire-decode сообщения в список (field_number, value).
+fn pb_fields(mut bytes: &[u8]) -> Vec<(u32, PB)> {
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let (tag, rest) = pb_read_varint(bytes).expect("tag");
+        bytes = rest;
+        let field = (tag >> 3) as u32;
+        let value = match tag & 0x07 {
+            0 => {
+                let (value, rest) = pb_read_varint(bytes).expect("varint");
+                bytes = rest;
+                PB::Varint(value)
+            }
+            1 => {
+                assert!(bytes.len() >= 8, "усечённое fixed64");
+                let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                bytes = &bytes[8..];
+                PB::Fixed64(value)
+            }
+            2 => {
+                let (len, rest) = pb_read_varint(bytes).expect("length");
+                bytes = rest;
+                let len = usize::try_from(len).expect("длина помещается в usize");
+                assert!(bytes.len() >= len, "усечённое length-delimited поле");
+                let value = bytes[..len].to_vec();
+                bytes = &bytes[len..];
+                PB::Bytes(value)
+            }
+            5 => {
+                assert!(bytes.len() >= 4, "усечённое fixed32");
+                let value = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                bytes = &bytes[4..];
+                PB::Fixed32(value)
+            }
+            other => panic!("неожиданный wire type {other}"),
+        };
+        fields.push((field, value));
+    }
+    fields
+}
+
+fn pb_bytes(fields: &[(u32, PB)], field: u32) -> Vec<&[u8]> {
+    fields
+        .iter()
+        .filter(|(number, _)| *number == field)
+        .filter_map(|(_, value)| match value {
+            PB::Bytes(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pb_first_bytes(fields: &[(u32, PB)], field: u32) -> &[u8] {
+    let all = pb_bytes(fields, field);
+    assert_eq!(all.len(), 1, "ожидалось ровно одно поле {field}");
+    all[0]
+}
+
+fn pb_str(fields: &[(u32, PB)], field: u32) -> String {
+    String::from_utf8(pb_first_bytes(fields, field).to_vec()).expect("UTF-8 в строковом поле")
+}
+
+fn pb_varint(fields: &[(u32, PB)], field: u32) -> Option<u64> {
+    fields
+        .iter()
+        .find(|(number, _)| *number == field)
+        .and_then(|(_, value)| match value {
+            PB::Varint(number) => Some(*number),
+            _ => None,
+        })
+}
+
+fn pb_fixed64(fields: &[(u32, PB)], field: u32) -> Option<u64> {
+    fields
+        .iter()
+        .find(|(number, _)| *number == field)
+        .and_then(|(_, value)| match value {
+            PB::Fixed64(number) => Some(*number),
+            _ => None,
+        })
+}
+
+fn pb_fixed32(fields: &[(u32, PB)], field: u32) -> Option<u32> {
+    fields
+        .iter()
+        .find(|(number, _)| *number == field)
+        .and_then(|(_, value)| match value {
+            PB::Fixed32(number) => Some(*number),
+            _ => None,
+        })
+}
+
+/// AnyValue: string_value=1, bool_value=2, int_value=3.
+fn pb_any_value(bytes: &[u8]) -> PBValue {
+    let fields = pb_fields(bytes);
+    if let Some(text) = pb_bytes(&fields, 1).first() {
+        PBValue::Str(String::from_utf8(text.to_vec()).expect("UTF-8 AnyValue.string_value"))
+    } else if let Some(flag) = pb_varint(&fields, 2) {
+        PBValue::Bool(flag != 0)
+    } else if let Some(number) = pb_varint(&fields, 3) {
+        PBValue::Int(number as i64)
+    } else {
+        panic!("неизвестный AnyValue: {fields:?}");
+    }
+}
+
+/// Все KeyValue-атрибуты repeated-поля `field` в виде (key, value).
+fn pb_attrs(fields: &[(u32, PB)], field: u32) -> Vec<(String, PBValue)> {
+    pb_bytes(fields, field)
+        .into_iter()
+        .map(|bytes| {
+            let entry = pb_fields(bytes);
+            (pb_str(&entry, 1), pb_any_value(pb_first_bytes(&entry, 2)))
+        })
+        .collect()
+}
+
+fn pb_attr(attrs: &[(String, PBValue)], key: &str) -> Option<PBValue> {
+    attrs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
+
+#[tokio::test]
+async fn otlp_protobuf_encodes_resource_scope_and_span_fields() {
+    // ВАЖНО: актуальный opentelemetry-proto: Status.message=2, Status.code=3
+    // (поле 1 зарезервировано), а не code=1.
+    let remote_line = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
+    let (trace_id, remote_span, flags) = parse_traceparent(remote_line).unwrap();
+    let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+    let (mut root, captured) = build_test_root("http.request", 42, Some(remote), false, 1_000, 8);
+    let root_ctx = root.context();
+    root.set_str("http.request.method", "GET");
+    root.set_i64("http.response.status_code", 502);
+    root.set_bool("smoke", true);
+    // Пользовательские outcome/duration_ms должны игнорироваться.
+    root.set_str("outcome", "user-outcome");
+    root.set_i64("duration_ms", 777_777);
+    root.record_error("upstream_reset");
+    let scope = root.context();
+    in_context(scope, async {
+        let mut child = start_child("upstream.proxy.attempt", SpanKind::Client);
+        child.set_str("upstream.peer", "127.0.0.1:9000");
+        child.set_i64("http.response.status_code", 502);
+        child.set_bool("reused_connection", false);
+        child.set_bool("disabled_flag", false);
+        child.set_i64("delta", -5);
+        child.set_str("canary", "a\"b\\c\nline");
+        child.finish_with("timeout");
+    })
+    .await;
+    root.finish();
+    let batches = exported(&captured);
+    assert_eq!(batches.len(), 1);
+    let spans = &batches[0].spans;
+    assert_eq!(spans.len(), 2);
+    let root_data = spans.iter().find(|s| s.name == "http.request").unwrap();
+    let child_data = spans
+        .iter()
+        .find(|s| s.name == "upstream.proxy.attempt")
+        .unwrap();
+
+    let wire = otlp_protobuf(&batches, "my-service");
+    let request = pb_fields(&wire);
+    assert_eq!(request.len(), 1);
+    assert_eq!(request[0].0, 1);
+    let resource_spans = pb_bytes(&request, 1);
+    assert_eq!(resource_spans.len(), 1);
+    let rs = pb_fields(resource_spans[0]);
+    assert!(
+        rs.iter().all(|(field, _)| matches!(field, 1 | 2)),
+        "ResourceSpans содержит только resource и scope_spans: {rs:?}"
+    );
+    // Resource.attributes -> service.name (кастомное имя).
+    let resource = pb_fields(pb_first_bytes(&rs, 1));
+    assert_eq!(
+        pb_attrs(&resource, 1),
+        vec![(
+            "service.name".to_string(),
+            PBValue::Str("my-service".to_string())
+        )]
+    );
+    // ScopeSpans: scope (name/version) + spans.
+    let scope_spans = pb_fields(pb_first_bytes(&rs, 2));
+    assert!(scope_spans.iter().all(|(field, _)| matches!(field, 1 | 2)));
+    let scope_fields = pb_fields(pb_first_bytes(&scope_spans, 1));
+    assert_eq!(pb_str(&scope_fields, 1), "nginr");
+    assert_eq!(pb_str(&scope_fields, 2), env!("CARGO_PKG_VERSION"));
+    assert_eq!(scope_fields.len(), 2);
+    let encoded_spans = pb_bytes(&scope_spans, 2);
+    assert_eq!(encoded_spans.len(), 2);
+    let decoded: Vec<Vec<(u32, PB)>> = encoded_spans.iter().map(|bytes| pb_fields(bytes)).collect();
+    let root_pb = decoded
+        .iter()
+        .find(|fields| pb_str(fields, 5) == "http.request")
+        .unwrap();
+    let child_pb = decoded
+        .iter()
+        .find(|fields| pb_str(fields, 5) == "upstream.proxy.attempt")
+        .unwrap();
+
+    // Сырые байты идентификаторов: trace_id 16, span_id 8, parent 8.
+    assert_eq!(pb_first_bytes(root_pb, 1), &trace_id[..]);
+    assert_eq!(pb_first_bytes(root_pb, 1).len(), 16);
+    assert_eq!(pb_first_bytes(root_pb, 2), &root_ctx.span_id[..]);
+    assert_eq!(pb_first_bytes(root_pb, 2).len(), 8);
+    assert_eq!(pb_first_bytes(root_pb, 4), &remote_span[..]);
+    assert_eq!(pb_first_bytes(root_pb, 4).len(), 8);
+    assert_eq!(pb_first_bytes(child_pb, 1), &trace_id[..]);
+    assert_eq!(pb_first_bytes(child_pb, 4), &root_ctx.span_id[..]);
+    assert_ne!(pb_first_bytes(child_pb, 2), &root_ctx.span_id[..]);
+    assert_eq!(pb_first_bytes(child_pb, 2).len(), 8);
+    // trace_state пуст и не сериализуется.
+    for fields in [root_pb, child_pb] {
+        assert!(pb_bytes(fields, 3).is_empty());
+        assert!(fields.iter().all(|(field, _)| !(10..=14).contains(field)));
+    }
+    // Имена, kind (root Server=2, child Client=3), времена fixed64.
+    assert_eq!(pb_str(root_pb, 5), "http.request");
+    assert_eq!(pb_str(child_pb, 5), "upstream.proxy.attempt");
+    assert_eq!(pb_varint(root_pb, 6), Some(2));
+    assert_eq!(pb_varint(child_pb, 6), Some(3));
+    assert_eq!(pb_fixed64(root_pb, 7), Some(root_data.start_unix_nanos));
+    assert_eq!(pb_fixed64(root_pb, 8), Some(root_data.end_unix_nanos));
+    assert!(root_data.end_unix_nanos >= root_data.start_unix_nanos);
+    assert_eq!(pb_fixed64(child_pb, 7), Some(child_data.start_unix_nanos));
+    assert_eq!(pb_fixed64(child_pb, 8), Some(child_data.end_unix_nanos));
+    assert_ne!(root_data.start_unix_nanos, 0);
+    // trace_flags как fixed32 (unsampled => 0).
+    assert_eq!(pb_fixed32(root_pb, 16), Some(0));
+    assert_eq!(pb_fixed32(child_pb, 16), Some(0));
+    // Status submessage: message=2, code=3.
+    let root_status = pb_fields(pb_first_bytes(root_pb, 15));
+    assert_eq!(pb_varint(&root_status, 3), Some(2));
+    assert_eq!(pb_str(&root_status, 2), "error");
+    assert_eq!(root_status.len(), 2);
+    let child_status = pb_fields(pb_first_bytes(child_pb, 15));
+    assert_eq!(pb_varint(&child_status, 3), Some(2));
+    assert_eq!(pb_str(&child_status, 2), "timeout");
+    assert_eq!(child_status.len(), 2);
+    // Атрибуты спанов: String/Int/Bool + канонические outcome/duration_ms.
+    let root_attrs = pb_attrs(root_pb, 9);
+    assert_eq!(pb_attr(&root_attrs, "request_id"), Some(PBValue::Int(42)));
+    assert_eq!(
+        pb_attr(&root_attrs, "http.request.method"),
+        Some(PBValue::Str("GET".to_string()))
+    );
+    assert_eq!(
+        pb_attr(&root_attrs, "http.response.status_code"),
+        Some(PBValue::Int(502))
+    );
+    assert_eq!(pb_attr(&root_attrs, "smoke"), Some(PBValue::Bool(true)));
+    assert_eq!(pb_attr(&root_attrs, "error"), Some(PBValue::Bool(true)));
+    assert_eq!(
+        pb_attr(&root_attrs, "error.kind"),
+        Some(PBValue::Str("upstream_reset".to_string()))
+    );
+    assert_eq!(
+        pb_attr(&root_attrs, "outcome"),
+        Some(PBValue::Str("error".to_string()))
+    );
+    assert_eq!(
+        pb_attr(&root_attrs, "duration_ms"),
+        Some(PBValue::Int(root_data.duration_ms as i64))
+    );
+    assert_eq!(
+        root_attrs
+            .iter()
+            .filter(|(key, _)| key == "outcome")
+            .count(),
+        1
+    );
+    assert_eq!(
+        root_attrs
+            .iter()
+            .filter(|(key, _)| key == "duration_ms")
+            .count(),
+        1
+    );
+    assert!(!root_attrs
+        .iter()
+        .any(|(_, value)| *value == PBValue::Str("user-outcome".to_string())));
+
+    let child_attrs = pb_attrs(child_pb, 9);
+    assert_eq!(
+        pb_attr(&child_attrs, "upstream.peer"),
+        Some(PBValue::Str("127.0.0.1:9000".to_string()))
+    );
+    assert_eq!(
+        pb_attr(&child_attrs, "http.response.status_code"),
+        Some(PBValue::Int(502))
+    );
+    assert_eq!(
+        pb_attr(&child_attrs, "reused_connection"),
+        Some(PBValue::Bool(false))
+    );
+    assert_eq!(
+        pb_attr(&child_attrs, "disabled_flag"),
+        Some(PBValue::Bool(false))
+    );
+    assert_eq!(pb_attr(&child_attrs, "delta"), Some(PBValue::Int(-5)));
+    assert_eq!(
+        pb_attr(&child_attrs, "canary"),
+        Some(PBValue::Str("a\"b\\c\nline".to_string()))
+    );
+    assert_eq!(
+        pb_attr(&child_attrs, "outcome"),
+        Some(PBValue::Str("timeout".to_string()))
+    );
+    assert_eq!(
+        pb_attr(&child_attrs, "duration_ms"),
+        Some(PBValue::Int(child_data.duration_ms as i64))
+    );
+    assert_eq!(
+        child_attrs
+            .iter()
+            .filter(|(key, _)| key == "outcome")
+            .count(),
+        1
+    );
+
+    // Root без родителя, head-sampled, complete: parentSpanId отсутствует,
+    // flags=1, kind=2, Status.code=1 без message.
+    let (root, captured) = build_test_root("http.request", 43, None, true, 1_000, 8);
+    root.finish();
+    let ok_batches = exported(&captured);
+    let ok_wire = otlp_protobuf(&ok_batches, "svc");
+    let ok_request = pb_fields(&ok_wire);
+    assert_eq!(pb_bytes(&ok_request, 1).len(), 1);
+    let ok_rs = pb_fields(pb_first_bytes(&ok_request, 1));
+    let ok_resource = pb_fields(pb_first_bytes(&ok_rs, 1));
+    assert_eq!(
+        pb_attrs(&ok_resource, 1),
+        vec![("service.name".to_string(), PBValue::Str("svc".to_string()))]
+    );
+    let ok_scope = pb_fields(pb_first_bytes(&ok_rs, 2));
+    let ok_spans = pb_bytes(&ok_scope, 2);
+    assert_eq!(ok_spans.len(), 1);
+    let ok_span = pb_fields(ok_spans[0]);
+    assert!(pb_bytes(&ok_span, 4).is_empty());
+    assert_eq!(pb_fixed32(&ok_span, 16), Some(1));
+    assert_eq!(pb_varint(&ok_span, 6), Some(2));
+    let ok_status = pb_fields(pb_first_bytes(&ok_span, 15));
+    assert_eq!(pb_varint(&ok_status, 3), Some(1));
+    assert!(pb_bytes(&ok_status, 2).is_empty());
+    assert_eq!(pb_str(&ok_span, 5), "http.request");
+    assert_eq!(
+        pb_attr(&pb_attrs(&ok_span, 9), "outcome"),
+        Some(PBValue::Str("complete".to_string()))
+    );
+
+    // Несколько пачек => несколько ResourceSpans верхнего уровня.
+    let mut all = batches.clone();
+    all.extend(ok_batches.clone());
+    let combined = pb_fields(&otlp_protobuf(&all, "svc"));
+    assert_eq!(pb_bytes(&combined, 1).len(), 2);
+    // Пустой вход и пачка без спанов не дают ни одного поля.
+    assert!(otlp_protobuf(&[], "svc").is_empty());
+    assert!(otlp_protobuf(
+        &[TraceBatch {
+            spans: Vec::new(),
+            dropped_spans: 3
+        }],
+        "svc"
+    )
+    .is_empty());
+    // dropped_spans — диагностический счётчик, в провод не кодируется.
+    let mut with_dropped = ok_batches.clone();
+    with_dropped[0].dropped_spans = 99;
+    assert_eq!(otlp_protobuf(&with_dropped, "svc"), ok_wire);
+    // JSON-формат по умолчанию остался прежним и не смешивается с protobuf.
+    let json_bytes = otlp_json(&ok_batches, "svc");
+    assert_eq!(json_bytes.first(), Some(&b'{'));
+    let json_value: Value = serde_json::from_slice(&json_bytes).unwrap();
+    assert_eq!(
+        json_value["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
+        "http.request"
+    );
+    assert_ne!(ok_wire, json_bytes);
+}
+
+#[test]
+fn config_parses_env_and_clamps_values() {
+    fn lookup<'a>(
+        pairs: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> Result<Option<String>, String> + 'a {
+        move |name| {
+            Ok(pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string()))
+        }
+    }
+    let cfg = TraceConfig::parse(lookup(&[])).unwrap();
+    assert_eq!(cfg.sample_percent, 0);
+    assert!(!cfg.enabled());
+    assert_eq!(cfg.slow_ms, 1_000);
+    assert_eq!(cfg.max_spans_per_trace, 64);
+    assert_eq!(cfg.queue_capacity, 1024);
+    assert_eq!(cfg.timeout, Duration::from_millis(2_000));
+    assert_eq!(cfg.endpoint, None);
+    assert_eq!(cfg.service_name, "nginr");
+    assert_eq!(cfg.protocol, TraceProtocol::Json);
+    assert_eq!(cfg.tail, TraceTail::Errors);
+    assert_eq!(TraceConfig::default().endpoint, None);
+    assert_eq!(TraceConfig::default().protocol, TraceProtocol::Json);
+    assert_eq!(TraceConfig::default().tail, TraceTail::Errors);
+
+    let cfg = TraceConfig::parse(lookup(&[
+        ("NGINR_TRACE_SAMPLE_PERCENT", "25"),
+        ("NGINR_TRACE_SLOW_MS", "500"),
+        ("NGINR_TRACE_MAX_SPANS_PER_TRACE", "4"),
+        ("NGINR_TRACE_QUEUE_CAPACITY", "1"),
+        ("NGINR_TRACE_TIMEOUT_MS", "0"),
+        ("NGINR_TRACE_ENDPOINT", "http://127.0.0.1:4318"),
+        ("NGINR_TRACE_SERVICE_NAME", " api "),
+        ("NGINR_TRACE_PROTOCOL", "protobuf"),
+        ("NGINR_TRACE_TAIL", "off"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.sample_percent, 25);
+    assert!(cfg.enabled());
+    assert_eq!(cfg.slow_ms, 500);
+    assert_eq!(cfg.max_spans_per_trace, 4);
+    assert_eq!(cfg.queue_capacity, 16);
+    assert_eq!(cfg.timeout, Duration::from_millis(1));
+    assert_eq!(cfg.service_name, "api");
+    assert_eq!(cfg.protocol, TraceProtocol::Protobuf);
+    assert_eq!(cfg.tail, TraceTail::Off);
+    let endpoint = cfg.endpoint.unwrap();
+    assert_eq!(
+        endpoint,
+        TraceEndpoint {
+            https: false,
+            host: "127.0.0.1".into(),
+            port: 4318,
+            path: "/v1/traces".into()
+        }
+    );
+    assert_eq!(endpoint.host_header(), "127.0.0.1:4318");
+
+    let endpoint = TraceEndpoint::parse("HTTPS://collector.example/otlp/v1/traces?x=1").unwrap();
+    assert_eq!(
+        endpoint,
+        TraceEndpoint {
+            https: true,
+            host: "collector.example".into(),
+            port: 443,
+            path: "/otlp/v1/traces?x=1".into()
+        }
+    );
+    assert_eq!(endpoint.host_header(), "collector.example");
+    let v6 = TraceEndpoint::parse("http://[::1]:4318").unwrap();
+    assert_eq!(v6.host, "::1");
+    assert_eq!(v6.host_header(), "[::1]:4318");
+    let query = TraceEndpoint::parse("http://example:4318?foo=bar").unwrap();
+    assert_eq!(query.path, "/?foo=bar");
+
+    let cfg = TraceConfig::parse(lookup(&[
+        ("NGINR_TRACE_SAMPLE_PERCENT", "1"),
+        ("NGINR_TRACE_MAX_SPANS_PER_TRACE", "999999"),
+        ("NGINR_TRACE_QUEUE_CAPACITY", "999999"),
+        ("NGINR_TRACE_TIMEOUT_MS", "999999999"),
+    ]))
+    .unwrap();
+    assert_eq!(cfg.max_spans_per_trace, 4_096);
+    assert_eq!(cfg.queue_capacity, 65_536);
+    assert_eq!(cfg.timeout, Duration::from_millis(600_000));
+    let cfg = TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "100")])).unwrap();
+    assert_eq!(cfg.sample_percent, 100);
+    assert!(cfg.enabled());
+    assert_eq!(
+        TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "json")]))
+            .unwrap()
+            .protocol,
+        TraceProtocol::Json
+    );
+    assert_eq!(TraceProtocol::parse("json"), Some(TraceProtocol::Json));
+    assert_eq!(
+        TraceProtocol::parse(" protobuf "),
+        Some(TraceProtocol::Protobuf)
+    );
+    assert_eq!(TraceProtocol::Json.content_type(), "application/json");
+    assert_eq!(TraceProtocol::Json.as_str(), "json");
+    assert_eq!(
+        TraceProtocol::Protobuf.content_type(),
+        "application/x-protobuf"
+    );
+    assert_eq!(TraceProtocol::Protobuf.as_str(), "protobuf");
+    assert_eq!(
+        TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "grpc")]))
+            .unwrap()
+            .protocol,
+        TraceProtocol::Grpc
+    );
+    assert_eq!(TraceProtocol::parse(" grpc "), Some(TraceProtocol::Grpc));
+    assert_eq!(TraceProtocol::Grpc.content_type(), "application/grpc");
+    assert_eq!(TraceProtocol::Grpc.as_str(), "grpc");
+    assert_eq!(TraceTail::parse("off"), Some(TraceTail::Off));
+    assert_eq!(TraceTail::parse(" errors "), Some(TraceTail::Errors));
+    assert_eq!(TraceTail::parse("OFF"), None);
+    assert_eq!(TraceTail::Errors.as_str(), "errors");
+    assert_eq!(TraceTail::Off.as_str(), "off");
+    assert_eq!(
+        TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "errors")]))
+            .unwrap()
+            .tail,
+        TraceTail::Errors
+    );
+
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "101")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "abc")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SAMPLE_PERCENT", "-1")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SLOW_MS", "-1")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SLOW_MS", "")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_ENDPOINT", "ftp://example/x")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_SERVICE_NAME", "  ")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "grpcs")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "GRPC")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "JSON")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_PROTOCOL", "")])).is_err());
+    assert_eq!(TraceProtocol::parse("JSON"), None);
+    assert_eq!(TraceProtocol::parse("protobuf2"), None);
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "on")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "OFF")])).is_err());
+    assert!(TraceConfig::parse(lookup(&[("NGINR_TRACE_TAIL", "")])).is_err());
+    assert!(TraceEndpoint::parse("http://user:pass@example/v1/traces").is_err());
+    assert!(TraceEndpoint::parse("http://example:99999/v1/traces").is_err());
+    assert!(TraceEndpoint::parse("http://").is_err());
+    assert!(TraceEndpoint::parse("http://example/space here").is_err());
+    assert!(TraceEndpoint::parse("http://example/v1/traces#frag").is_err());
+    assert!(TraceEndpoint::parse("http://::1:4318").is_err());
+}
+
+#[tokio::test]
+async fn disabled_spans_are_noop_without_runtime() {
+    assert!(
+        !enabled(),
+        "ожидается выключенная трассировка: не задавайте NGINR_TRACE_* в окружении тестов"
+    );
+    let mut root = start_root("http.request", 1);
+    assert!(!root.is_recording());
+    let context = root.context();
+    assert_eq!(context.trace_id, [0; 16]);
+    assert_eq!(context.span_id, [0; 8]);
+    assert_eq!(context.parent_span_id, None);
+    assert!(!context.is_valid());
+    assert!(!context.is_recording());
+    assert_eq!(context.trace_id_hex(), "0".repeat(32));
+    assert_eq!(context.span_id_hex(), "0".repeat(16));
+    assert!(context.traceparent().is_empty());
+    root.set_str("key", "value");
+    root.set_i64("number", 5);
+    root.set_bool("flag", true);
+    root.set_outcome("error");
+    root.record_error("timeout");
+    assert!(start_child("orphan", SpanKind::Internal)
+        .context()
+        .traceparent()
+        .is_empty());
+    let child = root.start_child("orphan.explicit", SpanKind::Client);
+    assert!(!child.is_recording());
+    child.finish();
+    let explicit = start_child_with(&context, "orphan.free", SpanKind::Client);
+    assert!(!explicit.is_recording());
+    explicit.finish();
+    let dropping = start_child("orphan.drop", SpanKind::Internal);
+    drop(dropping);
+    root.finish();
+
+    // Нулевой контекст в in_context прозрачен: CURRENT не появляется.
+    let seen = in_context(context.clone(), async { current().is_some() }).await;
+    assert!(!seen);
+    // Нулевой родитель для root равносилен отсутствию родителя: новый
+    // trace_id и никакого parent_span_id (в реальном пути сюда попадает
+    // только включённая трассировка; build_test_root обходит enabled()).
+    let (no_parent, _capture) = build_test_root(
+        "orphan.with.parent",
+        2,
+        Some(context.clone()),
+        false,
+        1_000,
+        8,
+    );
+    let fresh = no_parent.context();
+    assert!(fresh.is_valid());
+    assert_eq!(fresh.parent_span_id, None);
+    assert_ne!(fresh.trace_id, context.trace_id);
+    drop(no_parent);
+}
+
+#[test]
+fn span_and_context_are_send_types() {
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send::<Span>();
+    assert_send_sync::<TraceContext>();
+    assert_send_sync::<TraceConfig>();
+    assert_send_sync::<TraceStats>();
+    assert_send_sync::<TraceBatch>();
+    assert_send_sync::<SpanData>();
+}
+
+#[tokio::test]
+async fn queue_offer_is_bounded_and_counts_drops() {
+    let (tx, mut rx) = mpsc::channel::<TraceBatch>(2);
+    let counters = Counters::default();
+    let empty = || TraceBatch {
+        spans: Vec::new(),
+        dropped_spans: 0,
+    };
+    assert!(offer(&tx, &counters, empty()));
+    assert!(offer(&tx, &counters, empty()));
+    assert!(!offer(&tx, &counters, empty()));
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 1);
+    assert!(rx.try_recv().is_ok());
+    assert!(offer(&tx, &counters, empty()));
+    drop(rx);
+    assert!(!offer(&tx, &counters, empty()));
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 3);
+    assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 2);
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut head_end: Option<usize> = None;
+    let mut content_length = 0usize;
+    loop {
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "соединение закрыто до конца HTTP-запроса");
+        buf.extend_from_slice(&chunk[..read]);
+        if head_end.is_none() {
+            if let Some(position) = find_subslice(&buf, b"\r\n\r\n") {
+                let end = position + 4;
+                head_end = Some(end);
+                let head = String::from_utf8_lossy(&buf[..position]).to_ascii_lowercase();
+                for line in head.split("\r\n") {
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+        }
+        if let Some(end) = head_end {
+            if buf.len() >= end + content_length {
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                return (head, buf[end..end + content_length].to_vec());
+            }
+        }
+    }
+}
+
+async fn spawn_collector(status_line: &'static str) -> (SocketAddr, JoinHandle<(String, Vec<u8>)>) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (head, body) = read_http_request(&mut stream).await;
+        let response =
+            format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        (head, body)
+    });
+    (address, task)
+}
+
+fn worker_config(address: SocketAddr, counters: &'static Counters) -> WorkerConfig {
+    worker_config_with(address, counters, TraceProtocol::Json)
+}
+
+fn worker_config_with(
+    address: SocketAddr,
+    counters: &'static Counters,
+    protocol: TraceProtocol,
+) -> WorkerConfig {
+    WorkerConfig {
+        endpoint: Some(TraceEndpoint {
+            https: false,
+            host: "127.0.0.1".to_string(),
+            port: address.port(),
+            path: "/v1/traces".to_string(),
+        }),
+        timeout: Duration::from_secs(2),
+        service_name: "svc-test".to_string(),
+        protocol,
+        counters,
+    }
+}
+
+fn single_sample_batch() -> TraceBatch {
+    let (root, captured) = build_test_root("http.request", 9, None, true, 1_000, 8);
+    root.finish();
+    let mut batches = lock(&captured);
+    batches.pop().unwrap()
+}
+
+#[tokio::test]
+async fn worker_posts_otlp_json_and_counts_export() {
+    let (address, server) = spawn_collector("200 OK").await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_worker(rx, worker_config(address, counters)),
+    )
+    .await
+    .expect("worker не завершился по таймауту");
+    let (head, body) = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("сервер не ответил")
+        .unwrap();
+    assert!(head.starts_with("POST /v1/traces HTTP/1.1"), "head: {head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("content-type: application/json"),
+        "head: {head}"
+    );
+    assert!(lower.contains("content-length:"), "head: {head}");
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let spans = value["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0]["name"], "http.request");
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn worker_counts_failed_export_on_non_success() {
+    let (address, server) = spawn_collector("503 Service Unavailable").await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_worker(rx, worker_config(address, counters)),
+    )
+    .await
+    .expect("worker не завершился по таймауту");
+    let _ = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("сервер не ответил")
+        .unwrap();
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn worker_without_endpoint_buffers_internally() {
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    let config = WorkerConfig {
+        endpoint: None,
+        timeout: Duration::from_millis(50),
+        service_name: "svc-test".to_string(),
+        protocol: TraceProtocol::Json,
+        counters,
+    };
+    tokio::time::timeout(Duration::from_secs(5), run_worker(rx, config))
+        .await
+        .expect("worker не завершился по таймауту");
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+    let buffered = buffered_batches();
+    assert!(!buffered.is_empty());
+    assert_eq!(buffered.last().unwrap().spans[0].name, "http.request");
+}
+
+#[tokio::test]
+async fn worker_posts_otlp_protobuf_with_content_type() {
+    let (address, server) = spawn_collector("200 OK").await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_worker(
+            rx,
+            worker_config_with(address, counters, TraceProtocol::Protobuf),
+        ),
+    )
+    .await
+    .expect("worker не завершился по таймауту");
+    let (head, body) = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("сервер не ответил")
+        .unwrap();
+    assert!(head.starts_with("POST /v1/traces HTTP/1.1"), "head: {head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("content-type: application/x-protobuf"),
+        "head: {head}"
+    );
+    assert!(lower.contains("content-length:"), "head: {head}");
+    assert_eq!(body.first(), Some(&0x0a), "ожидался field 1 wire type 2");
+    let request = pb_fields(&body);
+    assert_eq!(request.len(), 1);
+    assert_eq!(request[0].0, 1);
+    let resource_spans = pb_bytes(&request, 1);
+    assert_eq!(resource_spans.len(), 1);
+    let decoded = pb_fields(resource_spans[0]);
+    let scope_spans = pb_fields(pb_first_bytes(&decoded, 2));
+    let spans = pb_bytes(&scope_spans, 2);
+    assert_eq!(spans.len(), 1);
+    let span = pb_fields(spans[0]);
+    assert_eq!(pb_str(&span, 5), "http.request");
+    assert_eq!(pb_varint(&span, 6), Some(2));
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+}
+
+#[derive(Clone, Copy)]
+enum GrpcMock {
+    /// 200 + trailers `grpc-status: 0`.
+    Ok,
+    /// 200 + trailers с заданным (не нулевым) grpc-status.
+    Status(&'static str),
+    /// 200 + `grpc-status` в initial headers (trailers-only ответ).
+    TrailersOnly,
+    /// HTTP-статус без gRPC-успеха.
+    HttpResponse(u16),
+    /// 200 + END_STREAM без grpc-status.
+    MissingStatus,
+    /// Принять запрос и не отвечать (для проверки таймаута).
+    Hang,
+}
+
+struct GrpcCapture {
+    method: String,
+    path: String,
+    content_type: Option<String>,
+    te: Option<String>,
+    grpc_encoding: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Локальный h2-мок OTLP/gRPC коллектора: принимает один поток, читает
+/// тело (gRPC-фрейм) и отвечает согласно режиму. Соединение драйвится
+/// циклом `accept`, поэтому тело читается в отдельной задаче.
+async fn spawn_grpc_collector(mode: GrpcMock) -> (SocketAddr, JoinHandle<GrpcCapture>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let (capture_tx, capture_rx) = tokio::sync::oneshot::channel();
+        let mut capture_tx = Some(capture_tx);
+        let mut first = true;
+        while let Some(next) = connection.accept().await {
+            let Ok((request, mut respond)) = next else {
+                break;
+            };
+            if !first {
+                respond.send_reset(h2::Reason::CANCEL);
+                continue;
+            }
+            first = false;
+            let capture_tx = capture_tx.take().expect("один запрос в моке");
+            tokio::spawn(async move {
+                let (parts, mut body) = request.into_parts();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let Ok(chunk) = chunk else { break };
+                    bytes.extend_from_slice(&chunk);
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                let capture = GrpcCapture {
+                    method: parts.method.to_string(),
+                    path: parts.uri.path().to_string(),
+                    content_type: parts
+                        .headers
+                        .get("content-type")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string),
+                    te: parts
+                        .headers
+                        .get("te")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string),
+                    grpc_encoding: parts
+                        .headers
+                        .get("grpc-encoding")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string),
+                    body: bytes,
+                };
+                if let GrpcMock::Hang = mode {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    return;
+                }
+                match mode {
+                    GrpcMock::Ok | GrpcMock::Status(_) => {
+                        let response = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(response, false).unwrap();
+                        let code = match mode {
+                            GrpcMock::Ok => "0",
+                            GrpcMock::Status(code) => code,
+                            _ => unreachable!(),
+                        };
+                        let mut trailers = hyper::HeaderMap::new();
+                        trailers.insert("grpc-status", code.parse().unwrap());
+                        send.send_trailers(trailers).unwrap();
+                    }
+                    GrpcMock::TrailersOnly => {
+                        let response = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(())
+                            .unwrap();
+                        respond.send_response(response, true).unwrap();
+                    }
+                    GrpcMock::MissingStatus => {
+                        let response = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        respond.send_response(response, true).unwrap();
+                    }
+                    GrpcMock::HttpResponse(status) => {
+                        let response = hyper::Response::builder().status(status).body(()).unwrap();
+                        respond.send_response(response, true).unwrap();
+                    }
+                    GrpcMock::Hang => unreachable!(),
+                }
+                let _ = capture_tx.send(capture);
+            });
+        }
+        capture_rx
+            .await
+            .unwrap_or_else(|_| panic!("gRPC-мок не получил запрос"))
+    });
+    (address, task)
+}
+
+#[tokio::test]
+async fn worker_grpc_exports_protobuf_over_h2() {
+    let (address, server) = spawn_grpc_collector(GrpcMock::Ok).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_worker(
+            rx,
+            worker_config_with(address, counters, TraceProtocol::Grpc),
+        ),
+    )
+    .await
+    .expect("worker не завершился по таймауту");
+    let capture = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("gRPC-сервер не ответил")
+        .unwrap();
+    assert_eq!(capture.method, "POST");
+    assert_eq!(
+        capture.path,
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+    );
+    assert_eq!(capture.content_type.as_deref(), Some("application/grpc"));
+    assert_eq!(capture.te.as_deref(), Some("trailers"));
+    assert_eq!(capture.grpc_encoding.as_deref(), Some("identity"));
+    // gRPC framing: compressed=0, big-endian u32 length, protobuf payload.
+    assert_eq!(capture.body[0], 0);
+    let len = u32::from_be_bytes(capture.body[1..5].try_into().unwrap()) as usize;
+    assert_eq!(len, capture.body.len() - 5);
+    let request = pb_fields(&capture.body[5..]);
+    assert_eq!(request.len(), 1);
+    let resource_spans = pb_bytes(&request, 1);
+    assert_eq!(resource_spans.len(), 1);
+    let rs = pb_fields(resource_spans[0]);
+    let resource = pb_fields(pb_first_bytes(&rs, 1));
+    assert_eq!(
+        pb_attrs(&resource, 1),
+        vec![(
+            "service.name".to_string(),
+            PBValue::Str("svc-test".to_string())
+        )]
+    );
+    let scope_spans = pb_fields(pb_first_bytes(&rs, 2));
+    let spans = pb_bytes(&scope_spans, 2);
+    assert_eq!(spans.len(), 1);
+    let span = pb_fields(spans[0]);
+    assert_eq!(pb_str(&span, 5), "http.request");
+    assert_eq!(pb_varint(&span, 6), Some(2));
+    let status = pb_fields(pb_first_bytes(&span, 15));
+    assert_eq!(pb_varint(&status, 3), Some(1));
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn worker_grpc_accepts_trailers_only_grpc_status() {
+    let (address, server) = spawn_grpc_collector(GrpcMock::TrailersOnly).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_worker(
+            rx,
+            worker_config_with(address, counters, TraceProtocol::Grpc),
+        ),
+    )
+    .await
+    .expect("worker не завершился по таймауту");
+    let capture = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("gRPC-сервер не ответил")
+        .unwrap();
+    assert_eq!(capture.content_type.as_deref(), Some("application/grpc"));
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn worker_grpc_failures_count_failed_exports() {
+    for mode in [
+        GrpcMock::Status("13"),
+        GrpcMock::HttpResponse(500),
+        GrpcMock::HttpResponse(204),
+        GrpcMock::MissingStatus,
+    ] {
+        let (address, server) = spawn_grpc_collector(mode).await;
+        let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+        let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+        assert!(offer(&tx, counters, single_sample_batch()));
+        drop(tx);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_worker(
+                rx,
+                worker_config_with(address, counters, TraceProtocol::Grpc),
+            ),
+        )
+        .await
+        .expect("worker не завершился по таймауту");
+        let capture = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("gRPC-сервер не ответил")
+            .unwrap();
+        assert!(!capture.body.is_empty());
+        assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.dropped_traces.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn worker_grpc_timeout_counts_failed_export() {
+    let (address, server) = spawn_grpc_collector(GrpcMock::Hang).await;
+    let counters: &'static Counters = Box::leak(Box::new(Counters::default()));
+    let (tx, rx) = mpsc::channel::<TraceBatch>(8);
+    assert!(offer(&tx, counters, single_sample_batch()));
+    drop(tx);
+    let mut config = worker_config_with(address, counters, TraceProtocol::Grpc);
+    config.timeout = Duration::from_millis(120);
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), run_worker(rx, config))
+        .await
+        .expect("worker не завершился по таймауту");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "таймаут RPC не сработал"
+    );
+    assert_eq!(counters.enqueued_traces.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.exported_traces.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.exported_spans.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.failed_exports.load(Ordering::Relaxed), 1);
+    server.abort();
+}

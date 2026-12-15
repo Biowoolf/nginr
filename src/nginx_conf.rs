@@ -2479,6 +2479,10 @@ fn finish_server(
         {
             return Err(ConfigError::Invalid("return вместе с файлами".into()));
         }
+        let mut script = Vec::new();
+        if let Some(policy) = finish_extra(&server.extra).secure_link {
+            script.push(crate::vars::Op::SetSecureLink(policy));
+        }
         return Ok(Site {
             names: server.names,
             default: server.default,
@@ -2486,7 +2490,7 @@ fn finish_server(
             redirect: server.redirect,
             reply: finish_reply(&server.reply, &server.body),
             access: finish_access(&server.access, zones)?,
-            script: Vec::new(),
+            script,
             rewrite_log: server.rewrite_log,
         });
     }
@@ -2607,13 +2611,20 @@ fn finish_server(
                 continue;
             }
             if let Some(parsed) = location.app {
-                if has_files {
+                let has_non_root_files = location.alias.is_some()
+                    || location.index.is_some()
+                    || location.try_files.is_some()
+                    || location.error_page.is_some();
+                if has_non_root_files {
                     return Err(ConfigError::Invalid(format!(
                         "{} вместе с файлами",
                         parsed.directive
                     )));
                 }
-                let app = build_app(parsed, &location.app_draft, upstreams)?;
+                // root совместим с *_pass (в том числе в типовом PHP-FPM
+                // location); он нужен для SCRIPT_FILENAME/DOCUMENT_ROOT.
+                let app_root = location.root.clone().or_else(|| server.root.clone());
+                let app = build_app(parsed, &location.app_draft, upstreams, app_root)?;
                 locations.push(Location {
                     kind: location.kind,
                     files: None,
@@ -2669,6 +2680,10 @@ fn finish_server(
         }
         locations
     };
+    let mut script = server.script;
+    if let Some(policy) = finish_extra(&server.extra).secure_link {
+        script.insert(0, crate::vars::Op::SetSecureLink(policy));
+    }
     Ok(Site {
         names: server.names,
         default: server.default,
@@ -2676,7 +2691,7 @@ fn finish_server(
         redirect: None,
         reply: server_reply,
         access: server_access,
-        script: server.script,
+        script,
         rewrite_log: server.rewrite_log,
     })
 }
@@ -4748,6 +4763,10 @@ struct ProtoDraft {
     next_timeout: bool,
     next_non_idempotent: bool,
     key: Option<vars::Template>,
+    index: Option<String>,
+    split: Option<regex::Regex>,
+    index_local: bool,
+    split_local: bool,
 }
 
 #[derive(Clone)]
@@ -4775,6 +4794,10 @@ fn fresh_proto() -> ProtoDraft {
         next_timeout: true,
         next_non_idempotent: false,
         key: None,
+        index: None,
+        split: None,
+        index_local: false,
+        split_local: false,
     }
 }
 
@@ -4788,7 +4811,10 @@ fn fresh_apps() -> AppsDraft {
 }
 
 fn child_apps(parent: &AppsDraft) -> AppsDraft {
-    parent.clone()
+    let mut child = parent.clone();
+    child.fastcgi.index_local = false;
+    child.fastcgi.split_local = false;
+    child
 }
 
 fn is_app_pass(name: &str) -> bool {
@@ -4880,6 +4906,44 @@ fn apply_app(
             let template = vars::parse_template(&text, false, known)
                 .map_err(|err| placed.invalid(format!("{name}: {err}")))?;
             draft.key = Some(template);
+            Ok(())
+        }
+        "index" if family == "fastcgi" => {
+            if draft.index_local {
+                return Err(placed.invalid("fastcgi_index повторяется"));
+            }
+            let text = match args {
+                [value] => value.clone(),
+                _ => return Err(placed.invalid("fastcgi_index: одно имя")),
+            };
+            if text.is_empty()
+                || text.bytes().any(|byte| {
+                    byte.is_ascii_control() || byte == b'/' || byte == b'\\' || byte == b'$'
+                })
+            {
+                return Err(placed.invalid("fastcgi_index: имя файла"));
+            }
+            draft.index = Some(text);
+            draft.index_local = true;
+            Ok(())
+        }
+        "split_path_info" if family == "fastcgi" => {
+            if draft.split_local {
+                return Err(placed.invalid("fastcgi_split_path_info повторяется"));
+            }
+            let text = match args {
+                [value] => value.clone(),
+                _ => return Err(placed.invalid("fastcgi_split_path_info: одно выражение")),
+            };
+            let pattern = vars::compile_pattern(&text, false)
+                .map_err(|err| placed.invalid(format!("fastcgi_split_path_info: {err}")))?;
+            if pattern.captures_len() != 3 {
+                return Err(placed.invalid(format!(
+                    "fastcgi_split_path_info: нужно ровно 2 группы ({text})"
+                )));
+            }
+            draft.split = Some(pattern);
+            draft.split_local = true;
             Ok(())
         }
         _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
@@ -5016,6 +5080,7 @@ fn build_app(
     parsed: ParsedApp,
     draft: &AppsDraft,
     upstreams: &BTreeMap<String, Arc<Group>>,
+    root: Option<String>,
 ) -> Result<crate::apps::App, ConfigError> {
     let proto = match parsed.kind {
         crate::apps::Kind::Fastcgi => &draft.fastcgi,
@@ -5048,6 +5113,9 @@ fn build_app(
         params,
         hide: proto.hide.clone(),
         key: proto.key.clone(),
+        index: proto.index.clone(),
+        split: proto.split.clone(),
+        root,
         connect_timeout: proto.connect.unwrap_or(seconds),
         read_timeout: proto.read.unwrap_or(seconds),
         send_timeout: proto.send.unwrap_or(seconds),
@@ -7496,6 +7564,11 @@ struct ExtraDraft {
     stub_status: bool,
     referers: Option<Referers>,
     secure: Option<String>,
+    secure_link: Option<vars::Template>,
+    secure_link_md5: Option<vars::Template>,
+    secure_secret_local: bool,
+    secure_link_local: bool,
+    secure_link_md5_local: bool,
     userid_mode: Option<UseridMode>,
     userid_name: Option<String>,
     userid_path: Option<String>,
@@ -7540,6 +7613,11 @@ fn fresh_extra() -> ExtraDraft {
         stub_status: false,
         referers: None,
         secure: None,
+        secure_link: None,
+        secure_link_md5: None,
+        secure_secret_local: false,
+        secure_link_local: false,
+        secure_link_md5_local: false,
         userid_mode: None,
         userid_name: None,
         userid_path: None,
@@ -7569,10 +7647,25 @@ fn fresh_extra() -> ExtraDraft {
 }
 
 fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
-    parent.clone()
+    let mut child = parent.clone();
+    child.secure_secret_local = false;
+    child.secure_link_local = false;
+    child.secure_link_md5_local = false;
+    child
 }
 
 fn finish_extra(draft: &ExtraDraft) -> Extra {
+    let secure_link = if draft.secure.is_some() {
+        None
+    } else {
+        match (&draft.secure_link, &draft.secure_link_md5) {
+            (Some(expires), Some(md5)) => Some(crate::extra::SecureLink {
+                expires: expires.clone(),
+                md5: md5.clone(),
+            }),
+            _ => None,
+        }
+    };
     Extra {
         autoindex: draft.autoindex.unwrap_or(false),
         exact_size: draft.exact_size.unwrap_or(true),
@@ -7582,6 +7675,7 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
         stub_status: draft.stub_status,
         referers: draft.referers.clone(),
         secure: draft.secure.clone(),
+        secure_link,
         userid: Userid {
             mode: draft.userid_mode.unwrap_or(UseridMode::Off),
             name: draft
@@ -7688,14 +7782,7 @@ fn apply_extra(
     if !in_location
         && matches!(
             name,
-            "random_index"
-                | "stub_status"
-                | "secure_link_secret"
-                | "secure_link"
-                | "secure_link_md5"
-                | "flv"
-                | "mp4"
-                | "image_filter"
+            "random_index" | "stub_status" | "secure_link_secret" | "flv" | "mp4" | "image_filter"
         )
     {
         return Err(placed.invalid(format!("директива {name} не в этом блоке")));
@@ -7720,8 +7807,13 @@ fn apply_extra(
         }
         "valid_referers" => draft.referers = Some(parse_referers(args, placed)?),
         "secure_link_secret" => {
-            if draft.secure.is_some() {
+            if draft.secure_secret_local {
                 return Err(placed.invalid("secure_link_secret повторяется"));
+            }
+            if draft.secure_link_local || draft.secure_link_md5_local {
+                return Err(
+                    placed.invalid("secure_link_secret вместе с secure_link/secure_link_md5")
+                );
             }
             let secret = one_string(args, placed)?;
             reject_var_path(&secret, placed, name)?;
@@ -7729,9 +7821,59 @@ fn apply_extra(
                 return Err(placed.invalid("secure_link_secret"));
             }
             draft.secure = Some(secret);
+            draft.secure_secret_local = true;
+            // В nginx секрет в этом контексте вытесняет унаследованную
+            // современную пару, но не смешивается с ней на одном уровне.
+            draft.secure_link = None;
+            draft.secure_link_md5 = None;
         }
-        "secure_link" | "secure_link_md5" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        "secure_link" => {
+            if draft.secure_link_local {
+                return Err(placed.invalid("secure_link повторяется"));
+            }
+            if draft.secure_secret_local {
+                return Err(placed.invalid("secure_link вместе с secure_link_secret"));
+            }
+            let text = match args {
+                [value] => value.clone(),
+                _ => return Err(placed.invalid("secure_link: одно выражение")),
+            };
+            if text.is_empty() {
+                return Err(placed.invalid("secure_link: пустое выражение"));
+            }
+            let template = vars::parse_template(&text, false, known)
+                .map_err(|err| placed.invalid(format!("secure_link: {err}")))?;
+            if template.as_static().is_some() {
+                // Константное выражение не может дать изменяемый хеш; старая
+                // формулировка ошибки сохранена для совместимости тестов.
+                return Err(
+                    placed.invalid("secure_link: выражение без переменных ещё не принимается")
+                );
+            }
+            draft.secure_link = Some(template);
+            draft.secure_link_local = true;
+            // Современная пара перекрывает унаследованный secure_link_secret.
+            draft.secure = None;
+        }
+        "secure_link_md5" => {
+            if draft.secure_link_md5_local {
+                return Err(placed.invalid("secure_link_md5 повторяется"));
+            }
+            if draft.secure_secret_local {
+                return Err(placed.invalid("secure_link_md5 вместе с secure_link_secret"));
+            }
+            let text = match args {
+                [value] => value.clone(),
+                _ => return Err(placed.invalid("secure_link_md5: одно выражение")),
+            };
+            if text.is_empty() {
+                return Err(placed.invalid("secure_link_md5: пустое выражение"));
+            }
+            let template = vars::parse_template(&text, false, known)
+                .map_err(|err| placed.invalid(format!("secure_link_md5: {err}")))?;
+            draft.secure_link_md5 = Some(template);
+            draft.secure_link_md5_local = true;
+            draft.secure = None;
         }
         "userid" => draft.userid_mode = Some(parse_userid_mode(args, placed)?),
         "userid_name" => draft.userid_name = Some(userid_name_token(args, placed, name)?),
@@ -8622,6 +8764,11 @@ fn parse_cond(
             text = rest;
         }
         if text.is_empty() {
+            // `""` — пустой операнд, а не скобка: nginx часто сравнивает
+            // `$secure_link` с пустой строкой.
+            if arg.is_empty() {
+                parts.push(String::new());
+            }
             continue;
         }
         if matches!(

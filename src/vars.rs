@@ -9,6 +9,7 @@ use hyper::HeaderMap;
 use serde::Deserialize;
 
 use crate::access::Net;
+use crate::extra::SecureLink;
 
 const MAX_EXPAND: usize = 1024 * 1024;
 const MAX_URI: usize = 8 * 1024;
@@ -107,6 +108,9 @@ pub enum Op {
     Return(ReturnTo),
     Break,
     AddHeader(HeaderAdd),
+    /// Внутренняя установка политики secure_link для серверной фазы rewrite;
+    /// в конфиге не разбирается, добавляется при сборке Site.
+    SetSecureLink(SecureLink),
     If {
         cond: Cond,
         body: Vec<Op>,
@@ -375,6 +379,46 @@ pub struct Parts {
     pub request_length: u64,
 }
 
+/// Конфигурация FastCGI, из которой считаются `$fastcgi_script_name` и
+/// `$fastcgi_path_info`. В nginx split идёт по `r->uri`, затем к имени
+/// скрипта, оканчивающемуся на `/`, дописывается `fastcgi_index`.
+#[derive(Clone, Debug)]
+pub struct FastcgiPolicy {
+    pub index: Option<String>,
+    pub split: Option<regex::Regex>,
+}
+
+impl FastcgiPolicy {
+    pub fn values(&self, uri: &str) -> (String, String) {
+        let uri = if uri.is_empty() { "/" } else { uri };
+        let (mut script, mut path) = (uri.to_string(), String::new());
+        if let Some(pattern) = &self.split {
+            if let Some(captures) = pattern.captures(uri) {
+                script = captures
+                    .get(1)
+                    .map(|part| part.as_str().to_string())
+                    .unwrap_or_default();
+                path = captures
+                    .get(2)
+                    .map(|part| part.as_str().to_string())
+                    .unwrap_or_default();
+            }
+        }
+        if script.ends_with('/') {
+            if let Some(index) = &self.index {
+                script.push_str(index);
+            }
+        }
+        (script, path)
+    }
+}
+
+#[derive(Clone, Default)]
+struct SecureValues {
+    link: String,
+    expires: String,
+}
+
 /// Итоговые величины запроса, известные только после формирования ответа и
 /// фактической передачи тела (лог-фаза nginx).
 #[derive(Clone, Default)]
@@ -392,6 +436,8 @@ pub struct LogSnapshot {
     pub headers: HeaderMap,
     pub sent_headers: HeaderMap,
     pub http_vars: Arc<HttpVars>,
+    pub secure: Option<SecureLink>,
+    pub fastcgi: Option<FastcgiPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +471,10 @@ pub struct Req<'a> {
     captures: [String; 9],
     pub extra: Vec<HeaderAdd>,
     http: &'a HttpVars,
+    secure: Option<SecureLink>,
+    secure_cache: Option<SecureValues>,
+    secure_evaluating: bool,
+    fastcgi: Option<FastcgiPolicy>,
     pub redirect_location: String,
     pub body_text: String,
     access: Option<AccessValues>,
@@ -456,6 +506,10 @@ impl<'a> Req<'a> {
             captures: std::array::from_fn(|_| String::new()),
             extra: Vec::new(),
             http,
+            secure: None,
+            secure_cache: None,
+            secure_evaluating: false,
+            fastcgi: None,
             redirect_location: String::new(),
             body_text: String::new(),
             access: None,
@@ -478,9 +532,48 @@ impl<'a> Req<'a> {
         self.assigned.insert(name.to_string(), value);
     }
 
+    /// Задать действующую пару `secure_link`/`secure_link_md5` локации.
+    /// Смена политики (в том числе после rewrite) сбрасывает вычисленное.
+    pub fn set_secure(&mut self, policy: Option<SecureLink>) {
+        self.secure = policy;
+        self.secure_cache = None;
+    }
+
+    /// Задать `fastcgi_index`/`fastcgi_split_path_info` текущей локации.
+    pub fn set_fastcgi(&mut self, policy: Option<FastcgiPolicy>) {
+        self.fastcgi = policy;
+    }
+
     pub fn get(&mut self, name: &str) -> String {
         if let Some(value) = self.assigned.get(name) {
             return value.clone();
+        }
+        if name == "secure_link" {
+            self.ensure_secure();
+            return self
+                .secure_cache
+                .as_ref()
+                .map(|values| values.link.clone())
+                .unwrap_or_default();
+        }
+        if name == "secure_link_expires" {
+            self.ensure_secure();
+            return self
+                .secure_cache
+                .as_ref()
+                .map(|values| values.expires.clone())
+                .unwrap_or_default();
+        }
+        if name == "fastcgi_script_name" || name == "fastcgi_path_info" {
+            let Some(policy) = &self.fastcgi else {
+                return String::new();
+            };
+            let (script, path) = policy.values(&self.uri);
+            return if name == "fastcgi_script_name" {
+                script
+            } else {
+                path
+            };
         }
         if let Some(value) = self.computed.get(name) {
             return value.clone();
@@ -510,6 +603,68 @@ impl<'a> Req<'a> {
             return value;
         }
         self.builtin(name)
+    }
+
+    fn ensure_secure(&mut self) {
+        if self.secure_cache.is_some() || self.secure_evaluating {
+            return;
+        }
+        let Some(policy) = self.secure.clone() else {
+            return;
+        };
+        self.secure_evaluating = true;
+        let values = self.evaluate_secure(&policy);
+        self.secure_evaluating = false;
+        self.secure_cache = Some(values);
+    }
+
+    fn evaluate_secure(&mut self, policy: &SecureLink) -> SecureValues {
+        let Ok(text) = self.expand(&policy.expires) else {
+            return SecureValues::default();
+        };
+        let (hash_text, expires, expiry) = match text.split_once(',') {
+            Some((hash, expires)) => {
+                let Some(expiry) = parse_expiry(expires) else {
+                    return SecureValues::default();
+                };
+                (hash, expires, Some(expiry))
+            }
+            None => (text.as_str(), "", None),
+        };
+        // nginx выставляет контекст срока до проверки хеша: выражение
+        // secure_link_md5 (и add_header) видят исходную строку срока.
+        self.secure_cache = Some(SecureValues {
+            link: String::new(),
+            expires: expires.to_string(),
+        });
+        let empty = || SecureValues {
+            link: String::new(),
+            expires: expires.to_string(),
+        };
+        if hash_text.len() > 24 {
+            return empty();
+        }
+        let Some(hash) =
+            crate::extra::base64url_decode(hash_text).filter(|bytes| bytes.len() == 16)
+        else {
+            return empty();
+        };
+        let Ok(source) = self.expand(&policy.md5) else {
+            return empty();
+        };
+        let digest = crate::extra::md5_digest(source.as_bytes());
+        if !constant_time_eq(&hash, &digest) {
+            return empty();
+        }
+        let link = if expiry.is_some_and(|expiry| expiry < now_unix()) {
+            "0"
+        } else {
+            "1"
+        };
+        SecureValues {
+            link: link.to_string(),
+            expires: expires.to_string(),
+        }
     }
 
     fn builtin(&self, name: &str) -> String {
@@ -712,6 +867,7 @@ impl<'a> Req<'a> {
 pub fn run_ops(ops: &[Op], req: &mut Req<'_>, rewrite_log: bool) -> Effect {
     for op in ops {
         match op {
+            Op::SetSecureLink(policy) => req.set_secure(Some(policy.clone())),
             Op::Set { name, value } => {
                 let Ok(text) = req.expand(value) else {
                     return Effect::BadRequest;
@@ -945,10 +1101,42 @@ pub fn is_builtin(name: &str) -> bool {
             | "bytes_sent"
             | "geoip_country_code"
             | "geoip_city"
+            | "secure_link"
+            | "secure_link_expires"
+            | "fastcgi_script_name"
+            | "fastcgi_path_info"
     ) || name.starts_with("arg_")
         || name.starts_with("http_")
         || name.starts_with("cookie_")
         || name.starts_with("sent_http_")
+}
+
+fn parse_expiry(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = text.parse().ok()?;
+    (value > 0).then_some(value)
+}
+
+/// Сравнение 16-байтовых MD5 без раннего выхода.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    std::hint::black_box(difference) == 0
+}
+
+fn now_unix() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 fn name_char(ch: char) -> bool {
@@ -1523,5 +1711,125 @@ mod tests {
         assert!(!line.contains("YWxpY2U6c2VjcmV0"), "{line}");
         assert!(!line.contains("Session=first"), "{line}");
         assert!(!line.contains("secret"), "{line}");
+    }
+
+    fn secure_req<'a>(
+        http: &'a HttpVars,
+        uri: &str,
+        args: &str,
+        policy: &str,
+        md5: &str,
+    ) -> Req<'a> {
+        let mut req = phase_req(http, false);
+        req.uri = uri.to_string();
+        req.args = args.to_string();
+        req.request_uri = if args.is_empty() {
+            uri.to_string()
+        } else {
+            format!("{uri}?{args}")
+        };
+        req.set_secure(Some(SecureLink {
+            expires: parse_template(policy, false, &known()).unwrap(),
+            md5: parse_template(md5, false, &known()).unwrap(),
+        }));
+        req
+    }
+
+    #[test]
+    fn secure_link_known_md5_vectors_and_expiry() {
+        let http = HttpVars::default();
+        let hash = "XUFAKrxLKna5cZ2REBfFkg"; // MD5("hello"), base64url без '='.
+        let base = format!("md5={hash}");
+
+        let mut req = secure_req(&http, "/file", &base, "$arg_md5", "hello");
+        assert_eq!(req.get("secure_link"), "1");
+        assert_eq!(req.get("secure_link_expires"), "");
+
+        let valid = format!("{base}&expires=4102444800");
+        let mut req = secure_req(&http, "/file", &valid, "$arg_md5,$arg_expires", "hello");
+        assert_eq!(req.get("secure_link"), "1");
+        assert_eq!(req.get("secure_link_expires"), "4102444800");
+
+        let expired = format!("{base}&expires=1");
+        let mut req = secure_req(&http, "/file", &expired, "$arg_md5,$arg_expires", "hello");
+        assert_eq!(req.get("secure_link"), "0");
+        assert_eq!(req.get("secure_link_expires"), "1");
+
+        // Неверный хеш — пусто, но срок в nginx уже известен.
+        let bad = "md5=bad&expires=4102444800";
+        let mut req = secure_req(&http, "/file", bad, "$arg_md5,$arg_expires", "hello");
+        assert_eq!(req.get("secure_link"), "");
+        assert_eq!(req.get("secure_link_expires"), "4102444800");
+
+        let malformed = format!("{base}&expires=not-a-time");
+        let mut req = secure_req(&http, "/file", &malformed, "$arg_md5,$arg_expires", "hello");
+        assert_eq!(req.get("secure_link"), "");
+        assert_eq!(req.get("secure_link_expires"), "");
+
+        let mut req = secure_req(&http, "/file", "", "$arg_md5,$arg_expires", "hello");
+        assert_eq!(req.get("secure_link"), "");
+        assert_eq!(req.get("secure_link_expires"), "");
+    }
+
+    #[test]
+    fn secure_link_md5_expands_expires_uri_and_remote_addr() {
+        let http = HttpVars::default();
+        let expires = "4102444800";
+        let source = format!("{expires}/files/note.txt203.0.113.5 secret");
+        let hash = crate::extra::md5_base64url(source.as_bytes());
+        let args = format!("md5={hash}&expires={expires}");
+        let mut req = secure_req(
+            &http,
+            "/files/note.txt",
+            &args,
+            "$arg_md5,$arg_expires",
+            "$secure_link_expires$uri$remote_addr secret",
+        );
+        assert_eq!(req.get("secure_link_expires"), expires);
+        assert_eq!(req.get("secure_link"), "1");
+
+        // Без срока в аргументах даёт валидную ссылку без истечения.
+        let hash = crate::extra::md5_base64url(b"hello");
+        let args = format!("md5={hash}");
+        let mut req = secure_req(&http, "/files/note.txt", &args, "$arg_md5", "hello");
+        assert_eq!(req.get("secure_link"), "1");
+        assert_eq!(req.get("secure_link_expires"), "");
+    }
+
+    #[test]
+    fn fastcgi_index_split_and_no_match_values() {
+        let policy = FastcgiPolicy {
+            index: Some("index.php".into()),
+            split: Some(regex::Regex::new(r"^(.+?\.php)(/.*)$").unwrap()),
+        };
+        assert_eq!(
+            policy.values("/"),
+            ("/index.php".to_string(), String::new())
+        );
+        assert_eq!(
+            policy.values("/app.php/extra"),
+            ("/app.php".to_string(), "/extra".to_string())
+        );
+        assert_eq!(
+            policy.values("/other.txt"),
+            ("/other.txt".to_string(), String::new())
+        );
+        assert_eq!(
+            policy.values("/dir/"),
+            ("/dir/index.php".to_string(), String::new())
+        );
+
+        let http = HttpVars::default();
+        let mut req = phase_req(&http, false);
+        req.uri = "/app.php/extra".into();
+        req.set_fastcgi(Some(policy.clone()));
+        assert_eq!(req.get("fastcgi_script_name"), "/app.php");
+        assert_eq!(req.get("fastcgi_path_info"), "/extra");
+        req.uri = "/missing.txt".into();
+        assert_eq!(req.get("fastcgi_script_name"), "/missing.txt");
+        assert_eq!(req.get("fastcgi_path_info"), "");
+        req.set_fastcgi(None);
+        assert_eq!(req.get("fastcgi_script_name"), "");
+        assert_eq!(req.get("fastcgi_path_info"), "");
     }
 }

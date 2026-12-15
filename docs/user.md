@@ -96,7 +96,19 @@ REJECT: `optional_no_ca`, `ssl_dhparam`, `ssl_verify_depth`, `ssl_session_ticket
 
 ALPN только `http/1.1`; ошибка TLS/проверки → 502 (существующие retry-правила), timeout → 504, plaintext fallback нет. Ключ пула — addr+secure+profile_id+server_name+verify+mtls; одинаковый TLS-профиль в разных location не разделяет пул/resumption, обычный HTTP не затронут. Host/`$proxy_host` — логический `proxy.host_label`, а не выбранный `SocketAddr`. Покрыто +17 тестами с реальными локальными TLS-серверами: trusted CA 200, без trust 502 без HTTP-запроса, verify off 200+warning, SNI on/off/mismatch, mTLS без cert 502/с парой 200/битый ключ, TLS1.2/1.3, h2-only ALPN 502, handshake timeout 504, keepalive same profile accepts1 vs different name accepts2, resumption Full/Resumed, plain Host. Ограничения: нет DNS-resolver (только IP/localhost/upstream), только HTTP/1.1 upstream, нет CRL/OCSP.
 
-**P0-05 реализован для поддержанных директив** (см. раздел выше); P0-05-0 (общий QUIC/TLS verifier) закрыт ранее. Матрица и ADR — [docs/nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). P1 `secure_link`/`fastcgi_index`/`proxy_redirect`/cache-lock/resolver — backlog.
+**P0-05 реализован для поддержанных директив** (см. раздел выше); P0-05-0 (общий QUIC/TLS verifier) закрыт ранее. Матрица и ADR — [docs/nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). P1 `proxy_redirect`/cache-lock/resolver — backlog.
+
+## secure_link
+
+`secure_link` и `secure_link_md5` работают в `http`, `server`, `location` с наследованием и override. Они взаимоисключаемы с legacy `secure_link_secret` в одном контексте; дочерний override допустим. Дубли, пустые значения, неизвестные `$var` и литеральные константы в выражении дают ошибку конфига.
+
+Runtime: `secure_link` разворачивает выражение (например, `$arg_md5,$arg_expires`), делит его по первой запятой, проверяет base64url MD5 (padding `=` допускается) и необязательный decimal expiry. `$secure_link` равен `""` для invalid/missing/malformed, `"0"` для expired, `"1"` для valid. `$secure_link_expires` хранит исходный expiry даже при плохом хэше, если expiry распарсился; без запятой ссылка валидна без срока. `secure_link_md5` разворачивает request-переменные и `$secure_link_expires`, MD5 сравнивается constant-time. Новые builtins доступны в `if`/`return`/`set`/`add_header`/`access_log`; server-level policy работает через injected script, `parse_cond` принимает пустой операнд. Сам `secure_link` запрос не запрещает: например, `if ($secure_link = "") { return 403; }` и `if ($secure_link = "0") { return 410; }` проверены вместе с 200. Секрет не пишется в журнал и трассы. Legacy `secure_link_secret` сохранён.
+
+## fastcgi_index и fastcgi_split_path_info
+
+`fastcgi_index name` и `fastcgi_split_path_info regex` работают в `http`, `server`, `location` с наследованием и override; дубли и невалидные значения — ошибка. `fastcgi_index` — непустой литерал без `/`, `\`, `$` и control-символов. Regex компилируется существующим механизмом vars и должен иметь ровно 2 capture groups. Если match нет, `$fastcgi_script_name` остаётся исходным URI, `$fastcgi_path_info` пуст, автоматического 404 нет; match идёт по `req.uri`, затем index дописывается, если script заканчивается `/` (порядок nginx).
+
+Новые builtins `$fastcgi_script_name` и `$fastcgi_path_info` доступны в FastCGI default/custom params, location rewrite/set/return/add_header/access_log; в server-level rewrite они не доступны. Default-параметры FastCGI: `REQUEST_METHOD`, `SCRIPT_NAME`, `SCRIPT_FILENAME=root+script`, `PATH_INFO`, `REQUEST_URI`, `DOCUMENT_ROOT`, `QUERY_STRING`, `CONTENT_LENGTH`; `fastcgi_param` переопределяет defaults. `root` разрешён вместе с `fastcgi_pass`; `alias`/`index`/`try_files`/`error_page` с app по-прежнему отвергаются; `$document_root` остаётся недоступным. Реальные FastCGI mock-тесты покрывают `/` → `/index.php`, `/app.php/extra?x=1` → script/path/extra query, no match и custom params.
 
 ## Что уже отвечает
 
@@ -197,7 +209,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter20`; числа сняты на release-образах итераций 3–20. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter21`; числа сняты на release-образах итераций 3–21. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

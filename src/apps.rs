@@ -70,6 +70,9 @@ pub struct App {
     params: Vec<Param>,
     hide: Vec<String>,
     key: Option<Template>,
+    index: Option<String>,
+    split: Option<regex::Regex>,
+    root: Option<String>,
     connect_timeout: Duration,
     read_timeout: Duration,
     send_timeout: Duration,
@@ -97,6 +100,9 @@ pub(crate) struct Spec {
     pub params: Vec<Param>,
     pub hide: Vec<String>,
     pub key: Option<Template>,
+    pub index: Option<String>,
+    pub split: Option<regex::Regex>,
+    pub root: Option<String>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub send_timeout: Duration,
@@ -112,12 +118,25 @@ pub(crate) fn open(spec: Spec) -> App {
         params: spec.params,
         hide: spec.hide,
         key: spec.key,
+        index: spec.index,
+        split: spec.split,
+        root: spec.root,
         connect_timeout: spec.connect_timeout,
         read_timeout: spec.read_timeout,
         send_timeout: spec.send_timeout,
         next_error: spec.next_error,
         next_timeout: spec.next_timeout,
         next_non_idempotent: spec.next_non_idempotent,
+    }
+}
+
+impl App {
+    /// Политика переменных FastCGI этой локации (только для `fastcgi_pass`).
+    pub(crate) fn fastcgi_policy(&self) -> Option<vars::FastcgiPolicy> {
+        (self.kind == Kind::Fastcgi).then(|| vars::FastcgiPolicy {
+            index: self.index.clone(),
+            split: self.split.clone(),
+        })
     }
 }
 
@@ -557,6 +576,7 @@ fn build_outgoing(app: &App, req: &mut vars::Req<'_>, body: &Bytes) -> Result<Ou
             epilogue: Vec::new(),
         });
     }
+    req.set_fastcgi(app.fastcgi_policy());
     let pairs = merged_params(app, req, body.len())?;
     match app.kind {
         Kind::Fastcgi => build_fastcgi(&pairs, body),
@@ -589,7 +609,7 @@ fn merged_params(
     req: &mut vars::Req<'_>,
     body_len: usize,
 ) -> Result<Vec<(String, String)>, ()> {
-    let mut pairs = default_params(app.kind, req, body_len);
+    let mut pairs = default_params(app, req, body_len);
     for param in &app.params {
         let value = req.expand(&param.value)?;
         if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == &param.name) {
@@ -601,21 +621,37 @@ fn merged_params(
     Ok(pairs)
 }
 
-fn default_params(kind: Kind, req: &vars::Req<'_>, body_len: usize) -> Vec<(String, String)> {
+fn default_params(app: &App, req: &vars::Req<'_>, body_len: usize) -> Vec<(String, String)> {
     let len = body_len.to_string();
     let script = if req.uri.is_empty() {
         "/".to_string()
     } else {
         req.uri.clone()
     };
-    match kind {
-        Kind::Fastcgi => vec![
-            ("REQUEST_METHOD".to_string(), req.method.clone()),
-            ("SCRIPT_NAME".to_string(), script.clone()),
-            ("SCRIPT_FILENAME".to_string(), script),
-            ("QUERY_STRING".to_string(), req.args.clone()),
-            ("CONTENT_LENGTH".to_string(), len),
-        ],
+    match app.kind {
+        Kind::Fastcgi => {
+            let (script, path) = match app.fastcgi_policy() {
+                Some(policy) => policy.values(&script),
+                None => (script, String::new()),
+            };
+            let filename = match &app.root {
+                Some(root) => format!("{}{script}", root.trim_end_matches('/')),
+                None => script.clone(),
+            };
+            vec![
+                ("REQUEST_METHOD".to_string(), req.method.clone()),
+                ("SCRIPT_NAME".to_string(), script.clone()),
+                ("SCRIPT_FILENAME".to_string(), filename),
+                ("PATH_INFO".to_string(), path),
+                ("REQUEST_URI".to_string(), req.request_uri.clone()),
+                (
+                    "DOCUMENT_ROOT".to_string(),
+                    app.root.clone().unwrap_or_default(),
+                ),
+                ("QUERY_STRING".to_string(), req.args.clone()),
+                ("CONTENT_LENGTH".to_string(), len),
+            ]
+        }
         Kind::Scgi => vec![
             ("CONTENT_LENGTH".to_string(), len),
             ("SCGI".to_string(), "1".to_string()),
@@ -1426,6 +1462,22 @@ mod tests {
             .join("\n---\n")
     }
 
+    fn last_dump(door: &Door) -> String {
+        seen(door)
+            .rsplit("\n---\n")
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn dump_value(dump: &str, name: &str) -> String {
+        let prefix = format!("{name}=");
+        dump.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or("")
+            .to_string()
+    }
+
     struct Running {
         addr: SocketAddr,
         shutdown: CancellationToken,
@@ -1530,6 +1582,30 @@ mod tests {
         }
     }
 
+    /// FastCGI-заглушка: декодирует FCGI_PARAMS и отдаёт их построчно.
+    async fn params_door() -> Door {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let seen_hits = Arc::clone(&hits);
+        let mut door = accept_loop(move |mut socket: TcpStream| {
+            let hits = Arc::clone(&seen_hits);
+            tokio::spawn(async move {
+                let raw = read_some(&mut socket, Duration::from_millis(200)).await;
+                let dump = fcgi_params(&raw)
+                    .into_iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                push_hit(&hits, dump);
+                let page =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
+                let _ = socket.write_all(&fcgi_stdout(page)).await;
+            });
+        })
+        .await;
+        door.hits = hits;
+        door
+    }
+
     async fn stall_door() -> Door {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1590,6 +1666,60 @@ mod tests {
         out
     }
 
+    /// Разобрать FCGI_PARAMS из записанного запроса в пары имя/значение.
+    fn fcgi_params(raw: &[u8]) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= raw.len() {
+            let kind = raw[pos + 1];
+            let length = usize::from(u16::from_be_bytes([raw[pos + 4], raw[pos + 5]]));
+            let padding = usize::from(raw[pos + 6]);
+            let start = pos + 8;
+            let Some(end) = start.checked_add(length).filter(|end| *end <= raw.len()) else {
+                break;
+            };
+            if kind == 4 {
+                let mut at = start;
+                while at < end {
+                    let Some((name_len, advance)) = fcgi_nv_len(raw, at, end) else {
+                        break;
+                    };
+                    at += advance;
+                    let Some((value_len, advance)) = fcgi_nv_len(raw, at, end) else {
+                        break;
+                    };
+                    at += advance;
+                    if at + name_len + value_len > end {
+                        break;
+                    }
+                    let name = String::from_utf8_lossy(&raw[at..at + name_len]).into_owned();
+                    let value =
+                        String::from_utf8_lossy(&raw[at + name_len..at + name_len + value_len])
+                            .into_owned();
+                    pairs.push((name, value));
+                    at += name_len + value_len;
+                }
+            }
+            pos = end + padding;
+        }
+        pairs
+    }
+
+    fn fcgi_nv_len(raw: &[u8], at: usize, end: usize) -> Option<(usize, usize)> {
+        let first = *raw.get(at)?;
+        if first & 0x80 == 0 {
+            return Some((usize::from(first), 1));
+        }
+        if at + 4 > end {
+            return None;
+        }
+        let length = (usize::from(first & 0x7f) << 24)
+            | (usize::from(raw[at + 1]) << 16)
+            | (usize::from(raw[at + 2]) << 8)
+            | usize::from(raw[at + 3]);
+        Some((length, 4))
+    }
+
     fn test_parts() -> crate::vars::Parts {
         crate::vars::Parts {
             uri: "/app".to_string(),
@@ -1612,6 +1742,9 @@ mod tests {
             params: Vec::new(),
             hide: Vec::new(),
             key: None,
+            index: None,
+            split: None,
+            root: None,
             connect_timeout: Duration::from_secs(2),
             read_timeout: Duration::from_secs(2),
             send_timeout: Duration::from_secs(2),
@@ -1823,6 +1956,138 @@ mod tests {
         assert!(dump.contains("ping"), "{dump}");
         running.stop().await;
         door.stop().await;
+    }
+
+    #[tokio::test]
+    async fn fastcgi_index_and_split_path_info_build_params() {
+        let door = params_door().await;
+        let running = Running::boot(&conf(
+            "",
+            &format!(
+                "root \"/srv/www\";\nfastcgi_index index.php;\nfastcgi_split_path_info ^(.+?\\.php)(/.*)$;\nfastcgi_param MY_SCRIPT $fastcgi_script_name;\nfastcgi_param MY_PATH $fastcgi_path_info;\nfastcgi_pass {};",
+                door.addr
+            ),
+        ))
+        .await;
+
+        let response = ask(running.addr, &get("/")).await;
+        assert!(response.contains("200"), "{response}");
+        let dump = last_dump(&door);
+        assert_eq!(dump_value(&dump, "SCRIPT_NAME"), "/index.php", "{dump}");
+        assert_eq!(
+            dump_value(&dump, "SCRIPT_FILENAME"),
+            "/srv/www/index.php",
+            "{dump}"
+        );
+        assert_eq!(dump_value(&dump, "PATH_INFO"), "", "{dump}");
+        assert_eq!(dump_value(&dump, "QUERY_STRING"), "", "{dump}");
+        assert_eq!(dump_value(&dump, "REQUEST_URI"), "/", "{dump}");
+        assert_eq!(dump_value(&dump, "DOCUMENT_ROOT"), "/srv/www", "{dump}");
+        assert_eq!(dump_value(&dump, "MY_SCRIPT"), "/index.php", "{dump}");
+        assert_eq!(dump_value(&dump, "MY_PATH"), "", "{dump}");
+
+        let response = ask(running.addr, &get("/app.php/extra?x=1")).await;
+        assert!(response.contains("200"), "{response}");
+        let dump = last_dump(&door);
+        assert_eq!(dump_value(&dump, "SCRIPT_NAME"), "/app.php", "{dump}");
+        assert_eq!(
+            dump_value(&dump, "SCRIPT_FILENAME"),
+            "/srv/www/app.php",
+            "{dump}"
+        );
+        assert_eq!(dump_value(&dump, "PATH_INFO"), "/extra", "{dump}");
+        assert_eq!(dump_value(&dump, "QUERY_STRING"), "x=1", "{dump}");
+        assert_eq!(
+            dump_value(&dump, "REQUEST_URI"),
+            "/app.php/extra?x=1",
+            "{dump}"
+        );
+        assert_eq!(dump_value(&dump, "MY_SCRIPT"), "/app.php", "{dump}");
+        assert_eq!(dump_value(&dump, "MY_PATH"), "/extra", "{dump}");
+
+        // Нет совпадения: исходное имя скрипта и пустой PATH_INFO.
+        let response = ask(running.addr, &get("/plain.txt?y=2")).await;
+        assert!(response.contains("200"), "{response}");
+        let dump = last_dump(&door);
+        assert_eq!(dump_value(&dump, "SCRIPT_NAME"), "/plain.txt", "{dump}");
+        assert_eq!(dump_value(&dump, "PATH_INFO"), "", "{dump}");
+        assert_eq!(dump_value(&dump, "QUERY_STRING"), "y=2", "{dump}");
+        assert_eq!(dump_value(&dump, "MY_PATH"), "", "{dump}");
+
+        let response = ask(running.addr, &get("/folder/")).await;
+        assert!(response.contains("200"), "{response}");
+        let dump = last_dump(&door);
+        assert_eq!(
+            dump_value(&dump, "SCRIPT_NAME"),
+            "/folder/index.php",
+            "{dump}"
+        );
+        assert_eq!(dump_value(&dump, "PATH_INFO"), "", "{dump}");
+        running.stop().await;
+        door.stop().await;
+    }
+
+    #[test]
+    fn fastcgi_index_and_split_validation_and_inheritance() {
+        let ok = |extra: &str, location: &str| {
+            let pass = "fastcgi_pass 127.0.0.1:9;";
+            load_err(&conf(extra, &format!("{location}\n{pass}")))
+        };
+        let duplicate_index = ok("", "fastcgi_index a.php; fastcgi_index b.php;");
+        assert!(
+            duplicate_index.contains("fastcgi_index") && duplicate_index.contains("повтор"),
+            "{duplicate_index}"
+        );
+        let empty_index = ok("", "fastcgi_index \"\";");
+        assert!(empty_index.contains("fastcgi_index"), "{empty_index}");
+        let slash_index = ok("", "fastcgi_index \"a/b.php\";");
+        assert!(slash_index.contains("fastcgi_index"), "{slash_index}");
+        let variable_index = ok("", "fastcgi_index $script;");
+        assert!(variable_index.contains("fastcgi_index"), "{variable_index}");
+
+        let duplicate_split = ok(
+            "",
+            "fastcgi_split_path_info ^(.+?\\.php)(/.*)$; fastcgi_split_path_info ^(.+?\\.php)(/.*)$;",
+        );
+        assert!(
+            duplicate_split.contains("fastcgi_split_path_info")
+                && duplicate_split.contains("повтор"),
+            "{duplicate_split}"
+        );
+        let bad_regex = ok("", "fastcgi_split_path_info \"(unclosed\";");
+        assert!(bad_regex.contains("fastcgi_split_path_info"), "{bad_regex}");
+        let one_capture = ok("", "fastcgi_split_path_info ^(.+?\\.php)$;");
+        assert!(
+            one_capture.contains("fastcgi_split_path_info") && one_capture.contains('2'),
+            "{one_capture}"
+        );
+        let three_captures = ok("", "fastcgi_split_path_info ^(.+?\\.php)(/.*)$(.*)$;");
+        assert!(
+            three_captures.contains("fastcgi_split_path_info") && three_captures.contains('2'),
+            "{three_captures}"
+        );
+        let wrong_family = ok("", "scgi_index index.php;");
+        assert!(wrong_family.contains("scgi_index"), "{wrong_family}");
+
+        assert!(
+            ok("", "fastcgi_split_path_info ^(.+?\\.php)(/.*)$;").is_empty(),
+            "{}",
+            ok("", "fastcgi_split_path_info ^(.+?\\.php)(/.*)$;")
+        );
+        let inherited = ok(
+            "fastcgi_index index.php;\nfastcgi_split_path_info ^(.+?\\.php)(/.*)$;",
+            "",
+        );
+        assert!(inherited.is_empty(), "{inherited}");
+        let overridden = ok(
+            "fastcgi_index index.php;\nfastcgi_split_path_info ^(.+?\\.php)(/.*)$;",
+            "fastcgi_index home.php;\nfastcgi_split_path_info ^(.+?\\.php)(/.*)$;",
+        );
+        assert!(overridden.is_empty(), "{overridden}");
+        let server_level = load_err(
+            "events { worker_connections 8; } http { server { listen 127.0.0.1:9; fastcgi_index index.php; fastcgi_split_path_info ^(.+?\\.php)(/.*)$; location / { fastcgi_pass 127.0.0.1:9; } } }",
+        );
+        assert!(server_level.is_empty(), "{server_level}");
     }
 
     #[tokio::test]

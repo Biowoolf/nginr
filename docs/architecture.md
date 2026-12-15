@@ -2,7 +2,7 @@
 
 Пользовательский запуск и список возможностей: [user.md](user.md). Поведение каждого модуля: [components/_index.md](components/_index.md). Имена, куда добавлять директиву: [wiring.md](wiring.md).
 
-Актуальное состояние, итоги оптимизаций и ограничения — в [optimization-log.md](optimization-log.md); текущая очередь — в [plan.md](../plan.md). Ниже — общая схема; оптимизации итераций 1–8 (пул gRPC, горячий RAM-кэш, `FileChunks`, периодические метрики), трассировка TRACE-001 (`src/trace.rs`), гистограммы (`src/hist.rs`) и HTTP-эндпоинт метрик добавляют детали, не меняя маршрут запроса.
+Актуальное состояние, итоги оптимизаций и ограничения — в [optimization-log.md](optimization-log.md); текущая очередь — в [plan.md](../plan.md). Ниже — общая схема; оптимизации итераций 1–8 (пул gRPC, горячий RAM-кэш, `FileChunks`, периодические метрики), трассировка TRACE-001 (`src/trace/`), гистограммы (`src/hist.rs`) и HTTP-эндпоинт метрик добавляют детали, не меняя маршрут запроса.
 
 Своего разбора кадров HTTP, HTTP/2, HPACK и QUIC нет. HTTP/1 и HTTP/2 берёт hyper, HTTP/3 — h3 поверх quinn. TLS берёт rustls. Своими остаются конфиг, приём соединений, маршрут, лимиты и протоколы апстрима.
 
@@ -81,7 +81,7 @@ flowchart TD
 | запрос | `src/http.rs` | сокет | ответ |
 | дополнения | `src/extra.rs` | каталог, Referer, ссылка, кука, счётчики, WebDAV, FLV, MP4, картинка, XSLT, MaxMind, OpenTelemetry | список, файл, запись в каталог, JPEG, XML, текст статуса или один span |
 | ответ | `src/reply.rs` | ответ и `Reply` | gzip, диапазон, скорость |
-| прокси | `src/proxy.rs` | запрос и `Proxy` | ответ апстрима, кэш, зеркало |
+| прокси | `src/proxy/` | запрос и `Proxy` | ответ апстрима, кэш, зеркало |
 | gRPC | `src/grpc.rs` | запрос и `Grpc` | ответ HTTP/2 |
 | приложения | `src/apps.rs` | запрос и `App` | FastCGI, SCGI, uwsgi, memcached, CONNECT |
 | поток | `src/stream.rs` | сокет `stream` | байты TCP, одна UDP-ассоциация |
@@ -90,9 +90,9 @@ flowchart TD
 | ACME | `src/acme.rs` | заказ | сертификат в слотах, токен на время заказа |
 | доступ | `src/access.rs` | адрес и заголовки | пуск или отказ |
 | переменные | `src/vars.rs` | шаблон, запрос, итоговый снимок | строка данных, эффект rewrite или строка access-лога |
-| метрики | `src/metrics.rs` | `Config`, `Live`, счётчики зон и пулов, `hist`, `trace` | JSON-снимок в target `metrics` или HTTP `/metrics`; Prometheus `/metrics/prometheus`; `/healthz` |
+| метрики | `src/metrics/` | `Config`, `Live`, счётчики зон и пулов, `hist`, `trace` | JSON-снимок в target `metrics` или HTTP `/metrics`; Prometheus `/metrics/prometheus`; `/healthz` |
 | гистограммы | `src/hist.rs` | длительности в мс | снимок корзин и приближённых перцентилей |
-| трассировка | `src/trace.rs` | env `NGINR_TRACE_*`, входящий `traceparent`, события фаз | иерархия спанов, `trace_id`/`span_id` в access log, OTLP/HTTP JSON или protobuf |
+| трассировка | `src/trace/` | env `NGINR_TRACE_*`, входящий `traceparent`, события фаз | иерархия спанов, `trace_id`/`span_id` в access log, OTLP/HTTP JSON или protobuf |
 
 Ниже функции, которые вызывает соседний модуль. Разбор каждой директивы остаётся рядом с ней в `nginx_conf.rs` и в этот список не копируется.
 
@@ -158,6 +158,8 @@ flowchart TD
 | `Live::accepted` | плюс один приём и одно обработанное соединение |
 | `Live::request` | плюс один HTTP-запрос |
 
+`secure_link` / `secure_link_md5` (http/server/location, inheritance/override): modern-режим разворачивает expression, split first comma, base64url MD5 + optional decimal expiry, `$secure_link` `""`/`0`/`1`, `$secure_link_expires`; MD5 сравнивается constant-time; взаимоисключим с legacy `secure_link_secret` в одном контексте, legacy сохранён. Новые builtins `$secure_link`, `$secure_link_expires` доступны в if/return/set/add_header/access_log; `secure_link` не запрещает запрос автоматически. Секрет не логируется.
+
 ### Ответ клиенту
 
 | Функция | Что делает |
@@ -169,7 +171,7 @@ flowchart TD
 | `accepts_gzip` | клиент прислал подходящий `Accept-Encoding` |
 | `add_vary` | дописывает `Vary` |
 
-`maybe_gunzip` ограничен `client_max_body_size` на распаковку (входной лимит — `max_body + 0,1% + 64 КиБ`), не потоковый (память до лимита), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. `Content-MD5` и `Last-Modified` сохраняются. P0-05 реализован для поддержанных директив (см. «TLS»), общий client verifier для TCP TLS и QUIC/HTTP/3; P0-06 реализован в `proxy.rs`/`tls.rs`.
+`maybe_gunzip` ограничен `client_max_body_size` на распаковку (входной лимит — `max_body + 0,1% + 64 КиБ`), не потоковый (память до лимита), частичный gzip Range 206 → 500, `Content-Range` не пересчитывается, HEAD не вычисляет распакованную длину. `Content-MD5` и `Last-Modified` сохраняются. P0-05 реализован для поддержанных директив (см. «TLS»), общий client verifier для TCP TLS и QUIC/HTTP/3; P0-06 реализован в `src/proxy/` и `src/tls.rs`.
 
 ### Прокси
 
@@ -197,6 +199,8 @@ P0-06: `proxy_pass https://...` для direct и `upstream`-группы; лог
 | `open` | собирает FastCGI, SCGI, uwsgi или memcached |
 | `forward` | один запрос выбранного протокола |
 | `connect` | двусторонний канал `CONNECT` к апстриму `proxy_pass` |
+
+FastCGI P1: `fastcgi_index name` и `fastcgi_split_path_info regex` (http/server/location, inheritance/override) формируют `$fastcgi_script_name`/`$fastcgi_path_info`; regex компилируется vars-механизмом с ровно 2 capture groups, no match оставляет script=URI и пустой path, index дописывается после match, если script оканчивается `/` (порядок nginx). Default FastCGI params включают `PATH_INFO`, `REQUEST_URI`, `DOCUMENT_ROOT` и `SCRIPT_FILENAME=root+script`; `fastcgi_param` переопределяет defaults, `root` разрешён вместе с `fastcgi_pass`, а `alias`/`index`/`try_files`/`error_page` с app по-прежнему отвергаются. `$document_root` отсутствует.
 
 ### Поток
 
@@ -272,7 +276,7 @@ P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_u
 
 ### Трассировка
 
-`src/trace.rs` — встроенная трассировка TRACE-001: W3C Trace Context (`traceparent`, `tracestate`, `baggage`), иерархические спаны и экспорт OTLP/HTTP JSON/protobuf или OTLP/gRPC поверх HTTP/2.
+`src/trace/` — встроенная трассировка TRACE-001: W3C Trace Context (`traceparent`, `tracestate`, `baggage`), иерархические спаны и экспорт OTLP/HTTP JSON/protobuf или OTLP/gRPC поверх HTTP/2. Каталог разбит на `mod`/`config`/`propagation`/`model`/`otlp`/`transport`/`export`/`util`/`tests`; API сохранён реэкспортами.
 
 | Функция | Что делает |
 |---|---|
@@ -289,7 +293,7 @@ P0-05 (server TLS): `ssl_verify_client on|off|optional` (`optional` — `allow_u
 
 ### Метрики и HTTP-эндпоинт
 
-Снимок `src/metrics.rs` — один JSON с top-level полями `http`, `caches`, `grpc_pools`, `proxy_upstreams`, `histograms`, `trace`. Его можно получить периодически в лог (`target: metrics`) по `NGINR_METRICS_INTERVAL_MS` (1000…600000 мс, по умолчанию выключено; первый снимок сразу, финальный при остановке) или по HTTP. HTTP-эндпоинт включается отдельно: `NGINR_METRICS_LISTEN` (SocketAddr, default off) и необязательный `NGINR_METRICS_TOKEN` (Bearer, 1…4096 видимых ASCII). Без токена разрешён только loopback; non-loopback без токена, невалидный адрес/токен или ошибка bind пишут ERROR и отключают эндпоинт, основной сервер продолжает работу.
+Снимок `src/metrics/` — один JSON с top-level полями `http`, `caches`, `grpc_pools`, `proxy_upstreams`, `histograms`, `trace`. Его можно получить периодически в лог (`target: metrics`) по `NGINR_METRICS_INTERVAL_MS` (1000…600000 мс, по умолчанию выключено; первый снимок сразу, финальный при остановке) или по HTTP. HTTP-эндпоинт включается отдельно: `NGINR_METRICS_LISTEN` (SocketAddr, default off) и необязательный `NGINR_METRICS_TOKEN` (Bearer, 1…4096 видимых ASCII). Без токена разрешён только loopback; non-loopback без токена, невалидный адрес/токен или ошибка bind пишут ERROR и отключают эндпоинт, основной сервер продолжает работу.
 
 Маршруты: `GET /healthz` — публичный 200 `ok`; `GET /metrics` — 200 `application/json`, `Cache-Control: no-store`, полный снимок только при корректном `Authorization: Bearer`, иначе 401 + `WWW-Authenticate: Bearer`; `GET /metrics/prometheus` с той же авторизацией — Prometheus text exposition 0.0.4 (`Content-Type: text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`), `HELP`/`TYPE`, префикс `nginr_`, все счётчики и 15 гистограмм с `_bucket`/`_sum`/`_count` и приближёнными p50/p95/p99, метки `cache_zone`/индексы `pool`/`proxy` с escaping; JSON `/metrics` не изменился. `HEAD` отдаёт те же заголовки без тела; неизвестный путь — 404; не GET/HEAD — 405 с `Allow: GET, HEAD`. Лимит заголовков — 8 КиБ (431), таймаут чтения/записи — 5 с (408), семафор на 64 соединения, одно соединение = один запрос, `Connection: close`; plain HTTP/1.1 без TLS и keep-alive.
 

@@ -1,0 +1,820 @@
+mod cache;
+mod protocol;
+#[cfg(test)]
+mod tests;
+mod transport;
+mod upstream;
+
+pub(crate) use cache::{cache_methods, default_cache_key, CacheStats};
+pub use cache::{CacheTime, CacheZone};
+pub(crate) use upstream::{Balance, HashKey, RandomTwo, Sticky};
+pub use upstream::{Group, HeaderVal, Peer, SetHeader, Target};
+
+use cache::*;
+use protocol::*;
+use transport::*;
+use upstream::*;
+
+use std::collections::{HashMap, VecDeque};
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io::{self, ErrorKind, SeekFrom};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, Incoming};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode, Uri, Version};
+use hyper_util::rt::TokioIo;
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, Sleep};
+
+use crate::config::LocationKind;
+use crate::http::{text_response, RespBody};
+use crate::trace::{self, Span, SpanKind, TraceContext};
+use crate::vars::Template;
+
+/// Обратный прокси одного location. Тело запроса и ответ идут потоком.
+#[derive(Debug, Clone)]
+pub struct Proxy {
+    pub target: Target,
+    /// TLS-профиль обычного HTTP/1.1 upstream; `None` для `http://`.
+    /// Собирается один раз при загрузке конфига и неизменяем.
+    pub(crate) tls: Option<Arc<crate::tls::TlsClientProfile>>,
+    pub uri: Option<String>,
+    pub headers: Vec<SetHeader>,
+    pub headers_custom: bool,
+    pub hide: Vec<String>,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub send_timeout: Duration,
+    pub http_11: bool,
+    pub next_error: bool,
+    pub next_timeout: bool,
+    pub next_non_idempotent: bool,
+    pub next_status: Vec<u16>,
+    pub host_label: String,
+    pub cache: Option<Arc<CacheZone>>,
+    pub cache_key: Template,
+    pub cache_valid: Vec<CacheTime>,
+    pub cache_valid_explicit: bool,
+    pub cache_methods: Vec<Method>,
+    pub stale_error: bool,
+    pub stale_timeout: bool,
+    pub mirror: Option<MirrorTo>,
+    /// Общие на все клоны счётчики фаз обращений к апстриму.
+    pub(crate) stats: Arc<ProxyStats>,
+}
+
+impl Proxy {
+    /// Идентичность счётчиков: клоны Proxy (включая mirror) делят один Arc.
+    pub(crate) fn stats_identity(&self) -> usize {
+        Arc::as_ptr(&self.stats) as usize
+    }
+
+    /// Плоский снимок счётчиков фаз без адресов, имён и заголовков.
+    pub(crate) fn progress_stats(&self) -> ProxyProgressSnapshot {
+        self.stats.snapshot()
+    }
+}
+
+/// Куда отправить копию запроса. Свой `mirror` этой цели не выполняется.
+pub struct MirrorDest {
+    pub kind: LocationKind,
+    pub proxy: Proxy,
+    pub slice: u64,
+    pub cache_key: Option<String>,
+    pub raw: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirrorTo {
+    pub uri: String,
+    pub pass_body: bool,
+}
+
+/// Атомарные счётчики фаз обращений к апстриму одного прокси-локации.
+/// Включены всегда: Relaxed-инкремент без блокировок и выделений памяти
+/// дешевле, чем проверка глобального флага. Длительности — суммарные
+/// микросекунды; сложение saturating, чтобы переполнение не обнулило счётчик.
+#[derive(Debug, Default)]
+pub(crate) struct ProxyStats {
+    requests_total: AtomicU64,
+    attempts_total: AtomicU64,
+    retries_total: AtomicU64,
+    connect_failures: AtomicU64,
+    connect_timeouts: AtomicU64,
+    send_failures: AtomicU64,
+    send_timeouts: AtomicU64,
+    responses_total: AtomicU64,
+    connect_micros_total: AtomicU64,
+    connect_count: AtomicU64,
+    headers_micros_total: AtomicU64,
+    headers_count: AtomicU64,
+}
+
+/// Плоский снимок счётчиков Proxy для периодического JSON. Без адресов.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ProxyProgressSnapshot {
+    /// Вызовы drive обычных клиентских запросов (mirror-хопы не считаются).
+    /// Cache hit тоже входит: запрос дошёл до proxy, но не до апстрима.
+    pub requests_total: u64,
+    /// Вызовы send_once, включая повторы по next_upstream и mirror-хопы.
+    pub attempts_total: u64,
+    /// Фактически начатый повторный attempt после неудачи (next_upstream).
+    pub retries_total: u64,
+    /// Ошибка нового TCP connect или HTTP/1 handshake после него.
+    pub connect_failures: u64,
+    /// Таймаут нового TCP connect (proxy_connect_timeout).
+    pub connect_timeouts: u64,
+    /// Ошибка отправки запроса/получения заголовков (Attempt::SendReset).
+    pub send_failures: u64,
+    /// Таймаут до получения заголовков ответа (Attempt::SendTimeout).
+    pub send_timeouts: u64,
+    /// Получены заголовки ответа апстрима (Attempt::Response).
+    pub responses_total: u64,
+    /// Суммарное время new TCP connect: успех и неуспех; без reuse и handshake.
+    pub connect_micros_total: u64,
+    /// Число измеренных new TCP connect (успех и неуспех).
+    pub connect_count: u64,
+    /// Суммарное время от начала dispatch до заголовков ответа (успешные).
+    pub headers_micros_total: u64,
+    /// Число полученных заголовков ответа (равно responses_total).
+    pub headers_count: u64,
+}
+
+impl ProxyStats {
+    /// Saturating-инкремент: try_update, а не заворачивающийся fetch_add.
+    fn add(counter: &AtomicU64, value: u64) {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_add(value))
+        });
+    }
+
+    fn micros(started: Instant) -> u64 {
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn add_duration(total: &AtomicU64, count: &AtomicU64, started: Instant) -> u64 {
+        let micros = Self::micros(started);
+        Self::add(total, micros);
+        Self::add(count, 1);
+        micros
+    }
+
+    fn snapshot(&self) -> ProxyProgressSnapshot {
+        ProxyProgressSnapshot {
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            attempts_total: self.attempts_total.load(Ordering::Relaxed),
+            retries_total: self.retries_total.load(Ordering::Relaxed),
+            connect_failures: self.connect_failures.load(Ordering::Relaxed),
+            connect_timeouts: self.connect_timeouts.load(Ordering::Relaxed),
+            send_failures: self.send_failures.load(Ordering::Relaxed),
+            send_timeouts: self.send_timeouts.load(Ordering::Relaxed),
+            responses_total: self.responses_total.load(Ordering::Relaxed),
+            connect_micros_total: self.connect_micros_total.load(Ordering::Relaxed),
+            connect_count: self.connect_count.load(Ordering::Relaxed),
+            headers_micros_total: self.headers_micros_total.load(Ordering::Relaxed),
+            headers_count: self.headers_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub peer: SocketAddr,
+    pub max_body: u64,
+    pub max_header: usize,
+    pub cache_key: Option<String>,
+    pub mirror_hop: bool,
+    pub slice: u64,
+}
+
+enum Choice {
+    Single(SocketAddr),
+    Peer { group: Arc<Group>, index: usize },
+}
+
+impl Choice {
+    fn addr(&self) -> SocketAddr {
+        match self {
+            Self::Single(addr) => *addr,
+            Self::Peer { group, index } => group.peers[*index].addr,
+        }
+    }
+
+    fn group(&self) -> Option<Arc<Group>> {
+        match self {
+            Self::Single(_) => None,
+            Self::Peer { group, .. } => Some(Arc::clone(group)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailKind {
+    Limit,
+    Timeout,
+    Reset,
+}
+
+#[derive(Debug)]
+struct BodyFail(FailKind);
+
+impl std::fmt::Display for BodyFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            FailKind::Limit => "тело больше лимита",
+            FailKind::Timeout => "таймаут",
+            FailKind::Reset => "обрыв",
+        })
+    }
+}
+
+impl StdError for BodyFail {}
+
+enum Attempt {
+    Limit,
+    ConnectTimeout,
+    ConnectReset,
+    SendTimeout,
+    SendReset,
+    Response(Box<Delivered>),
+}
+
+struct Delivered {
+    response: Response<Incoming>,
+    sender: hyper::client::conn::http1::SendRequest<ReqBody>,
+    group: Option<Arc<Group>>,
+    addr: SocketAddr,
+    guard: Option<ConnGuard>,
+    closer: Option<Shut>,
+    trace: Option<AttemptTrace>,
+}
+
+pub async fn forward(
+    mut request: Request<Incoming>,
+    kind: &LocationKind,
+    proxy: &Proxy,
+    mirror: Option<MirrorDest>,
+    ctx: Ctx,
+    decoded: &str,
+) -> Response<RespBody> {
+    if let Ok(Some(len)) = content_length(request.headers()) {
+        if len > ctx.max_body {
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    let upgrading = request.headers().contains_key(header::UPGRADE)
+        && proxy
+            .headers
+            .iter()
+            .any(|item| item.name.eq_ignore_ascii_case("upgrade"));
+    let client_up = if upgrading {
+        Some(hyper::upgrade::on(&mut request))
+    } else {
+        None
+    };
+    let method = request.method().clone();
+    let query = request.uri().query().map(str::to_string);
+    let raw = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let client_path = request.uri().path().to_string();
+    let (parts, incoming) = request.into_parts();
+    let empty = request_is_empty(&parts.headers);
+    let carry = if empty { None } else { Some(incoming) };
+    drive(
+        Drive {
+            method,
+            headers: parts.headers,
+            query,
+            raw,
+            client_path,
+            carry,
+            replay: None,
+            empty,
+            client_up,
+        },
+        kind,
+        proxy,
+        mirror,
+        ctx,
+        decoded,
+    )
+    .await
+}
+
+pub async fn forward_empty(
+    method: Method,
+    path_and_query: &str,
+    headers: HeaderMap,
+    kind: &LocationKind,
+    proxy: &Proxy,
+    ctx: Ctx,
+    decoded: &str,
+) -> Response<RespBody> {
+    let client_path = path_and_query.split('?').next().unwrap_or("/").to_string();
+    let query = path_and_query
+        .split_once('?')
+        .map(|(_, query)| query.to_string());
+    drive(
+        Drive {
+            method,
+            headers,
+            query,
+            raw: path_and_query.to_string(),
+            client_path,
+            carry: None,
+            replay: None,
+            empty: true,
+            client_up: None,
+        },
+        kind,
+        proxy,
+        None,
+        ctx,
+        decoded,
+    )
+    .await
+}
+
+struct Drive {
+    method: Method,
+    headers: HeaderMap,
+    query: Option<String>,
+    raw: String,
+    client_path: String,
+    carry: Option<Incoming>,
+    replay: Option<Bytes>,
+    empty: bool,
+    client_up: Option<hyper::upgrade::OnUpgrade>,
+}
+
+async fn drive(
+    mut input: Drive,
+    kind: &LocationKind,
+    proxy: &Proxy,
+    mirror: Option<MirrorDest>,
+    ctx: Ctx,
+    decoded: &str,
+) -> Response<RespBody> {
+    if !ctx.mirror_hop {
+        ProxyStats::add(&proxy.stats.requests_total, 1);
+    }
+    let path = upstream_path(
+        kind,
+        proxy.uri.as_deref(),
+        decoded,
+        &input.raw,
+        input.query.as_deref(),
+    );
+    if !ctx.mirror_hop {
+        if let (Some(spec), Some(dest)) = (proxy.mirror.clone(), mirror) {
+            let copy = if spec.pass_body && !input.empty {
+                if let Some(incoming) = input.carry.take() {
+                    match read_capped(incoming, ctx.max_body, proxy.send_timeout).await {
+                        Ok(bytes) => {
+                            let copy = bytes.clone();
+                            input.empty = bytes.is_empty();
+                            input.replay = Some(bytes);
+                            copy
+                        }
+                        Err(FailKind::Limit) => {
+                            return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+                        }
+                        Err(FailKind::Timeout) => {
+                            return text_response(StatusCode::GATEWAY_TIMEOUT);
+                        }
+                        Err(FailKind::Reset) => return text_response(StatusCode::BAD_GATEWAY),
+                    }
+                } else {
+                    Bytes::new()
+                }
+            } else {
+                Bytes::new()
+            };
+            spawn_mirror(&spec, &dest, &input, copy, &ctx);
+        }
+    }
+    let slice_on = ctx.slice > 0 && input.method == Method::GET;
+    let ranged;
+    let upstream_headers = if slice_on {
+        let mut headers = input.headers.clone();
+        let end = ctx.slice.saturating_sub(1);
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes=0-{end}")) {
+            headers.insert(header::RANGE, value);
+        }
+        ranged = headers;
+        &ranged
+    } else {
+        &input.headers
+    };
+    let mut stale = None;
+    if let Some(found) = lookup_cache(proxy, &ctx, &input.method, slice_on).await {
+        if found.fresh {
+            return response_from_cache(found, &input.method);
+        }
+        stale = Some(found);
+    }
+    let allows = allows_retry(proxy, &input.method);
+    let mut tried = Vec::new();
+    let mut single_used = false;
+    let mut relaxed = false;
+    let mut last_status: Option<Delivered> = None;
+    let mut last_timeout = false;
+    let mut attempted = false;
+    let mut attempt_seq = 0u64;
+    loop {
+        let held = match &proxy.target {
+            Target::Addr(addr) => {
+                if single_used {
+                    None
+                } else {
+                    single_used = true;
+                    Some(Held {
+                        choice: Choice::Single(*addr),
+                        guard: None,
+                    })
+                }
+            }
+            Target::Group(group) => {
+                let cookie = group
+                    .sticky
+                    .as_ref()
+                    .and_then(|sticky| cookie_value(&input.headers, &sticky.name));
+                let key = Pick {
+                    client: ctx.peer.ip(),
+                    path: &input.client_path,
+                    query: input.query.as_deref(),
+                    cookie: cookie.as_deref(),
+                };
+                group.pick(&tried, &mut relaxed, &key).map(|guard| {
+                    tried.push(guard.index);
+                    Held {
+                        choice: Choice::Peer {
+                            group: Arc::clone(group),
+                            index: guard.index,
+                        },
+                        guard: Some(guard),
+                    }
+                })
+            }
+        };
+        let Some(Held { choice, mut guard }) = held else {
+            break;
+        };
+        if attempted {
+            ProxyStats::add(&proxy.stats.retries_total, 1);
+        }
+        attempted = true;
+        attempt_seq = attempt_seq.saturating_add(1);
+        match send_once(
+            Once {
+                method: &input.method,
+                headers: upstream_headers,
+                path: &path,
+                choice: &choice,
+                attempt: attempt_seq,
+            },
+            &mut input.carry,
+            input.replay.clone(),
+            proxy,
+            &ctx,
+        )
+        .await
+        {
+            Attempt::Limit => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
+            Attempt::ConnectTimeout => {
+                mark(&choice, false);
+                last_timeout = true;
+                if allows && proxy.next_timeout {
+                    continue;
+                }
+                break;
+            }
+            Attempt::ConnectReset => {
+                mark(&choice, false);
+                last_timeout = false;
+                if allows && proxy.next_error {
+                    continue;
+                }
+                break;
+            }
+            Attempt::SendTimeout => {
+                mark(&choice, false);
+                last_timeout = true;
+                if allows && proxy.next_timeout && input.empty {
+                    continue;
+                }
+                break;
+            }
+            Attempt::SendReset => {
+                mark(&choice, false);
+                last_timeout = false;
+                if allows && proxy.next_error && input.empty {
+                    continue;
+                }
+                break;
+            }
+            Attempt::Response(delivered) => {
+                let mut delivered = *delivered;
+                if let Some(guard) = guard.as_mut() {
+                    guard.saw_headers();
+                }
+                delivered.guard = guard;
+                let status = delivered.response.status().as_u16();
+                if allows && input.empty && proxy.next_status.contains(&status) {
+                    mark(&choice, false);
+                    last_status = Some(delivered);
+                    last_timeout = false;
+                    continue;
+                }
+                mark(&choice, true);
+                if slice_on {
+                    return finish_slice(
+                        delivered,
+                        proxy,
+                        &ctx,
+                        path,
+                        input.headers.clone(),
+                        attempt_seq,
+                    )
+                    .await;
+                }
+                return finish_response(
+                    delivered,
+                    proxy,
+                    input.client_up.take(),
+                    &input.method,
+                    &ctx,
+                )
+                .await;
+            }
+        }
+    }
+    if let Some(delivered) = last_status {
+        return finish_response(
+            delivered,
+            proxy,
+            input.client_up.take(),
+            &input.method,
+            &ctx,
+        )
+        .await;
+    }
+    if let Some(found) = stale {
+        let serve = if last_timeout {
+            proxy.stale_timeout
+        } else {
+            proxy.stale_error
+        };
+        if serve {
+            return response_from_cache(found, &input.method);
+        }
+    }
+    text_response(if last_timeout {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::BAD_GATEWAY
+    })
+}
+
+struct Held {
+    choice: Choice,
+    guard: Option<ConnGuard>,
+}
+
+fn mark(choice: &Choice, ok: bool) {
+    if let Choice::Peer { group, index } = choice {
+        if ok {
+            group.mark_ok(*index);
+        } else {
+            group.mark_fail(*index);
+        }
+    }
+}
+
+struct Once<'a> {
+    method: &'a Method,
+    headers: &'a HeaderMap,
+    path: &'a str,
+    choice: &'a Choice,
+    attempt: u64,
+}
+
+struct AttemptTrace {
+    span: Option<Span>,
+    body: Option<Span>,
+    /// Момент получения заголовков ответа: начало фазы тела для гистограммы.
+    body_started: Option<Instant>,
+    body_bytes: u64,
+    reused: Option<bool>,
+}
+
+impl AttemptTrace {
+    fn start(attempt: u64, addr: SocketAddr) -> Self {
+        let mut span = trace::start_child("upstream.proxy.attempt", SpanKind::Client);
+        span.set_i64("attempt", i64::try_from(attempt).unwrap_or(i64::MAX));
+        if span.is_recording() {
+            span.set_str("upstream.peer", proxy_host(addr));
+        }
+        Self {
+            span: Some(span),
+            body: None,
+            body_started: None,
+            body_bytes: 0,
+            reused: None,
+        }
+    }
+
+    fn child(&self, name: &'static str, kind: SpanKind) -> Span {
+        match &self.span {
+            Some(span) => span.start_child(name, kind),
+            None => trace::start_child(name, kind),
+        }
+    }
+
+    fn note_reused(&mut self, reused: bool) {
+        self.reused = Some(reused);
+    }
+
+    /// W3C-контекст попытки для исходящих заголовков (`traceparent`,
+    /// `tracestate`, `baggage`). `None` для выключенной трассировки или
+    /// не-записываемого спана — тогда исходящие заголовки не трогаем.
+    fn propagation_context(&self) -> Option<TraceContext> {
+        let span = self.span.as_ref()?;
+        if !span.is_recording() {
+            return None;
+        }
+        let context = span.context();
+        context.is_valid().then_some(context)
+    }
+
+    fn begin_body(&mut self) {
+        self.body = Some(self.child("upstream.response_body", SpanKind::Client));
+        self.body_started = Some(Instant::now());
+    }
+
+    fn add_body_bytes(&mut self, bytes: u64) {
+        self.body_bytes = self.body_bytes.saturating_add(bytes);
+    }
+
+    fn finish_inner(
+        &mut self,
+        outcome: &'static str,
+        error_kind: Option<&'static str>,
+        release: Option<&'static str>,
+    ) {
+        if let Some(started) = self.body_started.take() {
+            crate::metrics::observe_duration(crate::metrics::HistogramKind::ProxyBody, started);
+        }
+        if let (Some(release), Some(parent)) = (release, self.span.as_ref()) {
+            let mut span = parent.start_child("upstream.release_connection", SpanKind::Client);
+            if release == "error" {
+                span.record_error(error_kind.unwrap_or("upstream_reset"));
+            } else {
+                span.set_outcome(release);
+            }
+            span.finish();
+        }
+        if let Some(mut body) = self.body.take() {
+            if let Some(kind) = error_kind {
+                body.record_error(kind);
+            } else {
+                body.set_outcome(outcome);
+            }
+            body.set_i64(
+                "body_len",
+                i64::try_from(self.body_bytes).unwrap_or(i64::MAX),
+            );
+            body.finish_with(outcome);
+        }
+        if let Some(mut span) = self.span.take() {
+            span.set_bool("reused_connection", self.reused.unwrap_or(false));
+            if let Some(kind) = error_kind {
+                span.record_error(kind);
+            } else {
+                span.set_outcome(outcome);
+            }
+            span.finish_with(outcome);
+        }
+    }
+
+    fn complete(self, release: &'static str) {
+        let mut this = self;
+        this.finish_inner("complete", None, Some(release));
+    }
+
+    fn error(self, kind: &'static str, release: Option<&'static str>) {
+        let mut this = self;
+        this.finish_inner("error", Some(kind), release);
+    }
+
+    fn aborted(self, release: Option<&'static str>) {
+        let mut this = self;
+        this.finish_inner("aborted", None, release);
+    }
+}
+
+impl Drop for AttemptTrace {
+    fn drop(&mut self) {
+        if self.span.is_some() || self.body.is_some() {
+            self.finish_inner("aborted", None, Some("closed"));
+        }
+    }
+}
+
+fn attach_attempt_result(result: Attempt, trace: AttemptTrace) -> Attempt {
+    match result {
+        Attempt::Response(mut delivered) => {
+            delivered.trace = Some(trace);
+            Attempt::Response(delivered)
+        }
+        other => {
+            let kind = match &other {
+                Attempt::Limit => "limit",
+                Attempt::ConnectTimeout => "timeout",
+                Attempt::ConnectReset => "connect_reset",
+                Attempt::SendTimeout => "send_timeout",
+                Attempt::SendReset => "send_reset",
+                Attempt::Response(_) => "internal",
+            };
+            trace.error(kind, Some("error"));
+            other
+        }
+    }
+}
+
+struct Outgoing<'a> {
+    method: &'a Method,
+    headers: &'a HeaderMap,
+    proxy: &'a Proxy,
+    ctx: &'a Ctx,
+    path: &'a str,
+    addr: SocketAddr,
+    group: Option<Arc<Group>>,
+}
+
+fn allows_retry(proxy: &Proxy, method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || proxy.next_non_idempotent
+}
+
+fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, ctx: &Ctx) {
+    let mut headers = input.headers.clone();
+    let replay = if spec.pass_body {
+        body
+    } else {
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        Bytes::new()
+    };
+    let empty = replay.is_empty();
+    let method = input.method.clone();
+    let query = input.query.clone();
+    let raw = dest.raw.clone();
+    let client_path = dest.path.clone();
+    let kind = dest.kind.clone();
+    let proxy = dest.proxy.clone();
+    let decoded = dest.path.clone();
+    let ctx = Ctx {
+        peer: ctx.peer,
+        max_body: ctx.max_body,
+        max_header: ctx.max_header,
+        cache_key: dest.cache_key.clone(),
+        mirror_hop: true,
+        slice: dest.slice,
+    };
+    let trace_context = trace::current();
+    tokio::spawn(async move {
+        let drive_input = Drive {
+            method,
+            headers,
+            query,
+            raw,
+            client_path,
+            carry: None,
+            replay: Some(replay),
+            empty,
+            client_up: None,
+        };
+        let _ = with_optional_context(
+            trace_context,
+            drive(drive_input, &kind, &proxy, None, ctx, &decoded),
+        )
+        .await;
+    });
+}

@@ -1,0 +1,1961 @@
+use super::*;
+
+#[derive(Debug, Clone)]
+pub struct CacheTime {
+    pub codes: Vec<u16>,
+    pub any: bool,
+    pub time: Duration,
+}
+
+/// Каталог кэша. `declared` (`keys_zone`) — ленивый бюджет PAYLOAD байт
+/// горячего RAM-слоя: заранее память под него не выделяется.
+#[derive(Debug)]
+pub struct CacheZone {
+    pub(super) name: String,
+    pub declared: u64,
+    pub(super) path: PathBuf,
+    pub(super) max_size: Option<u64>,
+    pub(super) inactive: Option<Duration>,
+    pub(super) levels: Vec<u8>,
+    pub(super) state: Mutex<CacheState>,
+    pub(super) ready: tokio::sync::OnceCell<()>,
+}
+
+/// Учёт файлов кэша в памяти. Под `state` выполняются только короткие
+/// операции над этой таблицей, без файлового ввода-вывода и без `.await`.
+#[derive(Debug, Default)]
+pub(super) struct CacheState {
+    pub(super) entries: HashMap<PathBuf, CachedFile>,
+    pub(super) total: u64,
+    pub(super) pending: u64,
+    pub(super) next_generation: u64,
+    pub(super) hot: HashMap<PathBuf, HotEntry>,
+    pub(super) hot_bytes: u64,
+    pub(super) tick: u64,
+    pub(super) hot_hits: u64,
+    pub(super) disk_hits: u64,
+    pub(super) hot_inserted: u64,
+    pub(super) hot_evicted: u64,
+    pub(super) hot_replaced: u64,
+    pub(super) hot_expired: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedFile {
+    pub(super) len: u64,
+    pub(super) modified: SystemTime,
+    pub(super) generation: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct HotEntry {
+    pub(super) status: u16,
+    pub(super) fresh_until: u64,
+    pub(super) headers: HeaderMap,
+    pub(super) body: Bytes,
+    pub(super) body_len: u64,
+    pub(super) last_used: u64,
+    pub(super) accessed: SystemTime,
+}
+
+/// Верхний лимит одной горячей записи. Большие тела не кладём в RAM: они
+/// читаются из cache-файла потоком.
+pub(super) const CACHE_HOT_MAX_ENTRY: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CacheStats {
+    pub hot_hits: u64,
+    pub disk_hits: u64,
+    pub hot_inserted: u64,
+    pub hot_evicted: u64,
+    pub hot_replaced: u64,
+    pub hot_expired: u64,
+    pub hot_bytes: u64,
+    pub hot_entries: u64,
+    pub hot_budget: u64,
+    pub hot_max_entry: u64,
+}
+
+impl CacheState {
+    pub(super) fn remove_hot(&mut self, path: &Path) -> bool {
+        if let Some(old) = self.hot.remove(path) {
+            self.hot_bytes = self.hot_bytes.saturating_sub(old.body_len);
+            self.hot_replaced = self.hot_replaced.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Кладёт тело в горячий слой после успешной записи на диск или прогрева.
+    /// `budget` — это PAYLOAD-байты (`keys_zone`), без заголовков и метаданных.
+    /// Запись может вытеснить из RAM только другие записи, но не файлы на диске.
+    pub(super) fn insert_hot(
+        &mut self,
+        budget: u64,
+        path: PathBuf,
+        status: u16,
+        fresh_until: u64,
+        headers: HeaderMap,
+        body: Bytes,
+    ) {
+        self.remove_hot(&path);
+        let body_len = body.len() as u64;
+        let limit = budget.min(CACHE_HOT_MAX_ENTRY);
+        if budget == 0 || body_len > limit {
+            return;
+        }
+        while self.hot_bytes.saturating_add(body_len) > budget {
+            let Some(victim) = self
+                .hot
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            if let Some(old) = self.hot.remove(&victim) {
+                self.hot_bytes = self.hot_bytes.saturating_sub(old.body_len);
+                self.hot_evicted = self.hot_evicted.saturating_add(1);
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.hot_bytes = self.hot_bytes.saturating_add(body_len);
+        self.hot.insert(
+            path,
+            HotEntry {
+                status,
+                fresh_until,
+                headers,
+                body,
+                body_len,
+                last_used: self.tick,
+                accessed: SystemTime::now(),
+            },
+        );
+        self.hot_inserted = self.hot_inserted.saturating_add(1);
+    }
+}
+
+impl CacheZone {
+    pub(crate) fn open(
+        name: String,
+        declared: u64,
+        path: PathBuf,
+        max_size: Option<u64>,
+        inactive: Option<Duration>,
+        levels: Vec<u8>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            declared,
+            path,
+            max_size,
+            inactive,
+            levels,
+            state: Mutex::new(CacheState::default()),
+            ready: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn hot_entry_limit(&self) -> u64 {
+        self.declared.min(CACHE_HOT_MAX_ENTRY)
+    }
+
+    pub(crate) fn stats(&self) -> CacheStats {
+        let state = lock(&self.state);
+        CacheStats {
+            hot_hits: state.hot_hits,
+            disk_hits: state.disk_hits,
+            hot_inserted: state.hot_inserted,
+            hot_evicted: state.hot_evicted,
+            hot_replaced: state.hot_replaced,
+            hot_expired: state.hot_expired,
+            hot_bytes: state.hot_bytes,
+            hot_entries: state.hot.len() as u64,
+            hot_budget: self.declared,
+            hot_max_entry: self.hot_entry_limit(),
+        }
+    }
+
+    pub(super) fn log_stats(&self, event: &str) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let stats = self.stats();
+        tracing::debug!(
+            event,
+            hot_hits = stats.hot_hits,
+            disk_hits = stats.disk_hits,
+            hot_inserted = stats.hot_inserted,
+            hot_evicted = stats.hot_evicted,
+            hot_replaced = stats.hot_replaced,
+            hot_expired = stats.hot_expired,
+            hot_bytes = stats.hot_bytes,
+            hot_entries = stats.hot_entries,
+            hot_budget = stats.hot_budget,
+            hot_max_entry = stats.hot_max_entry,
+            "cache stats"
+        );
+    }
+}
+
+pub(crate) fn default_cache_key() -> Template {
+    let mut known = std::collections::HashSet::new();
+    known.insert("proxy_host".to_string());
+    crate::vars::parse_template("$scheme$proxy_host$request_uri", false, &known)
+        .unwrap_or_else(|_| Template::literal(String::new()))
+}
+
+pub(crate) fn cache_methods(listed: &Option<Vec<String>>) -> Vec<Method> {
+    let mut out = vec![Method::GET, Method::HEAD];
+    if listed
+        .as_ref()
+        .is_some_and(|items| items.iter().any(|item| item == "POST"))
+    {
+        out.push(Method::POST);
+    }
+    out
+}
+
+/// Тела до этого размера читаются одним `Bytes`, как раньше. Для больших
+/// попаданий из файла читаются только заголовки entry, а тело уходит потоком
+/// чанками по 64 КиБ. Порог совпадает с размером чанка: на один hit в памяти
+/// остаётся не больше одного буфера независимо от размера объекта.
+pub(super) const CACHE_STREAM_THRESHOLD: u64 = 64 * 1024;
+pub(super) const CACHE_STREAM_CHUNK: usize = 64 * 1024;
+
+pub(super) enum FoundBody {
+    Bytes(Bytes),
+    File(BufReader<tokio::fs::File>),
+}
+
+pub(super) struct Found {
+    pub(super) fresh: bool,
+    pub(super) status: u16,
+    pub(super) headers: HeaderMap,
+    pub(super) body: FoundBody,
+    pub(super) body_len: u64,
+    pub(super) source: FoundSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FoundSource {
+    Hot,
+    Disk,
+}
+
+/// Поток тела cache-файла. Читает из уже открытого handle и отдаёт ровно
+/// `remaining` байт; преждевременный EOF или ошибка файла возвращается как
+/// ошибка тела, а не как молчаливо укороченный ответ.
+pub(super) struct CacheFileBody {
+    pub(super) reader: BufReader<tokio::fs::File>,
+    pub(super) remaining: u64,
+    pub(super) buf: Vec<u8>,
+}
+
+impl CacheFileBody {
+    pub(super) fn new(reader: BufReader<tokio::fs::File>, len: u64) -> Self {
+        Self {
+            reader,
+            remaining: len,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl Body for CacheFileBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let want = this.remaining.min(CACHE_STREAM_CHUNK as u64) as usize;
+        if this.buf.len() != want {
+            this.buf.resize(want, 0);
+        }
+        let result = {
+            let mut read_buf = ReadBuf::new(&mut this.buf);
+            match Pin::new(&mut this.reader).poll_read(cx, &mut read_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => Err(err),
+                Poll::Ready(Ok(())) => Ok(read_buf.filled().len()),
+            }
+        };
+        match result {
+            Err(err) => {
+                this.remaining = 0;
+                Poll::Ready(Some(Err(err)))
+            }
+            Ok(0) => {
+                this.remaining = 0;
+                Poll::Ready(Some(Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "усечённое тело кэша",
+                ))))
+            }
+            Ok(n) => {
+                this.remaining = this.remaining.saturating_sub(n as u64);
+                Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(
+                    &this.buf[..n],
+                )))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        let mut hint = hyper::body::SizeHint::new();
+        hint.set_exact(self.remaining);
+        hint
+    }
+}
+
+pub(super) async fn lookup_cache(
+    proxy: &Proxy,
+    ctx: &Ctx,
+    method: &Method,
+    bypass: bool,
+) -> Option<Found> {
+    let zone = proxy.cache.as_ref()?;
+    let mut span = trace::start_child("cache.lookup", SpanKind::Internal);
+    if span.is_recording() {
+        span.set_str("cache_zone", zone.name());
+    }
+    if bypass {
+        span.finish_with("bypass");
+        return None;
+    }
+    let Some(key) = ctx.cache_key.as_deref() else {
+        span.finish_with("bypass");
+        return None;
+    };
+    if !proxy.cache_methods.iter().any(|item| item == method) {
+        span.finish_with("bypass");
+        return None;
+    }
+    let found = zone.lookup(key, method != Method::HEAD).await;
+    let outcome = match &found {
+        None => "miss",
+        Some(found) if !found.fresh => "stale",
+        Some(found) if found.source == FoundSource::Hot => "hit_hot",
+        Some(_) => "hit_disk",
+    };
+    if let Some(found) = &found {
+        span.set_i64(
+            "body_len",
+            i64::try_from(found.body_len).unwrap_or(i64::MAX),
+        );
+    }
+    span.finish_with(outcome);
+    found
+}
+
+pub(super) fn response_from_cache(found: Found, method: &Method) -> Response<RespBody> {
+    let Found {
+        fresh: _,
+        status,
+        headers,
+        body,
+        body_len,
+        source: _,
+    } = found;
+    let body = if method == Method::HEAD {
+        empty_body()
+    } else {
+        match body {
+            FoundBody::Bytes(bytes) => full_bytes(bytes),
+            FoundBody::File(reader) => CacheFileBody::new(reader, body_len).boxed(),
+        }
+    };
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    if !response.headers().contains_key(header::CONTENT_LENGTH) {
+        if let Ok(value) = HeaderValue::from_str(&body_len.to_string()) {
+            response.headers_mut().insert(header::CONTENT_LENGTH, value);
+        }
+    }
+    response
+}
+
+pub(super) fn full_bytes(bytes: Bytes) -> RespBody {
+    http_body_util::Full::new(bytes)
+        .map_err(|err| match err {})
+        .boxed()
+}
+
+pub(super) struct CachePlan {
+    pub(super) zone: Arc<CacheZone>,
+    pub(super) key: String,
+    pub(super) ttl: Duration,
+    pub(super) headers: HeaderMap,
+    pub(super) status: u16,
+}
+
+pub(super) fn cache_plan(
+    proxy: &Proxy,
+    ctx: &Ctx,
+    method: &Method,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<CachePlan> {
+    if !matches!(method, &Method::GET | &Method::POST) {
+        return None;
+    }
+    if !proxy.cache_methods.iter().any(|item| item == method) {
+        return None;
+    }
+    if uncacheable(headers) {
+        return None;
+    }
+    let ttl = fresh_for(proxy, status.as_u16())?;
+    Some(CachePlan {
+        zone: Arc::clone(proxy.cache.as_ref()?),
+        key: ctx.cache_key.clone()?,
+        ttl,
+        headers: headers.clone(),
+        status: status.as_u16(),
+    })
+}
+
+pub(super) fn fresh_for(proxy: &Proxy, status: u16) -> Option<Duration> {
+    if proxy.cache_valid_explicit {
+        if let Some(rule) = proxy
+            .cache_valid
+            .iter()
+            .rev()
+            .find(|rule| rule.codes.contains(&status))
+        {
+            return Some(rule.time);
+        }
+        return proxy
+            .cache_valid
+            .iter()
+            .rev()
+            .find(|rule| rule.any)
+            .map(|rule| rule.time);
+    }
+    if status == 200 || status == 301 {
+        Some(Duration::from_secs(600))
+    } else {
+        None
+    }
+}
+
+pub(super) fn uncacheable(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::SET_COOKIE) {
+        return true;
+    }
+    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+        value.to_str().ok().is_some_and(|text| {
+            text.split(',').any(|part| {
+                let token = part.split('=').next().unwrap_or("").trim();
+                token.eq_ignore_ascii_case("no-store") || token.eq_ignore_ascii_case("private")
+            })
+        })
+    })
+}
+
+pub(super) const STREAM_WRITE_QUEUE: usize = 4;
+
+pub(super) struct StoreTrace {
+    pub(super) span: Option<Span>,
+}
+
+impl StoreTrace {
+    pub(super) fn start(zone: &str) -> Self {
+        let mut span = trace::start_child("cache.store", SpanKind::Internal);
+        if span.is_recording() {
+            span.set_str("cache_zone", zone);
+        }
+        Self { span: Some(span) }
+    }
+
+    pub(super) fn context(&self) -> Option<TraceContext> {
+        self.span
+            .as_ref()
+            .filter(|span| span.is_recording())
+            .map(Span::context)
+    }
+
+    pub(super) fn finish(
+        mut self,
+        outcome: &'static str,
+        error_kind: Option<&'static str>,
+        body_len: Option<u64>,
+        streamed: bool,
+    ) {
+        let Some(mut span) = self.span.take() else {
+            return;
+        };
+        if let Some(kind) = error_kind {
+            span.record_error(kind);
+        } else {
+            span.set_outcome(outcome);
+        }
+        if let Some(body_len) = body_len {
+            span.set_i64("body_len", i64::try_from(body_len).unwrap_or(i64::MAX));
+        }
+        span.set_bool("streamed", streamed);
+        span.finish_with(outcome);
+    }
+}
+
+pub(super) async fn with_optional_context<F: Future>(
+    context: Option<TraceContext>,
+    fut: F,
+) -> F::Output {
+    match context {
+        Some(context) => trace::in_context(context, fut).await,
+        None => fut.await,
+    }
+}
+
+pub(super) type StreamReserve =
+    Pin<Box<dyn Future<Output = Result<tokio::sync::mpsc::OwnedPermit<Bytes>, ()>> + Send + Sync>>;
+
+pub(super) struct PendingStreamSend {
+    pub(super) frame: Frame<Bytes>,
+    pub(super) bytes: Bytes,
+    pub(super) wait: StreamReserve,
+}
+
+pub(super) struct StreamStore {
+    pub(super) sender: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    pub(super) handle: Option<tokio::task::JoinHandle<()>>,
+    pub(super) finalize: Arc<AtomicBool>,
+    pub(super) pending: Option<PendingStreamSend>,
+    pub(super) expected: Option<u64>,
+    pub(super) sent: u64,
+}
+
+impl StreamStore {
+    pub(super) fn finish(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.finalize
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.pending = None;
+        self.sender.take();
+        self.handle.take()
+    }
+}
+
+pub(super) fn reserve_stream_send(sender: &tokio::sync::mpsc::Sender<Bytes>) -> StreamReserve {
+    let sender = sender.clone();
+    Box::pin(async move { sender.reserve_owned().await.map_err(|_| ()) })
+}
+
+pub(super) struct StreamFile {
+    pub(super) zone: Arc<CacheZone>,
+    pub(super) ticket: Option<StoreTicket>,
+    pub(super) file: Option<tokio::fs::File>,
+    pub(super) path: PathBuf,
+    pub(super) tmp: PathBuf,
+    pub(super) expected: Option<u64>,
+    pub(super) content_length_offset: Option<usize>,
+    pub(super) ttl_ms: u64,
+    pub(super) written: u64,
+    pub(super) tmp_active: bool,
+}
+
+impl Drop for StreamFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if self.tmp_active {
+            self.tmp_active = false;
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let tmp = self.tmp.clone();
+                runtime.spawn(async move {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                });
+            }
+        }
+        self.ticket.take();
+    }
+}
+
+pub(super) struct StreamSetup {
+    pub(super) zone: Arc<CacheZone>,
+    pub(super) path: PathBuf,
+    pub(super) tmp: PathBuf,
+    pub(super) header: Vec<u8>,
+    pub(super) total_size: u64,
+    pub(super) expected: Option<u64>,
+    pub(super) content_length_offset: Option<usize>,
+    pub(super) ttl_ms: u64,
+}
+
+pub(super) async fn prepare_stream_store(setup: StreamSetup) -> io::Result<StreamFile> {
+    let StreamSetup {
+        zone,
+        path,
+        tmp,
+        header,
+        total_size,
+        expected,
+        content_length_offset,
+        ttl_ms,
+    } = setup;
+    zone.ensure_index().await;
+    let mut ticket = zone.reserve_store(&path, total_size);
+    for victim in ticket.take_victims() {
+        let _ = tokio::fs::remove_file(&victim).await;
+    }
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::other("у cache-файла нет родителя"));
+    };
+    tokio::fs::create_dir_all(parent).await?;
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .await
+    {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = file.write_all(&header).await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    Ok(StreamFile {
+        zone,
+        ticket: Some(ticket),
+        file: Some(file),
+        path,
+        tmp,
+        expected,
+        content_length_offset,
+        ttl_ms,
+        written: 0,
+        tmp_active: true,
+    })
+}
+
+#[allow(dead_code)]
+pub(super) async fn run_stream_store(
+    setup: StreamSetup,
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    finalize: Arc<AtomicBool>,
+) {
+    run_stream_store_traced(setup, rx, finalize, None).await;
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StreamStoreOutcome {
+    Complete,
+    Error(&'static str),
+    Aborted,
+}
+
+pub(super) async fn run_stream_store_traced(
+    setup: StreamSetup,
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    finalize: Arc<AtomicBool>,
+    store_trace: Option<StoreTrace>,
+) {
+    let started = Instant::now();
+    let (outcome, body_len) = run_stream_store_inner(setup, rx, finalize).await;
+    crate::metrics::observe_duration(crate::metrics::HistogramKind::CacheStore, started);
+    let Some(store_trace) = store_trace else {
+        return;
+    };
+    match outcome {
+        StreamStoreOutcome::Complete => {
+            store_trace.finish("complete", None, body_len, true);
+        }
+        StreamStoreOutcome::Error(kind) => {
+            store_trace.finish("error", Some(kind), body_len, true);
+        }
+        StreamStoreOutcome::Aborted => {
+            store_trace.finish("aborted", None, body_len, true);
+        }
+    }
+}
+
+pub(super) async fn run_stream_store_inner(
+    setup: StreamSetup,
+    mut rx: tokio::sync::mpsc::Receiver<Bytes>,
+    finalize: Arc<AtomicBool>,
+) -> (StreamStoreOutcome, Option<u64>) {
+    let Ok(mut store) = prepare_stream_store(setup).await else {
+        return (StreamStoreOutcome::Error("io"), None);
+    };
+    let mut fail = None;
+    while let Some(bytes) = rx.recv().await {
+        let next = store.written.saturating_add(bytes.len() as u64);
+        if let Some(expected) = store.expected {
+            if next > expected {
+                fail = Some("limit");
+                break;
+            }
+        } else {
+            let cap = store.zone.max_size.unwrap_or(8 * 1024 * 1024);
+            let Some(ticket) = store.ticket.as_ref() else {
+                fail = Some("io");
+                break;
+            };
+            if ticket.size.saturating_add(bytes.len() as u64) > cap {
+                fail = Some("limit");
+                break;
+            }
+            let victims = match store.ticket.as_mut() {
+                Some(ticket) => match ticket.try_grow(bytes.len() as u64) {
+                    Some(victims) => victims,
+                    None => {
+                        fail = Some("limit");
+                        break;
+                    }
+                },
+                None => {
+                    fail = Some("io");
+                    break;
+                }
+            };
+            for victim in victims {
+                let _ = tokio::fs::remove_file(&victim).await;
+            }
+        }
+        let Some(file) = store.file.as_mut() else {
+            fail = Some("io");
+            break;
+        };
+        if file.write_all(&bytes).await.is_err() {
+            fail = Some("io");
+            break;
+        }
+        store.written = next;
+    }
+    if let Some(kind) = fail {
+        store.file.take();
+        return (StreamStoreOutcome::Error(kind), Some(store.written));
+    }
+    let complete = match store.expected {
+        Some(expected) => store.written == expected,
+        None => true,
+    };
+    if !finalize.load(std::sync::atomic::Ordering::Acquire) || !complete {
+        store.file.take();
+        return (StreamStoreOutcome::Aborted, Some(store.written));
+    }
+    let rewrite = {
+        let Some(file) = store.file.as_mut() else {
+            return (StreamStoreOutcome::Error("io"), Some(store.written));
+        };
+        let mut good = true;
+        if let Some(offset) = store.content_length_offset {
+            let Ok(offset) = u64::try_from(offset) else {
+                return (StreamStoreOutcome::Error("io"), Some(store.written));
+            };
+            let digits = format!("{:020}", store.written);
+            good = digits.len() == 20
+                && file.seek(SeekFrom::Start(offset)).await.is_ok()
+                && file.write_all(digits.as_bytes()).await.is_ok();
+        }
+        if good {
+            let fresh = now_ms().saturating_add(store.ttl_ms).to_le_bytes();
+            good =
+                file.seek(SeekFrom::Start(6)).await.is_ok() && file.write_all(&fresh).await.is_ok();
+        }
+        good
+    };
+    if !rewrite {
+        store.file.take();
+        return (StreamStoreOutcome::Error("io"), Some(store.written));
+    }
+    store.file.take();
+    if rename_over(&store.tmp, &store.path).await.is_err() {
+        return (StreamStoreOutcome::Error("io"), Some(store.written));
+    }
+    store.tmp_active = false;
+    let Some(ticket) = store.ticket.take() else {
+        return (StreamStoreOutcome::Error("io"), Some(store.written));
+    };
+    let cleanup = ticket.commit(SystemTime::now());
+    {
+        let mut state = lock(&store.zone.state);
+        state.remove_hot(&store.path);
+    }
+    for victim in cleanup {
+        let _ = tokio::fs::remove_file(&victim).await;
+    }
+    store.zone.log_stats("store_stream");
+    (StreamStoreOutcome::Complete, Some(store.written))
+}
+
+pub(super) struct StoreBody {
+    pub(super) inner: UpstreamBody,
+    pub(super) plan: Option<CachePlan>,
+    pub(super) store_trace: Option<StoreTrace>,
+    pub(super) stream: Option<StreamStore>,
+    pub(super) buf: Vec<u8>,
+    pub(super) need: Option<u64>,
+    pub(super) seen: u64,
+    pub(super) ended: bool,
+    pub(super) done: bool,
+    pub(super) write: Option<tokio::task::JoinHandle<()>>,
+    pub(super) held: Option<Frame<Bytes>>,
+}
+
+impl StoreBody {
+    pub(super) fn new(inner: UpstreamBody, plan: CachePlan) -> Self {
+        let need = inner.left;
+        let store_trace = Some(StoreTrace::start(plan.zone.name()));
+        let mut body = Self {
+            inner,
+            plan: Some(plan),
+            store_trace,
+            stream: None,
+            buf: Vec::new(),
+            need,
+            seen: 0,
+            ended: false,
+            done: false,
+            write: None,
+            held: None,
+        };
+        if need == Some(0) {
+            body.commit();
+        } else if let Some(len) = need {
+            let stream = body
+                .plan
+                .as_ref()
+                .is_some_and(|plan| len > plan.zone.hot_entry_limit());
+            if stream {
+                body.start_stream(Some(len));
+            }
+        } else {
+            body.start_stream(None);
+        }
+        body
+    }
+
+    pub(super) fn finish_store(
+        &mut self,
+        outcome: &'static str,
+        error_kind: Option<&'static str>,
+        body_len: Option<u64>,
+        streamed: bool,
+    ) {
+        if let Some(store_trace) = self.store_trace.take() {
+            store_trace.finish(outcome, error_kind, body_len, streamed);
+        }
+    }
+
+    pub(super) fn start_stream_fail(&mut self, kind: &'static str) -> bool {
+        self.plan = None;
+        self.finish_store("error", Some(kind), None, true);
+        false
+    }
+
+    pub(super) fn start_stream(&mut self, body_len: Option<u64>) -> bool {
+        let Some(plan) = self.plan.as_ref() else {
+            return false;
+        };
+        let zone = Arc::clone(&plan.zone);
+        let key = plan.key.clone();
+        let status = plan.status;
+        let ttl = plan.ttl;
+        let mut headers = plan.headers.clone();
+        headers.remove(header::TRANSFER_ENCODING);
+        let extra = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let fresh = now_ms().saturating_add(extra);
+        let cap = zone.max_size.unwrap_or(8 * 1024 * 1024);
+        let (header, total_size, content_length_offset) = if let Some(len) = body_len {
+            let Ok(length) = HeaderValue::from_str(&len.to_string()) else {
+                return self.start_stream_fail("encode");
+            };
+            headers.insert(header::CONTENT_LENGTH, length);
+            let Some(header) = encode_header(status, fresh, &headers) else {
+                return self.start_stream_fail("encode");
+            };
+            let Ok(header_len) = u64::try_from(header.len()) else {
+                return self.start_stream_fail("encode");
+            };
+            let Some(total_size) = header_len.checked_add(len) else {
+                return self.start_stream_fail("limit");
+            };
+            let fits = if zone.max_size.is_some() {
+                total_size <= cap
+            } else {
+                len <= cap
+            };
+            if !fits {
+                return self.start_stream_fail("limit");
+            }
+            (header, total_size, None)
+        } else {
+            const PLACEHOLDER: &str = "00000000000000000000";
+            let placeholder = HeaderValue::from_static(PLACEHOLDER);
+            headers.insert(header::CONTENT_LENGTH, placeholder);
+            let Some(header) = encode_header(status, fresh, &headers) else {
+                return self.start_stream_fail("encode");
+            };
+            let Some(offset) = content_length_value_offset(&header) else {
+                return self.start_stream_fail("encode");
+            };
+            let Ok(header_len) = u64::try_from(header.len()) else {
+                return self.start_stream_fail("encode");
+            };
+            if header_len > cap {
+                return self.start_stream_fail("limit");
+            }
+            (header, header_len, Some(offset))
+        };
+        let hash = cache_hash(&key);
+        let Some(path) = zone.file_path(&hash) else {
+            return self.start_stream_fail("encode");
+        };
+        let Some(parent) = path.parent() else {
+            return self.start_stream_fail("encode");
+        };
+        let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{hash}.{}.{serial}.tmp", std::process::id()));
+        if !tmp.starts_with(&zone.path) {
+            return self.start_stream_fail("encode");
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.start_stream_fail("no_runtime");
+        };
+        self.plan = None;
+        let store_trace = self.store_trace.take();
+        let trace_context = store_trace.as_ref().and_then(StoreTrace::context);
+        let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_WRITE_QUEUE);
+        let finalize = Arc::new(AtomicBool::new(false));
+        let handle = runtime.spawn(with_optional_context(
+            trace_context,
+            run_stream_store_traced(
+                StreamSetup {
+                    zone: Arc::clone(&zone),
+                    path,
+                    tmp,
+                    header,
+                    total_size,
+                    expected: body_len,
+                    content_length_offset,
+                    ttl_ms: extra,
+                },
+                receiver,
+                Arc::clone(&finalize),
+                store_trace,
+            ),
+        ));
+        self.stream = Some(StreamStore {
+            sender: Some(sender),
+            handle: Some(handle),
+            finalize,
+            pending: None,
+            expected: body_len,
+            sent: 0,
+        });
+        true
+    }
+
+    pub(super) fn commit(&mut self) {
+        if self.done {
+            return;
+        }
+        let filled = self.need.is_some_and(|need| self.buf.len() as u64 == need);
+        if self.need.is_some_and(|need| self.buf.len() as u64 > need) {
+            self.done = true;
+            self.plan = None;
+            self.buf.clear();
+            let seen = self.seen;
+            self.finish_store("error", Some("limit"), Some(seen), false);
+            return;
+        }
+        if !self.ended && !filled {
+            return;
+        }
+        if self.need.is_some() && !filled {
+            self.done = true;
+            self.plan = None;
+            let seen = self.seen;
+            self.finish_store("error", Some("upstream_reset"), Some(seen), false);
+            return;
+        }
+        let Some(plan) = self.plan.take() else {
+            self.done = true;
+            let seen = self.seen;
+            self.finish_store("aborted", None, Some(seen), false);
+            return;
+        };
+        self.done = true;
+        let mut headers = plan.headers;
+        headers.remove(header::TRANSFER_ENCODING);
+        if let Ok(value) = HeaderValue::from_str(&self.buf.len().to_string()) {
+            headers.insert(header::CONTENT_LENGTH, value);
+        }
+        let extra = u64::try_from(plan.ttl.as_millis()).unwrap_or(u64::MAX);
+        let fresh = now_ms().saturating_add(extra);
+        if let Some(bytes) = encode_entry(plan.status, fresh, &headers, &self.buf) {
+            let bytes = Bytes::from(bytes);
+            let zone = plan.zone;
+            let key = plan.key;
+            let body_len = self.buf.len() as u64;
+            // Запись идёт отдельной задачей через tokio::fs. Заголовок тела,
+            // который её запустил, не отдаётся до завершения записи, поэтому
+            // следующий запрос после полностью прочитанного ответа уже видит
+            // cache hit, как и при прежнем синхронном store.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let store_trace = self.store_trace.take();
+                let trace_context = store_trace.as_ref().and_then(StoreTrace::context);
+                self.write = Some(runtime.spawn(with_optional_context(
+                    trace_context,
+                    async move {
+                        let result = zone.store_encoded_result(&key, bytes).await;
+                        if let Some(store_trace) = store_trace {
+                            match result {
+                                Ok(()) => {
+                                    store_trace.finish("complete", None, Some(body_len), false);
+                                }
+                                Err(kind) => {
+                                    store_trace.finish("error", Some(kind), Some(body_len), false);
+                                }
+                            }
+                        }
+                    },
+                )));
+            } else {
+                self.finish_store("error", Some("no_runtime"), Some(body_len), false);
+            }
+        } else {
+            let body_len = self.buf.len() as u64;
+            self.finish_store("error", Some("encode"), Some(body_len), false);
+        }
+    }
+
+    pub(super) fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(handle) = self.write.as_mut() else {
+            return Poll::Ready(());
+        };
+        if Pin::new(handle).poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.write = None;
+        Poll::Ready(())
+    }
+}
+
+impl Drop for StoreBody {
+    fn drop(&mut self) {
+        self.commit();
+        let seen = self.seen;
+        self.finish_store("aborted", None, Some(seen), false);
+    }
+}
+
+impl Body for StoreBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(frame) = this.held.take() {
+                if this.poll_write(cx).is_pending() {
+                    this.held = Some(frame);
+                    return Poll::Pending;
+                }
+                return Poll::Ready(Some(Ok(frame)));
+            }
+            let mut stream_result: Option<Result<Frame<Bytes>, Frame<Bytes>>> = None;
+            let mut finalize_frame: Option<Frame<Bytes>> = None;
+            if let Some(stream) = this.stream.as_mut() {
+                if let Some(pending) = stream.pending.as_mut() {
+                    match pending.wait.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(permit)) => {
+                            let pending = stream.pending.take().expect("pending checked");
+                            let len = pending.bytes.len() as u64;
+                            permit.send(pending.bytes);
+                            stream.sent = stream.sent.saturating_add(len);
+                            if stream
+                                .expected
+                                .is_some_and(|expected| stream.sent >= expected)
+                            {
+                                finalize_frame = Some(pending.frame);
+                            } else {
+                                stream_result = Some(Ok(pending.frame));
+                            }
+                        }
+                        Poll::Ready(Err(())) => {
+                            let pending = stream.pending.take().expect("pending checked");
+                            stream_result = Some(Err(pending.frame));
+                        }
+                    }
+                }
+            }
+            if let Some(frame) = finalize_frame {
+                if let Some(mut stream) = this.stream.take() {
+                    this.write = stream.finish();
+                }
+                this.held = Some(frame);
+                continue;
+            }
+            if let Some(result) = stream_result {
+                match result {
+                    Ok(frame) => return Poll::Ready(Some(Ok(frame))),
+                    Err(frame) => {
+                        // Писатель недоступен (ошибка диска/канала): прекращаем
+                        // кэшировать, но ответ клиенту не ломаем.
+                        this.stream = None;
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                }
+            }
+            if this.ended {
+                if this.poll_write(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.ended = true;
+                    if let Some(mut stream) = this.stream.take() {
+                        if stream.expected.is_none()
+                            || stream
+                                .expected
+                                .is_some_and(|expected| stream.sent >= expected)
+                        {
+                            this.write = stream.finish();
+                        }
+                    } else {
+                        this.commit();
+                    }
+                    if this.poll_write(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    let data = frame.data_ref().cloned();
+                    if let Some(data) = data {
+                        this.seen = this.seen.saturating_add(data.len() as u64);
+                        let stream_send = this
+                            .stream
+                            .as_ref()
+                            .and_then(|stream| stream.sender.as_ref())
+                            .map(reserve_stream_send);
+                        if let Some(wait) = stream_send {
+                            let stream = this.stream.as_mut().expect("sender checked");
+                            stream.pending = Some(PendingStreamSend {
+                                frame,
+                                bytes: data,
+                                wait,
+                            });
+                            continue;
+                        }
+                        if this.stream.is_some() {
+                            this.stream = None;
+                            return Poll::Ready(Some(Ok(frame)));
+                        }
+                        if let Some(plan) = &this.plan {
+                            let cap = plan.zone.max_size.unwrap_or(8 * 1024 * 1024);
+                            if this.buf.len() as u64 + data.len() as u64 > cap {
+                                this.plan = None;
+                                this.buf.clear();
+                                let seen = this.seen;
+                                this.finish_store("error", Some("limit"), Some(seen), false);
+                            } else {
+                                this.buf.extend_from_slice(&data);
+                            }
+                        }
+                        this.commit();
+                        if this.poll_write(cx).is_pending() {
+                            this.held = Some(frame);
+                            return Poll::Pending;
+                        }
+                    }
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.stream = None;
+                    this.plan = None;
+                    this.buf.clear();
+                    this.done = true;
+                    let seen = this.seen;
+                    this.finish_store("aborted", None, Some(seen), false);
+                    return Poll::Ready(Some(Err(err)));
+                }
+            }
+        }
+    }
+}
+
+impl CacheZone {
+    pub(super) async fn ensure_index(&self) {
+        self.ready.get_or_init(|| self.scan_index()).await;
+    }
+
+    pub(super) async fn scan_index(&self) {
+        let mut found: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut stack = vec![self.path.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            loop {
+                let Ok(Some(entry)) = entries.next_entry().await else {
+                    break;
+                };
+                let file_type = match entry.file_type().await {
+                    Ok(file_type) => file_type,
+                    Err(_) => continue,
+                };
+                if file_type.is_dir() {
+                    stack.push(entry.path());
+                    continue;
+                }
+                if !entry.file_name().to_str().is_some_and(is_hash_name) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata().await else {
+                    continue;
+                };
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                found.push((entry.path(), meta.len(), modified));
+            }
+        }
+        let mut state = lock(&self.state);
+        state.entries.clear();
+        state.total = 0;
+        for (path, len, modified) in found {
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let generation = state.next_generation;
+            if state
+                .entries
+                .insert(
+                    path,
+                    CachedFile {
+                        len,
+                        modified,
+                        generation,
+                    },
+                )
+                .is_none()
+            {
+                state.total = state.total.saturating_add(len);
+            }
+        }
+    }
+
+    pub(super) fn lookup_hot(&self, path: &Path, want_body: bool) -> Option<Found> {
+        let mut state = lock(&self.state);
+        if let Some(inactive) = self.inactive {
+            let expired = state
+                .hot
+                .get(path)
+                .is_some_and(|entry| entry.accessed.elapsed().unwrap_or_default() > inactive);
+            if expired {
+                if let Some(old) = state.hot.remove(path) {
+                    state.hot_bytes = state.hot_bytes.saturating_sub(old.body_len);
+                    state.hot_expired = state.hot_expired.saturating_add(1);
+                }
+                return None;
+            }
+        }
+        if !state.hot.contains_key(path) {
+            return None;
+        }
+        let tick = state.tick.saturating_add(1);
+        state.tick = tick;
+        let (status, fresh_until, headers, body, body_len) = {
+            let entry = state.hot.get_mut(path).expect("hot entry checked above");
+            entry.last_used = tick;
+            entry.accessed = SystemTime::now();
+            let body = if want_body {
+                entry.body.clone()
+            } else {
+                Bytes::new()
+            };
+            (
+                entry.status,
+                entry.fresh_until,
+                entry.headers.clone(),
+                body,
+                entry.body_len,
+            )
+        };
+        state.hot_hits = state.hot_hits.saturating_add(1);
+        drop(state);
+        Some(Found {
+            fresh: now_ms() < fresh_until,
+            status,
+            headers,
+            body: FoundBody::Bytes(body),
+            body_len,
+            source: FoundSource::Hot,
+        })
+    }
+
+    pub(super) async fn lookup(&self, key: &str, want_body: bool) -> Option<Found> {
+        let started = Instant::now();
+        let found = self.lookup_inner(key, want_body).await;
+        crate::metrics::observe_duration(crate::metrics::HistogramKind::CacheLookup, started);
+        found
+    }
+
+    pub(super) async fn lookup_inner(&self, key: &str, want_body: bool) -> Option<Found> {
+        let path = self.file_path(&cache_hash(key))?;
+        if let Some(found) = self.lookup_hot(&path, want_body) {
+            self.log_stats("hot_hit");
+            return Some(found);
+        }
+        self.ensure_index().await;
+        let observed = self.entry_generation(&path);
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(_) => {
+                self.forget_if(&path, observed);
+                return None;
+            }
+        };
+        let meta = match file.metadata().await {
+            Ok(meta) => meta,
+            Err(_) => {
+                self.forget_if(&path, observed);
+                return None;
+            }
+        };
+        if let Some(inactive) = self.inactive {
+            let age = meta.modified().ok()?.elapsed().unwrap_or_default();
+            if age > inactive {
+                self.discard_entry(&path, observed).await;
+                return None;
+            }
+        }
+        let file_len = meta.len();
+        let mut reader = BufReader::new(file);
+        let Some(header) = read_entry_header(&mut reader).await else {
+            self.discard_entry(&path, observed).await;
+            return None;
+        };
+        let EntryHeader {
+            status,
+            fresh_until,
+            mut headers,
+            body_offset,
+        } = header;
+        let Some(body_len) = file_len.checked_sub(body_offset) else {
+            self.discard_entry(&path, observed).await;
+            return None;
+        };
+        let Some(declared) = declared_content_length(&headers) else {
+            self.discard_entry(&path, observed).await;
+            return None;
+        };
+        if declared.is_some_and(|len| len != body_len) {
+            self.discard_entry(&path, observed).await;
+            return None;
+        }
+        if declared.is_some() {
+            if let Ok(value) = HeaderValue::from_str(&body_len.to_string()) {
+                headers.insert(header::CONTENT_LENGTH, value);
+            }
+        }
+        let warm = want_body && body_len <= self.hot_entry_limit();
+        let body = if !want_body {
+            drop(reader);
+            FoundBody::Bytes(Bytes::new())
+        } else if warm || body_len <= CACHE_STREAM_THRESHOLD {
+            let Ok(len) = usize::try_from(body_len) else {
+                self.discard_entry(&path, observed).await;
+                return None;
+            };
+            let mut bytes = vec![0u8; len];
+            if reader.read_exact(&mut bytes).await.is_err() {
+                self.discard_entry(&path, observed).await;
+                return None;
+            }
+            FoundBody::Bytes(Bytes::from(bytes))
+        } else {
+            FoundBody::File(reader)
+        };
+        let hot_seed = if warm {
+            match &body {
+                FoundBody::Bytes(bytes) => {
+                    Some((status, fresh_until, headers.clone(), bytes.clone()))
+                }
+                FoundBody::File(_) => None,
+            }
+        } else {
+            None
+        };
+        let modified = if touch(&path).await.is_ok() {
+            SystemTime::now()
+        } else {
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+        };
+        self.note_disk_hit(&path, observed, modified, hot_seed);
+        self.log_stats("disk_hit");
+        Some(Found {
+            fresh: now_ms() < fresh_until,
+            status,
+            headers,
+            body,
+            body_len,
+            source: FoundSource::Disk,
+        })
+    }
+
+    pub(super) async fn discard_entry(&self, path: &Path, observed: Option<u64>) {
+        if self.forget_if(path, observed) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) async fn store_encoded(self: &Arc<Self>, key: &str, entry: Bytes) {
+        let _ = self.store_encoded_result(key, entry).await;
+    }
+
+    pub(super) async fn store_encoded_result(
+        self: &Arc<Self>,
+        key: &str,
+        entry: Bytes,
+    ) -> Result<(), &'static str> {
+        let started = Instant::now();
+        let result = self.store_encoded_inner(key, entry).await;
+        crate::metrics::observe_duration(crate::metrics::HistogramKind::CacheStore, started);
+        result
+    }
+
+    pub(super) async fn store_encoded_inner(
+        self: &Arc<Self>,
+        key: &str,
+        entry: Bytes,
+    ) -> Result<(), &'static str> {
+        let size = entry.len() as u64;
+        if size == 0 || self.max_size.is_some_and(|max| size > max) {
+            return Err("limit");
+        }
+        let hash = cache_hash(key);
+        let Some(path) = self.file_path(&hash) else {
+            return Err("encode");
+        };
+        // Метаданные и срез тела для hot-слоя берём из тех же Bytes, что
+        // пишем на диск; тело не копируется. Кладём в RAM только после
+        // успешного rename+commit ниже.
+        let hot_seed = {
+            let mut slice: &[u8] = entry.as_ref();
+            if let Some(header) = read_entry_header(&mut slice).await {
+                match usize::try_from(header.body_offset) {
+                    Ok(offset) if offset <= entry.len() => {
+                        let body_len = (entry.len() - offset) as u64;
+                        let valid = match declared_content_length(&header.headers) {
+                            Some(None) => true,
+                            Some(Some(len)) => len == body_len,
+                            None => false,
+                        };
+                        if valid {
+                            Some((header.status, header.fresh_until, header.headers, offset))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        self.ensure_index().await;
+        let mut ticket = self.reserve_store(&path, size);
+        for victim in ticket.take_victims() {
+            let _ = tokio::fs::remove_file(&victim).await;
+        }
+        let Some(parent) = path.parent() else {
+            return Err("encode");
+        };
+        if tokio::fs::create_dir_all(parent).await.is_err() {
+            return Err("io");
+        }
+        // Уникальный временный файл: два одновременных store одного ключа не
+        // должны писать в один и тот же tmp и портить друг другу запись.
+        let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{hash}.{}.{serial}.tmp", std::process::id()));
+        if !tmp.starts_with(&self.path) {
+            return Err("encode");
+        }
+        if tokio::fs::write(&tmp, entry.as_ref()).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err("io");
+        }
+        if rename_over(&tmp, &path).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err("io");
+        }
+        let cleanup = ticket.commit(SystemTime::now());
+        if let Some((status, fresh_until, headers, body_offset)) = hot_seed {
+            let body = entry.slice(body_offset..);
+            let mut state = lock(&self.state);
+            state.insert_hot(
+                self.declared,
+                path.clone(),
+                status,
+                fresh_until,
+                headers,
+                body,
+            );
+        } else {
+            // Успешный store всегда заменяет старую hot-запись; если entry
+            // не разобрался для hot, старую RAM-копию всё равно убираем.
+            let mut state = lock(&self.state);
+            state.remove_hot(&path);
+        }
+        for victim in cleanup {
+            let _ = tokio::fs::remove_file(&victim).await;
+        }
+        self.log_stats("store");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn store(self: &Arc<Self>, key: &str, bytes: &[u8]) {
+        self.store_encoded(key, Bytes::copy_from_slice(bytes)).await;
+    }
+
+    /// Резервирует место в учёте до записи на диск. Возвращает билет, который
+    /// освобождает резерв при отмене/ошибке и обновляет индекс после rename.
+    pub(super) fn reserve_store(self: &Arc<Self>, dest: &Path, size: u64) -> StoreTicket {
+        let mut state = lock(&self.state);
+        let mut victims = Vec::new();
+        if let Some(inactive) = self.inactive {
+            let now = SystemTime::now();
+            let expired: Vec<PathBuf> = state
+                .entries
+                .iter()
+                .filter(|(path, file)| {
+                    path.as_path() != dest
+                        && now.duration_since(file.modified).unwrap_or_default() > inactive
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in expired {
+                if let Some(old) = state.entries.remove(&path) {
+                    state.total = state.total.saturating_sub(old.len);
+                    victims.push(path);
+                }
+            }
+        }
+        if let Some(old) = state.entries.remove(dest) {
+            state.total = state.total.saturating_sub(old.len);
+            victims.push(dest.to_path_buf());
+        }
+        if let Some(max) = self.max_size {
+            while state
+                .total
+                .saturating_add(state.pending)
+                .saturating_add(size)
+                > max
+            {
+                let Some((path, len)) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, file)| file.modified)
+                    .map(|(path, file)| (path.clone(), file.len))
+                else {
+                    break;
+                };
+                state.entries.remove(&path);
+                state.total = state.total.saturating_sub(len);
+                victims.push(path);
+            }
+        }
+        state.pending = state.pending.saturating_add(size);
+        StoreTicket {
+            zone: Arc::clone(self),
+            path: dest.to_path_buf(),
+            size,
+            active: true,
+            victims,
+        }
+    }
+
+    pub(super) fn entry_generation(&self, path: &Path) -> Option<u64> {
+        lock(&self.state)
+            .entries
+            .get(path)
+            .map(|file| file.generation)
+    }
+
+    /// Снимает запись индекса, только если её не успел заменить параллельный
+    /// store/lookup. Возвращает true, только если отслеживаемая запись
+    /// действительно снята: только тогда вызывающий может удалить файл.
+    pub(super) fn forget_if(&self, path: &Path, observed: Option<u64>) -> bool {
+        let mut state = lock(&self.state);
+        if state.entries.get(path).map(|file| file.generation) != observed {
+            return false;
+        }
+        if let Some(old) = state.entries.remove(path) {
+            state.total = state.total.saturating_sub(old.len);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn note_disk_hit(
+        &self,
+        path: &Path,
+        observed: Option<u64>,
+        modified: SystemTime,
+        hot: Option<(u16, u64, HeaderMap, Bytes)>,
+    ) {
+        let mut state = lock(&self.state);
+        state.disk_hits = state.disk_hits.saturating_add(1);
+        if state.entries.get(path).map(|file| file.generation) != observed {
+            return;
+        }
+        let next = state.next_generation.wrapping_add(1);
+        let updated = if let Some(file) = state.entries.get_mut(path) {
+            file.modified = modified;
+            file.generation = next;
+            true
+        } else {
+            false
+        };
+        if updated {
+            state.next_generation = next;
+            if let Some((status, fresh_until, headers, body)) = hot {
+                state.insert_hot(
+                    self.declared,
+                    path.to_path_buf(),
+                    status,
+                    fresh_until,
+                    headers,
+                    body,
+                );
+            }
+        }
+    }
+
+    pub(super) fn file_path(&self, hash: &str) -> Option<PathBuf> {
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let hash = hash.to_ascii_lowercase();
+        let mut cursor = hash.len();
+        let mut path = self.path.clone();
+        for level in &self.levels {
+            let width = usize::from(*level);
+            if cursor < width {
+                return None;
+            }
+            cursor -= width;
+            path.push(&hash[cursor..cursor + width]);
+        }
+        path.push(&hash);
+        if path.starts_with(&self.path) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) struct StoreTicket {
+    pub(super) zone: Arc<CacheZone>,
+    pub(super) path: PathBuf,
+    pub(super) size: u64,
+    pub(super) active: bool,
+    pub(super) victims: Vec<PathBuf>,
+}
+
+impl StoreTicket {
+    pub(super) fn take_victims(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.victims)
+    }
+
+    /// Увеличивает резерв на `add` байт для потоковой записи неизвестной длины.
+    /// Возвращает файлы-жертвы, которые нужно удалить после освобождения lock.
+    pub(super) fn try_grow(&mut self, add: u64) -> Option<Vec<PathBuf>> {
+        if add == 0 {
+            return Some(Vec::new());
+        }
+        let mut state = lock(&self.zone.state);
+        let new_size = self.size.checked_add(add)?;
+        let mut victims = Vec::new();
+        if let Some(max) = self.zone.max_size {
+            if new_size > max {
+                return None;
+            }
+            let need = state
+                .total
+                .saturating_add(state.pending)
+                .saturating_add(add);
+            if need > max {
+                let evictable: u64 = state
+                    .entries
+                    .iter()
+                    .filter(|(path, _)| path.as_path() != self.path.as_path())
+                    .map(|(_, file)| file.len)
+                    .sum();
+                if need.saturating_sub(evictable) > max {
+                    return None;
+                }
+            }
+            while state
+                .total
+                .saturating_add(state.pending)
+                .saturating_add(add)
+                > max
+            {
+                let Some((path, len)) = state
+                    .entries
+                    .iter()
+                    .filter(|(path, _)| path.as_path() != self.path.as_path())
+                    .min_by_key(|(_, file)| file.modified)
+                    .map(|(path, file)| (path.clone(), file.len))
+                else {
+                    break;
+                };
+                state.entries.remove(&path);
+                state.total = state.total.saturating_sub(len);
+                victims.push(path);
+            }
+        }
+        state.pending = state.pending.saturating_add(add);
+        self.size = new_size;
+        Some(victims)
+    }
+
+    pub(super) fn commit(mut self, modified: SystemTime) -> Vec<PathBuf> {
+        let mut state = lock(&self.zone.state);
+        state.pending = state.pending.saturating_sub(self.size);
+        state.next_generation = state.next_generation.wrapping_add(1);
+        let generation = state.next_generation;
+        if let Some(old) = state.entries.insert(
+            self.path.clone(),
+            CachedFile {
+                len: self.size,
+                modified,
+                generation,
+            },
+        ) {
+            state.total = state.total.saturating_sub(old.len);
+        }
+        state.total = state.total.saturating_add(self.size);
+        let mut cleanup = Vec::new();
+        if let Some(max) = self.zone.max_size {
+            // Пока другие store ещё пишут (pending), сумма может превышать
+            // max; каждый commit подчищает уже записанные файлы, поэтому
+            // после завершения всех записей сумма снова не больше max.
+            // Только что записанный self.path жертвой не выбирается: его
+            // удаление могло бы гоняться с параллельным store того же ключа.
+            while state.total.saturating_add(state.pending) > max {
+                let Some((path, len)) = state
+                    .entries
+                    .iter()
+                    .filter(|(path, _)| path.as_path() != self.path.as_path())
+                    .min_by_key(|(_, file)| file.modified)
+                    .map(|(path, file)| (path.clone(), file.len))
+                else {
+                    break;
+                };
+                state.entries.remove(&path);
+                state.total = state.total.saturating_sub(len);
+                cleanup.push(path);
+            }
+        }
+        self.active = false;
+        cleanup
+    }
+}
+
+impl Drop for StoreTicket {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = lock(&self.zone.state);
+        state.pending = state.pending.saturating_sub(self.size);
+    }
+}
+
+pub(super) static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn is_hash_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn cache_hash(key: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+pub(super) async fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    match tokio::fs::rename(from, to).await {
+        Ok(()) => Ok(()),
+        Err(_) if cfg!(windows) => {
+            let _ = tokio::fs::remove_file(to).await;
+            tokio::fs::rename(from, to).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) async fn touch(path: &Path) -> io::Result<()> {
+    let file = tokio::fs::OpenOptions::new().write(true).open(path).await?;
+    file.set_modified(SystemTime::now()).await
+}
+
+pub(super) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(super) fn encode_header(status: u16, fresh_until: u64, headers: &HeaderMap) -> Option<Vec<u8>> {
+    if headers.len() > usize::from(u16::MAX) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"NGC1");
+    buf.extend_from_slice(&status.to_le_bytes());
+    buf.extend_from_slice(&fresh_until.to_le_bytes());
+    buf.extend_from_slice(&(headers.len() as u16).to_le_bytes());
+    for (name, value) in headers.iter() {
+        let name = name.as_str().as_bytes();
+        let value = value.as_bytes();
+        if name.len() > usize::from(u16::MAX) || value.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        buf.extend_from_slice(value);
+    }
+    Some(buf)
+}
+
+pub(super) fn encode_entry(
+    status: u16,
+    fresh_until: u64,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    let mut buf = encode_header(status, fresh_until, headers)?;
+    buf.extend_from_slice(body);
+    Some(buf)
+}
+
+pub(super) fn content_length_value_offset(header: &[u8]) -> Option<usize> {
+    if header.len() < 16 || &header[..4] != b"NGC1" {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes(header[14..16].try_into().ok()?));
+    let mut pos = 16;
+    for _ in 0..count {
+        if header.len() - pos < 2 {
+            return None;
+        }
+        let name_len = usize::from(u16::from_le_bytes(header[pos..pos + 2].try_into().ok()?));
+        pos += 2;
+        if header.len() - pos < name_len + 2 {
+            return None;
+        }
+        let name = &header[pos..pos + name_len];
+        pos += name_len;
+        let value_len = usize::from(u16::from_le_bytes(header[pos..pos + 2].try_into().ok()?));
+        pos += 2;
+        if header.len() - pos < value_len {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(b"content-length") {
+            return Some(pos);
+        }
+        pos += value_len;
+    }
+    None
+}
+
+pub(super) struct EntryHeader {
+    pub(super) status: u16,
+    pub(super) fresh_until: u64,
+    pub(super) headers: HeaderMap,
+    pub(super) body_offset: u64,
+}
+
+/// Читает только заголовочную часть cache-entry из уже открытого файла.
+/// Тело остаётся в reader и для больших записей отдаётся потоком.
+pub(super) async fn read_entry_header<R: AsyncRead + Unpin>(reader: &mut R) -> Option<EntryHeader> {
+    let mut offset = 0u64;
+    let mut head = [0u8; 16];
+    reader.read_exact(&mut head).await.ok()?;
+    offset = offset.checked_add(16)?;
+    if &head[..4] != b"NGC1" {
+        return None;
+    }
+    let status = u16::from_le_bytes(head[4..6].try_into().ok()?);
+    let fresh_until = u64::from_le_bytes(head[6..14].try_into().ok()?);
+    let count = usize::from(u16::from_le_bytes(head[14..16].try_into().ok()?));
+    let mut headers = HeaderMap::new();
+    let mut short = [0u8; 2];
+    for _ in 0..count {
+        reader.read_exact(&mut short).await.ok()?;
+        offset = offset.checked_add(2)?;
+        let name_len = usize::from(u16::from_le_bytes(short));
+        let mut name = vec![0u8; name_len];
+        reader.read_exact(&mut name).await.ok()?;
+        offset = offset.checked_add(name_len as u64)?;
+        reader.read_exact(&mut short).await.ok()?;
+        offset = offset.checked_add(2)?;
+        let value_len = usize::from(u16::from_le_bytes(short));
+        let mut value = vec![0u8; value_len];
+        reader.read_exact(&mut value).await.ok()?;
+        offset = offset.checked_add(value_len as u64)?;
+        let name = HeaderName::from_bytes(&name).ok()?;
+        let value = HeaderValue::from_bytes(&value).ok()?;
+        headers.append(name, value);
+    }
+    Some(EntryHeader {
+        status,
+        fresh_until,
+        headers,
+        body_offset: offset,
+    })
+}
+
+/// `None` — заголовок Content-Length некорректен или противоречив; иначе
+/// `Some(None)` — его нет, `Some(Some(len))` — заявленная длина тела.
+pub(super) fn declared_content_length(headers: &HeaderMap) -> Option<Option<u64>> {
+    let mut declared = None;
+    for value in headers.get_all(header::CONTENT_LENGTH).iter() {
+        let len = value.to_str().ok()?.trim().parse::<u64>().ok()?;
+        if declared.is_some_and(|old| old != len) {
+            return None;
+        }
+        declared = Some(len);
+    }
+    Some(declared)
+}

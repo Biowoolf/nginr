@@ -1,0 +1,389 @@
+use super::*;
+
+impl Proxy {
+    /// Ключ keepalive-пула: выбранный адрес плюс схема и полный TLS-профиль
+    /// (id профиля покрывает версии, доверие/verifier, ALPN, SNI и mTLS;
+    /// имя и флаги продублированы явно). Для plain HTTP профиль пустой.
+    pub(super) fn pool_key(&self, addr: SocketAddr) -> PoolKey {
+        match &self.tls {
+            Some(tls) => PoolKey {
+                addr,
+                secure: true,
+                profile_id: tls.id,
+                server_name: tls.name_label.clone(),
+                verify: tls.verify,
+                mtls: tls.mtls,
+            },
+            None => PoolKey {
+                addr,
+                secure: false,
+                profile_id: 0,
+                server_name: String::new(),
+                verify: false,
+                mtls: false,
+            },
+        }
+    }
+}
+
+pub(super) struct Idle {
+    pub(super) key: PoolKey,
+    pub(super) sender: hyper::client::conn::http1::SendRequest<ReqBody>,
+}
+
+impl std::fmt::Debug for Idle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Idle")
+            .field("addr", &self.key.addr)
+            .finish()
+    }
+}
+
+/// Полный ключ переиспользуемого HTTP/1.1-соединения. TLS-профили с разным
+/// доверием, именем, SNI, версиями или клиентским сертификатом не смешиваются;
+/// plain HTTP и TLS на одном адресе — тоже.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PoolKey {
+    pub(super) addr: SocketAddr,
+    pub(super) secure: bool,
+    pub(super) profile_id: u64,
+    pub(super) server_name: String,
+    pub(super) verify: bool,
+    pub(super) mtls: bool,
+}
+
+impl Group {
+    pub(super) fn pools(&self) -> bool {
+        self.keepalive > 0
+    }
+
+    pub(super) fn acquire(
+        &self,
+        key: &PoolKey,
+    ) -> Option<hyper::client::conn::http1::SendRequest<ReqBody>> {
+        if self.keepalive == 0 {
+            return None;
+        }
+        let mut pool = lock(&self.pool);
+        while let Some(pos) = pool.iter().position(|idle| idle.key == *key) {
+            let Some(idle) = pool.remove(pos) else {
+                continue;
+            };
+            if !idle.sender.is_closed() && idle.sender.is_ready() {
+                return Some(idle.sender);
+            }
+        }
+        None
+    }
+
+    pub(super) fn release(
+        &self,
+        key: PoolKey,
+        sender: hyper::client::conn::http1::SendRequest<ReqBody>,
+    ) -> bool {
+        if self.keepalive == 0 || sender.is_closed() || !sender.is_ready() {
+            return false;
+        }
+        let mut pool = lock(&self.pool);
+        if pool.len() >= self.keepalive as usize {
+            return false;
+        }
+        pool.push_back(Idle { key, sender });
+        true
+    }
+}
+
+pub(super) struct Shut {
+    pub(super) shared: SharedUpstream,
+    pub(super) armed: bool,
+}
+
+impl Drop for Shut {
+    fn drop(&mut self) {
+        if self.armed {
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let _ = self.shared.poll_shutdown(&mut cx);
+        }
+    }
+}
+
+pub(super) fn shut_upstream(shared: &SharedUpstream) {
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let _ = shared.poll_shutdown(&mut cx);
+}
+
+/// Общий владеемый транспорт upstream: plain TCP или TLS поверх него. `Shut`
+/// держит клон и при необходимости шлёт close_notify через TLS-половину, а не
+/// закрывает голый TCP под шифрованием.
+#[derive(Clone)]
+pub(super) enum SharedUpstream {
+    Plain(Arc<Mutex<TcpStream>>),
+    Tls(Arc<Mutex<tokio_rustls::client::TlsStream<TcpStream>>>),
+}
+
+impl SharedUpstream {
+    pub(super) fn plain(stream: TcpStream) -> Self {
+        Self::Plain(Arc::new(Mutex::new(stream)))
+    }
+
+    pub(super) fn tls(stream: tokio_rustls::client::TlsStream<TcpStream>) -> Self {
+        Self::Tls(Arc::new(Mutex::new(stream)))
+    }
+
+    pub(super) fn poll_shutdown(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Self::Plain(socket) => {
+                let mut guard = socket.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_shutdown(cx)
+            }
+            Self::Tls(stream) => {
+                let mut guard = stream.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_shutdown(cx)
+            }
+        }
+    }
+}
+
+pub(super) struct SharedIo {
+    pub(super) shared: SharedUpstream,
+}
+
+impl AsyncRead for SharedIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &self.shared {
+            SharedUpstream::Plain(socket) => {
+                let mut guard = socket.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_read(cx, buf)
+            }
+            SharedUpstream::Tls(stream) => {
+                let mut guard = stream.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_read(cx, buf)
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SharedIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &self.shared {
+            SharedUpstream::Plain(socket) => {
+                let mut guard = socket.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_write(cx, buf)
+            }
+            SharedUpstream::Tls(stream) => {
+                let mut guard = stream.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_write(cx, buf)
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.shared {
+            SharedUpstream::Plain(socket) => {
+                let mut guard = socket.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_flush(cx)
+            }
+            SharedUpstream::Tls(stream) => {
+                let mut guard = stream.lock().unwrap_or_else(|err| err.into_inner());
+                Pin::new(&mut *guard).poll_flush(cx)
+            }
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shared.poll_shutdown(cx)
+    }
+}
+
+pub(super) async fn send_once(
+    once: Once<'_>,
+    carry: &mut Option<Incoming>,
+    replay: Option<Bytes>,
+    proxy: &Proxy,
+    ctx: &Ctx,
+) -> Attempt {
+    ProxyStats::add(&proxy.stats.attempts_total, 1);
+    let Once {
+        method,
+        headers,
+        path,
+        choice,
+        attempt,
+    } = once;
+    let addr = choice.addr();
+    let group = choice.group();
+    let mut trace = AttemptTrace::start(attempt, addr);
+    let pool_key = proxy.pool_key(addr);
+    let reusable = carry.is_none();
+    if reusable && proxy.http_11 {
+        if let Some(group) = &group {
+            if let Some(sender) = group.acquire(&pool_key) {
+                trace.note_reused(true);
+                let result = dispatch(
+                    sender,
+                    Outgoing {
+                        method,
+                        headers,
+                        proxy,
+                        ctx,
+                        path,
+                        addr,
+                        group: Some(Arc::clone(group)),
+                    },
+                    carry,
+                    replay.clone(),
+                    &mut trace,
+                )
+                .await;
+                match result {
+                    Attempt::SendReset | Attempt::SendTimeout => {}
+                    other => return attach_attempt_result(other, trace),
+                }
+            }
+        }
+    }
+    trace.note_reused(false);
+    let mut connect = trace.child("upstream.connect", SpanKind::Client);
+    let connect_started = Instant::now();
+    // Один deadline на TCP connect и TLS handshake.
+    let deadline = tokio::time::Instant::now() + proxy.connect_timeout;
+    let connected = tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await;
+    let connect_micros = ProxyStats::add_duration(
+        &proxy.stats.connect_micros_total,
+        &proxy.stats.connect_count,
+        connect_started,
+    );
+    crate::metrics::observe_micros(crate::metrics::HistogramKind::ProxyConnect, connect_micros);
+    let stream = match connected {
+        Ok(Ok(stream)) => {
+            connect.finish();
+            crate::http::disable_nagle(&stream);
+            stream
+        }
+        Ok(Err(_)) => {
+            connect.record_error("connect_reset");
+            connect.finish_with("error");
+            ProxyStats::add(&proxy.stats.connect_failures, 1);
+            trace.error("connect_reset", None);
+            return Attempt::ConnectReset;
+        }
+        Err(_) => {
+            connect.record_error("timeout");
+            connect.finish_with("error");
+            ProxyStats::add(&proxy.stats.connect_timeouts, 1);
+            trace.error("timeout", None);
+            return Attempt::ConnectTimeout;
+        }
+    };
+    let shared = match &proxy.tls {
+        Some(profile) => {
+            let mut handshake = trace.child("upstream.tls_handshake", SpanKind::Client);
+            if handshake.is_recording() {
+                handshake.set_bool("verify", profile.verify);
+                handshake.set_bool("sni", profile.config.enable_sni);
+                handshake.set_bool("mtls", profile.mtls);
+            }
+            let connector = tokio_rustls::TlsConnector::from(Arc::clone(&profile.config));
+            match tokio::time::timeout_at(deadline, connector.connect(profile.name.clone(), stream))
+                .await
+            {
+                Ok(Ok(tls)) => {
+                    if handshake.is_recording() {
+                        let connection = tls.get_ref().1;
+                        handshake.set_str(
+                            "version",
+                            crate::tls::version_name(connection.protocol_version()),
+                        );
+                        handshake
+                            .set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
+                    }
+                    handshake.finish();
+                    SharedUpstream::tls(tls)
+                }
+                Ok(Err(_)) => {
+                    handshake.record_error("tls");
+                    handshake.finish_with("error");
+                    ProxyStats::add(&proxy.stats.connect_failures, 1);
+                    trace.error("tls", None);
+                    return Attempt::ConnectReset;
+                }
+                Err(_) => {
+                    handshake.record_error("timeout");
+                    handshake.finish_with("error");
+                    ProxyStats::add(&proxy.stats.connect_timeouts, 1);
+                    trace.error("timeout", None);
+                    return Attempt::ConnectTimeout;
+                }
+            }
+        }
+        None => SharedUpstream::plain(stream),
+    };
+    let io = TokioIo::new(SharedIo {
+        shared: shared.clone(),
+    });
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    builder.max_buf_size(ctx.max_header.max(8 * 1024));
+    let (sender, conn) = match builder.handshake::<_, ReqBody>(io).await {
+        Ok(pair) => pair,
+        Err(_) => {
+            shut_upstream(&shared);
+            ProxyStats::add(&proxy.stats.connect_failures, 1);
+            trace.error("connect_reset", Some("error"));
+            return Attempt::ConnectReset;
+        }
+    };
+    tokio::spawn(async move {
+        if let Err(err) = conn.with_upgrades().await {
+            tracing::debug!(%err, "апстрим закрыт");
+        }
+    });
+    let result = dispatch(
+        sender,
+        Outgoing {
+            method,
+            headers,
+            proxy,
+            ctx,
+            path,
+            addr,
+            group,
+        },
+        carry,
+        replay,
+        &mut trace,
+    )
+    .await;
+    match result {
+        Attempt::Response(mut delivered) => {
+            delivered.closer = Some(Shut {
+                shared,
+                armed: true,
+            });
+            delivered.trace = Some(trace);
+            Attempt::Response(delivered)
+        }
+        other => {
+            shut_upstream(&shared);
+            let kind = match &other {
+                Attempt::Limit => "limit",
+                Attempt::ConnectTimeout => "timeout",
+                Attempt::ConnectReset => "connect_reset",
+                Attempt::SendTimeout => "send_timeout",
+                Attempt::SendReset => "send_reset",
+                Attempt::Response(_) => "internal",
+            };
+            trace.error(kind, Some("error"));
+            other
+        }
+    }
+}

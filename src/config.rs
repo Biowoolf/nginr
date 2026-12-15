@@ -221,6 +221,8 @@ impl AccessLogSink {
         let mut req =
             crate::vars::Req::from_parts(log.parts.clone(), log.headers.clone(), &log.http_vars);
         req.set_access(access.clone());
+        req.set_secure(log.secure.clone());
+        req.set_fastcgi(log.fastcgi.clone());
         let Ok(line) = req.expand_log(&self.format.template, self.format.escape) else {
             return;
         };

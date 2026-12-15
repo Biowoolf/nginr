@@ -201,6 +201,16 @@ pub struct XsltParam {
     pub value: Template,
 }
 
+/// Современный `secure_link`/`secure_link_md5`. Оба выражения разворачиваются
+/// на запросе; в nginx пара обязательна, иначе `$secure_link` пуст.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecureLink {
+    /// Выражение вида `$arg_md5,$arg_expires`: хеш и необязательный срок.
+    pub expires: Template,
+    /// Выражение, из которого считается MD5.
+    pub md5: Template,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Extra {
     pub autoindex: bool,
@@ -211,6 +221,7 @@ pub struct Extra {
     pub stub_status: bool,
     pub referers: Option<Referers>,
     pub secure: Option<String>,
+    pub secure_link: Option<SecureLink>,
     pub userid: Userid,
     pub dav: DavMethods,
     pub create_parents: bool,
@@ -237,6 +248,7 @@ impl Default for Extra {
             stub_status: false,
             referers: None,
             secure: None,
+            secure_link: None,
             userid: Userid::default(),
             dav: DavMethods::default(),
             create_parents: false,
@@ -273,6 +285,7 @@ impl std::fmt::Debug for Extra {
             .field("stub_status", &self.stub_status)
             .field("referers", &self.referers)
             .field("secure", &self.secure.as_ref().map(|_| "скрыт"))
+            .field("secure_link", &self.secure_link.as_ref().map(|_| "задан"))
             .field("userid", &self.userid)
             .field("dav", &self.dav)
             .field("create_parents", &self.create_parents)
@@ -380,7 +393,58 @@ pub(crate) fn link_token(path: &str, secret: &str) -> String {
     base64url(digest.as_slice())
 }
 
-fn base64url(data: &[u8]) -> String {
+pub(crate) fn md5_digest(data: &[u8]) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut hasher = Md5::new(); // nosemgrep: rust.lang.security.insecure-hashes.insecure-hashes
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(digest.as_slice());
+    out
+}
+
+/// MD5 в base64url без дополнения — формат `secure_link`.
+#[cfg(test)]
+pub(crate) fn md5_base64url(data: &[u8]) -> String {
+    base64url(&md5_digest(data))
+}
+
+/// Строгий base64url: только `A-Z a-z 0-9 - _` и необязательный `=` в конце.
+pub(crate) fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut end = bytes.len();
+    let mut padding = 0usize;
+    while end > 0 && bytes[end - 1] == b'=' {
+        end -= 1;
+        padding += 1;
+    }
+    if padding > 2 || bytes[..end].contains(&b'=') || end % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(end * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for &byte in &bytes[..end] {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buffer >> bits) & 0xff).ok()?);
+        }
+        buffer &= (1 << bits) - 1;
+    }
+    Some(out)
+}
+
+pub(crate) fn base64url(data: &[u8]) -> String {
     const TAB: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     let mut index = 0;
@@ -2931,6 +2995,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn modern_secure_link_checks_signature_and_expiry_through_if() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        std::fs::create_dir(&root_dir).unwrap();
+        std::fs::write(root_dir.join("note.txt"), "SECURE-NOTE").unwrap();
+        let root = slash(&root_dir);
+        write_conf(
+            dir.path(),
+            &format!(
+                "server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{
+                    secure_link $arg_md5,$arg_expires;
+                    secure_link_md5 \"$secure_link_expires$uri$remote_addr s3cret\";
+                    if ($secure_link = \"\") {{ return 403; }}
+                    if ($secure_link = \"0\") {{ return 410; }}
+                }} }}"
+            ),
+        );
+        let running = Running::boot(dir.path()).await;
+        let sign =
+            |expires: &str| md5_base64url(format!("{expires}/note.txt127.0.0.1 s3cret").as_bytes());
+        let future = "4102444800";
+        let good = ask(
+            running.addr,
+            &get(
+                &format!("/note.txt?md5={}&expires={future}", sign(future)),
+                &[],
+            ),
+        )
+        .await;
+        assert!(good.contains("HTTP/1.1 200"), "{good}");
+        assert_eq!(body_of(&good), "SECURE-NOTE");
+
+        let expired = ask(
+            running.addr,
+            &get(&format!("/note.txt?md5={}&expires=1", sign("1")), &[]),
+        )
+        .await;
+        assert!(expired.contains("HTTP/1.1 410"), "{expired}");
+        assert!(!expired.contains("SECURE-NOTE"), "{expired}");
+
+        let mut bad = sign(future);
+        bad.replace_range(..1, if bad.starts_with('A') { "B" } else { "A" });
+        let invalid = ask(
+            running.addr,
+            &get(&format!("/note.txt?md5={bad}&expires={future}"), &[]),
+        )
+        .await;
+        assert!(invalid.contains("HTTP/1.1 403"), "{invalid}");
+        assert!(!invalid.contains("SECURE-NOTE"), "{invalid}");
+
+        let missing = ask(running.addr, &get("/note.txt", &[])).await;
+        assert!(missing.contains("HTTP/1.1 403"), "{missing}");
+        running.stop().await;
+    }
+
+    #[tokio::test]
+    async fn secure_link_variables_are_visible_without_if() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        std::fs::create_dir(&root_dir).unwrap();
+        let root = slash(&root_dir);
+        let hash_hello = md5_base64url(b"hello");
+        write_conf(
+            dir.path(),
+            &format!(
+                "server {{ listen 127.0.0.1:0; root \"{root}\";
+                    location /vars {{
+                        secure_link $arg_md5,$arg_expires;
+                        secure_link_md5 hello;
+                        return 200 \"$secure_link|$secure_link_expires\";
+                    }}
+                    location /noexp {{
+                        secure_link $arg_md5;
+                        secure_link_md5 hello;
+                        return 200 \"$secure_link|$secure_link_expires\";
+                    }}
+                }}"
+            ),
+        );
+        let running = Running::boot(dir.path()).await;
+        let valid = ask(
+            running.addr,
+            &get(&format!("/vars?md5={hash_hello}&expires=4102444800"), &[]),
+        )
+        .await;
+        assert!(valid.contains("HTTP/1.1 200"), "{valid}");
+        assert_eq!(body_of(&valid), "1|4102444800");
+
+        let expired = ask(
+            running.addr,
+            &get(&format!("/vars?md5={hash_hello}&expires=1"), &[]),
+        )
+        .await;
+        assert!(expired.contains("HTTP/1.1 200"), "{expired}");
+        assert_eq!(body_of(&expired), "0|1");
+
+        let invalid = ask(running.addr, &get("/vars?md5=bad&expires=4102444800", &[])).await;
+        assert!(invalid.contains("HTTP/1.1 200"), "{invalid}");
+        assert_eq!(body_of(&invalid), "|4102444800");
+
+        let no_expiry = ask(running.addr, &get(&format!("/noexp?md5={hash_hello}"), &[])).await;
+        assert!(no_expiry.contains("HTTP/1.1 200"), "{no_expiry}");
+        assert_eq!(body_of(&no_expiry), "1|");
+        running.stop().await;
+    }
+
+    #[tokio::test]
+    async fn secure_link_server_level_if_uses_server_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        std::fs::create_dir(&root_dir).unwrap();
+        std::fs::write(root_dir.join("note.txt"), "SERVER-LEVEL").unwrap();
+        let root = slash(&root_dir);
+        let hash_hello = md5_base64url(b"hello");
+        write_conf(
+            dir.path(),
+            &format!(
+                "server {{ listen 127.0.0.1:0; root \"{root}\";
+                    secure_link $arg_md5,$arg_expires;
+                    secure_link_md5 hello;
+                    if ($secure_link = \"\") {{ return 403; }}
+                    if ($secure_link = \"0\") {{ return 410; }}
+                }}"
+            ),
+        );
+        let running = Running::boot(dir.path()).await;
+        let good = ask(
+            running.addr,
+            &get(
+                &format!("/note.txt?md5={hash_hello}&expires=4102444800"),
+                &[],
+            ),
+        )
+        .await;
+        assert!(good.contains("HTTP/1.1 200"), "{good}");
+        assert_eq!(body_of(&good), "SERVER-LEVEL");
+        let expired = ask(
+            running.addr,
+            &get(&format!("/note.txt?md5={hash_hello}&expires=1"), &[]),
+        )
+        .await;
+        assert!(expired.contains("HTTP/1.1 410"), "{expired}");
+        let invalid = ask(running.addr, &get("/note.txt", &[])).await;
+        assert!(invalid.contains("HTTP/1.1 403"), "{invalid}");
+        running.stop().await;
+    }
+
+    #[tokio::test]
     async fn second_request_keeps_the_same_uid_cookie() {
         let dir = tempfile::tempdir().unwrap();
         let root_dir = dir.path().join("root");
@@ -2992,6 +3204,60 @@ mod tests {
             "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; autoindex_format xml; } } }\n",
         );
         assert!(xml.contains("ещё не принимается"), "{xml}");
+    }
+
+    #[test]
+    fn secure_link_config_validation_and_inheritance() {
+        let base = |body: &str| {
+            format!(
+                "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; root /tmp; location / {{ {body} }} }} }}"
+            )
+        };
+        let duplicate = load_err(&base(
+            "secure_link $arg_a; secure_link $arg_b; secure_link_md5 hello;",
+        ));
+        assert!(duplicate.contains("secure_link"), "{duplicate}");
+        assert!(duplicate.contains("повтор"), "{duplicate}");
+        let duplicate_md5 = load_err(&base(
+            "secure_link $arg_a; secure_link_md5 one; secure_link_md5 two;",
+        ));
+        assert!(
+            duplicate_md5.contains("secure_link_md5") && duplicate_md5.contains("повтор"),
+            "{duplicate_md5}"
+        );
+        let empty = load_err(&base("secure_link $arg_a; secure_link_md5 \"\";"));
+        assert!(empty.contains("secure_link_md5"), "{empty}");
+        let empty_link = load_err(&base("secure_link \"\"; secure_link_md5 hello;"));
+        assert!(empty_link.contains("secure_link"), "{empty_link}");
+        let unknown = load_err(&base(
+            "secure_link $arg_a; secure_link_md5 \"$unknown_secret\";",
+        ));
+        assert!(unknown.contains("unknown_secret"), "{unknown}");
+        let mixed = load_err(&base(
+            "secure_link_secret s; secure_link $arg_a; secure_link_md5 hello;",
+        ));
+        assert!(mixed.contains("secure_link_secret"), "{mixed}");
+        let mixed_after = load_err(&base(
+            "secure_link $arg_a; secure_link_md5 hello; secure_link_secret s;",
+        ));
+        assert!(mixed_after.contains("secure_link_secret"), "{mixed_after}");
+
+        let load_ok = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nginx.conf");
+            std::fs::write(&path, text).unwrap();
+            crate::config::load(&path).unwrap();
+        };
+        load_ok(
+            "events { worker_connections 8; } http { secure_link $arg_a,$arg_b; secure_link_md5 hello; server { listen 127.0.0.1:9; root /tmp; location / { } } }",
+        );
+        load_ok(
+            "events { worker_connections 8; } http { server { listen 127.0.0.1:9; root /tmp; secure_link $arg_a,$arg_b; secure_link_md5 hello; } }",
+        );
+        // Дочерняя локация может переопределить унаследованную пару.
+        load_ok(
+            "events { worker_connections 8; } http { secure_link $arg_a,$arg_b; secure_link_md5 hello; server { listen 127.0.0.1:9; root /tmp; location / { secure_link $arg_c,$arg_d; } } }",
+        );
     }
 
     #[test]

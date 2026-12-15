@@ -11,7 +11,7 @@
 | запрос | `src/http.rs` | [http.md](http.md) |
 | дополнения | `src/extra.rs` | [extra.md](extra.md) |
 | ответ | `src/reply.rs` | [reply.md](reply.md) |
-| прокси | `src/proxy.rs` | [proxy.md](proxy.md) |
+| прокси | `src/proxy/` | [proxy.md](proxy.md) |
 | поток | `src/stream.rs` | [stream.md](stream.md) |
 | почта | `src/mail.rs` | [mail.md](mail.md) |
 | gRPC | `src/grpc.rs` | [grpc.md](grpc.md) |
