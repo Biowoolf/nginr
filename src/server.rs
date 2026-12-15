@@ -897,6 +897,7 @@ mod tests {
             serve_http: true,
             stream: crate::stream::Runtime::default(),
             mail: crate::mail::Runtime::default(),
+            warnings: Vec::new(),
         }
     }
 

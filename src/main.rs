@@ -34,6 +34,9 @@ async fn main() -> ExitCode {
         )
         .init();
 
+    // P0-04: принятые compatibility-hint директивы не должны быть молчаливыми.
+    warn_compat(&config.warnings);
+
     // Читает NGINR_TRACE_* и при NGINR_TRACE_SAMPLE_PERCENT > 0 запускает
     // экспортёр в текущем Tokio runtime. По умолчанию — no-op.
     nginr::trace::init();
@@ -64,6 +67,14 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Вывести предупреждения о принятых no-op compatibility hints (P0-04) с
+/// target `compat`. Вызывается только после инициализации tracing.
+fn warn_compat(warnings: &[String]) {
+    for warning in warnings {
+        tracing::warn!(target: "compat", "{warning}");
+    }
+}
+
 async fn wait_for_stop() {
     let ctrl_c = tokio::signal::ctrl_c();
     #[cfg(unix)]
@@ -91,5 +102,72 @@ async fn wait_for_stop() {
         if let Err(err) = ctrl_c.await {
             tracing::error!("Ctrl+C недоступен: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use super::warn_compat;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    struct CaptureWriter<'a>(MutexGuard<'a, Vec<u8>>);
+
+    impl io::Write for CaptureWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = CaptureWriter<'a>;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(self.0.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn compat_warnings_are_warn_level_with_compat_target() {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            warn_compat(&[
+                "директива sendfile принята как compatibility hint и не меняет поведение (no-op)"
+                    .to_string(),
+            ]);
+        });
+        let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("compat:"), "{text}");
+        assert!(text.contains("sendfile"), "{text}");
+        assert!(text.contains("compatibility hint"), "{text}");
+    }
+
+    #[test]
+    fn no_warnings_produce_no_output() {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            warn_compat(&[]);
+        });
+        assert!(capture.0.lock().unwrap().is_empty());
     }
 }

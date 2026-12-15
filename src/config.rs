@@ -37,6 +37,10 @@ pub struct Config {
     pub serve_http: bool,
     pub stream: crate::stream::Runtime,
     pub mail: crate::mail::Runtime,
+    /// Предупреждения времени загрузки конфига: сейчас это только принятые
+    /// compatibility-hint директивы (`sendfile`, `tcp_nopush`, ...).
+    /// Не влияют на поведение; main печатает их с target `compat`.
+    pub warnings: Vec<String>,
 }
 
 pub use crate::tls::TlsSetup;
@@ -126,6 +130,73 @@ pub struct Location {
     pub extra: crate::extra::Extra,
 }
 
+/// Встроенный Content-Type для файлов, расширение которых не найдено в
+/// таблице `types` и для которых не задан `default_type`.
+pub const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// MIME-таблица статических файлов из встроенной таблицы и директив
+/// `types { ... }` по пути http → server → location.
+///
+/// Наследование: если на уровне нет своего `types`, контекст получает таблицу
+/// родителя (корень — встроенную). Каждый блок `types` текущего уровня
+/// добавляет свои расширения к уже унаследованным и переопределяет совпавшие;
+/// несколько блоков на одном уровне накапливаются, побеждает последняя запись.
+/// Явный пустой `types {}` таблицу не очищает. Это отличается от nginx, где
+/// локальный `types` заменяет унаследованную таблицу целиком: здесь встроенные
+/// типы (html/css/js/json и т. д.) продолжают работать и при заданном `types`.
+/// `default_type` наследуется как обычное значение; `None` — встроенный
+/// fallback [`FALLBACK_CONTENT_TYPE`] (а не nginx-овский `text/plain`), чтобы
+/// не менять поведение конфигов без `default_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentTypes {
+    /// Расширение в нижнем регистре без точки → значение Content-Type.
+    pub map: Arc<BTreeMap<String, String>>,
+    /// Явный `default_type`; `None` — встроенный fallback.
+    pub default_type: Option<String>,
+}
+
+impl Default for ContentTypes {
+    fn default() -> Self {
+        let mut map = BTreeMap::new();
+        for (ext, mime) in [
+            ("html", "text/html; charset=utf-8"),
+            ("htm", "text/html; charset=utf-8"),
+            ("css", "text/css; charset=utf-8"),
+            ("js", "text/javascript; charset=utf-8"),
+            ("txt", "text/plain; charset=utf-8"),
+            ("json", "application/json"),
+            ("svg", "image/svg+xml"),
+            ("png", "image/png"),
+            ("jpg", "image/jpeg"),
+            ("jpeg", "image/jpeg"),
+            ("gif", "image/gif"),
+            ("xml", "text/xml"),
+            ("xsl", "text/xml"),
+            ("webp", "image/webp"),
+        ] {
+            map.insert(ext.to_string(), mime.to_string());
+        }
+        Self {
+            map: Arc::new(map),
+            default_type: None,
+        }
+    }
+}
+
+impl ContentTypes {
+    /// Content-Type для пути: берётся последнее расширение (`.HTML` и `.html`
+    /// равноправны). Для файла без расширения или с неизвестным расширением
+    /// возвращается `default_type`, а без него — встроенный fallback.
+    pub fn for_path(&self, path: &Path) -> &str {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .and_then(|ext| self.map.get(ext.as_str()).map(String::as_str))
+            .or(self.default_type.as_deref())
+            .unwrap_or(FALLBACK_CONTENT_TYPE)
+    }
+}
+
 /// Ответ клиенту: сжатие, диапазоны, скорость, свои заголовки, keepalive.
 #[derive(Debug, Clone)]
 pub struct Reply {
@@ -140,6 +211,8 @@ pub struct Reply {
     /// 0 — нарезка выключена. Иначе размер куска для `slice`.
     pub slice: u64,
     pub body: BodyEdit,
+    /// Таблица MIME из `types` (вместе со встроенной) и `default_type`.
+    pub types: ContentTypes,
 }
 
 impl Default for Reply {
@@ -155,6 +228,7 @@ impl Default for Reply {
             keepalive_requests: 1000,
             slice: 0,
             body: BodyEdit::default(),
+            types: ContentTypes::default(),
         }
     }
 }
@@ -387,6 +461,7 @@ impl TryFrom<RawConfig> for Config {
             serve_http: true,
             stream: crate::stream::Runtime::default(),
             mail: crate::mail::Runtime::default(),
+            warnings: Vec::new(),
         })
     }
 }

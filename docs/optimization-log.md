@@ -904,9 +904,44 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 
 - После всех правок: `cargo test --offline --locked -- --test-threads=1` → **391 библиотечный тест +3 CLI,0 failed** (~57с); clippy `--all-targets -- -D warnings` exit0; `cargo fmt --all -- --check` exit0; Python **79 тестов OK**. Рост от371: trace state/tail/grpc +? core25; metrics Prometheus +5; apps phases +2; access counters +1 и др. Финальный release-образ **`nginr-bench:iter14`** собран. Документация синхронизирована (README/user/context/plan/architecture/tracing-task/incoming/CONTRIBUTING + новый monitoring README и nginx-gap-plan),114 относительных ссылок валидны. Временные контейнеры/файлы/workspace очищены; изменения закоммичены и отправлены в origin/main.
 
+## Итерация 25 — 2026-12-15: функциональная совместимость P0-01/P0-04 и финальный разбор overhead
+
+### P0-01: `types`, `default_type`, `include mime.types`
+
+- [src/nginx_conf.rs](../src/nginx_conf.rs), [src/config.rs](../src/config.rs), [src/http.rs](../src/http.rs): поддержаны блок `types { MIME ext [ext...]; ... }` и `default_type mime;` в http/server/location; несколько расширений в строке, комментарии/пустые строки, quoted default_type с параметрами. `include mime.types;` работает на http-уровне (файл `types { ... }`) и внутри `types { ... }` (файл может быть обёрнут в types или содержать голые строки); путь относительно включающего файла.
+- Валидация строгая: отсутствие расширений, ведущая точка `.html`, недопустимые символы, плохой MIME type/subtype, лишние аргументы, неверный контекст и неизвестная директива → ошибка конфига. Расширения в конфиге/при match регистронезависимы; берётся последнее расширение (`a.tar.gz` → `gz`); расширения с точкой внутри отвергаются.
+- **Семантика и отличие от nginx:** встроенная таблица проекта (html/htm,css,js,txt,json,svg,png,jpg/jpeg,gif,xml/xsl,webp; fallback application/octet-stream) остаётся базой по умолчанию. Наследование http→server→location; локальные `types` **аддитивны** поверх унаследованной таблицы — новые расширения добавляются, совпавшие переопределяются, несколько блоков накапливаются, побеждает последняя запись; пустой `types {}` — no-op. В nginx локальный `types` заменяет унаследованный массив целиком; это осознанное отличие, сохранено чтобы не ломать встроенные типы. `default_type` наследуется; без него fallback остаётся прежним `application/octet-stream` (не nginx-овский text/plain). Документировать это в user/README.
+- Применение: `content_type(path,&reply.types)` в static stream/ranged/static_gzip (тип исходного файла, не `.gz`), xslt_types проверка; HEAD/Range206/gzip_static/HTTP2/3 идут тем же путём. Не затронуты Content-Type от proxy, image_filter/XSLT-выхода, автоиндекса/статус-страниц.
+- Тесты: nginx_conf22 (6 новых: builtin default unchanged, types+default_type values/override/case/multi-dot/no-ext, inheritance/accumulate/empty, quoted default_type, include relative/wrapped/bare, 12 bad-syntax cases), http57 (+1 реальный load temp nginx.conf include mime.types → Server → HTTP/1.1 .html/.css/.js/.json/.woff2/.custom/no-ext/UPPER.HTML/a.tar.gz/location override/default_type/HEAD/Range206/gzip_static). Итог full lib на этапе398.
+
+### P0-04: узкий compatibility-профиль no-op performance hints
+
+- Точный allowlist **12 имён**: в http/server/location — `sendfile`, `sendfile_max_chunk`, `tcp_nopush`, `tcp_nodelay`, `gzip_buffers`, `proxy_buffer_size`, `proxy_buffers`, `proxy_busy_buffers_size`, `types_hash_max_size`, `types_hash_bucket_size`; только http — `server_names_hash_max_size`, `server_names_hash_bucket_size`. Ни одна из этих директив до этого не была реализована.
+- Значения валидируются по-настоящему, не как строки-заглушки: on|off строго1 аргумент; size (`sendfile_max_chunk`, `proxy_buffer_size`, `proxy_busy_buffers_size`) parse_size k/m/g без off; `gzip_buffers`/`proxy_buffers` ровно «u32>0 + size»; hash max/bucket ровно один u32 (суффикс1k ошибка); неверный аргумент/контекст → ошибка с именем директивы. В events/stream/mail эти имена остаются неизвестными; stream-тест buffer_directive_is_unknown сохранён.
+- `Config.warnings: Vec<String>` (уникальные по имени, сортированы) + `Limits.hints` BTreeSet. main после subscriber вызывает `warn_compat`: каждое имя один раз WARN target `compat`: «директива X принята как compatibility hint и не меняет поведение (no-op)». Реальный stock-сниппет со всеми12 стартует, выдаёт12 WARN, отвечает200 text/html. Фактически по-прежнему используются vectored write/обычные буферы; это лишь совместимость запуска, НЕ реализация sendfile/буферов.
+- Fail-closed: `proxy_buffering`, `aio`, `directio`, `http2_push`, `output_buffers`, `gunzip_buffers`, `proxy_request_buffering`, `proxy_temp_file_write_size`, `proxy_max_temp_file_size`, `client_body_buffer_size`, `ssl_session_cache`, `access_log`, `error_log`, `log_format` и др. **не** приняты (тест15 имён). Allowlist проверен точным тестом.
+- Тесты: nginx_conf22 (+6: exact allowlist, valid contexts/warnings, warning once/no behavior,24 invalid values,15 fail-closed, stock load+serve), main bin2 (WARN target/level/message, empty). Full cargo test: **404 lib +2 bin +3 CLI,0 failed**,1 doc ignored; clippy и fmt чистые.
+
+### Финальный чистый A/B overhead gRPC 1% (iter14, реальный OTLP/HTTP JSON)
+
+Метод:100 Locust users×30с,`RUST_LOG=warn`, backend `compare_backends.py serve`, конфиг grpc контейнера, watcher исключал серии с активной компиляцией; свежий контейнер на прогон, collector stats после дренажа. Чистые серии: disabled n3, errors n2, off n2; **0 ошибок запросов и0 dropped/failed exports**, collector получил≈1% трасс (884 trace/8840 spans за90366 запросов errors;932/9320 за91089 off), ровно10 spans/trace, POST≈449–456.
+
+| Режим | Чистые серии | Средние rps | Средние p50/p95/p99, мс | RSS после30с |
+|---|---|---:|---|---:|
+| disabled | c,e,f | 1500,33 | 44,7 / 59,0 / 75,3 | 17–18МиБ |
+| errors (default) | c,f | 1524,74 | 45 / 54,5 / 71 | ≈25МиБ |
+| off (head-only) | c,f | 1535,20 | 45 / 55,5 / 68 | ≈22,6МиБ |
+
+- Парные проходы: C disabled1446,3→errors+7,1% rps,p95−6мс;→off+6,4%,−4мс. F disabled1577,6→errors−4,9%,+1мс;→off−2,9%,+1мс. Знак меняется, шум±3–5% rps/±1–2мс доминирует. Off формально укладывается в p95≤3% в этих сериях, но **не даёт доказанного выигрыша над errors** (+0,69% rps,+1мс p95). Итог: default errors сохраняем; цель p95 для него нельзя объявлять строго доказанной, нужен длинный pinned A/B/cgroup CPU; для latency-sensitive доступен `NGINR_TRACE_TAIL=off` (теряет tail ошибок).
+- RSS/дропы 30-мин soak не «исправлены» кодом: анализ показал watermark очереди1024×до64 SpanData с аллокациями может держать десятки МиБ; рекомендации — sampling1%, `NGINR_TRACE_QUEUE_CAPACITY=256`, protobuf/grpc, алерты уже есть; менять default queue вслепую нельзя (увеличит и без того2,4% дропов). Для строгого вывода нужен heap profiling/более длинный soak. Код default не менялся.
+
+### Итог
+
+- Реализованы первые два P0 из [nginx-gap-plan.md](nginx-gap-plan.md); P0-01/P0-04 отмечены как реализованные в обновлённой документации. Gap-план остаётся backlog для P0-02/P0-03/P0-05/P0-06 и P1–P3: 427 непринятых open-source директив НЕ реализованы одной итерацией.
+- Финальный release-образ **`nginr-bench:iter15`** собран; `cargo test --offline --locked -- --test-threads=1` → **404 lib +2 bin +3 CLI,0 failed**, Python79 OK, clippy `-D warnings`/fmt exit0. README/user/context/plan/architecture/tracing-task обновлены; временные контейнеры/файлы очищены; изменения закоммичены и отправлены.
+
 ## Следующие действия
 
-1. Реализовывать [nginx-gap-plan.md](nginx-gap-plan.md) по рекомендуемому спринту: сначала compatibility fixtures + `types/default_type`, базовые переменные, файловые логи, решение по no-op hints; затем быстрые P1 и дизайн TLS/cache/resolver. Параллелить только независимые модули с одним интегратором парсера.
-2. По трассировке: p95 overhead на gRPC/tail-спанах всё ещё не подтверждён ≤3%; `NGINR_TRACE_TAIL=off` добавлен, но на статике выигрыш не проявился — измерить на gRPC/богатых спанах и профилировать Recorder. 5–100% sampling/JSON/RSS требуют тюнинга queue/batch; алерты и Prometheus уже готовы.
-3. Проверить финальный CI/pipeline на новом коммите; при необходимости повторить `cargo audit`/Semgrep; поставить релизный тег.
-4. Опционально: единый trace TLS→HTTP, vendor merge tracestate, нативный мультиклиентский генератор, CPU-профиль TLS, stream/mail оптимизация (единственные устойчивые отставания ~2–4%). Plus не начат.
+1. Продолжить [nginx-gap-plan.md](nginx-gap-plan.md): следующий P0-02 минимальный снимок переменных (`$status/$request_time/$bytes_sent/...`), затем P0-03 файловые access/error логи, затем P0-05 TLS-профиль/P0-06 HTTPS upstream. После P0 — quick wins P1: expires/gunzip, secure_link, fastcgi_index/split_path_info.
+2. Трассировка: длинный pinned A/B/heap profiling для p95/RSS; рассмотреть NGINR_TRACE_BATCH_SPANS/queue depth метрики, но default queue1024/batch64/tail=errors не менять без soak-доказательств. `NGINR_TRACE_TAIL=off` доступен для latency-sensitive.
+3. Подтвердить CI на новом коммите; опционально единый trace TLS→HTTP, vendor merge, нативный multi-client/TLS CPU-профиль, stream/mail оптимизация (устойчивые отставания~2–4%).

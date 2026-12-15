@@ -2822,7 +2822,7 @@ async fn open_mapped_inner(
             if spec.image != extra::ImageFilter::Off {
                 return filtered_file(&file, spec, head, max_body).await;
             }
-            let kind = content_type(&file);
+            let kind = content_type(&file, &reply.types);
             if spec.xslt.is_some() && type_matches(kind, &spec.xslt_types) {
                 return transformed_file(&file, spec, xslt, head, max_body).await;
             }
@@ -3541,11 +3541,11 @@ async fn file_response(
             unsatisfiable(len)
         }
         Ranges::One { start, end } => {
-            let response = ranged_file(file, &path, head, start, end, len).await;
+            let response = ranged_file(file, &path, head, start, end, len, reply).await;
             attach_static_stream(stream, response, Some((start, end)), false)
         }
         Ranges::Absent | Ranges::Ignore => {
-            let response = stream_file(file, &path, head, status, len).await;
+            let response = stream_file(file, &path, head, status, len, reply).await;
             attach_static_stream(stream, response, None, false)
         }
     }
@@ -3573,7 +3573,7 @@ async fn static_gzip(
     let real = existing_file(base, &gz_path).await.ok().flatten()?;
     let file = tokio::fs::File::open(&real).await.ok()?;
     let len = file.metadata().await.ok()?.len();
-    let mut response = stream_file(file, path, head, status, len).await;
+    let mut response = stream_file(file, path, head, status, len, reply).await;
     response.headers_mut().insert(
         header::CONTENT_ENCODING,
         header::HeaderValue::from_static("gzip"),
@@ -3590,8 +3590,9 @@ async fn stream_file(
     head: bool,
     status: StatusCode,
     len: u64,
+    reply: &Reply,
 ) -> Response<RespBody> {
-    let content_type = content_type(path);
+    let content_type = content_type(path, &reply.types);
     let body = match ready_body(file, len, head).await {
         Ok(body) => body,
         Err(()) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
@@ -3634,13 +3635,14 @@ async fn ranged_file(
     start: u64,
     end: u64,
     total: u64,
+    reply: &Reply,
 ) -> Response<RespBody> {
     let count = end - start + 1;
     if let Err(err) = file.seek(std::io::SeekFrom::Start(start)).await {
         tracing::error!(%err, "файл не открыт");
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
     }
-    let content_type = content_type(path);
+    let content_type = content_type(path, &reply.types);
     let body = if head {
         empty_body()
     } else if count <= SMALL_FILE {
@@ -3665,17 +3667,16 @@ async fn ranged_file(
 fn file_headers(
     body: RespBody,
     status: StatusCode,
-    content_type: &'static str,
+    content_type: &str,
     len: u64,
     content_range: Option<String>,
 ) -> Response<RespBody> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static(content_type),
-    );
+    if let Ok(value) = header::HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
     if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
         headers.insert(header::CONTENT_LENGTH, value);
     }
@@ -3789,26 +3790,12 @@ fn empty_full(bytes: Bytes) -> RespBody {
     Full::new(bytes).map_err(|err| match err {}).boxed()
 }
 
-fn content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js") => "text/javascript; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("json") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("xml" | "xsl") => "text/xml",
-        Some("webp") => "image/webp",
-        _ => "application/octet-stream",
-    }
+/// Content-Type из таблицы `types`/`default_type`, унаследованной выбранным
+/// location (вместе со встроенной таблицей). Последнее расширение пути,
+/// регистр не важен; файл без расширения и неизвестное расширение получают
+/// `default_type` либо встроенный `application/octet-stream`.
+fn content_type<'a>(path: &Path, types: &'a crate::config::ContentTypes) -> &'a str {
+    types.for_path(path)
 }
 
 fn join_decoded(base: &Path, decoded: &str) -> Result<PathBuf, StatusCode> {
@@ -7084,5 +7071,192 @@ mod tests {
             "простой между успешными операциями не должен расходовать write timeout"
         );
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Полный путь конфиг → сервер → HTTP/1.1: `types`/`default_type`,
+    /// подключённые через `include mime.types;`, управляют Content-Type
+    /// обычной отдачи, HEAD, Range и gzip_static.
+    #[tokio::test]
+    async fn loaded_types_and_default_type_set_static_content_type() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("public");
+        std::fs::create_dir_all(root.join("override")).unwrap();
+        for name in [
+            "index.html",
+            "site.css",
+            "app.js",
+            "data.json",
+            "font.woff2",
+            "x.custom",
+            "notes",
+            "mystery.unknown",
+            "UPPER.HTML",
+            "archive.tar.gz",
+            "override/index.html",
+            "override/plain",
+            "override/x.custom",
+        ] {
+            std::fs::write(root.join(name), format!("BODY {name}")).unwrap();
+        }
+        // gzip_static: Content-Type должен браться по исходному пути, а не по `.gz`.
+        let plain = stream_pattern(256 * 1024 + 3);
+        std::fs::write(root.join("gzfile.css"), &plain).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&plain).unwrap();
+        let gz = encoder.finish().unwrap();
+        std::fs::write(root.join("gzfile.css.gz"), &gz).unwrap();
+
+        std::fs::write(
+            dir.path().join("mime.types"),
+            r#"
+            # типичный nginx mime.types, подключаемый относительно конфига
+            types {
+                text/html html htm;
+                text/css css;
+                text/javascript js;
+                application/json json;
+                font/woff2 woff2;
+                application/x-custom custom;
+            }
+            "#,
+        )
+        .unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    include mime.types;
+                    default_type text/x-default;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        gzip_static on;
+                        location / {{ }}
+                        location /override/ {{
+                            default_type text/x-override;
+                            types {{
+                                text/x-local-html html;
+                                application/x-local-ext custom;
+                            }}
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        async fn get(addr: SocketAddr, request: &str) -> String {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let raw = tokio::time::timeout(Duration::from_secs(2), read_response(&mut client))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+        fn status(response: &str) -> &str {
+            response.lines().next().unwrap_or("")
+        }
+        fn header<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+            let end = response.find("\r\n\r\n").unwrap_or(response.len());
+            response[..end].split("\r\n").skip(1).find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.eq_ignore_ascii_case(name) {
+                    Some(value.trim())
+                } else {
+                    None
+                }
+            })
+        }
+
+        for (name, expected) in [
+            ("index.html", "text/html"),
+            ("site.css", "text/css"),
+            ("app.js", "text/javascript"),
+            ("data.json", "application/json"),
+            ("font.woff2", "font/woff2"),
+            ("x.custom", "application/x-custom"),
+            ("notes", "text/x-default"),
+            ("mystery.unknown", "text/x-default"),
+            ("UPPER.HTML", "text/html"),
+            ("archive.tar.gz", "text/x-default"),
+            ("override/index.html", "text/x-local-html"),
+            ("override/plain", "text/x-override"),
+            ("override/x.custom", "application/x-local-ext"),
+        ] {
+            let response = get(
+                addr,
+                &format!("GET /{name} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                status(&response).contains("200"),
+                "{name} -> {}",
+                status(&response)
+            );
+            assert_eq!(header(&response, "content-type"), Some(expected), "{name}");
+            assert_eq!(
+                response.split("\r\n\r\n").nth(1).unwrap_or(""),
+                format!("BODY {name}"),
+                "{name}: тело не должно меняться"
+            );
+        }
+
+        // HEAD: заголовок типа тот же, тела нет.
+        let head = get(
+            addr,
+            "HEAD /site.css HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(status(&head).contains("200"), "{head}");
+        assert_eq!(header(&head, "content-type"), Some("text/css"));
+        assert_eq!(header(&head, "content-length"), Some("13"));
+        assert_eq!(head.split("\r\n\r\n").nth(1).unwrap_or(""), "");
+
+        // Range: у 206 Content-Type тот же, что у полного файла.
+        let ranged = get(
+            addr,
+            "GET /site.css HTTP/1.1\r\nHost: t\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(status(&ranged).contains("206"), "{ranged}");
+        assert_eq!(header(&ranged, "content-type"), Some("text/css"));
+        assert_eq!(header(&ranged, "content-range"), Some("bytes 0-3/13"));
+        assert_eq!(ranged.split("\r\n\r\n").nth(1).unwrap_or(""), "BODY");
+
+        // gzip_static: тип исходного файла `.css`, а не `.gz`.
+        let gz_response = get(
+            addr,
+            "GET /gzfile.css HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            status(&gz_response).contains("200"),
+            "{}",
+            status(&gz_response)
+        );
+        assert_eq!(header(&gz_response, "content-type"), Some("text/css"));
+        assert_eq!(header(&gz_response, "content-encoding"), Some("gzip"));
+        let expected_gz = gz.len().to_string();
+        assert_eq!(
+            header(&gz_response, "content-length"),
+            Some(expected_gz.as_str())
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
     }
 }

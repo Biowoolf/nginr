@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
-    AddHeader, BodyEdit, BodyJail, Config, ConfigError, Files, GzipStatic, Location, LocationKind,
-    Reply, Site, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
+    AddHeader, BodyEdit, BodyJail, Config, ConfigError, ContentTypes, Files, GzipStatic, Location,
+    LocationKind, Reply, Site, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
     MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
@@ -443,6 +443,8 @@ struct Limits {
     body_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     shutdown_timeout: Option<Duration>,
+    /// Принятые compatibility-hint директивы P0-04, по одному разу на имя.
+    hints: BTreeSet<&'static str>,
 }
 
 impl Limits {
@@ -461,6 +463,182 @@ impl Limits {
         }
         Ok(())
     }
+}
+
+/// Узкий compatibility-профиль P0-04: фиксированный allowlist
+/// performance-hint директив, которые принимаются как no-op и не меняют
+/// поведение. Всё остальное (`proxy_buffering`, `aio`, `directio`,
+/// `http2_push`, `output_buffers`, `gunzip_buffers`, ...) сюда не входит и
+/// по-прежнему даёт ошибку загрузки конфига.
+///
+/// Контексты сверены с `directives.tsv` и исходниками nginx: `sendfile`,
+/// `sendfile_max_chunk`, `tcp_nopush`, `tcp_nodelay`, `gzip_buffers`,
+/// `proxy_buffer_size`, `proxy_buffers`, `proxy_busy_buffers_size`,
+/// `types_hash_max_size`, `types_hash_bucket_size` — http, server, location;
+/// `server_names_hash_max_size`, `server_names_hash_bucket_size` — только http.
+/// Stream-варианты (`tcp_nodelay`, `proxy_buffer_size`, `*_hash_*` в
+/// stream/server) в этот HTTP-профиль не входят.
+#[derive(Clone, Copy)]
+struct CompatHint {
+    name: &'static str,
+    /// Разрешена ли директива в server (в http разрешены все из списка).
+    server: bool,
+    /// Разрешена ли директива в location.
+    location: bool,
+}
+
+/// Единственный allowlist P0-04. Расширять только осознанно и вместе с
+/// тестом `compat_hint_registry_is_exact_allowlist`.
+const COMPAT_HINTS: &[CompatHint] = &[
+    CompatHint {
+        name: "sendfile",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "sendfile_max_chunk",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "tcp_nopush",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "tcp_nodelay",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "gzip_buffers",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "proxy_buffer_size",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "proxy_buffers",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "proxy_busy_buffers_size",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "types_hash_max_size",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "types_hash_bucket_size",
+        server: true,
+        location: true,
+    },
+    CompatHint {
+        name: "server_names_hash_max_size",
+        server: false,
+        location: false,
+    },
+    CompatHint {
+        name: "server_names_hash_bucket_size",
+        server: false,
+        location: false,
+    },
+];
+
+#[derive(Clone, Copy)]
+enum HintScope {
+    Http,
+    Server,
+    Location,
+}
+
+fn compat_hint(name: &str, scope: HintScope) -> Option<&'static CompatHint> {
+    COMPAT_HINTS.iter().find(|hint| {
+        hint.name == name
+            && match scope {
+                HintScope::Http => true,
+                HintScope::Server => hint.server,
+                HintScope::Location => hint.location,
+            }
+    })
+}
+
+fn is_compat_hint_name(name: &str) -> bool {
+    COMPAT_HINTS.iter().any(|hint| hint.name == name)
+}
+
+/// Текст предупреждения, которое main печатает с target `compat`: директива
+/// распознана ради stock-конфигов, но ничего не настраивает (sendfile — именно
+/// подсказка: сейчас используется vectored write).
+fn compat_hint_warning(name: &str) -> String {
+    format!("директива {name} принята как compatibility hint и не меняет поведение (no-op)")
+}
+
+/// Проверить синтаксис значения no-op директивы и запомнить имя для warning.
+/// Неверное значение/число аргументов/контекст — обычная ошибка конфига.
+fn apply_compat_hint(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    scope: HintScope,
+    limits: &mut Limits,
+) -> Result<(), ConfigError> {
+    let Some(hint) = compat_hint(name, scope) else {
+        return Err(placed.invalid(format!("директива {name} не в этом блоке")));
+    };
+    match hint.name {
+        "sendfile" | "tcp_nopush" | "tcp_nodelay" => {
+            if args.len() != 1 {
+                return Err(placed.invalid(format!("{}: on или off", hint.name)));
+            }
+            on_off(args, placed, hint.name)?;
+        }
+        "sendfile_max_chunk" | "proxy_buffer_size" | "proxy_busy_buffers_size" => {
+            let [value] = args else {
+                return Err(placed.invalid(format!("{}: один размер", hint.name)));
+            };
+            if value == "off" || parse_size(value).is_err() {
+                return Err(placed.invalid(format!("{}: не размер ({value})", hint.name)));
+            }
+        }
+        "gzip_buffers" | "proxy_buffers" => {
+            let [number, size] = args else {
+                return Err(placed.invalid(format!("{}: число и размер", hint.name)));
+            };
+            match parse_u32(number) {
+                Ok(0) | Err(()) => {
+                    return Err(
+                        placed.invalid(format!("{}: неверное число буферов ({number})", hint.name))
+                    );
+                }
+                Ok(_) => {}
+            }
+            if parse_size(size).is_err() {
+                return Err(placed.invalid(format!("{}: не размер буфера ({size})", hint.name)));
+            }
+        }
+        "types_hash_max_size"
+        | "types_hash_bucket_size"
+        | "server_names_hash_max_size"
+        | "server_names_hash_bucket_size" => {
+            let [value] = args else {
+                return Err(placed.invalid(format!("{}: одно число", hint.name)));
+            };
+            if parse_u32(value).is_err() {
+                return Err(placed.invalid(format!("{}: не число ({value})", hint.name)));
+            }
+        }
+        other => return Err(placed.invalid(format!("неизвестная директива {other}"))),
+    }
+    limits.hints.insert(hint.name);
+    Ok(())
 }
 
 struct Inherit {
@@ -499,6 +677,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         body_timeout: None,
         write_timeout: None,
         shutdown_timeout: None,
+        hints: BTreeSet::new(),
     };
     let mut http = None;
     let mut stream_body = None;
@@ -654,6 +833,11 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         serve_http,
         stream,
         mail,
+        warnings: limits
+            .hints
+            .iter()
+            .map(|name| compat_hint_warning(name))
+            .collect(),
     })
 }
 
@@ -755,6 +939,20 @@ fn parse_http(body: &[Stmt], limits: &mut Limits, base: &Path) -> Result<HttpBui
             }
             Stmt::Dir { name, args, .. } if name == "error_page" => {
                 merge_error_page(&mut inherit.error_page, args, &placed)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "types" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у types нет аргументов"));
+                }
+                apply_types_block(body, &mut inherit.reply)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "default_type" => {
+                apply_default_type(args, &placed, &mut inherit.reply)?;
+            }
+            Stmt::Dir { name, args, .. } if is_compat_hint_name(name) => {
+                apply_compat_hint(name, args, &placed, HintScope::Http, limits)?;
             }
             Stmt::Dir { name, args, .. } if name == "proxy_cache_path" => {
                 let zone = parse_cache_path(args, &placed, base)?;
@@ -1521,6 +1719,20 @@ fn parse_server(
                 server.root = Some(value);
                 server.alias = None;
             }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "types" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у types нет аргументов"));
+                }
+                apply_types_block(body, &mut server.reply)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "default_type" => {
+                apply_default_type(args, &placed, &mut server.reply)?;
+            }
+            Stmt::Dir { name, args, .. } if is_compat_hint_name(name) => {
+                apply_compat_hint(name, args, &placed, HintScope::Server, limits)?;
+            }
             Stmt::Dir { name, args, .. } if is_script_directive(name) => {
                 server
                     .script
@@ -1747,6 +1959,20 @@ fn parse_location_block(
                 reject_var_path(&value, &placed, name)?;
                 location.alias = Some(value);
                 location.root = None;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "types" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у types нет аргументов"));
+                }
+                apply_types_block(body, &mut location.reply)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "default_type" => {
+                apply_default_type(args, &placed, &mut location.reply)?;
+            }
+            Stmt::Dir { name, args, .. } if is_compat_hint_name(name) => {
+                apply_compat_hint(name, args, &placed, HintScope::Location, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_script_directive(name) => {
                 location.script.push(parse_script_dir(
@@ -4174,6 +4400,8 @@ struct ReplyDraft {
     keepalive_timeout: Option<Duration>,
     keepalive_requests: Option<u32>,
     slice: Option<u64>,
+    /// Унаследованная (или встроенная) таблица плюс локальные `types`.
+    types: ContentTypes,
 }
 
 fn fresh_reply() -> ReplyDraft {
@@ -4196,6 +4424,7 @@ fn fresh_reply() -> ReplyDraft {
         keepalive_timeout: None,
         keepalive_requests: None,
         slice: None,
+        types: ContentTypes::default(),
     }
 }
 
@@ -4248,6 +4477,7 @@ fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
         keepalive_requests: draft.keepalive_requests.unwrap_or(1000),
         slice: draft.slice.unwrap_or(0),
         body: finish_body(body),
+        types: draft.types.clone(),
     }
 }
 
@@ -4413,6 +4643,114 @@ fn mime_list(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigErro
         out.push("text/html".to_string());
     }
     Ok(out)
+}
+
+/// Применить блок `types { ... }` к черновику уровня (http/server/location).
+///
+/// `include` внутри блока парсер раскрывает заранее; если включённый файл сам
+/// оборачивает записи в `types { ... }`, такой вложенный блок разворачиваем
+/// (типичный `include mime.types;` внутри `types { ... }`). Записи добавляются
+/// к унаследованной таблице, совпавшее расширение (без учёта регистра)
+/// переопределяется; несколько блоков на одном уровне накапливаются.
+/// Строка блока: MIME-тип, затем одно или несколько расширений без ведущей
+/// точки (`text/html html htm;`).
+fn apply_types_block(body: &[Stmt], draft: &mut ReplyDraft) -> Result<(), ConfigError> {
+    for stmt in body {
+        let placed = place_of(stmt);
+        match stmt {
+            Stmt::Dir { name, args, .. } => {
+                apply_type_entry(name, args, &placed, draft)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "types" => {
+                if !args.is_empty() {
+                    return Err(placed.invalid("у types нет аргументов"));
+                }
+                apply_types_block(body, draft)?;
+            }
+            other => return Err(reject(other)),
+        }
+    }
+    Ok(())
+}
+
+fn apply_type_entry(
+    mime: &str,
+    extensions: &[String],
+    placed: &Placed,
+    draft: &mut ReplyDraft,
+) -> Result<(), ConfigError> {
+    if !valid_mime(mime) {
+        return Err(placed.invalid(format!("types: недопустимый MIME-тип {mime:?}")));
+    }
+    if extensions.is_empty() {
+        return Err(placed.invalid(format!("types: у MIME-типа {mime} нет расширений")));
+    }
+    for ext in extensions {
+        if ext.is_empty() {
+            return Err(placed.invalid("types: пустое расширение"));
+        }
+        if ext.starts_with('.') {
+            return Err(
+                placed.invalid(format!("types: расширение {ext} пишется без ведущей точки"))
+            );
+        }
+        if !valid_extension(ext) {
+            return Err(placed.invalid(format!("types: недопустимое расширение {ext:?}")));
+        }
+    }
+    let map = Arc::make_mut(&mut draft.types.map);
+    for ext in extensions {
+        map.insert(ext.to_ascii_lowercase(), mime.to_string());
+    }
+    Ok(())
+}
+
+/// Расширение — одно слово без ведущей точки; регистр приводится к нижнему
+/// при записи в таблицу, поэтому `HTML` и `html` в конфиге равноправны.
+fn valid_extension(ext: &str) -> bool {
+    ext.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+'))
+}
+
+fn mime_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// MIME-значение: `type/subtype`; у `default_type` допустимы параметры после
+/// `;` (например, `"text/plain; charset=utf-8"`). Пробелы вокруг `;` можно.
+fn valid_mime(text: &str) -> bool {
+    let mut parts = text.split(';');
+    let base = parts.next().unwrap_or("").trim();
+    let Some((kind, subtype)) = base.split_once('/') else {
+        return false;
+    };
+    if !mime_token(kind) || !mime_token(subtype) {
+        return false;
+    }
+    parts.all(|param| {
+        let param = param.trim();
+        !param.is_empty() && !param.bytes().any(|byte| byte.is_ascii_control())
+    })
+}
+
+fn apply_default_type(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ReplyDraft,
+) -> Result<(), ConfigError> {
+    let [value] = args else {
+        return Err(placed.invalid("default_type: один MIME-тип"));
+    };
+    if !valid_mime(value) {
+        return Err(placed.invalid(format!("default_type: недопустимый MIME-тип {value:?}")));
+    }
+    draft.types.default_type = Some(value.clone());
+    Ok(())
 }
 
 fn parse_add_header(
@@ -6034,6 +6372,8 @@ fn known_directive(name: &str) -> bool {
             | "index"
             | "try_files"
             | "error_page"
+            | "types"
+            | "default_type"
             | "listen"
             | "server_name"
             | "include"
@@ -7611,13 +7951,13 @@ mod tests {
             "{broken}"
         );
         let unknown = text_config(
-            "http { server { listen 127.0.0.1:9; root t; location / { gzip_buffers 4 8k; } } }",
+            "http { server { listen 127.0.0.1:9; root t; location / { client_body_buffer_size 8k; } } }",
         )
         .unwrap_err();
         assert!(
             unknown
                 .to_string()
-                .contains("неизвестная директива gzip_buffers"),
+                .contains("неизвестная директива client_body_buffer_size"),
             "{unknown}"
         );
         let backref =
@@ -8344,5 +8684,796 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(zone.declared, 1024 * 1024 * 1024);
+    }
+
+    /// MIME-таблица location по префиксу пути.
+    fn types_at<'a>(config: &'a Config, site: usize, prefix: &str) -> &'a ContentTypes {
+        let location = config.sites[site]
+            .locations
+            .iter()
+            .find(|location| {
+                matches!(&location.kind, LocationKind::Prefix { path, .. } if path == prefix)
+            })
+            .unwrap_or_else(|| panic!("нет location {prefix}"));
+        &location.reply.types
+    }
+
+    #[test]
+    fn default_builtin_content_types_stay_unchanged() {
+        let config =
+            text_config("events {} http { server { listen 127.0.0.1:9; root t; } }").unwrap();
+        let types = &config.sites[0].locations[0].reply.types;
+        for (name, expected) in [
+            ("index.html", "text/html; charset=utf-8"),
+            ("index.htm", "text/html; charset=utf-8"),
+            ("site.css", "text/css; charset=utf-8"),
+            ("app.js", "text/javascript; charset=utf-8"),
+            ("notes.txt", "text/plain; charset=utf-8"),
+            ("data.json", "application/json"),
+            ("image.svg", "image/svg+xml"),
+            ("image.png", "image/png"),
+            ("photo.jpg", "image/jpeg"),
+            ("photo.jpeg", "image/jpeg"),
+            ("anim.gif", "image/gif"),
+            ("doc.xml", "text/xml"),
+            ("style.xsl", "text/xml"),
+            ("photo.webp", "image/webp"),
+            ("font.woff2", "application/octet-stream"),
+            ("archive.tar.gz", "application/octet-stream"),
+            ("README", "application/octet-stream"),
+        ] {
+            assert_eq!(types.for_path(Path::new(name)), expected, "{name}");
+        }
+        assert_eq!(types.default_type, None);
+        // У `Reply::default()` (файлы, собранные в тестах без конфига) таблица та же.
+        let bare = Reply::default();
+        assert_eq!(
+            bare.types.for_path(Path::new("index.html")),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            bare.types.for_path(Path::new("unknown.xyz")),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn types_block_adds_extensions_and_default_type() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                types {
+                    # комментарий
+                    text/html html htm;
+                    application/javascript js mjs;
+                    application/json json;
+                    font/woff2 woff2;
+                    application/x-custom custom CUSTOM;
+
+                    text/x-html2 HTM;
+                }
+                default_type text/plain;
+                server { listen 127.0.0.1:9; root t; }
+            }
+            "#,
+        )
+        .unwrap();
+        let types = &config.sites[0].locations[0].reply.types;
+        assert_eq!(types.for_path(Path::new("index.html")), "text/html");
+        assert_eq!(types.for_path(Path::new("INDEX.HTML")), "text/html");
+        // Более поздняя запись того же расширения (без учёта регистра) побеждает.
+        assert_eq!(types.for_path(Path::new("page.htm")), "text/x-html2");
+        assert_eq!(
+            types.for_path(Path::new("app.mjs")),
+            "application/javascript"
+        );
+        assert_eq!(types.for_path(Path::new("font.woff2")), "font/woff2");
+        assert_eq!(
+            types.for_path(Path::new("x.custom")),
+            "application/x-custom"
+        );
+        assert_eq!(
+            types.for_path(Path::new("x.Custom")),
+            "application/x-custom"
+        );
+        // Неизвестное расширение и файл без расширения — default_type.
+        assert_eq!(types.for_path(Path::new("missing.xyz")), "text/plain");
+        assert_eq!(types.for_path(Path::new("README")), "text/plain");
+        // Несколько точек — используется последнее расширение.
+        assert_eq!(types.for_path(Path::new("archive.tar.gz")), "text/plain");
+        assert_eq!(types.default_type.as_deref(), Some("text/plain"));
+        // Встроенная таблица не исчезает, если задан `types`.
+        assert_eq!(
+            types.for_path(Path::new("site.css")),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(types.for_path(Path::new("image.png")), "image/png");
+    }
+
+    #[test]
+    fn types_and_default_type_inherit_http_server_location() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                types { application/x-http http-ext; text/html shtml; }
+                default_type application/x-http-default;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    types { application/x-server http-ext; application/x-server-ext server-ext; }
+                    default_type application/x-server-default;
+                    location /inherit { }
+                    location /override {
+                        types { application/x-location http-ext; application/x-loc-ext loc-ext; }
+                        default_type application/x-loc-default;
+                    }
+                    location /loc-default { default_type text/x-loc-only; }
+                    location /empty { types { } }
+                }
+                server {
+                    listen 127.0.0.1:9;
+                    server_name other.test;
+                    root t2;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let http = types_at(&config, 1, "/");
+        assert_eq!(http.for_path(Path::new("a.http-ext")), "application/x-http");
+        assert_eq!(
+            http.for_path(Path::new("a.server-ext")),
+            "application/x-http-default"
+        );
+        assert_eq!(http.for_path(Path::new("a.shtml")), "text/html");
+        assert_eq!(http.for_path(Path::new("a.css")), "text/css; charset=utf-8");
+        assert_eq!(
+            http.default_type.as_deref(),
+            Some("application/x-http-default")
+        );
+
+        let inherit = types_at(&config, 0, "/inherit");
+        assert_eq!(
+            inherit.for_path(Path::new("a.http-ext")),
+            "application/x-server",
+            "server-level types переопределяет http"
+        );
+        assert_eq!(
+            inherit.for_path(Path::new("a.server-ext")),
+            "application/x-server-ext"
+        );
+        assert_eq!(
+            inherit.for_path(Path::new("a.unknown")),
+            "application/x-server-default"
+        );
+
+        let override_loc = types_at(&config, 0, "/override");
+        assert_eq!(
+            override_loc.for_path(Path::new("a.http-ext")),
+            "application/x-location"
+        );
+        assert_eq!(
+            override_loc.for_path(Path::new("a.loc-ext")),
+            "application/x-loc-ext"
+        );
+        assert_eq!(
+            override_loc.for_path(Path::new("a.server-ext")),
+            "application/x-server-ext",
+            "location добавляет свои расширения к унаследованным"
+        );
+        assert_eq!(
+            override_loc.for_path(Path::new("a.unknown")),
+            "application/x-loc-default"
+        );
+        assert_eq!(
+            override_loc.for_path(Path::new("a.css")),
+            "text/css; charset=utf-8"
+        );
+
+        let loc_default = types_at(&config, 0, "/loc-default");
+        assert_eq!(
+            loc_default.for_path(Path::new("a.http-ext")),
+            "application/x-server",
+            "без своего types location наследует таблицу server"
+        );
+        assert_eq!(
+            loc_default.for_path(Path::new("a.unknown")),
+            "text/x-loc-only"
+        );
+
+        let empty = types_at(&config, 0, "/empty");
+        assert_eq!(
+            empty.for_path(Path::new("a.http-ext")),
+            "application/x-server",
+            "явный пустой types {{}} не очищает унаследованную таблицу"
+        );
+        assert_eq!(
+            empty.for_path(Path::new("a.loc-ext")),
+            "application/x-server-default"
+        );
+    }
+
+    #[test]
+    fn default_type_allows_quoted_parameters() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                default_type "text/plain; charset=windows-1251";
+                server { listen 127.0.0.1:9; root t; }
+            }
+            "#,
+        )
+        .unwrap();
+        let types = &config.sites[0].locations[0].reply.types;
+        assert_eq!(
+            types.for_path(Path::new("README")),
+            "text/plain; charset=windows-1251"
+        );
+        assert_eq!(
+            types.default_type.as_deref(),
+            Some("text/plain; charset=windows-1251")
+        );
+    }
+
+    #[test]
+    fn include_mime_types_relative_to_config_and_inside_types_block() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mime.types"),
+            r#"
+            # типичный mime.types из nginx
+            types {
+                text/html html htm;
+                text/css css;
+                text/javascript js;
+                application/json json;
+                font/woff2 woff2;
+                application/x-custom custom;
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+        std::fs::write(
+            dir.path().join("conf.d").join("inner.types"),
+            "types { image/x-inner inner; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("conf.d").join("bare.types"),
+            "image/x-bare bare;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("conf.d").join("server.types"),
+            "types { application/x-srv srv; }\n",
+        )
+        .unwrap();
+        let root = dir.path().display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{}}
+                http {{
+                    include mime.types;
+                    server {{
+                        listen 127.0.0.1:9;
+                        root "{root}";
+                        include conf.d/server.types;
+                        location / {{
+                            types {{
+                                include conf.d/inner.types;
+                                application/x-extra extra EXTRA2;
+                            }}
+                        }}
+                        location /bare {{
+                            types {{ include conf.d/bare.types; }}
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = load(&conf).unwrap();
+        let types = types_at(&config, 0, "/");
+        assert_eq!(types.for_path(Path::new("index.html")), "text/html");
+        assert_eq!(types.for_path(Path::new("site.css")), "text/css");
+        assert_eq!(types.for_path(Path::new("app.js")), "text/javascript");
+        assert_eq!(types.for_path(Path::new("data.json")), "application/json");
+        assert_eq!(types.for_path(Path::new("font.woff2")), "font/woff2");
+        assert_eq!(
+            types.for_path(Path::new("x.custom")),
+            "application/x-custom"
+        );
+        assert_eq!(types.for_path(Path::new("a.inner")), "image/x-inner");
+        assert_eq!(types.for_path(Path::new("a.extra")), "application/x-extra");
+        assert_eq!(types.for_path(Path::new("a.extra2")), "application/x-extra");
+        assert_eq!(types.for_path(Path::new("a.srv")), "application/x-srv");
+        assert_eq!(
+            types.for_path(Path::new("a.unknown")),
+            "application/octet-stream",
+            "без default_type остаётся встроенный fallback"
+        );
+        let bare = types_at(&config, 0, "/bare");
+        assert_eq!(bare.for_path(Path::new("a.bare")), "image/x-bare");
+        assert_eq!(bare.for_path(Path::new("a.html")), "text/html");
+        assert_eq!(
+            bare.for_path(Path::new("a.inner")),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn types_and_default_type_reject_bad_syntax() {
+        let cases: [(&str, &str); 12] = [
+            (
+                "http { types { text/html; } server { listen 127.0.0.1:9; root t; } }",
+                "нет расширений",
+            ),
+            (
+                "http { types { html htm; } server { listen 127.0.0.1:9; root t; } }",
+                "недопустимый MIME",
+            ),
+            (
+                "http { types { text/html .html; } server { listen 127.0.0.1:9; root t; } }",
+                "без ведущей точки",
+            ),
+            (
+                "http { types { text/html \"\"; } server { listen 127.0.0.1:9; root t; } }",
+                "пустое расширение",
+            ),
+            (
+                "http { types { text/html html extra/bad; } server { listen 127.0.0.1:9; root t; } }",
+                "недопустимое расширение",
+            ),
+            (
+                "http { types text/html; server { listen 127.0.0.1:9; root t; } }",
+                "не в этом блоке",
+            ),
+            (
+                "http { types { text/html html; bogus { } } server { listen 127.0.0.1:9; root t; } }",
+                "неизвестная директива bogus",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; types { bogus; } } }",
+                "недопустимый MIME",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; default_type; } }",
+                "default_type",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; default_type text/plain extra; } }",
+                "default_type",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; default_type plain; } }",
+                "недопустимый MIME",
+            ),
+            (
+                "events { default_type text/plain; } http { server { listen 127.0.0.1:9; root t; } }",
+                "не в этом блоке",
+            ),
+        ];
+        for (text, needle) in cases {
+            let err = text_config(text).unwrap_err();
+            assert!(err.to_string().contains(needle), "{text} -> {err}");
+        }
+        let unknown =
+            text_config("http { server { listen 127.0.0.1:9; root t; location / { types on; } } }")
+                .unwrap_err();
+        assert!(unknown.to_string().contains("не в этом блоке"), "{unknown}");
+        let unknown =
+            text_config("http { server { listen 127.0.0.1:9; root t; no_such_directive on; } }")
+                .unwrap_err();
+        assert!(
+            unknown
+                .to_string()
+                .contains("неизвестная директива no_such_directive"),
+            "{unknown}"
+        );
+    }
+
+    /// Allowlist P0-04: имя, валидная строка, допустимо ли в server/location
+    /// (в http допустимы все двенадцать имён).
+    const COMPAT_HINT_CASES: [(&str, &str, bool, bool); 12] = [
+        ("sendfile", "sendfile on;", true, true),
+        ("sendfile_max_chunk", "sendfile_max_chunk 1m;", true, true),
+        ("tcp_nopush", "tcp_nopush on;", true, true),
+        ("tcp_nodelay", "tcp_nodelay off;", true, true),
+        ("gzip_buffers", "gzip_buffers 4 8k;", true, true),
+        ("proxy_buffer_size", "proxy_buffer_size 4k;", true, true),
+        ("proxy_buffers", "proxy_buffers 8 4k;", true, true),
+        (
+            "proxy_busy_buffers_size",
+            "proxy_busy_buffers_size 8k;",
+            true,
+            true,
+        ),
+        (
+            "types_hash_max_size",
+            "types_hash_max_size 2048;",
+            true,
+            true,
+        ),
+        (
+            "types_hash_bucket_size",
+            "types_hash_bucket_size 64;",
+            true,
+            true,
+        ),
+        (
+            "server_names_hash_max_size",
+            "server_names_hash_max_size 512;",
+            false,
+            false,
+        ),
+        (
+            "server_names_hash_bucket_size",
+            "server_names_hash_bucket_size 64;",
+            false,
+            false,
+        ),
+    ];
+
+    /// Вставить строку директивы в выбранный HTTP-контекст.
+    fn hint_in(scope: &str, line: &str) -> Result<Config, ConfigError> {
+        let text = match scope {
+            "http" => {
+                format!("events {{}} http {{ {line} server {{ listen 127.0.0.1:9; root t; }} }}")
+            }
+            "server" => {
+                format!("events {{}} http {{ server {{ listen 127.0.0.1:9; root t; {line} }} }}")
+            }
+            "location" => format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; location / {{ {line} }} }} }}"
+            ),
+            "events" => {
+                format!("events {{ {line} }} http {{ server {{ listen 127.0.0.1:9; root t; }} }}")
+            }
+            other => panic!("неизвестный контекст {other}"),
+        };
+        text_config(&text)
+    }
+
+    #[test]
+    fn compat_hint_registry_is_exact_allowlist() {
+        let names: Vec<&str> = COMPAT_HINTS.iter().map(|hint| hint.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "sendfile",
+                "sendfile_max_chunk",
+                "tcp_nopush",
+                "tcp_nodelay",
+                "gzip_buffers",
+                "proxy_buffer_size",
+                "proxy_buffers",
+                "proxy_busy_buffers_size",
+                "types_hash_max_size",
+                "types_hash_bucket_size",
+                "server_names_hash_max_size",
+                "server_names_hash_bucket_size",
+            ]
+        );
+        assert_eq!(
+            COMPAT_HINT_CASES
+                .iter()
+                .map(|case| case.0)
+                .collect::<Vec<_>>(),
+            names
+        );
+        // Смысловые и иные снятые директивы в allowlist не входят.
+        for closed in [
+            "proxy_buffering",
+            "aio",
+            "directio",
+            "http2_push",
+            "output_buffers",
+            "gunzip_buffers",
+            "proxy_request_buffering",
+            "proxy_temp_file_write_size",
+            "proxy_max_temp_file_size",
+            "client_body_buffer_size",
+            "ssl_session_cache",
+            "log_format",
+            "access_log",
+        ] {
+            assert!(
+                !is_compat_hint_name(closed),
+                "{closed} не должен быть compatibility hint"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_hints_accept_valid_values_in_nginx_contexts_and_warn() {
+        for (name, line, in_server, in_location) in COMPAT_HINT_CASES {
+            for scope in ["http", "server", "location"] {
+                let allowed = scope == "http"
+                    || (scope == "server" && in_server)
+                    || (scope == "location" && in_location);
+                match hint_in(scope, line) {
+                    Ok(config) => {
+                        assert!(allowed, "{name} не должен приниматься в {scope}");
+                        assert_eq!(
+                            config.warnings,
+                            vec![compat_hint_warning(name)],
+                            "{name} в {scope}"
+                        );
+                        let warning = &config.warnings[0];
+                        assert!(warning.contains(name), "{name}: {warning}");
+                        assert!(warning.contains("compatibility hint"), "{warning}");
+                        assert!(warning.contains("no-op"), "{warning}");
+                    }
+                    Err(err) => {
+                        assert!(!allowed, "{name} должен приниматься в {scope}: {err}");
+                        assert!(
+                            err.to_string().contains("не в этом блоке"),
+                            "{name} в {scope}: {err}"
+                        );
+                    }
+                }
+            }
+            // В events этих директив нет.
+            let err = hint_in("events", line).unwrap_err();
+            assert!(
+                err.to_string().contains("неизвестная директива"),
+                "{name} в events: {err}"
+            );
+        }
+        // Обе формы булевого значения допустимы.
+        assert!(hint_in("http", "sendfile off;").is_ok());
+        assert!(hint_in("http", "tcp_nopush off;").is_ok());
+        assert!(hint_in("http", "tcp_nodelay on;").is_ok());
+    }
+
+    #[test]
+    fn compat_hints_warn_once_per_name_without_changing_behavior() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                sendfile on;
+                tcp_nopush on;
+                tcp_nodelay on;
+                gzip_buffers 4 8k;
+                proxy_buffer_size 4k;
+                proxy_buffers 8 4k;
+                proxy_busy_buffers_size 8k;
+                types_hash_max_size 2048;
+                types_hash_bucket_size 64;
+                server_names_hash_max_size 512;
+                server_names_hash_bucket_size 64;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    sendfile off;
+                    sendfile_max_chunk 1m;
+                    tcp_nopush off;
+                    location / {
+                        sendfile on;
+                        tcp_nopush off;
+                        sendfile_max_chunk 2m;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.warnings.len(), 12, "{:?}", config.warnings);
+        for (name, ..) in COMPAT_HINT_CASES {
+            let needle = format!("директива {name} ");
+            let count = config
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains(&needle))
+                .count();
+            assert_eq!(count, 1, "{name}: {:?}", config.warnings);
+        }
+        // Никаких других предупреждений (в частности, на повторные вхождения).
+        assert!(config
+            .warnings
+            .iter()
+            .all(|warning| warning.starts_with("директива ") && warning.ends_with("(no-op)")));
+        // Поведение не изменилось: это no-op.
+        let reply = &config.sites[0].locations[0].reply;
+        assert!(!reply.gzip.on);
+        assert_eq!(reply.gzip.level, 1);
+        assert_eq!(
+            reply.types.for_path(Path::new("index.html")),
+            "text/html; charset=utf-8"
+        );
+        // Без hint-директив предупреждений нет.
+        let clean =
+            text_config("events {} http { server { listen 127.0.0.1:9; root t; location / { } } }")
+                .unwrap();
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+    }
+
+    #[test]
+    fn compat_hints_reject_invalid_values() {
+        let cases = [
+            ("http", "sendfile 1;", "sendfile"),
+            ("http", "sendfile;", "sendfile"),
+            ("http", "sendfile on off;", "sendfile"),
+            ("server", "tcp_nopush maybe;", "tcp_nopush"),
+            ("location", "tcp_nodelay 0;", "tcp_nodelay"),
+            ("http", "sendfile_max_chunk;", "sendfile_max_chunk"),
+            ("http", "sendfile_max_chunk off;", "sendfile_max_chunk"),
+            ("http", "sendfile_max_chunk 1x;", "sendfile_max_chunk"),
+            ("location", "proxy_buffer_size big;", "proxy_buffer_size"),
+            (
+                "http",
+                "proxy_busy_buffers_size 4k 4k;",
+                "proxy_busy_buffers_size",
+            ),
+            ("http", "gzip_buffers 4;", "gzip_buffers"),
+            ("http", "gzip_buffers four 8k;", "gzip_buffers"),
+            ("http", "gzip_buffers 0 8k;", "gzip_buffers"),
+            ("http", "gzip_buffers 4 8x;", "gzip_buffers"),
+            ("http", "gzip_buffers 4 8k extra;", "gzip_buffers"),
+            ("location", "proxy_buffers 8;", "proxy_buffers"),
+            ("location", "proxy_buffers 8 4x;", "proxy_buffers"),
+            ("http", "proxy_buffers -1 4k;", "proxy_buffers"),
+            ("http", "types_hash_max_size 1k;", "types_hash_max_size"),
+            ("http", "types_hash_max_size;", "types_hash_max_size"),
+            (
+                "http",
+                "types_hash_bucket_size many;",
+                "types_hash_bucket_size",
+            ),
+            (
+                "http",
+                "server_names_hash_max_size 1k;",
+                "server_names_hash_max_size",
+            ),
+            (
+                "http",
+                "server_names_hash_bucket_size;",
+                "server_names_hash_bucket_size",
+            ),
+            (
+                "http",
+                "server_names_hash_bucket_size 64 64;",
+                "server_names_hash_bucket_size",
+            ),
+        ];
+        for (scope, line, name) in cases {
+            let err = hint_in(scope, line).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(name), "{scope}: {line} -> {message}");
+            assert!(
+                !message.contains("compatibility hint"),
+                "invalid value не должен считаться hint: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_allowlisted_performance_directives_stay_errors() {
+        let cases = [
+            ("http", "proxy_buffering on;", "proxy_buffering"),
+            ("location", "proxy_buffering off;", "proxy_buffering"),
+            ("http", "aio on;", "aio"),
+            ("http", "directio 4m;", "directio"),
+            ("http", "http2_push /app.js;", "http2_push"),
+            ("http", "output_buffers 1 32k;", "output_buffers"),
+            ("http", "gunzip_buffers 16 8k;", "gunzip_buffers"),
+            (
+                "http",
+                "proxy_request_buffering off;",
+                "proxy_request_buffering",
+            ),
+            (
+                "http",
+                "proxy_temp_file_write_size 64k;",
+                "proxy_temp_file_write_size",
+            ),
+            (
+                "http",
+                "proxy_max_temp_file_size 1024m;",
+                "proxy_max_temp_file_size",
+            ),
+            (
+                "http",
+                "client_body_buffer_size 16k;",
+                "client_body_buffer_size",
+            ),
+            (
+                "http",
+                "ssl_session_cache shared:SSL:10m;",
+                "ssl_session_cache",
+            ),
+            ("http", "access_log off;", "access_log"),
+            ("http", "error_log error.log;", "error_log"),
+            ("http", "log_format main '$remote_addr';", "log_format"),
+        ];
+        for (scope, line, name) in cases {
+            let err = hint_in(scope, line).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(name), "{scope}: {line} -> {message}");
+        }
+    }
+
+    /// Типичный фрагмент stock-конфига: все hint-директивы + `include
+    /// mime.types;`. Конфиг должен загрузиться с warnings, сервер — ответить.
+    #[tokio::test]
+    async fn stock_compat_hints_load_and_serve_with_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "FROMSTOCK").unwrap();
+        std::fs::write(
+            dir.path().join("mime.types"),
+            "types { text/html html htm; text/css css; }\n",
+        )
+        .unwrap();
+        let root = dir.path().display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    include mime.types;
+                    default_type application/octet-stream;
+                    sendfile on;
+                    tcp_nopush on;
+                    tcp_nodelay on;
+                    keepalive_timeout 65;
+                    sendfile_max_chunk 1m;
+                    gzip_buffers 4 8k;
+                    proxy_buffer_size 4k;
+                    proxy_buffers 8 4k;
+                    proxy_busy_buffers_size 8k;
+                    types_hash_max_size 2048;
+                    types_hash_bucket_size 64;
+                    server_names_hash_max_size 512;
+                    server_names_hash_bucket_size 64;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root}";
+                        index index.html;
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = load(&conf).unwrap();
+        assert_eq!(config.warnings.len(), 12, "{:?}", config.warnings);
+        for (name, ..) in COMPAT_HINT_CASES {
+            assert!(
+                config
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&format!("директива {name} "))),
+                "{name}: {:?}",
+                config.warnings
+            );
+        }
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+        let response = ask(
+            addr,
+            "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let lower = response.to_ascii_lowercase();
+        assert!(lower.contains("200 ok"), "{response}");
+        assert!(lower.contains("content-type: text/html"), "{response}");
+        assert!(response.contains("FROMSTOCK"), "{response}");
+        shutdown.cancel();
+        serve.await.unwrap();
     }
 }
