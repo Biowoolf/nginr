@@ -1,13 +1,14 @@
 use bytes::Bytes;
 use hyper::StatusCode;
-use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use super::observe::ResponseTrace;
-use super::transport::{read_exact_deadline, read_failure, ReadFailure, MAX_HEADER, MAX_REPLY};
+use super::transport::{
+    read_exact_deadline, read_failure, ReadFailure, Stream, MAX_HEADER, MAX_REPLY,
+};
 
 pub(super) async fn read_memcached(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     deadline: Instant,
     trace: &mut ResponseTrace,
 ) -> Result<Option<Bytes>, (ReadFailure, bool)> {
@@ -59,10 +60,7 @@ fn value_size(line: &str) -> Option<usize> {
     parts.next()?.parse().ok()
 }
 
-async fn read_line(
-    stream: &mut TcpStream,
-    deadline: Instant,
-) -> Result<(String, usize), ReadFailure> {
+async fn read_line(stream: &mut Stream, deadline: Instant) -> Result<(String, usize), ReadFailure> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     let mut read = 0usize;

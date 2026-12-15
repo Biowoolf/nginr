@@ -15,6 +15,7 @@ mod uwsgi;
 mod tests;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,13 +67,26 @@ impl Kind {
 pub(crate) struct Param {
     pub name: String,
     pub value: Template,
+    /// Третий аргумент `fastcgi_param ... if_not_empty`: не отправлять
+    /// параметр, если раскрытое значение пусто (nginx `skip_empty`).
+    pub if_not_empty: bool,
+}
+
+/// Куда подключается приложение: TCP-адрес или Unix domain socket.
+/// Unix-вариант существует на всех платформах, чтобы конфигурация с
+/// `fastcgi_pass unix:/path` проходила `--test` и на Windows; соединение
+/// там возвращает ошибку (клиент получает 502), как и любая недоступная цель.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
 }
 
 /// Один из четырёх прокси приложения. Тело запроса читается до соединения.
 #[derive(Clone)]
 pub struct App {
     kind: Kind,
-    addrs: Vec<SocketAddr>,
+    addrs: Vec<Endpoint>,
     params: Vec<Param>,
     hide: Vec<String>,
     key: Option<Template>,
@@ -117,7 +131,7 @@ impl std::fmt::Debug for App {
 
 pub(crate) struct Spec {
     pub kind: Kind,
-    pub addrs: Vec<SocketAddr>,
+    pub addrs: Vec<Endpoint>,
     pub params: Vec<Param>,
     pub hide: Vec<String>,
     pub key: Option<Template>,
@@ -177,13 +191,14 @@ impl App {
     /// Upstream-блок для пула FastCGI. Пул включается только при
     /// `fastcgi_keep_conn on` и `keepalive N` в этом блоке (N > 0). Прямой
     /// адрес, `fastcgi_keep_conn off` и upstream без `keepalive` дают None:
-    /// соединение закрывается после ответа, как в nginx.
-    pub(super) fn fastcgi_pool_group(&self, addr: SocketAddr) -> Option<&Arc<Group>> {
+    /// соединение закрывается после ответа, как в nginx. Unix-сокет не входит
+    /// в upstream-группу (её серверы — TCP), поэтому пул для него не ведётся.
+    pub(super) fn fastcgi_pool_group(&self, addr: &Endpoint) -> Option<&Arc<Group>> {
         if self.kind != Kind::Fastcgi || !self.keep_conn {
             return None;
         }
         let group = self.group.as_ref()?;
-        if group.keepalive == 0 || !self.addrs.contains(&addr) {
+        if group.keepalive == 0 || !self.addrs.contains(addr) {
             return None;
         }
         Some(group)
@@ -215,6 +230,11 @@ impl App {
         self.group
             .as_ref()
             .map(|group| (group.keepalive, group.keepalive_timeout))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_endpoints(&self) -> &[Endpoint] {
+        &self.addrs
     }
 }
 
@@ -272,7 +292,7 @@ pub(crate) async fn forward(
     let mut last = Fail::Error;
     let mut budget = RetryBudget::new(app);
     let mut started = false;
-    for (index, addr) in app.addrs.iter().copied().enumerate() {
+    for (index, addr) in app.addrs.iter().enumerate() {
         // The first attempt is always made; both limits only gate retries,
         // exactly like nginx's next_upstream checks.
         if started && !budget.retry_allowed() {

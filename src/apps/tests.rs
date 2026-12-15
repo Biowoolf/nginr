@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::fastcgi::{fcgi_record, FCGI_END, FCGI_STDIN, FCGI_STDOUT};
 use super::scgi::build_scgi;
 use super::uwsgi::build_uwsgi;
-use super::{Kind, Param, Spec};
+use super::{Endpoint, Kind, Param, Spec};
 use crate::trace::{AttributeValue, SpanData, SpanKind};
 use crate::vars::Template;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -440,7 +440,7 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
     );
     let app = super::open(Spec {
         kind: Kind::Fastcgi,
-        addrs: vec![addr],
+        addrs: vec![Endpoint::Tcp(addr)],
         params: Vec::new(),
         hide: Vec::new(),
         key: None,
@@ -535,7 +535,7 @@ fn test_parts() -> crate::vars::Parts {
 fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
     super::open(Spec {
         kind,
-        addrs,
+        addrs: addrs.into_iter().map(Endpoint::Tcp).collect(),
         params: Vec::new(),
         hide: Vec::new(),
         key: None,
@@ -1370,6 +1370,7 @@ async fn trace_fastcgi_attributes_do_not_leak_request_data() {
     app.params.push(Param {
         name: "PARAM-NAME-CANARY".into(),
         value: Template::literal("PARAM-VALUE-CANARY"),
+        if_not_empty: false,
     });
     let body = "BODY-CANARY";
     let request = format!(
@@ -1431,6 +1432,7 @@ async fn trace_scgi_attempt_records_status_and_payload_bytes() {
     app.params.push(Param {
         name: "SCGI-PARAM-NAME-CANARY".into(),
         value: Template::literal("SCGI-PARAM-VALUE-CANARY"),
+        if_not_empty: false,
     });
     let mut parts = test_parts();
     parts.uri = "/SCGI-PATH-CANARY".into();
@@ -1518,6 +1520,7 @@ async fn trace_uwsgi_attempt_records_status_and_payload_bytes() {
     app.params.push(Param {
         name: "UWSGI-PARAM-NAME-CANARY".into(),
         value: Template::literal("UWSGI-PARAM-VALUE-CANARY"),
+        if_not_empty: false,
     });
     let mut parts = test_parts();
     parts.uri = "/UWSGI-PATH-CANARY".into();
@@ -2144,6 +2147,286 @@ async fn fastcgi_server_closed_idle_connection_reconnects() {
     assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
     running.stop().await;
     door.stop().await;
+}
+
+fn load_ok(text: &str) -> crate::Config {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    crate::config::load(&path).unwrap()
+}
+
+#[test]
+fn fastcgi_param_accepts_only_if_not_empty_as_third_argument() {
+    let ok = load_err(&conf(
+        "",
+        "fastcgi_pass 127.0.0.1:9; fastcgi_param HTTPS $https if_not_empty;",
+    ));
+    assert!(ok.is_empty(), "{ok}");
+    let plain = load_err(&conf(
+        "",
+        "fastcgi_pass 127.0.0.1:9; fastcgi_param HTTPS $https;",
+    ));
+    assert!(plain.is_empty(), "{plain}");
+
+    for bad in [
+        "fastcgi_param A v other;",
+        "fastcgi_param A v IF_NOT_EMPTY;",
+        "fastcgi_param A v if_not_empty extra;",
+        "fastcgi_param A;",
+        "fastcgi_param A v not_empty;",
+    ] {
+        let err = load_err(&conf("", &format!("fastcgi_pass 127.0.0.1:9; {bad}")));
+        assert!(!err.is_empty(), "{bad} must be rejected");
+    }
+    // Значение-шаблон по-прежнему валидируется, в том числе с if_not_empty.
+    let unknown = load_err(&conf(
+        "",
+        "fastcgi_pass 127.0.0.1:9; fastcgi_param A $nope if_not_empty;",
+    ));
+    assert!(unknown.contains("ещё не принимается"), "{unknown}");
+    assert!(!unknown.contains(" A "), "{unknown}");
+}
+
+#[tokio::test]
+async fn fastcgi_param_if_not_empty_skips_only_empty_values() {
+    let door = params_door().await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "fastcgi_pass {};\nfastcgi_param HTTP_X_OPTIONAL $http_x_optional if_not_empty;\nfastcgi_param MISSING $http_x_nope if_not_empty;\nfastcgi_param EMPTY \"\" if_not_empty;\nfastcgi_param ALWAYS always-value;\nfastcgi_param STOCK_EMPTY \"\";",
+            door.addr
+        ),
+    ))
+    .await;
+
+    let response = ask(running.addr, &get("/app?x=1")).await;
+    assert!(response.contains("200"), "{response}");
+    let dump = last_dump(&door);
+    for absent in ["HTTP_X_OPTIONAL", "MISSING", "EMPTY"] {
+        assert!(
+            !dump
+                .lines()
+                .any(|line| line.starts_with(&format!("{absent}="))),
+            "if_not_empty must omit {absent}: {dump}"
+        );
+    }
+    // Два аргумента сохраняют прежнее поведение: пустое значение уходит.
+    assert_eq!(dump_value(&dump, "ALWAYS"), "always-value", "{dump}");
+    assert!(
+        dump.lines().any(|line| line == "STOCK_EMPTY="),
+        "without if_not_empty an empty value is still sent: {dump}"
+    );
+
+    // Непустое значение отправляется под исходным именем и в исходном виде.
+    let with_header = ask(
+        running.addr,
+        "GET /app HTTP/1.1\r\nHost: t\r\nX-Optional: here\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(with_header.contains("200"), "{with_header}");
+    let dump = last_dump(&door);
+    assert_eq!(dump_value(&dump, "HTTP_X_OPTIONAL"), "here", "{dump}");
+    assert_eq!(dump_value(&dump, "ALWAYS"), "always-value", "{dump}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_param_names_override_defaults_case_insensitively() {
+    let door = params_door().await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "fastcgi_pass {};\nfastcgi_param script_filename /custom/script.php;\nfastcgi_param Query_String from-qs;\nfastcgi_param Http_X_Canary yes;",
+            door.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET /app?x=1 HTTP/1.1\r\nHost: t\r\nX-Canary: client\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("200"), "{response}");
+    let dump = last_dump(&door);
+    // nginx skips a built-in default when an explicit parameter matches its
+    // name case-insensitively and preserves the spelling from the config.
+    assert!(
+        !dump
+            .lines()
+            .any(|line| line.starts_with("SCRIPT_FILENAME=")),
+        "default SCRIPT_FILENAME must be skipped: {dump}"
+    );
+    assert_eq!(
+        dump_value(&dump, "script_filename"),
+        "/custom/script.php",
+        "{dump}"
+    );
+    assert!(
+        !dump.lines().any(|line| line.starts_with("QUERY_STRING=")),
+        "default QUERY_STRING must be skipped: {dump}"
+    );
+    assert_eq!(dump_value(&dump, "Query_String"), "from-qs", "{dump}");
+    assert!(
+        !dump.lines().any(|line| line.starts_with("HTTP_X_CANARY=")),
+        "derived header must be skipped when explicitly configured: {dump}"
+    );
+    assert_eq!(dump_value(&dump, "Http_X_Canary"), "yes", "{dump}");
+    // Other built-in defaults remain.
+    assert_eq!(dump_value(&dump, "REQUEST_METHOD"), "GET", "{dump}");
+    assert_eq!(dump_value(&dump, "REQUEST_URI"), "/app?x=1", "{dump}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[test]
+fn fastcgi_pass_unix_socket_is_parsed_and_validated_cross_platform() {
+    let config = load_ok(&conf("", "fastcgi_pass unix:/run/php/php-fpm.sock;"));
+    let app = config.sites[0].locations[0].app.as_ref().unwrap();
+    assert_eq!(
+        app.test_endpoints(),
+        &[Endpoint::Unix(std::path::PathBuf::from(
+            "/run/php/php-fpm.sock"
+        ))]
+    );
+
+    // URI-схема нечувствительна к регистру, как и проверка unix: раньше.
+    let config = load_ok(&conf("", "fastcgi_pass UNIX:/tmp/php.sock;"));
+    let app = config.sites[0].locations[0].app.as_ref().unwrap();
+    assert_eq!(
+        app.test_endpoints(),
+        &[Endpoint::Unix(std::path::PathBuf::from("/tmp/php.sock"))]
+    );
+
+    for bad in [
+        "unix:",
+        "unix:relative.sock",
+        "unix:./relative.sock",
+        "unix:/tmp/with\u{1}control.sock",
+        "unix:/tmp/with\0nul.sock",
+    ] {
+        let err = load_err(&conf("", &format!("fastcgi_pass {bad};")));
+        assert!(
+            err.contains("unix:/путь"),
+            "{bad:?} must be rejected as an invalid unix path: {err}"
+        );
+    }
+    // SCGI/uwsgi/memcached сохраняют прежнее ограничение.
+    let err = load_err(&conf("", "scgi_pass unix:/tmp/app.sock;"));
+    assert!(err.contains("ещё не принимается"), "{err}");
+}
+
+#[test]
+fn fastcgi_pass_hostname_resolves_to_tcp_peers_at_config_load() {
+    let config = load_ok(&conf("", "fastcgi_pass localhost:9000;"));
+    let app = config.sites[0].locations[0].app.as_ref().unwrap();
+    let endpoints = app.test_endpoints();
+    assert!(!endpoints.is_empty(), "localhost must resolve");
+    assert!(
+        endpoints.contains(&Endpoint::Tcp("127.0.0.1:9000".parse().unwrap())),
+        "{endpoints:?}"
+    );
+    assert!(endpoints
+        .iter()
+        .all(|endpoint| matches!(endpoint, Endpoint::Tcp(addr) if addr.port() == 9000)));
+
+    // Числовой IP и IP:port идут прежним путём без DNS.
+    let config = load_ok(&conf("", "fastcgi_pass 127.0.0.1:9001;"));
+    let app = config.sites[0].locations[0].app.as_ref().unwrap();
+    assert_eq!(
+        app.test_endpoints(),
+        &[Endpoint::Tcp("127.0.0.1:9001".parse().unwrap())]
+    );
+    // Резолв на загрузке конфигурации: неразрешимое имя — ConfigError.
+    let err = load_err(&conf(
+        "",
+        "fastcgi_pass nginr-unresolved-host.invalid:9000;",
+    ));
+    assert!(
+        err.contains("разреш") || err.contains("разреша"),
+        "unresolved hostname must be a config error: {err}"
+    );
+    // Голое имя без порта остаётся именем upstream (и здесь его нет).
+    let err = load_err(&conf("", "fastcgi_pass php_backend;"));
+    assert!(err.contains("нет upstream php_backend"), "{err}");
+}
+
+#[tokio::test]
+async fn fastcgi_pass_missing_unix_socket_is_bad_gateway() {
+    // Absolute Unix-style path on every platform: on Windows the parser must
+    // still accept the config (like --test), and the runtime connect fails.
+    let running = Running::boot(&conf(
+        "",
+        "fastcgi_pass unix:/nonexistent/nginr-php-missing.sock;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(
+        response.starts_with("HTTP/1.1 502"),
+        "missing unix socket must be an upstream error: {response}"
+    );
+    running.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fastcgi_pass_unix_socket_carries_the_same_fastcgi_request() {
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("php.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&hits);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match timeout(Duration::from_millis(80), socket.read(&mut tmp)).await {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(n)) => raw.extend_from_slice(&tmp[..n]),
+                        Ok(Err(_)) => break,
+                    }
+                }
+                let dump = fcgi_params(&raw)
+                    .into_iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                push_hit(&hits, dump);
+                let page = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nunix-ok";
+                let _ = socket.write_all(&fcgi_stdout(page)).await;
+            });
+        }
+    });
+
+    let running = Running::boot(&conf("", &format!("fastcgi_pass unix:{};", path.display()))).await;
+    let response = ask(running.addr, &get("/app?x=1")).await;
+    assert!(response.contains("200 OK"), "{response}");
+    assert!(response.contains("unix-ok"), "{response}");
+    let dump = last_dump_from(&hits);
+    assert_eq!(dump_value(&dump, "REQUEST_METHOD"), "GET", "{dump}");
+    assert_eq!(dump_value(&dump, "REQUEST_URI"), "/app?x=1", "{dump}");
+    assert_eq!(dump_value(&dump, "QUERY_STRING"), "x=1", "{dump}");
+    assert!(dump_value(&dump, "SCRIPT_NAME") == "/app", "{dump}");
+    running.stop().await;
+    task.abort();
+}
+
+#[cfg(unix)]
+fn last_dump_from(hits: &Arc<Mutex<Vec<String>>>) -> String {
+    hits.lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .last()
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[tokio::test]

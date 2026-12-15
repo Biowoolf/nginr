@@ -57,14 +57,28 @@ fn merged_params(
     body_len: usize,
     headers: &HeaderMap,
 ) -> Result<Vec<(String, String)>, ()> {
-    let mut pairs = default_params(app, req, body_len, headers);
+    // nginx (`ngx_http_fastcgi_init_params`) emits the explicitly configured
+    // `fastcgi_param` entries in config order and then appends every built-in
+    // default whose name is not overridden. The override check is
+    // case-insensitive (`ngx_strcasecmp`), while the explicit spelling of the
+    // name is preserved. Explicit duplicates are kept, exactly like nginx;
+    // defaults never duplicate an explicit name.
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(app.params.len());
     for param in &app.params {
         let value = req.expand(&param.value)?;
-        if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == &param.name) {
-            slot.1 = value;
-        } else {
-            pairs.push((param.name.clone(), value));
+        if param.if_not_empty && value.is_empty() {
+            continue;
         }
+        pairs.push((param.name.clone(), value));
+    }
+    for (name, value) in default_params(app, req, body_len, headers) {
+        if pairs
+            .iter()
+            .any(|(explicit, _)| explicit.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        pairs.push((name, value));
     }
     Ok(pairs)
 }

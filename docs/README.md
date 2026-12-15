@@ -1,6 +1,6 @@
 # nginr
 
-Сервер на Rust с поведением открытого nginx. Это не перенос кода nginx. HTTP, TLS и HTTP/2 берутся из библиотек. Своими остаются конфиг, маршруты, прокси, лимиты и проверки путей. Открытый набор этапов 1–18 реализован; оптимизации итераций 1–8 и финальный release `nginr-bench:iter35` описаны в [журнале оптимизаций](optimization-log.md). Трассировка критичных операций TRACE-001 реализована; полное покрытие открытого nginx не заявлено — см. [NGINX gap plan](nginx-gap-plan.md).
+Сервер на Rust с поведением открытого nginx. Это не перенос кода nginx. HTTP, TLS и HTTP/2 берутся из библиотек. Своими остаются конфиг, маршруты, прокси, лимиты и проверки путей. Открытый набор этапов 1–18 реализован; оптимизации итераций 1–8 и финальный release `nginr-bench:iter36` описаны в [журнале оптимизаций](optimization-log.md). Трассировка критичных операций TRACE-001 реализована; полное покрытие открытого nginx не заявлено — см. [NGINX gap plan](nginx-gap-plan.md).
 
 Две части описания продукта. [Руководство](user.md) — как запустить и какой конфиг уже работает. [Техническое описание](architecture.md) — схемы запуска, запроса и разбора, модули и функции.
 
@@ -30,7 +30,7 @@
 20. [OCI-образ nginr](../packaging/oci/README.md) — Dockerfile.release, compose, build-скрипты и границы D2 (частично)
 21. [COMPAT-01: stock-конфиги и fail-closed gate](../tests/compat/README.md) — 6 принятых/12 отвергнутых шаблонов, 183 строки/102 имени
 22. [Детерминированные архивы tar.gz/zip](../packaging/tar/README.md) — `scripts/build-archives.py`, раскладка, проверки и границы D1/D3
-23. [PHP-FPM: фактическая проверка совместимости](php-fpm-status.md) — реальный PHP 8.3.37, **ROUTE-03 raw-source leak исправлен**, типовые TCP-конфиги работают; остаются stock `fastcgi_params`/include/Unix-сокет/hostname/buffering; [harness tests/php_fpm/README.md](../tests/php_fpm/README.md)
+23. [PHP-FPM: фактическая проверка совместимости](php-fpm-status.md) — реальный PHP 8.3.37, **ROUTE-03 исправлен; P1-блокеры (stock `fastcgi_params`, include, Unix, direct hostname) исправлены — SMOKE OK 71 PASS**; типовой PHP работает TCP+Unix, остаются только P2/особые ограничения; [harness tests/php_fpm/README.md](../tests/php_fpm/README.md)
 
 ## Компоненты
 

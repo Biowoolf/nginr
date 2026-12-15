@@ -2,29 +2,31 @@
 //!
 //! Пул живёт в `Group` (один на `upstream { ... }`), поэтому разные
 //! upstream-блоки не делят соединения даже при совпадающем адресе. Внутри
-//! блока ключ — протокол и адрес peer'а: FastCGI здесь всегда plain TCP, так
-//! что TLS-профиля в ключе нет. Соединение возвращается только после полного
+//! блока ключ — протокол и адрес peer'а (TCP-адрес или путь Unix-сокета): TLS
+//! здесь не используется. Соединение возвращается только после полного
 //! `FCGI_END_REQUEST` и только если в сокете не осталось чужих байтов.
 
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, ReadBuf};
 
-use super::Kind;
+use super::transport::Stream;
+use super::{Endpoint, Kind};
 use crate::proxy::Group;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     pub(crate) kind: Kind,
-    pub(crate) addr: SocketAddr,
+    pub(crate) addr: Endpoint,
 }
 
 #[derive(Debug)]
 pub(crate) struct Idle {
     pub(crate) key: Key,
-    pub(crate) stream: TcpStream,
+    pub(crate) stream: Stream,
     pub(crate) since: Instant,
 }
 
@@ -36,13 +38,17 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// состояние. Любые прочитанные байты (включая запоздавший stdout/END или
 /// ответ на неизвестный запрос) означают, что соединение переиспользовать
 /// нельзя: иначе они станут частью ответа следующему клиенту.
-fn clean(stream: &mut TcpStream) -> bool {
+fn clean(stream: &mut Stream) -> bool {
     let mut probe = [0u8; 4];
     loop {
-        match stream.try_read(&mut probe) {
-            Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            _ => return false,
+        let mut read = ReadBuf::new(&mut probe);
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::new(&mut *stream).poll_read(&mut cx, &mut read) {
+            // Нет данных — нормальное idle-состояние (аналог WouldBlock).
+            Poll::Pending => return true,
+            Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => continue,
+            // Данные (чужие байты) или EOF/ошибка: соединение непригодно.
+            Poll::Ready(_) => return false,
         }
     }
 }
@@ -58,7 +64,7 @@ impl Group {
     /// Взять самое старое (реже всего используемое) живое idle-соединение
     /// этого ключа. Просроченные и уже закрытые сервером соединения
     /// отбрасываются; если живых нет — `None`, вызывающий откроет новое.
-    pub(super) fn fcgi_acquire(&self, key: Key) -> Option<TcpStream> {
+    pub(super) fn fcgi_acquire(&self, key: Key) -> Option<Stream> {
         if self.keepalive == 0 {
             return None;
         }
@@ -79,7 +85,7 @@ impl Group {
     /// Вернуть полностью прочитанное соединение в пул. false — соединение не
     /// принято (выключен keepalive, EOF, лишние байты, истёк timeout);
     /// вызывающий в этом случае просто дропает его.
-    pub(super) fn fcgi_release(&self, key: Key, mut stream: TcpStream) -> bool {
+    pub(super) fn fcgi_release(&self, key: Key, mut stream: Stream) -> bool {
         if self.keepalive == 0 || !clean(&mut stream) {
             return false;
         }

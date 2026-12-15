@@ -4,7 +4,7 @@
 
 Техническая схема и список функций: [architecture.md](architecture.md).
 
-**PHP-FPM-статус: ROUTE-03 исправлен.** Типовые `static-index`/`front-controller` конфиги проходят на реальном PHP 8.3.37 и свежем `nginr-bench:php-route03` (GET / и fallback — `PHP_OK`, не исходник); PHP работает типовыми TCP upstream-конфигами. Остаются блокеры полного stock PHP-FPM: `fastcgi_params`-переменные, относительный `include`, Unix-сокет, hostname прямо в `fastcgi_pass`, `fastcgi_buffering`/`invalid_header`. [php-fpm-status.md](php-fpm-status.md) · [harness](../tests/php_fpm/README.md).
+**PHP-FPM-статус: типовые конфиги работают.** ROUTE-03 исправлен; P1-блокеры — stock `fastcgi_params`/переменные, относительный include, Unix-сокет и прямой hostname — исправлены и проверены на реальном PHP 8.3.37 и `nginr-bench:php-fpm-p1` (SMOKE OK 71 PASS). Остаются только P2/особые ограничения: `fastcgi_buffering`, `invalid_header`, `$nginx_version` 0.1.0, Windows Unix runtime 502, scgi/uwsgi Unix reject, Unix keepalive отдельно не подтверждён. [php-fpm-status.md](php-fpm-status.md) · [harness](../tests/php_fpm/README.md).
 
 ## Запуск
 
@@ -324,7 +324,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter35`; числа сняты на release-образах итераций 3–35. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter36`; числа сняты на release-образах итераций 3–36. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

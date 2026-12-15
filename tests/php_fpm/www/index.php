@@ -19,9 +19,12 @@ foreach ([
     'HTTP_COOKIE', 'HTTP_X_TEST', 'HTTP_HOST', 'REQUEST_SCHEME', 'HTTPS',
     'GATEWAY_INTERFACE', 'REDIRECT_STATUS', 'SERVER_SOFTWARE', 'SERVER_NAME',
     'REMOTE_ADDR', 'REMOTE_PORT', 'SERVER_ADDR', 'SERVER_PORT', 'REMOTE_USER',
+    'HTTP_X_CONDITIONAL', 'REAL_ROOT', 'ALT_SCHEME',
 ] as $name) {
     echo $name.'='.$server($name)."\n";
 }
+echo 'HAS_EMPTY_IF_NOT_EMPTY='.(array_key_exists('EMPTY_IF_NOT_EMPTY', $_SERVER) ? '1' : '0')."\n";
+echo 'HAS_STATIC_EMPTY='.(array_key_exists('STATIC_EMPTY', $_SERVER) ? '1' : '0')."\n";
 echo 'GET_X='.(string) ($_GET['x'] ?? '')."\n";
 echo 'POST_A='.(string) ($posted['a'] ?? '')."\n";
 echo 'COOKIE_SID='.(string) ($_COOKIE['sid'] ?? '')."\n";

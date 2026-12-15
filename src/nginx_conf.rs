@@ -37,13 +37,14 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 
 pub(super) fn load(path: &Path) -> Result<Config, ConfigError> {
     let mut stack = HashSet::new();
-    let stmts = read_file(path, &mut stack, 0)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let stmts = read_file(path, base, &mut stack, 0)?;
     build(stmts, base)
 }
 
 fn read_file(
     path: &Path,
+    prefix: &Path,
     stack: &mut HashSet<PathBuf>,
     depth: usize,
 ) -> Result<Vec<Stmt>, ConfigError> {
@@ -77,7 +78,7 @@ fn read_file(
         path: path.display().to_string(),
         source,
     })?;
-    let stmts = parse_source(path, &text, stack, depth)?;
+    let stmts = parse_source(path, &text, prefix, stack, depth)?;
     stack.remove(&canon);
     Ok(stmts)
 }
@@ -85,11 +86,13 @@ fn read_file(
 fn parse_source(
     file: &Path,
     text: &str,
+    prefix: &Path,
     stack: &mut HashSet<PathBuf>,
     depth: usize,
 ) -> Result<Vec<Stmt>, ConfigError> {
     let mut parser = Parser {
         file,
+        prefix,
         text,
         index: 0,
         line: 1,
@@ -113,6 +116,9 @@ fn parse_source(
 
 struct Parser<'a> {
     file: &'a Path,
+    /// Каталог верхнего конфига (в nginx этому соответствует префикс
+    /// конфигурации). Относительные `include` ищутся здесь.
+    prefix: &'a Path,
     text: &'a str,
     index: usize,
     line: usize,
@@ -247,8 +253,10 @@ impl Parser<'_> {
             return Err(self.fail(line, "include: нужен один путь"));
         };
         let mut out = Vec::new();
-        for path in expand_include(self.file, spec).map_err(|err| self.reline(line, err))? {
-            out.extend(read_file(&path, self.stack, self.depth + 1)?);
+        for path in
+            expand_include(self.file, self.prefix, spec).map_err(|err| self.reline(line, err))?
+        {
+            out.extend(read_file(&path, self.prefix, self.stack, self.depth + 1)?);
         }
         Ok(out)
     }
@@ -351,19 +359,44 @@ impl Parser<'_> {
     }
 }
 
-fn expand_include(current: &Path, spec: &str) -> Result<Vec<PathBuf>, ConfigError> {
-    let base = current.parent().unwrap_or_else(|| Path::new("."));
+fn expand_include(current: &Path, prefix: &Path, spec: &str) -> Result<Vec<PathBuf>, ConfigError> {
     let raw = Path::new(spec);
-    let path = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        base.join(raw)
-    };
+    if raw.is_absolute() {
+        return expand_include_path(raw.to_path_buf(), spec);
+    }
+    // nginx resolves a relative `include` against the configuration prefix
+    // (in nginr: the directory of the top-level config). Notably a Debian
+    // `snippets/fastcgi-php.conf` ending in `include fastcgi.conf;` refers to
+    // `<prefix>/fastcgi.conf`, not `<prefix>/snippets/fastcgi.conf`.
+    let main = prefix.join(raw);
+    match expand_include_path(main, spec) {
+        Ok(paths) => Ok(paths),
+        Err(main_err) => {
+            // Legacy compatibility: nested relative includes (for example
+            // `include ../common/headers.conf;` in a conf.d fragment) used to
+            // resolve against the including file. Only fall back when the
+            // prefix-relative candidate has no matches at all; existing files
+            // under the prefix always win and the two locations are never
+            // merged into one include.
+            let base = current.parent().unwrap_or_else(|| Path::new("."));
+            let local = expand_include_path(base.join(raw), spec);
+            local.map_err(|_| main_err)
+        }
+    }
+}
+
+fn expand_include_path(path: PathBuf, spec: &str) -> Result<Vec<PathBuf>, ConfigError> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| ConfigError::Invalid(format!("include: путь {spec}")))?;
     if !name.contains('*') && !name.contains('?') {
+        // Match the error produced by read_file for a missing file; this also
+        // lets expand_include tell "not found" from a matched include.
+        std::fs::metadata(&path).map_err(|source| ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
         return Ok(vec![path]);
     }
     if spec.matches(['*', '?']).count() != name.matches(['*', '?']).count() {
@@ -6220,7 +6253,8 @@ fn build_grpc(
 
 #[derive(Clone)]
 struct ProtoDraft {
-    params: Vec<(String, vars::Template)>,
+    /// `(имя, значение, if_not_empty)`.
+    params: Vec<(String, vars::Template, bool)>,
     hide: Vec<String>,
     connect: Option<Duration>,
     read: Option<Duration>,
@@ -6258,7 +6292,14 @@ struct AppsDraft {
 struct ParsedApp {
     directive: &'static str,
     kind: crate::apps::Kind,
-    target: PassTarget,
+    target: AppTarget,
+}
+
+enum AppTarget {
+    Addr(SocketAddr),
+    Name(String),
+    Host { host: String, port: u16 },
+    Unix(PathBuf),
 }
 
 fn fresh_proto() -> ProtoDraft {
@@ -6432,8 +6473,8 @@ fn apply_app(
             Ok(())
         }
         "param" if family != "memcached" => {
-            let (param, value) = parse_app_param(name, args, placed, known)?;
-            draft.params.push((param, value));
+            let (param, value, if_not_empty) = parse_app_param(name, args, placed, known)?;
+            draft.params.push((param, value, if_not_empty));
             Ok(())
         }
         "hide_header" if family != "memcached" => {
@@ -6555,9 +6596,17 @@ fn parse_app_param(
     args: &[String],
     placed: &Placed,
     known: &HashSet<String>,
-) -> Result<(String, vars::Template), ConfigError> {
-    let [param, value] = args else {
-        return Err(placed.invalid(format!("{name}: имя и значение")));
+) -> Result<(String, vars::Template, bool), ConfigError> {
+    let (param, value, if_not_empty) = match args {
+        [param, value] => (param, value, false),
+        [param, value, flag] if flag.as_str() == "if_not_empty" => (param, value, true),
+        // `fastcgi_param name value if_not_empty;` — единственный допустимый
+        // третий аргумент (nginx ngx_http_upstream_param_set_slot). Любой
+        // другой (и другое число аргументов) отвергается при загрузке.
+        [_, _, other] => {
+            return Err(placed.invalid(format!("{name}: третий аргумент — if_not_empty ({other})")))
+        }
+        _ => return Err(placed.invalid(format!("{name}: имя и значение"))),
     };
     if param.is_empty()
         || !param
@@ -6574,7 +6623,7 @@ fn parse_app_param(
     }
     let template = vars::parse_template(value, false, known)
         .map_err(|err| placed.invalid(format!("{name}: {err}")))?;
-    Ok((param.clone(), template))
+    Ok((param.clone(), template, if_not_empty))
 }
 
 fn parse_app_pass_into(
@@ -6604,9 +6653,6 @@ fn parse_app_pass(name: &str, args: &[String], placed: &Placed) -> Result<Parsed
     if raw.contains('$') {
         return Err(placed.invalid(format!("переменные в {name} ещё не принимается")));
     }
-    if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("unix:") {
-        return Err(placed.invalid(format!("{name}: unix ещё не принимается")));
-    }
     let (directive, kind) = match name {
         "fastcgi_pass" => ("fastcgi_pass", crate::apps::Kind::Fastcgi),
         "scgi_pass" => ("scgi_pass", crate::apps::Kind::Scgi),
@@ -6614,12 +6660,35 @@ fn parse_app_pass(name: &str, args: &[String], placed: &Placed) -> Result<Parsed
         "memcached_pass" => ("memcached_pass", crate::apps::Kind::Memcached),
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     };
-    let target = if let Ok(addr) = app_socket(&raw) {
-        PassTarget::Addr(addr)
+    let unix_prefix = raw
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unix:"));
+    let target = if unix_prefix {
+        // Unix-сокет обязателен для fastcgi_pass (типовой PHP-FPM-пул).
+        // SCGI/uwsgi/memcached пока сохраняют прежний отказ.
+        if kind != crate::apps::Kind::Fastcgi {
+            return Err(placed.invalid(format!("{name}: unix ещё не принимается")));
+        }
+        let path = &raw[5..];
+        if path.is_empty()
+            || !path.starts_with('/')
+            || path
+                .bytes()
+                .any(|byte| byte == 0 || byte.is_ascii_control())
+        {
+            return Err(placed.invalid(format!("{name}: unix:/путь к сокету")));
+        }
+        AppTarget::Unix(PathBuf::from(path))
+    } else if let Ok(addr) = app_socket(&raw) {
+        AppTarget::Addr(addr)
     } else if raw.parse::<IpAddr>().is_ok() {
         return Err(placed.invalid(format!("{name}: адрес или upstream")));
+    } else if let Some((host, Some(port))) = hostname_with_port(&raw) {
+        // Прямое имя хоста (`fastcgi_pass php-fpm:9000`): разрешается
+        // системным resolver'ом при загрузке конфига, как в upstream server.
+        AppTarget::Host { host, port }
     } else if upstream_name(&raw) {
-        PassTarget::Name(raw)
+        AppTarget::Name(raw)
     } else {
         return Err(placed.invalid(format!("{name}: адрес или upstream")));
     };
@@ -6631,17 +6700,10 @@ fn parse_app_pass(name: &str, args: &[String], placed: &Placed) -> Result<Parsed
 }
 
 fn app_socket(text: &str) -> Result<SocketAddr, ()> {
-    if let Ok(addr) = text.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    let Some((host, port)) = text.rsplit_once(':') else {
-        return Err(());
-    };
-    if !host.eq_ignore_ascii_case("localhost") {
-        return Err(());
-    }
-    let port: u16 = port.parse().map_err(|_| ())?;
-    Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+    // Numeric `ip:port` / `[ipv6]:port`. Everything else (including
+    // `localhost`) goes through `hostname_with_port` and the startup system
+    // resolver below, like a plain nginx fastcgi_pass hostname.
+    text.parse::<SocketAddr>().map_err(|_| ())
 }
 
 fn build_app(
@@ -6657,29 +6719,45 @@ fn build_app(
         crate::apps::Kind::Memcached => &draft.memcached,
     };
     let (addrs, group) = match parsed.target {
-        PassTarget::Addr(addr) => (vec![addr], None),
-        PassTarget::Name(name) => {
+        AppTarget::Addr(addr) => (vec![crate::apps::Endpoint::Tcp(addr)], None),
+        AppTarget::Unix(path) => (vec![crate::apps::Endpoint::Unix(path)], None),
+        AppTarget::Name(name) => {
             let group = upstreams
                 .get(name.as_str())
                 .cloned()
                 .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
-            let addrs = group.live_addrs();
+            let addrs = group
+                .live_addrs()
+                .into_iter()
+                .map(crate::apps::Endpoint::Tcp)
+                .collect();
             (addrs, Some(group))
         }
-        PassTarget::Host { .. } => {
-            return Err(ConfigError::Invalid(
-                "имя хоста в fastcgi_pass/scgi_pass/uwsgi_pass/memcached_pass пока не поддерживается"
-                    .into(),
-            ));
+        AppTarget::Host { host, port } => {
+            // Как upstream server/proxy_pass без resolver: системный
+            // resolver один раз на конфигурацию, все A/AAAA (IPv4 сначала).
+            let addrs = os_resolve_host(&host, port).map_err(|err| {
+                ConfigError::Invalid(format!("не удалось разрешить {host}: {err}"))
+            })?;
+            if addrs.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "имя {host} не разрешается в адрес"
+                )));
+            }
+            (
+                addrs.into_iter().map(crate::apps::Endpoint::Tcp).collect(),
+                None,
+            )
         }
     };
     let seconds = Duration::from_secs(60);
     let params = proto
         .params
         .iter()
-        .map(|(name, value)| crate::apps::Param {
+        .map(|(name, value, if_not_empty)| crate::apps::Param {
             name: name.clone(),
             value: value.clone(),
+            if_not_empty: *if_not_empty,
         })
         .collect();
     Ok(crate::apps::open(crate::apps::Spec {
@@ -10941,7 +11019,13 @@ mod tests {
     use super::*;
 
     fn text_config(text: &str) -> Result<Config, ConfigError> {
-        let stmts = parse_source(Path::new("test.conf"), text, &mut HashSet::new(), 0)?;
+        let stmts = parse_source(
+            Path::new("test.conf"),
+            text,
+            Path::new("."),
+            &mut HashSet::new(),
+            0,
+        )?;
         build(stmts, Path::new("."))
     }
 
@@ -14799,5 +14883,120 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn relative_include_uses_main_config_directory_and_prefers_it_over_including_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("conf");
+        std::fs::create_dir_all(conf.join("nested")).unwrap();
+        std::fs::write(
+            conf.join("nginx.conf"),
+            "events {}\nhttp { server { listen 127.0.0.1:9; root t; include outer.conf; location / {} } }\n",
+        )
+        .unwrap();
+        std::fs::write(conf.join("outer.conf"), "include nested/inner.conf;\n").unwrap();
+        std::fs::write(
+            conf.join("nested").join("inner.conf"),
+            "include shared.conf;\n",
+        )
+        .unwrap();
+        // Both candidates exist: nginx uses the prefix-relative one, not the
+        // file that contains the include directive.
+        std::fs::write(conf.join("shared.conf"), "keepalive_timeout 11s;\n").unwrap();
+        std::fs::write(
+            conf.join("nested").join("shared.conf"),
+            "keepalive_timeout 22s;\n",
+        )
+        .unwrap();
+
+        let config = load(&conf.join("nginx.conf")).unwrap();
+        assert_eq!(
+            config.sites[0].locations[0].reply.keepalive_timeout,
+            Duration::from_secs(11),
+            "prefix-relative include must win over the including directory"
+        );
+    }
+
+    #[test]
+    fn relative_include_falls_back_to_including_directory_for_legacy_nested_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = dir.path().join("conf.d").join("api");
+        let common = dir.path().join("conf.d").join("common");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::write(
+            dir.path().join("nginx.conf"),
+            "events {}\nhttp { server { listen 127.0.0.1:9; root t; include conf.d/api/*.conf; location / {} } }\n",
+        )
+        .unwrap();
+        // COMPAT-01's nested form: the prefix-relative candidate
+        // (<root>/../common/headers.inc) does not exist, so the legacy
+        // including-file directory is tried.
+        std::fs::write(
+            api.join("10-proxy.conf"),
+            "include ../common/headers.inc;\n",
+        )
+        .unwrap();
+        std::fs::write(common.join("headers.inc"), "keepalive_timeout 13s;\n").unwrap();
+
+        let config = load(&dir.path().join("nginx.conf")).unwrap();
+        assert_eq!(
+            config.sites[0].locations[0].reply.keepalive_timeout,
+            Duration::from_secs(13)
+        );
+    }
+
+    #[test]
+    fn debian_fastcgi_snippet_and_stock_param_files_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("conf");
+        std::fs::create_dir_all(conf.join("snippets")).unwrap();
+        std::fs::create_dir_all(conf.join("stock")).unwrap();
+        std::fs::write(
+            conf.join("nginx.conf"),
+            r#"
+            worker_shutdown_timeout 5s;
+            events { worker_connections 8; }
+            http {
+                server {
+                    listen 127.0.0.1:9;
+                    root /var/www/html;
+                    index index.php index.html;
+                    location ~ \.php$ {
+                        include snippets/fastcgi-php.conf;
+                        fastcgi_pass 127.0.0.1:9;
+                    }
+                    location /stock/ {
+                        include stock/fastcgi_params;
+                        fastcgi_pass 127.0.0.1:9;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            conf.join("snippets").join("fastcgi-php.conf"),
+            include_str!("../tests/php_fpm/conf/debian-12/snippets/fastcgi-php.conf"),
+        )
+        .unwrap();
+        std::fs::write(
+            conf.join("fastcgi.conf"),
+            include_str!("../tests/php_fpm/conf/debian-12/fastcgi.conf"),
+        )
+        .unwrap();
+        std::fs::write(
+            conf.join("stock").join("fastcgi_params"),
+            include_str!("../tests/php_fpm/conf/nginx-stable/fastcgi_params"),
+        )
+        .unwrap();
+
+        // The snippet's `include fastcgi.conf;` must resolve against conf/,
+        // not snippets/. Stock Debian fastcgi.conf and nginx:stable
+        // fastcgi_params must both pass variable/template validation.
+        let config = load(&conf.join("nginx.conf")).unwrap();
+        assert!(config.sites[0].locations[0].app.is_some());
+        assert!(config.sites[0].locations[1].app.is_some());
     }
 }

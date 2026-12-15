@@ -3,16 +3,15 @@ use http_body_util::{BodyExt, Full};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use tokio::time::{timeout, Instant};
 
 use crate::http::RespBody;
 
 use super::observe::ResponseTrace;
-use super::transport::{read_failure, Fail, ReadFailure, MAX_HEADER, MAX_REPLY};
+use super::transport::{read_failure, Fail, ReadFailure, Stream, MAX_HEADER, MAX_REPLY};
 
 pub(super) async fn read_http(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     deadline: Instant,
     hide: &[String],
     trace: &mut ResponseTrace,

@@ -1,5 +1,6 @@
 use std::io::{self, ErrorKind};
-use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -7,7 +8,7 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Instant};
 
@@ -20,7 +21,7 @@ use super::observe::{
     ResponseTrace,
 };
 use super::response::{bytes_response, parse_response_head, read_http};
-use super::{App, Kind};
+use super::{App, Endpoint, Kind};
 
 pub(super) const MAX_HEADER: usize = 64 * 1024;
 pub(super) const MAX_REPLY: usize = 8 * 1024 * 1024;
@@ -41,6 +42,84 @@ pub(super) struct Outgoing {
     pub(super) prelude: Vec<u8>,
     pub(super) body: Bytes,
     pub(super) epilogue: Vec<u8>,
+}
+
+/// Соединение с приложением: обычный TCP или Unix domain socket. Оба
+/// варианта реализуют AsyncRead/AsyncWrite, поэтому FastCGI/SCGI/uwsgi/
+/// memcached-код и пул не зависят от транспорта.
+#[derive(Debug)]
+pub(crate) enum Stream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Stream::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Stream::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Stream::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Stream::Unix(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Stream::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn connect_endpoint(addr: &Endpoint) -> io::Result<Stream> {
+    match addr {
+        Endpoint::Tcp(addr) => {
+            let stream = TcpStream::connect(addr).await?;
+            crate::http::disable_nagle(&stream);
+            Ok(Stream::Tcp(stream))
+        }
+        Endpoint::Unix(path) => {
+            #[cfg(unix)]
+            {
+                Ok(Stream::Unix(tokio::net::UnixStream::connect(path).await?))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                Err(io::Error::new(
+                    ErrorKind::Unsupported,
+                    "unix domain sockets are not supported on this platform",
+                ))
+            }
+        }
+    }
 }
 
 /// Per-request retry budget for `fastcgi_next_upstream_tries` and
@@ -161,7 +240,7 @@ pub(super) async fn read_body(
 }
 pub(super) async fn try_one(
     app: &App,
-    addr: SocketAddr,
+    addr: &Endpoint,
     outgoing: &Outgoing,
     index: usize,
     addrs_count: usize,
@@ -175,11 +254,11 @@ pub(super) async fn try_one(
     let mut attempt = AttemptTrace::start(app, index, addrs_count, request_bytes);
     let key = super::pool::Key {
         kind: app.kind,
-        addr,
+        addr: addr.clone(),
     };
     let group = app.fastcgi_pool_group(addr);
     let mut recycled = match group {
-        Some(group) => group.fcgi_acquire(key),
+        Some(group) => group.fcgi_acquire(key.clone()),
         None => None,
     };
     let mut retried_fresh = false;
@@ -190,9 +269,8 @@ pub(super) async fn try_one(
             Some(stream) => stream,
             None => {
                 let connect = attempt.child("app.connect");
-                match timeout(app.connect_timeout, TcpStream::connect(addr)).await {
+                match timeout(app.connect_timeout, connect_endpoint(addr)).await {
                     Ok(Ok(stream)) => {
-                        crate::http::disable_nagle(&stream);
                         finish_traced(connect, AppOutcome::Complete);
                         stream
                     }
@@ -381,7 +459,7 @@ pub(super) async fn try_one(
 }
 
 async fn send_outgoing(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     outgoing: &Outgoing,
     send_deadline: Instant,
 ) -> Result<(), (Fail, bool)> {
@@ -401,11 +479,7 @@ async fn send_outgoing(
     Ok(())
 }
 
-async fn write_deadline(
-    stream: &mut TcpStream,
-    bytes: &[u8],
-    deadline: Instant,
-) -> Result<(), Fail> {
+async fn write_deadline(stream: &mut Stream, bytes: &[u8], deadline: Instant) -> Result<(), Fail> {
     if bytes.is_empty() {
         return Ok(());
     }
@@ -421,7 +495,7 @@ async fn write_deadline(
 }
 
 pub(super) async fn read_exact_deadline(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     buf: &mut [u8],
     deadline: Instant,
 ) -> Result<(), Fail> {

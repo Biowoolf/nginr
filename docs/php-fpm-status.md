@@ -1,7 +1,7 @@
 # PHP-FPM: фактическая проверка совместимости
 
-**Статус:** проверено 2026-12-15 на реальном `php:8.3-fpm` (PHP 8.3.37) и `nginr-bench:iter33`; после ROUTE-03 перепроверено на свежем `nginr-bench:php-route03`.
-**Коротко:** **ROUTE-03 исправлен — raw-source leak закрыт.** Типовые `static-index.conf`, `front-controller-plain.conf` и `front-controller-args.conf` проходят `--test`; `GET /` и front-controller fallback дают `PHP_OK`, а не исходник `<?php`; проверены `/index.php`, статика, missing404, `/foo/bar`, query string и POST через fallback. PHP через TCP FastCGI работает типовыми конфигами; **stock PHP-FPM всё ещё не считать полностью рабочим** из-за оставшихся блокеров: stock `fastcgi_params`/переменные, относительный `include`, Unix-сокет, прямой hostname в `fastcgi_pass`, `fastcgi_buffering`/`invalid_header` и др. Рабочие и workaround-конфиги сохранены в harness; workaround больше не обязателен для закрытого leak.
+**Статус:** проверено 2026-12-15 на реальном `php:8.3-fpm` (PHP 8.3.37), `nginr-bench:iter33`; ROUTE-03 перепроверен на `nginr-bench:php-route03`; **P1-блокеры (stock `fastcgi_params`, относительный include, Unix-сокет, прямой hostname) исправлены и проверены на `nginr-bench:php-fpm-p1`: SMOKE OK, 71 PASS.**
+**Коротко:** типовой PHP-FPM теперь работает с **TCP, Unix-сокетом, stock `fastcgi_params`/Debian snippet и прямым hostname**; ROUTE-03 raw-source leak остаётся исправленным. 11 конфигов проходят `--test`: minimal, safe, split-path, static-index, front-controller-plain/args, stock-params, stock-params-extra, Debian12/site, direct-host, unix-socket. Остаются только P2/специальные ограничения: `fastcgi_buffering`, `invalid_header` и прочие app-буферинг/next_upstream-токены; `$nginx_version` — собственная версия 0.1.0; Windows Unix runtime→502; scgi/uwsgi Unix не поддержан; keepalive-пул Unix отдельно не подтверждён (TCP keepalive без изменений). Не говорить «все stock PHP работает»: это типовые конфиги, не вся матрица.
 
 Связанные материалы: [apps.md](components/apps.md),
 [completion-board.md](completion-board.md) (ROUTE-03), [user.md](user.md).
@@ -79,29 +79,13 @@ http {
 `CONTENT_TYPE` и `HTTP_*` из заголовков запроса. Явный `fastcgi_param` переопределяет
 их по имени. `SERVER_PROTOCOL` и `REQUEST_SCHEME` по умолчанию пустые.
 
-### 2.2. Адрес FastCGI: IP можно, имя хоста — только через upstream
+### 2.2. Адрес FastCGI: IP, прямой hostname и unix
 
-`fastcgi_pass 172.22.0.2:9000;` (IP контейнера) работает; вместе с
-`fastcgi_param SCRIPT_FILENAME $request_filename;` запрос `/index.php?x=rf`
-вернул `200 OK` и правильный `SCRIPT_FILENAME=/var/www/html/index.php`.
+`fastcgi_pass 172.22.0.2:9000;` (IP контейнера) работает; с `fastcgi_param SCRIPT_FILENAME $request_filename;` запрос `/index.php?x=rf` возвращает `200 OK` и правильный `SCRIPT_FILENAME=/var/www/html/index.php`.
 
-Прямое имя хоста отклоняется ещё при `--test`:
+**P1 fixed:** прямой `fastcgi_pass php-fpm:9000;` (и `localhost:port`) принимается, hostname резолвится **при запуске** через ОС во все A/AAAA (dedup, IPv4 первыми) как TCP peers; неразрешимое имя — `ConfigError`. Имя без порта остаётся именем `upstream` (upstream-группа по-прежнему поддерживается). `direct-host.conf` проверен с реальным PHP: `PHP_OK 8.3.37`. Для Docker это устраняет обязательный обход через `upstream php_backend { server php-fpm:9000; }` (сам upstream также работает; после смены IP контейнера нужен restart).
 
-```text
-fastcgi_pass: адрес или upstream
-```
-
-(пример — [direct-host.conf](../tests/php_fpm/conf/direct-host.conf)).
-
-Рабочий вариант для Docker:
-
-```nginx
-upstream php_backend { server php-fpm:9000; }
-location ~ \.php$ { fastcgi_pass php_backend; }
-```
-
-Имя `php-fpm` в `upstream server` разрешается при загрузке конфигурации; после
-пересоздания контейнера PHP с другим IP nginr нужно перезапустить.
+**P1 fixed — Unix:** `fastcgi_pass unix:/abs/path;` (только FastCGI; scgi/uwsgi/memcached Unix по-прежнему отвергаются), путь absolute/nonempty, без NUL/control. Parser принимает Unix на Windows, но runtime-connect даёт 502. Транспорт — `Stream::Tcp|Unix` с теми же timeouts/errors/cancel. Unix-socket проверен на реальном PHP (`/run/php/php-fpm.sock`, volume mode 0666), GET и POST → `PHP_OK`. TCP keepalive-пул без изменений; Unix отдельным keepalive-smoke не подтверждён (не обещать reuse без проверки).
 
 ### 2.3. `fastcgi_index`, `fastcgi_split_path_info` и PATH_INFO
 
@@ -145,130 +129,17 @@ fastcgi_pass php_backend;
   `srw-rw-rw- 1 www-data www-data` (mode `0666`). Permissions для не-root
   клиента не проблема; проблема — отсутствие `unix:` в nginr (см. ниже).
 
-## 3. Типовой Debian/Ubuntu-конфиг: где именно он ломается
+## 3. Stock-параметры и Debian include — ИСПРАВЛЕНО (P1)
 
-### 3.1. `include fastcgi_params;` из nginx:stable
+На `nginr-bench:php-fpm-p1` реальный smoke: **SMOKE OK, 71 PASS**; проверены 11 конфигов, включая `stock-params.conf`, `stock-params-extra.conf`, `debian-12/site.conf`, `direct-host.conf`, `unix-socket.conf`. Старый отказ «ещё не принимается» на stock-переменных больше не воспроизводится.
 
-[stock-params.conf](../tests/php_fpm/conf/stock-params.conf) подключает
-[nginx-stable/fastcgi_params](../tests/php_fpm/conf/nginx-stable/fastcgi_params)
-внутри `location ~ \.php$`. Первая ошибка:
+Новые FCGI-переменные/семантика: `$query_string` — алиас `$args`; `$request_scheme` — алиас `$scheme`; `$server_protocol` — `HTTP/1.0`/`HTTP/1.1`, для H2 `HTTP/2.0`, для H3 `HTTP/3.0`; `$nginx_version` = `CARGO_PKG_VERSION` (`0.1.0`; документированное отличие от версии nginx); `$realpath_root` = canonicalize(`$document_root`) если путь существует, иначе текстовый fallback. Все переменные stock `nginx:stable fastcgi_params`, Debian `fastcgi.conf` и `snippets/fastcgi-php.conf` покрыты. `fastcgi_param NAME VALUE if_not_empty;`: третий литерал — только `if_not_empty`; missing/empty значение опускается, непустое отправляется; другие third/extra args — ошибка конфига. Явные `fastcgi_param` сохраняют порядок/дубликаты; defaults пропускаются для переопределённых имён (case-insens).
 
-```text
-fastcgi_params:2: fastcgi_param: $query_string: ещё не принимается
-```
+Относительный `include` теперь сначала ищется от главного каталога конфига/nginx prefix, и только если там нет — fallback от каталога включающего файла. Debian snippet `include fastcgi.conf;` работает; существующие `../common`-фикстуры сохранены. Реальный smoke на stock `fastcgi_params`: `SERVER_PROTOCOL=HTTP/1.1`, `REQUEST_SCHEME=http`, пустой `HTTPS` опущен, `GATEWAY_INTERFACE=CGI/1.1`, `REDIRECT_STATUS=200`, `SERVER_SOFTWARE=nginx/0.1.0`; `$request_scheme`/`$realpath_root` корректны; `if_not_empty` пустой опускается, непустой отправляется, два аргумента с пустым значением всё равно отправляют пустое (nginx-семантика). POST работает. Debian12 `site.conf`: `/index.php?x=snippet` → `PHP_OK` с параметрами из `fastcgi.conf`. Замечание: `/` в этом fixture может дать 404, потому что в нём нет `location /`/index-маршрута; это не блокер.
 
-Если последовательно исправлять только первую ошибку, получается такая цепочка
-(все ошибки — из `nginr --test`):
+## 4. Unix-сокет — ИСПРАВЛЕНО (P1)
 
-| Шаг | Исправление | Следующая ошибка |
-|---|---|---|
-| 0 | stock-файл | `fastcgi_params:2: fastcgi_param: $query_string: ещё не принимается` |
-| 1 | `$query_string` → `$args` | `fastcgi_params:11: fastcgi_param: $server_protocol: ещё не принимается` |
-| 2 | удалить строку `SERVER_PROTOCOL` | `fastcgi_params:12: fastcgi_param: имя и значение` (это `HTTPS $https if_not_empty;`) |
-| 3 | убрать `if_not_empty` (`fastcgi_param HTTPS $https;`) | `fastcgi_params:15: fastcgi_param: $nginx_version: ещё не принимается` |
-| 4 | `SERVER_SOFTWARE nginx/$nginx_version` → литерал (`nginr`) | `--test` успешно |
-
-Дополнительные переменные, встречающиеся в примерах (в stock-файле nginx:stable
-их нет), тоже отклоняются:
-
-| Строка `fastcgi_param` | Ошибка `--test` |
-|---|---|
-| `REQUEST_SCHEME $request_scheme` | `fastcgi_param: $request_scheme: ещё не принимается` |
-| `REALPATH_ROOT $realpath_root` | `fastcgi_param: $realpath_root: ещё не принимается` |
-
-При этом принимаются и работают: `$document_root`, `$request_filename`,
-`$fastcgi_script_name`, `$fastcgi_path_info`, `$args`, `$uri`, `$request_uri`,
-`$request_method`, `$content_type`, `$content_length`, `$scheme`, `$https`,
-`$host`, `$remote_addr`, `$remote_port`, `$server_addr`, `$server_port`,
-`$server_name`, `$remote_user`. Форма `fastcgi_param NAME VALUE if_not_empty;`
-не поддерживается: парсер ждёт ровно два аргумента и сообщает
-`fastcgi_param: имя и значение`.
-
-### 3.2. `include snippets/fastcgi-php.conf;` из Debian 12
-
-[site.conf](../tests/php_fpm/conf/debian-12/site.conf) повторяет
-`sites-available/default`-стиль: `include snippets/fastcgi-php.conf;` и
-`fastcgi_pass php_backend;`. Реальный stock-сниппет
-[snippets/fastcgi-php.conf](../tests/php_fpm/conf/debian-12/snippets/fastcgi-php.conf)
-заканчивается строкой `include fastcgi.conf;`.
-
-Первая ошибка nginr:
-
-```text
-не удалось прочитать /test/conf/debian-12/snippets/fastcgi.conf:
-No such file or directory (os error 2)
-```
-
-Причина: nginr раскрывает относительный `include` относительно каталога
-**включающего файла** (`snippets/`), а nginx — относительно префикса конфигурации
-(`/etc/nginx`, где и лежит `fastcgi.conf`). Контрольный `nginx:stable` с теми же
-`snippets/fastcgi-php.conf` и `/etc/nginx/fastcgi.conf` вернул `200 OK` и
-`PHP_OK 8.3.37` на `/index.php?x=snippet`, то есть сам сниппет и FPM-пул
-исправны.
-
-Если положить `fastcgi.conf` рядом со сниппетом (под правило nginr), следующая
-ошибка:
-
-```text
-/probes/snippets/fastcgi.conf:3: fastcgi_param: $query_string: ещё не принимается
-```
-
-Если заменить `fastcgi.conf` на вариант только с поддерживаемыми параметрами,
-следующая ошибка:
-
-```text
-fastcgi_pass вместе с файлами
-```
-
-Это реакция на строку `try_files $fastcgi_script_name =404;` внутри
-`fastcgi-php.conf`. После её удаления из сниппета `nginr --test` проходит, и
-`/index.php?x=41` возвращает `200` / `PHP_OK 8.3.37`. Но запрос `/` при
-`index index.php index.html;` на уровне `server` и без `location /` возвращает
-`404` «не найдено» — индекс каталога в PHP-location не превращается.
-
-`try_files` и `index` рядом с `fastcgi_pass` в одном location отклоняются:
-
-| Директива в location с `fastcgi_pass` | Ошибка `--test` |
-|---|---|
-| `try_files $fastcgi_script_name =404;` | `fastcgi_pass вместе с файлами` |
-| `try_files $uri =404;` | `fastcgi_pass вместе с файлами` |
-| `index index.php;` | `fastcgi_pass вместе с файлами` |
-| `alias /var/www/html/;` в regex-location | `alias у регулярного location не задаётся` |
-
-`fastcgi_buffering off;` (частая convenience-директива) даёт
-`fastcgi_buffering ещё не принимается`. `fastcgi_next_upstream` принимает только
-`error`, `timeout`, `non_idempotent`, `off`; например `invalid_header` даёт
-`invalid_header ещё не принимается`.
-
-## 4. Unix-сокет
-
-[unix-socket.conf](../tests/php_fpm/conf/unix-socket.conf):
-
-```nginx
-location ~ \.php$ {
-    fastcgi_pass unix:/run/php/php-fpm.sock;
-}
-```
-
-`nginr --test`:
-
-```text
-/test/conf/unix-socket.conf:10: fastcgi_pass: unix ещё не принимается
-```
-
-Это отказ парсера, до попытки соединения. При этом:
-
-- сокет реально создан PHP-FPM в общем Docker-volume и виден в nginr-контейнере:
-  `srw-rw-rw- 1 www-data www-data 0 ... /run/php/php-fpm.sock`;
-- контрольный `nginx:stable` с
-  [nginx-control-unix.conf](../tests/php_fpm/conf/nginx-control-unix.conf) и
-  `fastcgi_pass unix:/run/php/php-fpm.sock;` вернул `200 OK` / `PHP_OK 8.3.37`;
-- nginr-контейнер под UID `65534` (nobody) может читать каталог сокета; для
-  не-root nginr понадобится сокет с mode `0666` (или общая группа), но это
-  условие не проверяется, пока нет самого `unix:`-транспорта.
-
-Вывод: блокер Unix-сокета — только nginr (`fastcgi_pass`/транспорт/пул), а не
-PHP-FPM и не права Docker-volume.
+`unix-socket.conf` (`fastcgi_pass unix:/run/php/php-fpm.sock;`) проходит `--test`; реальный GET и POST через Unix-сокет дают `PHP_OK`. Сокет создаётся PHP-FPM в общем Docker-volume; nginx-контроль также работает. Parser: только FastCGI, absolute/nonempty path, без NUL/control; Windows parser принимает, но runtime connect → 502. `Stream` имеет `Tcp`/`Unix` с теми же timeouts/errors/cancel. TCP keepalive-пул не менялся; отдельного Unix keepalive smoke нет — не заявлять reuse Unix как проверенный. scgi/uwsgi/memcached Unix-сокеты по-прежнему не поддерживаются.
 
 ## 5. ROUTE-03: `try_files`/`index` — ИСПРАВЛЕНО (2026-12-15)
 
@@ -278,24 +149,19 @@ PHP-FPM и не права Docker-volume.
 
 Workaround-конфиги (`safe-tcp.conf`, `front-controller-workaround.conf`) сохранены для сравнения и старых образов; для свежего образа они больше не обязательны.
 
-## 6. Блокеры и приоритеты (после исправления ROUTE-03)
+## 6. Остаточные ограничения и приоритеты (после P1 fixes)
 
 | Приоритет | Что | Почему / что именно |
 |---|---|---|
-| **P0 (исправлен)** | **ROUTE-03**: `index`/`try_files` в static location теперь внутренние redirect в app-location, а не статическая отдача | На `nginr-bench:php-route03` raw-source не воспроизводится; типовые static-index/front-controller тесты дают PHP_OK. Остаётся следить регрессионными тестами. |
-| **P1 (совместимость)** | Stock `fastcgi_params`/`fastcgi.conf` | Нет `$query_string` (алиас `$args`), `$server_protocol`, `$nginx_version`; нет `if_not_empty`; нет `$realpath_root`; `$request_scheme` не поддерживается. |
-| **P1 (совместимость)** | Семантика `include` | Относительный include сейчас от каталога включающего файла; nginx — от префикса конфигурации; Debian-сниппет после `include fastcgi.conf;` ищет `snippets/fastcgi.conf`. |
-| **P1 (инфраструктура)** | Unix domain socket для FastCGI | `fastcgi_pass: unix ещё не принимается`; нужен `unix:` в парсере, `UnixStream` в транспорте и ключ пула для sockaddr. Многие образы PHP-FPM по умолчанию используют Unix-сокет. |
-| **P1 (удобство/Docker)** | Имя хоста прямо в `fastcgi_pass` | `fastcgi_pass php:9000` → `адрес или upstream`; обход — `upstream php_backend { server php:9000; }`. |
-| **P2 (удобство)** | `fastcgi_buffering`, остальные `next_upstream`-токены, `fastcgi_index` в `location = /` и т.п. | Не блокируют базовый PHP; `fastcgi_buffering off` → «ещё не принимается», `invalid_header` → «ещё не принимается». |
+| **P0/P1 (исправлено)** | ROUTE-03 raw-source, app-location try_files/index, stock `fastcgi_params`/vars, relative include, Unix socket, direct hostname | Проверено на реальном PHP 8.3.37 (`php-route03`, затем `php-fpm-p1`: **SMOKE OK 71 PASS**); типовые TCP/Unix/stock-конфиги работают. Сохранять регрессионные smoke-тесты. |
+| **P2** | `fastcgi_buffering`, `invalid_header` и прочие app buffering/next_upstream token-ы | `fastcgi_buffering off` → «ещё не принимается»; `fastcgi_next_upstream invalid_header` → «ещё не принимается». Не блокируют типовой PHP-FPM. |
+| **Ограничения, не блокеры** | `$nginx_version` — собственная версия `0.1.0`, не версия nginx; Unix keepalive reuse отдельно не подтверждён; Windows Unix-connect →502; scgi/uwsgi/memcached Unix не поддержан; app cache/буферизация относятся к P2 | Документированные отличия/особые платформы. |
 
 ### Предлагаемый порядок работ
 
-1. **Параметры и include:** добавить `$query_string` = `$args`, `$server_protocol`, `$nginx_version` (или `nginx/$nginx_version` литерал), `$realpath_root`; поддержать `fastcgi_param ... if_not_empty`; привести относительный `include` к семантике nginx (префикс конфигурации) и покрыть тестами `fastcgi_params`/`fastcgi.conf`.
-2. **Unix-сокет:** парсер `fastcgi_pass unix:/path`, Unix-транспорт и пул; тест с реальным PHP-FPM на общем volume; права (`mode=0666`/группа) и non-root nginr.
-3. **Хост в `fastcgi_pass`:** принять `host:port` (резолв на старте, как у upstream) или оставить upstream как обязательный документированный способ.
-4. **Buffering/next_upstream:** `fastcgi_buffering`, `invalid_header` и остальные app-буферные режимы (P2).
-5. **CI:** вынести [tests/php_fpm](../tests/php_fpm) в nightly/тегируемый Docker-тест: `php:8.3-fpm` + свежий образ nginr, рабочие конфиги (`minimal-tcp.conf`, `safe-tcp.conf`, `split-path.conf`, `static-index.conf`, `front-controller-plain.conf`, `front-controller-args.conf`) и отрицательные stock-проверки. Реальный PHP-FPM, не mock.
+1. **P2 app buffering/next_upstream:** `fastcgi_buffering`, `invalid_header` и остальные токены/буферные режимы для приложений.
+2. **Регрессионный CI:** вынести [tests/php_fpm](../tests/php_fpm) в nightly/тегируемый Docker-тест: `php:8.3-fpm` + свежий образ nginr, 11 конфигов `--test`, реальные GET/POST через TCP и Unix, stock params и negative checks.
+3. **Документировать отличия:** `$nginx_version` = 0.1.0, Windows Unix runtime 502, scgi/uwsgi Unix reject, Unix keepalive не подтверждён.
 
 ## 7. Артефакты и воспроизведение
 
@@ -333,14 +199,14 @@ docker run -d --name nginr-php-fpm-test --network nginr-php-test \
 docker run --rm --network nginr-php-test \
   --entrypoint /src/target/release/nginr \
   -v "$PWD/tests/php_fpm:/test:ro" \
-  nginr-bench:iter33 --test /test/conf/safe-tcp.conf
+  nginr-bench:php-fpm-p1 --test /test/conf/safe-tcp.conf
 
 docker run -d --name nginr-php-nginr-test --network nginr-php-test \
   -p 127.0.0.1:18080:18080 \
   -v "$PWD/tests/php_fpm:/test:ro" \
   -v "$PWD/tests/php_fpm/www:/var/www/html:ro" \
   -v nginr-php-test-run:/run/php \
-  nginr-bench:iter33 /test/conf/safe-tcp.conf
+  nginr-bench:php-fpm-p1 /test/conf/safe-tcp.conf
 
 curl -i 'http://127.0.0.1:18080/index.php?x=1'
 curl -i 'http://127.0.0.1:18080/'
@@ -356,11 +222,11 @@ curl -i -X POST 'http://127.0.0.1:18080/index.php?x=1&y=two' \
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\php_fpm\smoke.ps1
 ```
 
-`smoke.ps1` использует `nginr-bench:iter33` и `php:8.3-fpm` по умолчанию, порт `18090` (меняется `-Port`), `-Keep` оставляет контейнеры для отладки. Для проверки ROUTE-03 передайте свежий образ: `-NginrImage nginr-bench:php-route03`. Скрипт поднимает safe/minimal, затем static-index, front-controller-plain и front-controller-args и проверяет `PHP_OK`, отсутствие `<?php`, статику, query string и POST через fallback; старый iter33 содержит прежний дефект. Оставшиеся пробелы (stock-параметры, Unix и др.) описаны выше и воспроизводятся отдельными конфигами из `tests/php_fpm/conf`.
+`smoke.ps1` использует `nginr-bench:php-fpm-p1` и `php:8.3-fpm` по умолчанию, порт `18090` (меняется `-Port`), `-Keep` оставляет контейнеры для отладки. На этом образе: **SMOKE OK, 71 PASS**; `--test` на 11 конфигах (minimal/safe/split-path/static-index/front-controller-plain/args/stock-params/stock-params-extra/debian-12/direct-host/unix-socket), реальные GET/POST TCP и Unix, stock params и `if_not_empty`. Образ `nginr-bench:iter33` — исторический снимок с прежним ROUTE-03 дефектом; `nginr-bench:php-route03` подтвердил исправление ROUTE-03, `nginr-bench:php-fpm-p1` — P1. Остаточные ограничения только P2/особые (fastcgi_buffering/invalid_header, $nginx_version=0.1.0, Windows Unix runtime 502, scgi/uwsgi Unix reject, Unix keepalive не подтверждён).
 
 ROUTE-03 raw-source leak больше не воспроизводится на `nginr-bench:php-route03`: `GET /` с `static-index.conf` должен дать `PHP_OK 8.3.37`, не текст `<?php`.
 
 Очистка после проверки: `docker rm -f nginr-php-fpm-test nginr-php-nginr-test`
 (и контрольные `nginr-php-nginx-control*`), затем
 `docker network rm nginr-php-test; docker volume rm nginr-php-test-run`.
-Образы `php:8.3-fpm`, `nginr-bench:iter33` и свежий `nginr-bench:php-route03` в рамках проверки не удалялись.
+Образы `php:8.3-fpm`, `nginr-bench:iter33`, `nginr-bench:php-route03` и `nginr-bench:php-fpm-p1` в рамках проверки не удалялись.

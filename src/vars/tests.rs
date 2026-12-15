@@ -458,6 +458,97 @@ fn document_root_and_request_filename_follow_root_and_alias() {
 }
 
 #[test]
+fn stock_fastcgi_variables_are_aliases_and_server_metadata() {
+    let http = HttpVars::default();
+    let root = |path: &str| {
+        Some((
+            FileBase::Root(std::path::PathBuf::from(path)),
+            LocationKind::Prefix {
+                path: "/".into(),
+                skip_regex: false,
+            },
+        ))
+    };
+
+    for name in [
+        "query_string",
+        "server_protocol",
+        "nginx_version",
+        "request_scheme",
+        "realpath_root",
+    ] {
+        assert!(
+            crate::vars::is_builtin(name),
+            "$name must be accepted as a stock nginx variable"
+        );
+    }
+
+    let mut req = phase_req(&http, true);
+    // $query_string is exactly $args, including after a rewrite changes args.
+    assert_eq!(req.get("query_string"), req.get("args"));
+    assert_eq!(req.get("query_string"), "a=1&b=2");
+    req.args = "changed=1".into();
+    assert_eq!(req.get("query_string"), "changed=1");
+    assert_eq!(req.get("args"), "changed=1");
+
+    // $request_scheme is a pure alias of $scheme.
+    assert_eq!(req.get("request_scheme"), "https");
+    let mut plain = phase_req(&http, false);
+    assert_eq!(plain.get("request_scheme"), "http");
+    plain.scheme = "ws".into();
+    assert_eq!(plain.get("request_scheme"), "ws");
+
+    // $server_protocol mirrors the request line's protocol version: nginx
+    // reports HTTP/2 as HTTP/2.0, and that is what Parts.protocol carries.
+    assert_eq!(req.get("server_protocol"), "HTTP/1.1");
+    req.protocol = "HTTP/1.0".into();
+    assert_eq!(req.get("server_protocol"), "HTTP/1.0");
+    req.protocol = "HTTP/2.0".into();
+    assert_eq!(req.get("server_protocol"), "HTTP/2.0");
+
+    // $nginx_version is nginr's own product version (no deceptive nginx
+    // version): SERVER_SOFTWARE from stock fastcgi_params therefore becomes
+    // "nginx/<nginr package version>".
+    assert_eq!(req.get("nginx_version"), env!("CARGO_PKG_VERSION"));
+    let software = parse_template("nginx/$nginx_version", false, &known()).unwrap();
+    assert_eq!(
+        req.expand(&software).unwrap(),
+        format!("nginx/{}", env!("CARGO_PKG_VERSION"))
+    );
+
+    // $realpath_root resolves symlinks of an existing document root and
+    // falls back to the textual $document_root when it does not exist.
+    let dir = tempfile::tempdir().unwrap();
+    let real_root = dir.path().join("real");
+    std::fs::create_dir(&real_root).unwrap();
+    #[cfg(unix)]
+    let link_root = {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let link_root = real_root.clone();
+    req.set_document_root(root(&link_root.to_string_lossy()));
+    let expected = std::fs::canonicalize(&real_root).unwrap();
+    assert_eq!(req.get("realpath_root"), expected.to_string_lossy());
+    assert_eq!(
+        req.get("document_root"),
+        link_root.to_string_lossy().into_owned(),
+        "$document_root keeps the configured (unresolved) path"
+    );
+
+    let missing = dir.path().join("missing-root");
+    req.set_document_root(root(&missing.to_string_lossy()));
+    assert_eq!(
+        req.get("realpath_root"),
+        missing.to_string_lossy().into_owned()
+    );
+    req.set_document_root(None);
+    assert_eq!(req.get("realpath_root"), "");
+}
+
+#[test]
 fn rewrite_flags_captures_and_query_rules_runtime() {
     let http = HttpVars::default();
     let mut req = phase_req(&http, false);

@@ -26,7 +26,7 @@
 | [dns/mod.rs](../src/dns/mod.rs) | async DNS-ядро и интеграция DNS-01/02/03: `Resolver`/`ResolverConfig`, A/AAAA, failover, TTL/negative cache, singleflight; resolver и proxy_pass hostname, upstream hostname при старте. | ~2,4 тыс. строк в каталоге (26 тестов) |
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
 | [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
-| [vars/mod.rs](../src/vars/mod.rs) | Переменные запроса: подстановка в шаблоны, rewrite/if, runtime `Req`/builtins, `map`/`geo`/`split_clients`, access log, `secure_link` и FastCGI; каталог уже разбит на подмодули, подробности ниже. | ~2,8 тыс. строк в каталоге (17 тестов) |
+| [vars/mod.rs](../src/vars/mod.rs) | Переменные запроса: подстановка в шаблоны, rewrite/if, runtime `Req`/builtins, `map`/`geo`/`split_clients`, access log, `secure_link` и FastCGI; каталог уже разбит на подмодули, подробности ниже. | ~2,9 тыс. строк в каталоге (18 тестов) |
 | [access.rs](../src/access.rs) | Доступ: адреса, Basic (`src/access/{bcrypt,blowfish,password}.rs` — хэши и pure-Rust bcrypt), лимиты соединений/частоты, подмена адреса клиента. | ~1,0 тыс. строк |
 | [hist.rs](../src/hist.rs) | Лёгкие атомарные гистограммы длительностей и их снимки. | ~280 строк |
 | [trace/mod.rs](../src/trace/mod.rs) | Трассировка: W3C Context, спаны, OTLP-экспорт; подробности ниже. | 4 439 строк в каталоге |
@@ -67,7 +67,7 @@
 | [script.rs](../src/vars/script.rs) | Модель скриптов (`ReturnTo`, `HeaderAdd`, `Op`, `RewriteFlag`, `Cond`, `FileTest`, `Effect`) и исполнение: `run_ops`, rewrite/if/return/set/add_header, условия, файловые проверки, захваты, `accept_rewritten`, `redirect_target`. | 406 |
 | [log.rs](../src/vars/log.rs) | Лог-фаза: `AccessValues`, `LogSnapshot`, `LogEscape`, `expand_log`, `expand_for_log` с редакцией секретов, `sanitize_log_path`, `escape_log`, `$time_local` и `$remote_user` (Basic). | 275 |
 | [helpers.rs](../src/vars/helpers.rs) | Общие декодеры и доступ к данным запроса: `percent_decode`, `arg_value`/`decode_query`, `header_value`, `cookie_value`. | 97 |
-| [tests.rs](../src/vars/tests.rs) | Модульные тесты `vars::tests` (17 тестов: шаблоны/валидация, builtins, лог, secure_link, FastCGI, rewrite/if, файловые проверки). | 752 |
+| [tests.rs](../src/vars/tests.rs) | Модульные тесты `vars::tests` (18 тестов: шаблоны/валидация, builtins, лог, secure_link, FastCGI, rewrite/if, файловые проверки; P1 vars). | 843 |
 
 ## Каталог `trace/`
 
@@ -247,7 +247,7 @@ TLS-терминации и отдельного TLS-модуля здесь н�
 Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::apps::...` сохранены
 определениями/реэкспортами в [apps/mod.rs](../src/apps/mod.rs): `Kind`, `Param`, `App`,
 `Spec`, `open`, `forward`, `connect` и `App::fastcgi_policy`. `apps::tests` остаётся
-модулем модульных тестов (45 тестов: 25 перенесённых + FCGI-01 pool + FCGI-02/03).
+модулем модульных тестов (51 тест: 25 перенесённых + FCGI-01 pool + FCGI-02/03 + PHP P1).
 
 | Файл | Ответственность | Строк |
 |---|---|---|
@@ -262,7 +262,7 @@ TLS-терминации и отдельного TLS-модуля здесь н�
 | [memcached.rs](../src/apps/memcached.rs) | memcached: чтение ответа `VALUE`/`END` (`read_memcached`), `value_size` и построчный `read_line`. | 88 |
 | [response.rs](../src/apps/response.rs) | Общий разбор ответа FastCGI/SCGI/uwsgi: `find_split`, `parse_response_head`/`push_header`, чтение HTTP-подобного ответа (`read_http`), `bytes_response`/`full_body`. | 183 |
 | [tunnel.rs](../src/apps/tunnel.rs) | Туннель CONNECT к адресу настроенного прокси: `connect`, `proxy_addrs` и двусторонний `pipe` с таймаутами. | 87 |
-| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (45 тестов; 25 перенесённых, FCGI-01 pool и FCGI-02/03). | 1 787 |
+| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (51 тест; 25 перенесённых, FCGI-01 pool, FCGI-02/03 и PHP P1 vars/direct/Unix). | 3 506 |
 
 ## Каталог `extra/`
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$NginrImage = 'nginr-bench:iter33',
+    [string]$NginrImage = 'nginr-bench:php-fpm-p1',
     [string]$PhpImage = 'php:8.3-fpm',
     [int]$Port = 18090,
     [switch]$Keep
@@ -38,7 +38,7 @@ function Assert-True([bool]$Condition, [string]$Message) {
     Write-Host "PASS: $Message"
 }
 
-function Start-Nginr([string]$Config) {
+function Start-Nginr([string]$Config, [string]$ProbePath = '/plain.txt', [string]$ProbeText = 'STATIC_OK') {
     Invoke-Docker -DockerArgs @('rm', '-f', $nginr) | Out-Null
     $started = Invoke-Docker -DockerArgs @(
         'run', '-d', '--name', $nginr, '--network', $network,
@@ -50,11 +50,11 @@ function Start-Nginr([string]$Config) {
     )
     Assert-True ($started.Code -eq 0) "nginr container started ($Config)"
     for ($i = 0; $i -lt 15; $i++) {
-        $probe = Invoke-Curl -CurlArgs @('-sS', '--max-time', '2', "http://127.0.0.1:${Port}/plain.txt")
-        if ($probe.Code -eq 0 -and $probe.Text.Contains('STATIC_OK')) { return }
+        $probe = Invoke-Curl -CurlArgs @('-sS', '--max-time', '2', "http://127.0.0.1:${Port}${ProbePath}")
+        if ($probe.Code -eq 0 -and $probe.Text.Contains($ProbeText)) { return }
         Start-Sleep -Seconds 1
     }
-    throw "FAIL: nginr does not serve the static probe ($Config)"
+    throw "FAIL: nginr does not serve the readiness probe ($Config)"
 }
 
 try {
@@ -90,7 +90,9 @@ try {
 
     foreach ($cfg in @(
         'minimal-tcp.conf', 'safe-tcp.conf', 'split-path.conf',
-        'static-index.conf', 'front-controller-plain.conf', 'front-controller-args.conf'
+        'static-index.conf', 'front-controller-plain.conf', 'front-controller-args.conf',
+        'stock-params.conf', 'stock-params-extra.conf', 'debian-12/site.conf',
+        'direct-host.conf', 'unix-socket.conf'
     )) {
         $r = Invoke-Docker -DockerArgs @(
             'run', '--rm', '--network', $network, '--entrypoint', '/src/target/release/nginr',
@@ -180,6 +182,46 @@ try {
     Assert-True ($post.Text.Contains('REQUEST_METHOD=POST') -and $post.Text.Contains('POST_A=hello world') -and $post.Text.Contains('INPUT=a=hello+world&x=7') -and $post.Text.Contains('QUERY_STRING=x=1')) 'front-controller-args.conf: POST method/body/query survive the fallback'
     $static = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/plain.txt")
     Assert-True ($static.Code -eq 0 -and $static.Text.Contains('STATIC_OK') -and -not $static.Text.Contains('<?php')) 'front-controller-args.conf: static file still works'
+
+    # P1: stock nginx:stable fastcgi_params, if_not_empty, $realpath_root,
+    # $request_scheme and $nginx_version against real PHP-FPM.
+    Start-Nginr 'stock-params-extra.conf' -ProbePath '/index.php' -ProbeText 'PHP_OK '
+    $stock = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/index.php?x=stock")
+    Assert-True ($stock.Code -eq 0 -and $stock.Text.Contains('200 OK') -and $stock.Text.Contains('PHP_OK ')) 'stock-params-extra.conf: stock fastcgi_params execute PHP'
+    Assert-True ($stock.Text.Contains('QUERY_STRING=x=stock') -and $stock.Text.Contains('REQUEST_URI=/index.php?x=stock')) 'stock fastcgi_params: $query_string reaches QUERY_STRING'
+    Assert-True ($stock.Text.Contains('SCRIPT_FILENAME=/var/www/html/index.php')) 'stock fastcgi_params: default SCRIPT_FILENAME is preserved'
+    Assert-True ($stock.Text.Contains('SERVER_PROTOCOL=HTTP/1.1') -and $stock.Text.Contains('REQUEST_SCHEME=http') -and $stock.Text.Contains('HTTPS=')) 'stock fastcgi_params: protocol/scheme/empty HTTPS'
+    Assert-True ($stock.Text.Contains('GATEWAY_INTERFACE=CGI/1.1') -and $stock.Text.Contains('REDIRECT_STATUS=200')) 'stock fastcgi_params: CGI constants'
+    Assert-True ($stock.Text -match 'SERVER_SOFTWARE=nginx/\d+\.\d+\.\d+') 'stock fastcgi_params: $nginx_version expands to the nginr package version'
+    Assert-True ($stock.Text.Contains('ALT_SCHEME=http') -and $stock.Text.Contains('REAL_ROOT=/var/www/html')) 'stock extras: $request_scheme and $realpath_root'
+    Assert-True ($stock.Text.Contains('HAS_EMPTY_IF_NOT_EMPTY=0') -and $stock.Text.Contains('HAS_STATIC_EMPTY=1')) 'if_not_empty omits an empty variable, two-arg empty param is sent'
+    $conditional = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', '-H', 'X-Conditional: yes', "$base/index.php?x=conditional")
+    Assert-True ($conditional.Code -eq 0 -and $conditional.Text.Contains('PHP_OK ') -and $conditional.Text.Contains('HTTP_X_CONDITIONAL=yes') -and $conditional.Text.Contains('HAS_EMPTY_IF_NOT_EMPTY=1')) 'if_not_empty sends a non-empty value'
+    $stockPost = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-X', 'POST', '--data', 'a=stock+post', "$base/index.php?x=stockpost")
+    Assert-True ($stockPost.Code -eq 0 -and $stockPost.Text.Contains('REQUEST_METHOD=POST') -and $stockPost.Text.Contains('POST_A=stock post')) 'stock fastcgi_params: POST still works'
+
+    # P1: Debian 12 /etc/nginx/snippets/fastcgi-php.conf -> include fastcgi.conf
+    # is resolved against the main config directory (conf/debian-12), not
+    # against snippets/ where the including file lives.
+    Start-Nginr 'debian-12/site.conf' -ProbePath '/index.php' -ProbeText 'PHP_OK '
+    $debian = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/index.php?x=snippet")
+    Assert-True ($debian.Code -eq 0 -and $debian.Text.Contains('200 OK') -and $debian.Text.Contains('PHP_OK ') -and -not $debian.Text.Contains('<?php')) 'debian-12/site.conf: stock snippet + include fastcgi.conf execute PHP'
+    Assert-True ($debian.Text.Contains('QUERY_STRING=x=snippet') -and $debian.Text.Contains('SCRIPT_FILENAME=/var/www/html/index.php') -and $debian.Text.Contains('SERVER_PROTOCOL=HTTP/1.1')) 'debian snippet: fastcgi.conf parameters are applied'
+
+    # P1: direct hostname in fastcgi_pass (resolved by the OS at config load,
+    # no upstream block).
+    Start-Nginr 'direct-host.conf' -ProbePath '/index.php' -ProbeText 'PHP_OK '
+    $directHost = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/index.php?x=host")
+    Assert-True ($directHost.Code -eq 0 -and $directHost.Text.Contains('200 OK') -and $directHost.Text.Contains('PHP_OK ') -and $directHost.Text.Contains('QUERY_STRING=x=host')) 'direct-host.conf: fastcgi_pass php-fpm:9000 works'
+    Assert-True ($directHost.Text.Contains('SCRIPT_FILENAME=/var/www/html/index.php')) 'direct hostname: SCRIPT_FILENAME is correct'
+
+    # P1: Unix domain socket transport.
+    Start-Nginr 'unix-socket.conf' -ProbePath '/index.php' -ProbeText 'PHP_OK '
+    $unix = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-i', "$base/index.php?x=unix")
+    Assert-True ($unix.Code -eq 0 -and $unix.Text.Contains('200 OK') -and $unix.Text.Contains('PHP_OK ') -and -not $unix.Text.Contains('<?php')) 'unix-socket.conf: PHP over /run/php/php-fpm.sock'
+    Assert-True ($unix.Text.Contains('QUERY_STRING=x=unix') -and $unix.Text.Contains('SCRIPT_FILENAME=/var/www/html/index.php')) 'unix socket: FastCGI params are correct'
+    $unixPost = Invoke-Curl -CurlArgs @('-sS', '--max-time', '10', '-X', 'POST', '--data', 'a=unix+post', "$base/index.php?x=unixpost")
+    Assert-True ($unixPost.Code -eq 0 -and $unixPost.Text.Contains('REQUEST_METHOD=POST') -and $unixPost.Text.Contains('POST_A=unix post')) 'unix socket: POST body reaches PHP'
 
     Write-Host 'SMOKE OK'
 } finally {

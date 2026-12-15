@@ -612,12 +612,25 @@ impl<'a> Req<'a> {
         match name {
             "uri" | "document_uri" => self.uri.clone(),
             "request_uri" => self.request_uri.clone(),
-            "args" => self.args.clone(),
+            // nginx: $query_string is a pure alias of $args. It is computed
+            // from the current (possibly rewritten) query string.
+            "args" | "query_string" => self.args.clone(),
             "host" => self.host.clone(),
             "remote_addr" | "binary_remote_addr" => self.remote_addr.clone(),
-            "scheme" => self.scheme.clone(),
+            // $request_scheme is a compatibility alias for $scheme.
+            "scheme" | "request_scheme" => self.scheme.clone(),
             "request_method" => self.method.clone(),
             "server_name" => self.server_name.clone(),
+            // nginx uses "HTTP/1.0", "HTTP/1.1" and (for HTTP/2) "HTTP/2.0".
+            // req.protocol is exactly that line, so the FastCGI parameter is
+            // populated even when the stock fastcgi_params file spells out
+            // SERVER_PROTOCOL explicitly.
+            "server_protocol" => self.protocol.clone(),
+            // Compatibility name from stock fastcgi_params
+            // (`SERVER_SOFTWARE nginx/$nginx_version`). nginx exposes only its
+            // own numeric version here; nginr has no nginx version, so the
+            // truthful server version is its own package version ("0.1.0").
+            "nginx_version" => env!("CARGO_PKG_VERSION").to_string(),
             "content_length" => self.content_length.clone(),
             "content_type" => header_value(&self.headers, "content-type"),
             "remote_port" => self.remote_port.clone(),
@@ -668,6 +681,19 @@ impl<'a> Req<'a> {
                 .document_root
                 .as_ref()
                 .map(|(base, _)| base.path().to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            // nginx resolves symlinks in the document root. If the root does
+            // not exist (or cannot be resolved) keep the configured textual
+            // value rather than turning the variable empty.
+            "realpath_root" => self
+                .document_root
+                .as_ref()
+                .map(|(base, _)| {
+                    let path = base.path();
+                    std::fs::canonicalize(path)
+                        .map(|real| real.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+                })
                 .unwrap_or_default(),
             "request_filename" => self
                 .document_root

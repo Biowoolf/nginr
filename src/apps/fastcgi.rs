@@ -2,14 +2,15 @@ use bytes::Bytes;
 use hyper::header::HeaderMap;
 use hyper::{Response, StatusCode};
 
-use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::http::{text_response, RespBody};
 
 use super::observe::ResponseTrace;
 use super::response::{bytes_response, find_split, parse_response_head};
-use super::transport::{read_exact_deadline, read_failure, Fail, Outgoing, ReadFailure, MAX_REPLY};
+use super::transport::{
+    read_exact_deadline, read_failure, Fail, Outgoing, ReadFailure, Stream, MAX_REPLY,
+};
 
 pub(super) const FCGI_BEGIN: u8 = 1;
 pub(super) const FCGI_END: u8 = 3;
@@ -109,7 +110,7 @@ pub(super) fn fcgi_record(kind: u8, content: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 pub(super) async fn read_fcgi(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     deadline: Instant,
     hide: &[String],
     trace: &mut ResponseTrace,
