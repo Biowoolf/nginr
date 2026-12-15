@@ -1,5 +1,6 @@
 mod cache;
 mod protocol;
+mod rewrite;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -7,11 +8,17 @@ mod upstream;
 
 pub(crate) use cache::{cache_methods, default_cache_key, CacheStats};
 pub use cache::{CacheTime, CacheZone};
+pub use rewrite::{
+    CookieFlagsRule, CookieName, ProxyRedirect, RewriteRule, COOKIE_HTTPONLY_OFF,
+    COOKIE_HTTPONLY_ON, COOKIE_SAMESITE_LAX, COOKIE_SAMESITE_NONE, COOKIE_SAMESITE_OFF,
+    COOKIE_SAMESITE_STRICT, COOKIE_SECURE_OFF, COOKIE_SECURE_ON,
+};
 pub(crate) use upstream::{Balance, HashKey, RandomTwo, Sticky};
 pub use upstream::{Group, HeaderVal, Peer, SetHeader, Target};
 
 use cache::*;
 use protocol::*;
+use rewrite::*;
 use transport::*;
 use upstream::*;
 
@@ -55,6 +62,14 @@ pub struct Proxy {
     pub headers: Vec<SetHeader>,
     pub headers_custom: bool,
     pub hide: Vec<String>,
+    /// `proxy_redirect`: пусто — не переписывать (явный `off`).
+    pub redirects: Vec<RewriteRule>,
+    /// `proxy_cookie_domain`; пусто — выключено.
+    pub cookie_domains: Vec<RewriteRule>,
+    /// `proxy_cookie_path`; пусто — выключено.
+    pub cookie_paths: Vec<RewriteRule>,
+    /// `proxy_cookie_flags`; пусто — выключено.
+    pub cookie_flags: Vec<CookieFlagsRule>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub send_timeout: Duration,
@@ -199,6 +214,16 @@ pub struct Ctx {
     pub cache_key: Option<String>,
     pub mirror_hop: bool,
     pub slice: u64,
+    /// Схема исходного клиентского запроса (`$scheme`, `$https`).
+    pub https: bool,
+    /// `$server_name` выбранного виртуального сервера.
+    pub server_name: String,
+    /// Локальный адрес соединения (`$server_addr`).
+    pub server_addr: String,
+    /// Локальный порт соединения (`$server_port`); 0 — неизвестен.
+    pub server_port: u16,
+    /// `$request_id` исходного запроса (hex).
+    pub request_id: String,
 }
 
 enum Choice {
@@ -287,6 +312,7 @@ pub async fn forward(
         None
     };
     let method = request.method().clone();
+    let version = request.version();
     let query = request.uri().query().map(str::to_string);
     let raw = request
         .uri()
@@ -300,6 +326,7 @@ pub async fn forward(
     drive(
         Drive {
             method,
+            version,
             headers: parts.headers,
             query,
             raw,
@@ -334,6 +361,7 @@ pub async fn forward_empty(
     drive(
         Drive {
             method,
+            version: Version::HTTP_11,
             headers,
             query,
             raw: path_and_query.to_string(),
@@ -354,6 +382,7 @@ pub async fn forward_empty(
 
 struct Drive {
     method: Method,
+    version: Version,
     headers: HeaderMap,
     query: Option<String>,
     raw: String,
@@ -382,6 +411,7 @@ async fn drive(
         &input.raw,
         input.query.as_deref(),
     );
+    let rewrite_vars = rules_need_vars(proxy).then(|| RewriteVars::new(&input, decoded, &ctx));
     if !ctx.mirror_hop {
         if let (Some(spec), Some(dest)) = (proxy.mirror.clone(), mirror) {
             let copy = if spec.pass_body && !input.empty {
@@ -552,6 +582,7 @@ async fn drive(
                         path,
                         input.headers.clone(),
                         attempt_seq,
+                        rewrite_vars.as_ref(),
                     )
                     .await;
                 }
@@ -561,6 +592,7 @@ async fn drive(
                     input.client_up.take(),
                     &input.method,
                     &ctx,
+                    rewrite_vars.as_ref(),
                 )
                 .await;
             }
@@ -573,6 +605,7 @@ async fn drive(
             input.client_up.take(),
             &input.method,
             &ctx,
+            rewrite_vars.as_ref(),
         )
         .await;
     }
@@ -784,6 +817,7 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
     };
     let empty = replay.is_empty();
     let method = input.method.clone();
+    let version = input.version;
     let query = input.query.clone();
     let raw = dest.raw.clone();
     let client_path = dest.path.clone();
@@ -797,11 +831,17 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         cache_key: dest.cache_key.clone(),
         mirror_hop: true,
         slice: dest.slice,
+        https: ctx.https,
+        server_name: ctx.server_name.clone(),
+        server_addr: ctx.server_addr.clone(),
+        server_port: ctx.server_port,
+        request_id: ctx.request_id.clone(),
     };
     let trace_context = trace::current();
     tokio::spawn(async move {
         let drive_input = Drive {
             method,
+            version,
             headers,
             query,
             raw,

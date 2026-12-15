@@ -1972,6 +1972,11 @@ async fn route(ask: &Ask, mut carried: Option<Request<Incoming>>, scope: Scope<'
                 cache_key,
                 mirror_hop: false,
                 slice: location.reply.slice,
+                https,
+                server_name: req.server_name.clone(),
+                server_addr: local.ip().to_string(),
+                server_port: local.port(),
+                request_id: format!("{request_id:016x}"),
             },
             &target_uri,
         )
@@ -2598,6 +2603,11 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
                 cache_key: None,
                 mirror_hop: true,
                 slice: location.reply.slice,
+                https: gate.https,
+                server_name: String::new(),
+                server_addr: String::new(),
+                server_port: 0,
+                request_id: String::new(),
             },
             &decoded,
         )

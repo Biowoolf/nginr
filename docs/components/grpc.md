@@ -1,7 +1,7 @@
 # gRPC
 
 **План:** [этап 11](../../plan.md)
-**Тесты:** `src/grpc.rs`, `cargo test`
+**Тесты:** `src/grpc/`, `cargo test`
 
 ## Назначение
 

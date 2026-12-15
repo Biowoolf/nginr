@@ -96,7 +96,7 @@ REJECT: `optional_no_ca`, `ssl_dhparam`, `ssl_verify_depth`, `ssl_session_ticket
 
 ALPN только `http/1.1`; ошибка TLS/проверки → 502 (существующие retry-правила), timeout → 504, plaintext fallback нет. Ключ пула — addr+secure+profile_id+server_name+verify+mtls; одинаковый TLS-профиль в разных location не разделяет пул/resumption, обычный HTTP не затронут. Host/`$proxy_host` — логический `proxy.host_label`, а не выбранный `SocketAddr`. Покрыто +17 тестами с реальными локальными TLS-серверами: trusted CA 200, без trust 502 без HTTP-запроса, verify off 200+warning, SNI on/off/mismatch, mTLS без cert 502/с парой 200/битый ключ, TLS1.2/1.3, h2-only ALPN 502, handshake timeout 504, keepalive same profile accepts1 vs different name accepts2, resumption Full/Resumed, plain Host. Ограничения: нет DNS-resolver (только IP/localhost/upstream), только HTTP/1.1 upstream, нет CRL/OCSP.
 
-**P0-05 реализован для поддержанных директив** (см. раздел выше); P0-05-0 (общий QUIC/TLS verifier) закрыт ранее. Матрица и ADR — [docs/nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). P1 `proxy_redirect`/cache-lock/resolver — backlog.
+**P0-05 реализован для поддержанных директив** (см. раздел выше); P0-05-0 (общий QUIC/TLS verifier) закрыт ранее. Матрица и ADR — [docs/nginx-tls-compat-plan.md](nginx-tls-compat-plan.md). P1 cache-lock/resolver — backlog.
 
 ## secure_link
 
@@ -109,6 +109,14 @@ Runtime: `secure_link` разворачивает выражение (напри
 `fastcgi_index name` и `fastcgi_split_path_info regex` работают в `http`, `server`, `location` с наследованием и override; дубли и невалидные значения — ошибка. `fastcgi_index` — непустой литерал без `/`, `\`, `$` и control-символов. Regex компилируется существующим механизмом vars и должен иметь ровно 2 capture groups. Если match нет, `$fastcgi_script_name` остаётся исходным URI, `$fastcgi_path_info` пуст, автоматического 404 нет; match идёт по `req.uri`, затем index дописывается, если script заканчивается `/` (порядок nginx).
 
 Новые builtins `$fastcgi_script_name` и `$fastcgi_path_info` доступны в FastCGI default/custom params, location rewrite/set/return/add_header/access_log; в server-level rewrite они не доступны. Default-параметры FastCGI: `REQUEST_METHOD`, `SCRIPT_NAME`, `SCRIPT_FILENAME=root+script`, `PATH_INFO`, `REQUEST_URI`, `DOCUMENT_ROOT`, `QUERY_STRING`, `CONTENT_LENGTH`; `fastcgi_param` переопределяет defaults. `root` разрешён вместе с `fastcgi_pass`; `alias`/`index`/`try_files`/`error_page` с app по-прежнему отвергаются; `$document_root` остаётся недоступным. Реальные FastCGI mock-тесты покрывают `/` → `/index.php`, `/app.php/extra?x=1` → script/path/extra query, no match и custom params.
+
+## Переписывание заголовков upstream (PROXY-01)
+
+`proxy_redirect default|off|redirect replacement` работает в `http`, `server`, `location`: несколько правил проверяются по первому совпадению; собственные правила контекста заменяют унаследованные, `off` наследуется. `default` выводится из `proxy_pass` (для upstream-группы — логическое имя); `redirect replacement` — текст или regex `~`/`~*`, но `$1..$9` в replacement не поддерживаются (ошибка конфига). В pattern/replacement допустимы `$host`, `$scheme`, `$server_port`, `$request_uri`. Переписываются `Location` и `Refresh` при любом статусе, до кэша; relative/unmatched остаются как есть.
+
+`proxy_cookie_domain`/`proxy_cookie_path` — `off|literal|regex`: domain сравнивается без учёта регистра, path — по префиксу или regex целиком. Они переписывают `Domain=`/`Path=` внутри `Set-Cookie`, сохраняя quotes, атрибуты и порядок; действует первое совпадение, свои правила заменяют inherited, `off` наследуется. `proxy_cookie_flags` — cookie name/regex + `secure|httponly|nosecure|nohttponly|samesite=strict|lax|none|nosamesite`; неизвестный флаг — ошибка конфига.
+
+Переписывание идёт до кэша (кэш хранит уже переписанный ответ). Ограничения: regex replacement captures не поддерживаются (ошибка), `map`/`geo`/`split_clients`-переменные в этом контексте пусты, `$request_length` = 0; литералы валидируются строго; значения `Set-Cookie` не пишутся в журнал. Покрыто +12 тестами (parser, local upstream, H2c).
 
 ## Что уже отвечает
 
@@ -209,7 +217,7 @@ cargo run --release -- config.example.conf
 
 ## Сравнение скорости с nginx
 
-Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter21`; числа сняты на release-образах итераций 3–21. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
+Сравнение идёт в Docker на release-сборке (`scripts/compare.ps1`, отчёты в `docs/locust-report-final.md` и `docs/locust-report.md`); ход оптимизаций и условия замеров — в [optimization-log.md](optimization-log.md). Финальная release-сборка — `nginr-bench:iter22`; числа сняты на release-образах итераций 3–22. Полный прогон iter13 подтвердил валидность всех13 сценариев; тихий rerun iter14 уточнил proxy/apps/acme как паритет.
 
 - gRPC: пул HTTP/2-соединений; на `nginr-bench:iter3` — 90 981 запрос, 0 ошибок (у nginx 27 285), на iter5 — 91 393 запроса, 0 ошибок.
 - Прокси с одинаковым `keepalive 32` у обоих серверов (`proxy_pooled`): около 99–100% goodput nginx, ошибок нет; в официальном прогоне iter5 — 99,4% (101 186 против 101 795 запросов).

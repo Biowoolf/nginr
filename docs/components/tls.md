@@ -1,7 +1,7 @@
 # TLS
 
 **План:** [этап 5](../../plan.md)
-**Тесты:** `src/tls.rs`, `cargo test`
+**Тесты:** `src/tls/`, `cargo test`
 
 ## Назначение
 

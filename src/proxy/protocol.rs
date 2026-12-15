@@ -133,6 +133,7 @@ pub(super) async fn finish_response(
     client_up: Option<hyper::upgrade::OnUpgrade>,
     method: &Method,
     ctx: &Ctx,
+    vars: Option<&RewriteVars>,
 ) -> Response<RespBody> {
     if delivered.response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(client_up) = client_up {
@@ -156,7 +157,8 @@ pub(super) async fn finish_response(
                 }
                 drop(guard);
             });
-            let headers = strip_response(delivered.response.headers(), &proxy.hide, true);
+            let mut headers = strip_response(delivered.response.headers(), &proxy.hide, true);
+            rewrite_response_headers(&mut headers, proxy, vars);
             let mut out = Response::new(empty_body());
             *out.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
             *out.headers_mut() = headers;
@@ -173,7 +175,8 @@ pub(super) async fn finish_response(
         trace,
     } = delivered;
     let left = content_length(response.headers()).ok().flatten();
-    let headers = strip_response(response.headers(), &proxy.hide, false);
+    let mut headers = strip_response(response.headers(), &proxy.hide, false);
+    rewrite_response_headers(&mut headers, proxy, vars);
     let status = response.status();
     let recycle = match group {
         Some(group) if can_reuse(&response, proxy, &group) => {
@@ -726,22 +729,22 @@ pub(super) async fn finish_slice(
     path: String,
     client_headers: HeaderMap,
     last_attempt: u64,
+    vars: Option<&RewriteVars>,
 ) -> Response<RespBody> {
     if delivered.response.status() != StatusCode::PARTIAL_CONTENT {
-        return finish_response(delivered, proxy, None, &Method::GET, ctx).await;
+        return finish_response(delivered, proxy, None, &Method::GET, ctx, vars).await;
     }
     let span = content_span(delivered.response.headers());
     let Some((start, end, total)) = span else {
-        return finish_response(delivered, proxy, None, &Method::GET, ctx).await;
+        return finish_response(delivered, proxy, None, &Method::GET, ctx, vars).await;
     };
     if start != 0 {
-        return finish_response(delivered, proxy, None, &Method::GET, ctx).await;
+        return finish_response(delivered, proxy, None, &Method::GET, ctx, vars).await;
     }
     let addr = delivered.addr;
-    let headers = rewrite_slice_headers(
-        strip_response(delivered.response.headers(), &proxy.hide, false),
-        total,
-    );
+    let mut headers = strip_response(delivered.response.headers(), &proxy.hide, false);
+    rewrite_response_headers(&mut headers, proxy, vars);
+    let headers = rewrite_slice_headers(headers, total);
     let body = take_body(delivered, proxy);
     let next = end.saturating_add(1);
     let response_body = if next >= total {

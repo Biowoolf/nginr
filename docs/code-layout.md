@@ -17,11 +17,11 @@
 | [server.rs](../src/server.rs) | Приём соединений TCP/UDP/QUIC, классификация протокола, TLS/ALPN, запуск обслуживания, фоновые задачи и остановка. | ~3,1 тыс. строк |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация, лимиты, тело ответа, access log и интеграция с трассировкой. | ~8,3 тыс. строк, ~304 КБ |
 | [reply.rs](../src/reply.rs) | Постобработка ответа: диапазоны, gzip/charset/expires, правки тела и потоковая отдача. | ~3,2 тыс. строк |
-| [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси; каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `tests`. | ~10,9 тыс. строк в каталоге |
-| [grpc.rs](../src/grpc.rs) | gRPC-апстрим: пул и аренда HTTP/2-соединений, ретраи, TLS, тела/трейлеры, счётчики и спаны. | ~4,1 тыс. строк |
+| [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси; каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests`. | ~10,9 тыс. строк в каталоге |
+| [grpc/mod.rs](../src/grpc/mod.rs) | gRPC-апстрим: публичный API/оркестрация, пул HTTP/2-соединений, транспорт/TLS, метаданные, тела/трейлеры, спаны и тесты; каталог уже разбит на подмодули, подробности ниже. | ~4,1 тыс. строк в каталоге |
 | [apps.rs](../src/apps.rs) | Адаптеры FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к прокси. | ~3,2 тыс. строк, ~125 КБ |
 | [extra.rs](../src/extra.rs) | Независимые дополнения: `Live`, referer, userid, WebDAV, autoindex, image/XSLT, secure link, медиа и др. | ~4,5 тыс. строк, ~159 КБ |
-| [tls.rs](../src/tls.rs) | Профили rustls: сертификаты/SNI, CRL, mTLS, сессии, проверка серверных сертификатов. | ~2,2 тыс. строк |
+| [tls/mod.rs](../src/tls/mod.rs) | Профили rustls: серверный конфиг, сертификаты/SNI, CRL, mTLS, сессии, клиентский TLS и QUIC; каталог уже разбит на подмодули, подробности ниже. | ~2,2 тыс. строк в каталоге |
 | [acme.rs](../src/acme.rs) | ACME-клиент: заказы, проверки владения, получение и продление сертификатов. | ~2,1 тыс. строк |
 | [mail.rs](../src/mail.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS. | ~2,0 тыс. строк |
 | [stream.rs](../src/stream.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора. | ~1,7 тыс. строк |
@@ -63,6 +63,39 @@
 | [endpoint.rs](../src/metrics/endpoint.rs) | Loopback/TCP HTTP-эндпоинт: чтение заголовков, bearer-auth, маршруты `/metrics`, `/metrics/prometheus`, `/healthz`. | 401 |
 | [tests.rs](../src/metrics/tests.rs) | Модульные тесты метрик; пути `include_str!` указывают на `configs/monitoring` из нового места. | 1 384 |
 
+## Каталог `grpc/`
+
+Подмодули приватны; прежние пути `crate::grpc::{Grpc, Spec, Ctx, open, forward, PoolSnapshot}`
+сохранены определениями и реэкспортами в [grpc/mod.rs](../src/grpc/mod.rs). `grpc::tests`
+остаётся модулем модульных тестов (32 теста, сценарии перенесены без изменений). HTTP/2-кадры
+по-прежнему разбирает hyper; отдельного protobuf-кодека в модуле нет.
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/grpc/mod.rs) | Документация, объявления подмодулей, реэкспорт `PoolSnapshot`; `Grpc`, `Spec`, `Ctx`, `open` и `forward` — публичный API, сборка TLS-профиля gRPC и перебор адресов с ретраями. | 203 |
+| [pool.rs](../src/grpc/pool.rs) | `GrpcPool`/`AddrPool`: аренда и повторное использование HTTP/2-соединений, поколения, idle TTL, evict, счётчики и гистограммы пула. | 365 |
+| [transport.rs](../src/grpc/transport.rs) | `TlsUp`, TCP/TLS-подключение, HTTP/2 handshake и проверка живости, `Io`/`Watched` (AsyncRead/AsyncWrite), загрузка корней и клиентский TLS-конфиг gRPC. | 273 |
+| [metadata.rs](../src/grpc/metadata.rs) | Заголовки и метаданные: `Ask`, `request_target`/`upstream_uri`, исходящие заголовки и `SetHeader`, `strip`/hop-by-hop, `content_length`, `grpc-status`, сборка ответа клиенту. | 232 |
+| [body.rs](../src/grpc/body.rs) | Потоковые тела: `ReqBody` с лимитом, таймаутом и replay-буфером, `UpBody` с трейлерами/таймаутом и трассировкой, `Share` для повтора. | 323 |
+| [attempt.rs](../src/grpc/attempt.rs) | Одна попытка `try_one`: `Fail`/`Miss`, классификация неуспеха, `status_of`/`may_retry`, `fail_from`/`settle`. | 225 |
+| [spans.rs](../src/grpc/spans.rs) | Наблюдаемость: `TraceOutcome`, `finish_span`, `phase_span*`, `outcome_for_fail`, классификация ошибок TLS/HTTP/2 и `record_reset`. | 102 |
+| [tests.rs](../src/grpc/tests.rs) | Модульные тесты gRPC (сценарии и количество перенесены из старого файла). | 2 422 |
+
+## Каталог `tls/`
+
+Подмодули приватны; прежние пути `crate::tls::...` сохранены определениями и реэкспортами в
+[tls/mod.rs](../src/tls/mod.rs). `tls::tests` остаётся модулем модульных тестов (14 тестов,
+сценарии перенесены без изменений).
+
+| Файл | Ответственность | Строк |
+|---|---|---|
+| [mod.rs](../src/tls/mod.rs) | Документация, объявления подмодулей, реэкспорты; общие типы политики (`ClientVerify`, `CipherPolicy`, `Curve*`, `Session*`), `TlsSetup`, `TlsRequest`, `Identity`, `ring_provider`, `build*`, `version_name`/`alpn_name`. | 229 |
+| [server.rs](../src/tls/server.rs) | Серверный `ServerConfig`: `finish`, `CertSlots`/`NamedCerts` (SNI-resolver), `server_provider` (ciphers/curves), `build_client_verifier` (mTLS/CRL), загрузка PEM-сертификатов/ключей/корней/CRL. | 313 |
+| [session.rs](../src/tls/session.rs) | Сессии: `TtlSessionStore`/`TtlCache`, `NoTickets`, `policy_fingerprint`, `shared_session_store`, `apply_sessions` (TTL, shared-зоны, tickets). | 367 |
+| [client.rs](../src/tls/client.rs) | Клиентский профиль HTTPS-апстрима/gRPC: `ClientTlsRequest`, `TlsClientProfile`, `valid_client_name`, `build_client_profile`, `NoCertificateVerification`. | 177 |
+| [quic.rs](../src/tls/quic.rs) | `quic_rustls`: `ServerConfig` только TLSv1.3 и ALPN `h3` поверх серверного профиля. | 24 |
+| [tests.rs](../src/tls/tests.rs) | Модульные тесты TLS (сценарии и количество перенесены из старого файла). | 1 119 |
+
 ## Куда добавлять код
 
 - **Трассировка:** грамматика/валидация W3C и `RemoteState` — в `propagation.rs`; env и типы
@@ -72,14 +105,30 @@
 - **Метрики:** новое поле/счётчик снимка и гистограмма — в `snapshot.rs`; новая семья или
   правило Prometheus — только в `prometheus.rs`; маршрут, auth или лимит HTTP-эндпоинта — в
   `endpoint.rs`; переменная окружения и её проверка — в `config.rs`.
+- **Переписывание заголовков upstream:** `proxy_redirect`, `proxy_cookie_domain`, `proxy_cookie_path`
+  и `proxy_cookie_flags` — в `proxy/rewrite.rs`; оркестрация/pass-through — в `proxy/mod.rs`.
+  Правила применяются до кэша; regex replacement captures не поддерживаются.
+- **gRPC:** публичный API и цикл по адресам — в `grpc/mod.rs`; пул/аренда и их счётчики — в
+  `grpc/pool.rs`; TCP/TLS/HTTP2-handshake и обёртки потока — в `grpc/transport.rs`;
+  заголовки/URI/ответ — в `grpc/metadata.rs`; потоковые тела, лимиты и replay — в
+  `grpc/body.rs`; попытка, классификация неуспеха и решение о повторе — в `grpc/attempt.rs`;
+  спаны и атрибуты ошибок — в `grpc/spans.rs`.
+- **TLS:** публичные типы и `build*`/`ring_provider`/имена версий — в `tls/mod.rs`; серверный
+  `ServerConfig`, сертификаты/SNI, mTLS-verifier, CRL, ciphers/curves — в `tls/server.rs`;
+  кэш сессий, shared-зоны и tickets — в `tls/session.rs`; клиентский профиль HTTPS/gRPC — в
+  `tls/client.rs`; QUIC/ALPN `h3` — в `tls/quic.rs`.
 - **Границы:** не смешивать парсер, транспорт, формат и тесты. Парсер/валидатор не ходит в
   сеть; кодировщик OTLP — чистая функция модели; транспорт не знает формат OTLP; HTTP-эндпоинт
-  метрик только вызывает снимок/рендер и не дублирует их логику. Тесты держать в `tests.rs`
-  соответствующего каталога, а не в соседних производственных файлах.
+  метрик только вызывает снимок/рендер и не дублирует их логику. В gRPC пул не разбирает
+  заголовки и тела, подключение/TLS живёт в `transport.rs`; тела только собирают replay, а
+  решение о повторе принимает `attempt.rs`; метаданные не знают о пуле. В TLS сборка
+  серверного профиля, клиентский профиль, сессии и QUIC не смешиваются. Тесты держать в
+  `tests.rs` соответствующего каталога, а не в соседних производственных файлах.
 - Новые внутренние детали не делать публичными без необходимости. Если элемент должен быть
-  виден как `crate::trace::...` или `crate::metrics::...`, добавляйте реэкспорт в `mod.rs`;
-  подмодули оставляйте приватными. При переносе допустимы только правки путей, импортов и
-  видимости; логика, строки форматов, имена env/полей и pub-контракт не меняются.
+  виден как `crate::trace::...`, `crate::metrics::...`, `crate::grpc::...` или
+  `crate::tls::...`, добавляйте реэкспорт в `mod.rs`; подмодули оставляйте приватными. При
+  переносе допустимы только правки путей, импортов и видимости; логика, строки форматов, имена
+  env/полей и pub-контракт не меняются.
 
 ## Крупные файлы: следующие кандидаты
 
@@ -90,20 +139,22 @@
 |---|---|---|
 | [nginx_conf.rs](../src/nginx_conf.rs) | ~11,5 тыс. строк, ~419 КБ | Самый крупный файл: парсер и сборка конфига. Естественны `nginx_conf/` с тонким диспетчером `build` и группами по контекстам/семействам директив (http/upstream, mail, stream, reply/static, access/tls/acme/extra). |
 | [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
-| [grpc.rs](../src/grpc.rs) | ~4,1 тыс. строк, ~164 КБ | gRPC-пул и транспорт, ретраи/классификация ошибок, тела/трейлеры, метрики/спаны. |
 | [extra.rs](../src/extra.rs) | ~4,5 тыс. строк, ~159 КБ | Много независимых дополнений; делить по возможностям (autoindex, userid/WebDAV, image/XSLT, media, secure link и т. п.), а не по номерам строк. |
 | [apps.rs](../src/apps.rs) | ~3,2 тыс. строк, ~125 КБ | Отдельные адаптеры FastCGI, SCGI, uwsgi, memcached и CONNECT плюс общий разбор/конвертация запроса-ответа. |
 | [server.rs](../src/server.rs) | ~3,1 тыс. строк, ~123 КБ | Приём и классификация TCP/QUIC, TLS/ALPN, запуск HTTP-обслуживания, фоновые задачи и shutdown. |
 | [reply.rs](../src/reply.rs) | ~3,2 тыс. строк, ~114 КБ | Диапазоны, сжатие/charset/expires, правки тела и потоковая отдача — возможны отдельные подмодули заголовков и тела. |
 | [proxy/tests.rs](../src/proxy/tests.rs) | ~6,1 тыс. строк, ~222 КБ | Продовый proxy уже разбит; крупнейший остаток — тесты. Делить по сценариям (кэш, протокол, транспорт, ретраи/зеркало), не смешивая с кодом. |
-| [tls.rs](../src/tls.rs), [acme.rs](../src/acme.rs), [mail.rs](../src/mail.rs), [vars.rs](../src/vars.rs), [stream.rs](../src/stream.rs), [config.rs](../src/config.rs) | ~1,5–2,2 тыс. строк каждый | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
+| [acme.rs](../src/acme.rs), [mail.rs](../src/mail.rs), [vars.rs](../src/vars.rs), [stream.rs](../src/stream.rs), [config.rs](../src/config.rs) | ~1,5–2,2 тыс. строк каждый | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
+
+`grpc/` и `tls/` уже разбиты на каталоги `grpc/` и `tls/` (см. выше), поэтому в списке
+оставшихся крупных файлов их больше нет.
 
 ## Рекомендации по следующим шагам
 
 1. Начать с `nginx_conf.rs` как самого крупного и уже описанного в
    [code-health-plan.md](code-health-plan.md); выносить по одной группе директив, оставляя
    `build` диспетчером и сохраняя характеризующие тесты.
-2. Для `http.rs`, `grpc.rs` и `extra.rs` сначала зафиксировать границы по ответственностям
+2. Для `http.rs` и `extra.rs` сначала зафиксировать границы по ответственностям
    (запрос/транспорт/формат/побочные эффекты), затем переносить небольшими партиями.
 3. После каждого переноса: точечные тесты модуля, полный офлайн-прогон, clippy с `-D warnings`,
    проверка `fmt` и `git diff --check`; обновлять эту карту. Ссылки на старые пути

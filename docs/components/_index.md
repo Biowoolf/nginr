@@ -14,9 +14,9 @@
 | прокси | `src/proxy/` | [proxy.md](proxy.md) |
 | поток | `src/stream.rs` | [stream.md](stream.md) |
 | почта | `src/mail.rs` | [mail.md](mail.md) |
-| gRPC | `src/grpc.rs` | [grpc.md](grpc.md) |
+| gRPC | `src/grpc/` | [grpc.md](grpc.md) |
 | приложения | `src/apps.rs` | [apps.md](apps.md) |
-| TLS | `src/tls.rs` | [tls.md](tls.md) |
+| TLS | `src/tls/` | [tls.md](tls.md) |
 | ACME | `src/acme.rs` | [acme.md](acme.md) |
 | доступ | `src/access.rs` | [access.md](access.md) |
 | переменные | `src/vars.rs` | [vars.md](vars.md) |

@@ -3337,6 +3337,20 @@ struct ProxyDraft {
     headers: Vec<SetHeader>,
     headers_local: bool,
     hide: Vec<String>,
+    /// `proxy_redirect` текущего уровня. `None` — директива не задана
+    /// (наследуется), `Some(vec![])` — явный `off`. Первое правило на уровне
+    /// заменяет унаследованный набор целиком, как в nginx.
+    redirects: Option<Vec<crate::proxy::ProxyRedirect>>,
+    redirects_local: bool,
+    /// `proxy_cookie_domain`: `None` — наследовать, `Some(vec![])` — `off`.
+    cookie_domains: Option<Vec<crate::proxy::RewriteRule>>,
+    cookie_domains_local: bool,
+    /// `proxy_cookie_path`: `None` — наследовать, `Some(vec![])` — `off`.
+    cookie_paths: Option<Vec<crate::proxy::RewriteRule>>,
+    cookie_paths_local: bool,
+    /// `proxy_cookie_flags`: `None` — наследовать, `Some(vec![])` — `off`.
+    cookie_flags: Option<Vec<crate::proxy::CookieFlagsRule>>,
+    cookie_flags_local: bool,
     connect: Option<Duration>,
     read: Option<Duration>,
     send: Option<Duration>,
@@ -3375,6 +3389,9 @@ struct ParsedPass {
     target: PassTarget,
     uri: Option<String>,
     tls: bool,
+    /// Аргумент `proxy_pass` как написан (http://host[:port][/uri]) — из него
+    /// строится шаблон `proxy_redirect default`, как `plcf->url` в nginx.
+    raw: String,
     /// Логическое имя цели без порта для TLS-проверки/SNI (хост из
     /// proxy_pass или имя upstream-группы), а не выбранный SocketAddr.
     tls_host: String,
@@ -3392,6 +3409,14 @@ fn fresh_draft() -> ProxyDraft {
         headers: Vec::new(),
         headers_local: false,
         hide: Vec::new(),
+        redirects: None,
+        redirects_local: false,
+        cookie_domains: None,
+        cookie_domains_local: false,
+        cookie_paths: None,
+        cookie_paths_local: false,
+        cookie_flags: None,
+        cookie_flags_local: false,
         connect: None,
         read: None,
         send: None,
@@ -3431,6 +3456,10 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.valid_here = false;
     draft.methods_here = false;
     draft.stale_here = false;
+    draft.redirects_local = false;
+    draft.cookie_domains_local = false;
+    draft.cookie_paths_local = false;
+    draft.cookie_flags_local = false;
     draft.ssl_seen.clear();
     draft
 }
@@ -3440,6 +3469,10 @@ fn is_proxy_directive(name: &str) -> bool {
         name,
         "proxy_set_header"
             | "proxy_hide_header"
+            | "proxy_redirect"
+            | "proxy_cookie_domain"
+            | "proxy_cookie_path"
+            | "proxy_cookie_flags"
             | "proxy_connect_timeout"
             | "proxy_read_timeout"
             | "proxy_send_timeout"
@@ -3513,6 +3546,151 @@ fn apply_proxy(
                 return Err(placed.invalid("proxy_hide_header: имя"));
             }
             draft.hide.push(name.to_ascii_lowercase());
+        }
+        "proxy_redirect" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(placed.invalid("proxy_redirect: off | default | redirect replacement"));
+            }
+            if args.len() == 1 {
+                if args[0] == "off" {
+                    if draft.redirects_local {
+                        return Err(placed
+                            .invalid("proxy_redirect: off нельзя сочетать с другими правилами"));
+                    }
+                    draft.redirects = Some(Vec::new());
+                    draft.redirects_local = true;
+                    return Ok(());
+                }
+                if args[0] != "default" {
+                    return Err(placed.invalid(format!(
+                        "proxy_redirect: неизвестный параметр ({})",
+                        args[0]
+                    )));
+                }
+                if draft.redirects_local && draft.redirects.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(
+                        placed.invalid("proxy_redirect: off нельзя сочетать с другими правилами")
+                    );
+                }
+                if !draft.redirects_local {
+                    draft.redirects = Some(Vec::new());
+                    draft.redirects_local = true;
+                }
+                draft
+                    .redirects
+                    .get_or_insert_with(Vec::new)
+                    .push(crate::proxy::ProxyRedirect::Default);
+                return Ok(());
+            }
+            let rule = parse_redirect_rule(&args[0], &args[1], placed, known)?;
+            if draft.redirects_local && draft.redirects.as_ref().is_some_and(Vec::is_empty) {
+                return Err(
+                    placed.invalid("proxy_redirect: off нельзя сочетать с другими правилами")
+                );
+            }
+            if !draft.redirects_local {
+                draft.redirects = Some(Vec::new());
+                draft.redirects_local = true;
+            }
+            draft
+                .redirects
+                .get_or_insert_with(Vec::new)
+                .push(crate::proxy::ProxyRedirect::Rule(rule));
+        }
+        "proxy_cookie_domain" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(placed.invalid("proxy_cookie_domain: off | domain replacement"));
+            }
+            if args.len() == 1 {
+                if args[0] != "off" {
+                    return Err(placed.invalid(format!(
+                        "proxy_cookie_domain: неизвестный параметр ({})",
+                        args[0]
+                    )));
+                }
+                if draft.cookie_domains_local {
+                    return Err(placed
+                        .invalid("proxy_cookie_domain: off нельзя сочетать с другими правилами"));
+                }
+                draft.cookie_domains = Some(Vec::new());
+                draft.cookie_domains_local = true;
+                return Ok(());
+            }
+            let rule = parse_cookie_domain_rule(&args[0], &args[1], placed, known)?;
+            if draft.cookie_domains_local
+                && draft.cookie_domains.as_ref().is_some_and(Vec::is_empty)
+            {
+                return Err(
+                    placed.invalid("proxy_cookie_domain: off нельзя сочетать с другими правилами")
+                );
+            }
+            if !draft.cookie_domains_local {
+                draft.cookie_domains = Some(Vec::new());
+                draft.cookie_domains_local = true;
+            }
+            draft.cookie_domains.get_or_insert_with(Vec::new).push(rule);
+        }
+        "proxy_cookie_path" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(placed.invalid("proxy_cookie_path: off | path replacement"));
+            }
+            if args.len() == 1 {
+                if args[0] != "off" {
+                    return Err(placed.invalid(format!(
+                        "proxy_cookie_path: неизвестный параметр ({})",
+                        args[0]
+                    )));
+                }
+                if draft.cookie_paths_local {
+                    return Err(placed
+                        .invalid("proxy_cookie_path: off нельзя сочетать с другими правилами"));
+                }
+                draft.cookie_paths = Some(Vec::new());
+                draft.cookie_paths_local = true;
+                return Ok(());
+            }
+            let rule = parse_cookie_path_rule(&args[0], &args[1], placed, known)?;
+            if draft.cookie_paths_local && draft.cookie_paths.as_ref().is_some_and(Vec::is_empty) {
+                return Err(
+                    placed.invalid("proxy_cookie_path: off нельзя сочетать с другими правилами")
+                );
+            }
+            if !draft.cookie_paths_local {
+                draft.cookie_paths = Some(Vec::new());
+                draft.cookie_paths_local = true;
+            }
+            draft.cookie_paths.get_or_insert_with(Vec::new).push(rule);
+        }
+        "proxy_cookie_flags" => {
+            if args.is_empty() {
+                return Err(placed.invalid("proxy_cookie_flags: cookie и флаги"));
+            }
+            if args.len() == 1 {
+                if args[0] != "off" {
+                    return Err(placed.invalid(format!(
+                        "proxy_cookie_flags: неизвестный параметр ({})",
+                        args[0]
+                    )));
+                }
+                if draft.cookie_flags_local {
+                    return Err(placed
+                        .invalid("proxy_cookie_flags: off нельзя сочетать с другими правилами"));
+                }
+                draft.cookie_flags = Some(Vec::new());
+                draft.cookie_flags_local = true;
+                return Ok(());
+            }
+            let rule = parse_cookie_flags_rule(&args[0], &args[1..], placed, known)?;
+            if draft.cookie_flags_local && draft.cookie_flags.as_ref().is_some_and(Vec::is_empty) {
+                return Err(
+                    placed.invalid("proxy_cookie_flags: off нельзя сочетать с другими правилами")
+                );
+            }
+            if !draft.cookie_flags_local {
+                draft.cookie_flags = Some(Vec::new());
+                draft.cookie_flags_local = true;
+            }
+            draft.cookie_flags.get_or_insert_with(Vec::new).push(rule);
         }
         "proxy_connect_timeout" => {
             draft.connect = Some(proxy_time("proxy_connect_timeout", args, placed)?);
@@ -3665,6 +3843,195 @@ fn apply_proxy(
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
     Ok(())
+}
+
+/// Шаблон значения директив переписывания заголовков: переменные проверяются
+/// по известным именам, захваты регулярных выражений (`$1`..`$9`) не
+/// поддерживаются и отвергаются как неизвестная переменная.
+fn rewrite_template(
+    directive: &str,
+    raw: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<vars::Template, ConfigError> {
+    if raw
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return Err(placed.invalid(format!("{directive}: перевод строки в значении")));
+    }
+    vars::parse_template(raw, false, known)
+        .map_err(|err| placed.invalid(format!("{directive}: {err}")))
+}
+
+fn rewrite_regex(
+    directive: &str,
+    pattern: &str,
+    ignore_case: bool,
+    placed: &Placed,
+) -> Result<regex::Regex, ConfigError> {
+    compile_regex(pattern, ignore_case).map_err(|err| match err {
+        ConfigError::Invalid(message) => placed.invalid(format!("{directive}: {message}")),
+        other => other,
+    })
+}
+
+fn parse_redirect_rule(
+    pattern_raw: &str,
+    replacement_raw: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<crate::proxy::RewriteRule, ConfigError> {
+    if pattern_raw.is_empty() {
+        return Err(placed.invalid("proxy_redirect: пустой шаблон"));
+    }
+    let replacement = rewrite_template("proxy_redirect", replacement_raw, placed, known)?;
+    if let Some(rest) = pattern_raw.strip_prefix('~') {
+        let (ignore_case, body) = match rest.strip_prefix('*') {
+            Some(body) => (true, body),
+            None => (false, rest),
+        };
+        let pattern = rewrite_regex("proxy_redirect", body, ignore_case, placed)?;
+        Ok(crate::proxy::RewriteRule::Regex {
+            pattern,
+            replacement,
+        })
+    } else {
+        let pattern = rewrite_template("proxy_redirect", pattern_raw, placed, known)?;
+        Ok(crate::proxy::RewriteRule::Text {
+            pattern,
+            replacement,
+        })
+    }
+}
+
+fn bad_cookie_value_char(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7f || byte == b';'
+}
+
+fn parse_cookie_domain_rule(
+    from_raw: &str,
+    to_raw: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<crate::proxy::RewriteRule, ConfigError> {
+    if let Some(body) = from_raw.strip_prefix('~') {
+        // nginx всегда компилирует regex для Domain без учёта регистра.
+        let pattern = rewrite_regex("proxy_cookie_domain", body, true, placed)?;
+        let replacement = rewrite_template("proxy_cookie_domain", to_raw, placed, known)?;
+        return Ok(crate::proxy::RewriteRule::Regex {
+            pattern,
+            replacement,
+        });
+    }
+    // Ведущая точка в обеих частях литеральной формы отбрасывается; точка
+    // исходного значения при этом сохраняется (ngx_http_proxy_rewrite_domain_handler).
+    let from = from_raw.strip_prefix('.').unwrap_or(from_raw);
+    let to = to_raw.strip_prefix('.').unwrap_or(to_raw);
+    if from.is_empty() {
+        return Err(placed.invalid("proxy_cookie_domain: пустой домен"));
+    }
+    for (what, value) in [("from", from), ("to", to)] {
+        if value.bytes().any(|byte| {
+            bad_cookie_value_char(byte)
+                || byte.is_ascii_whitespace()
+                || byte == b'/'
+                || byte == b'='
+        }) {
+            return Err(
+                placed.invalid(format!("proxy_cookie_domain: недопустимый символ в {what}"))
+            );
+        }
+    }
+    let pattern = rewrite_template("proxy_cookie_domain", from, placed, known)?;
+    let replacement = rewrite_template("proxy_cookie_domain", to, placed, known)?;
+    Ok(crate::proxy::RewriteRule::Text {
+        pattern,
+        replacement,
+    })
+}
+
+fn parse_cookie_path_rule(
+    from_raw: &str,
+    to_raw: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<crate::proxy::RewriteRule, ConfigError> {
+    if let Some(rest) = from_raw.strip_prefix('~') {
+        let (ignore_case, body) = match rest.strip_prefix('*') {
+            Some(body) => (true, body),
+            None => (false, rest),
+        };
+        let pattern = rewrite_regex("proxy_cookie_path", body, ignore_case, placed)?;
+        let replacement = rewrite_template("proxy_cookie_path", to_raw, placed, known)?;
+        return Ok(crate::proxy::RewriteRule::Regex {
+            pattern,
+            replacement,
+        });
+    }
+    if from_raw.is_empty() {
+        return Err(placed.invalid("proxy_cookie_path: пустой путь"));
+    }
+    for (what, value) in [("from", from_raw), ("to", to_raw)] {
+        if value.bytes().any(bad_cookie_value_char) {
+            return Err(placed.invalid(format!("proxy_cookie_path: недопустимый символ в {what}")));
+        }
+    }
+    let pattern = rewrite_template("proxy_cookie_path", from_raw, placed, known)?;
+    let replacement = rewrite_template("proxy_cookie_path", to_raw, placed, known)?;
+    Ok(crate::proxy::RewriteRule::Text {
+        pattern,
+        replacement,
+    })
+}
+
+fn parse_cookie_flags_rule(
+    cookie_raw: &str,
+    flags_raw: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<crate::proxy::CookieFlagsRule, ConfigError> {
+    use crate::proxy::{
+        CookieFlagsRule, CookieName, COOKIE_HTTPONLY_OFF, COOKIE_HTTPONLY_ON, COOKIE_SAMESITE_LAX,
+        COOKIE_SAMESITE_NONE, COOKIE_SAMESITE_OFF, COOKIE_SAMESITE_STRICT, COOKIE_SECURE_OFF,
+        COOKIE_SECURE_ON,
+    };
+    let cookie = if let Some(body) = cookie_raw.strip_prefix('~') {
+        // nginx компилирует regex имени cookie без учёта регистра.
+        CookieName::Regex(rewrite_regex("proxy_cookie_flags", body, true, placed)?)
+    } else {
+        if cookie_raw.is_empty() {
+            return Err(placed.invalid("proxy_cookie_flags: пустое имя cookie"));
+        }
+        CookieName::Name(rewrite_template(
+            "proxy_cookie_flags",
+            cookie_raw,
+            placed,
+            known,
+        )?)
+    };
+    let mut flags = 0u32;
+    for raw in flags_raw {
+        let lower = raw.to_ascii_lowercase();
+        let bit = match lower.as_str() {
+            "secure" => COOKIE_SECURE_ON,
+            "nosecure" => COOKIE_SECURE_OFF,
+            "httponly" => COOKIE_HTTPONLY_ON,
+            "nohttponly" => COOKIE_HTTPONLY_OFF,
+            "samesite=strict" => COOKIE_SAMESITE_STRICT,
+            "samesite=lax" => COOKIE_SAMESITE_LAX,
+            "samesite=none" => COOKIE_SAMESITE_NONE,
+            "nosamesite" => COOKIE_SAMESITE_OFF,
+            _ => {
+                return Err(placed.invalid(format!("proxy_cookie_flags: неизвестный флаг ({raw})")))
+            }
+        };
+        flags |= bit;
+    }
+    if flags == 0 {
+        return Err(placed.invalid("proxy_cookie_flags: нет флагов"));
+    }
+    Ok(CookieFlagsRule { cookie, flags })
 }
 
 fn ssl_once(draft: &mut ProxyDraft, name: &str, placed: &Placed) -> Result<(), ConfigError> {
@@ -4325,6 +4692,7 @@ fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, Conf
         tls,
         tls_host,
         host_label,
+        raw,
     })
 }
 
@@ -4381,6 +4749,46 @@ fn socket_with_port(text: &str, default_port: u16) -> Result<SocketAddr, ()> {
     Err(())
 }
 
+/// Действующий набор `proxy_redirect` для location.
+///
+/// Как в nginx (`ngx_http_proxy_merge_loc_conf`): без единой директивы во
+/// всей цепочке контекстов действует неявный `default` от `proxy_pass`;
+/// явные правила уровня заменяют унаследованный набор целиком; `off`
+/// (пустой список) отключает и неявный `default`.
+fn redirect_rules(
+    kind: &LocationKind,
+    pass_raw: &str,
+    has_uri: bool,
+    draft: &ProxyDraft,
+) -> Vec<crate::proxy::RewriteRule> {
+    let default = || {
+        let (pattern, replacement) = if has_uri {
+            let location = match kind {
+                LocationKind::Prefix { path, .. } => path.as_str(),
+                LocationKind::Exact(path) => path.as_str(),
+                LocationKind::Regex { .. } => "",
+            };
+            (pass_raw.to_string(), location.to_string())
+        } else {
+            (format!("{pass_raw}/"), "/".to_string())
+        };
+        crate::proxy::RewriteRule::Text {
+            pattern: vars::Template::literal(pattern),
+            replacement: vars::Template::literal(replacement),
+        }
+    };
+    match &draft.redirects {
+        None => vec![default()],
+        Some(items) => items
+            .iter()
+            .map(|item| match item {
+                crate::proxy::ProxyRedirect::Default => default(),
+                crate::proxy::ProxyRedirect::Rule(rule) => rule.clone(),
+            })
+            .collect(),
+    }
+}
+
 fn build_proxy(
     kind: &LocationKind,
     pass: ParsedPass,
@@ -4399,7 +4807,9 @@ fn build_proxy(
         tls,
         tls_host,
         host_label,
+        raw: pass_raw,
     } = pass;
+    let redirects = redirect_rules(kind, &pass_raw, uri.is_some(), draft);
     let target = match pass_target {
         PassTarget::Addr(addr) => Target::Addr(addr),
         PassTarget::Name(ref name) => {
@@ -4464,6 +4874,10 @@ fn build_proxy(
         headers: draft.headers.clone(),
         headers_custom: !draft.headers.is_empty(),
         hide: draft.hide.clone(),
+        redirects,
+        cookie_domains: draft.cookie_domains.clone().unwrap_or_default(),
+        cookie_paths: draft.cookie_paths.clone().unwrap_or_default(),
+        cookie_flags: draft.cookie_flags.clone().unwrap_or_default(),
         connect_timeout: draft.connect.unwrap_or(seconds),
         read_timeout: draft.read.unwrap_or(seconds),
         send_timeout: draft.send.unwrap_or(seconds),
