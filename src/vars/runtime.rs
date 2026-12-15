@@ -1,0 +1,763 @@
+//! Runtime запроса: `HttpVars`, `Req`, request/response builtins, `secure_link`
+//! и `fastcgi`-политики, `$document_root`/`$request_filename`.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use hyper::HeaderMap;
+use serde::Deserialize;
+
+use crate::config::{FileBase, LocationKind};
+use crate::extra::SecureLink;
+
+use super::eval::{Geo, Map, Split};
+use super::helpers::{arg_value, cookie_value, header_value};
+use super::log::{log_time_local, remote_user, AccessValues};
+use super::script::HeaderAdd;
+use super::template::{Piece, Template};
+use super::MAX_DEPTH;
+use super::MAX_EXPAND;
+
+#[derive(Clone, Default)]
+pub struct HttpVars {
+    pub maps: Vec<Map>,
+    pub geos: Vec<Geo>,
+    pub splits: Vec<Split>,
+    pub geoip: GeoIp,
+    pub otel: OtelExport,
+}
+
+impl std::fmt::Debug for HttpVars {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpVars")
+            .field("maps", &self.maps.len())
+            .field("geos", &self.geos.len())
+            .field("splits", &self.splits.len())
+            .field("geoip", &self.geoip)
+            .field("otel", &self.otel)
+            .finish()
+    }
+}
+
+/// Локальные базы MaxMind. Адрес, которого нет в файле, даёт пустую строку.
+#[derive(Clone, Default)]
+pub struct GeoIp {
+    country: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    city: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+}
+
+impl std::fmt::Debug for GeoIp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GeoIp")
+            .field("country", &self.country.is_some())
+            .field("city", &self.city.is_some())
+            .finish()
+    }
+}
+
+impl GeoIp {
+    pub(crate) fn install_country(&mut self, path: &std::path::Path) -> Result<(), ()> {
+        self.country = Some(Arc::new(
+            maxminddb::Reader::open_readfile(path).map_err(|_| ())?,
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn install_city(&mut self, path: &std::path::Path) -> Result<(), ()> {
+        self.city = Some(Arc::new(
+            maxminddb::Reader::open_readfile(path).map_err(|_| ())?,
+        ));
+        Ok(())
+    }
+
+    fn country_code(&self, addr: &str) -> String {
+        let Some(reader) = &self.country else {
+            return String::new();
+        };
+        lookup_field(reader, addr, |row: CountryRow| {
+            row.country.and_then(|item| item.iso_code)
+        })
+    }
+
+    fn city_name(&self, addr: &str) -> String {
+        let Some(reader) = &self.city else {
+            return String::new();
+        };
+        lookup_field(reader, addr, |row: CityRow| {
+            row.city
+                .and_then(|item| item.names)
+                .and_then(|names| names.en)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct CountryRow {
+    #[serde(default)]
+    country: Option<CountryIso>,
+}
+
+#[derive(Deserialize)]
+struct CountryIso {
+    #[serde(default)]
+    iso_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CityRow {
+    #[serde(default)]
+    city: Option<CityBody>,
+}
+
+#[derive(Deserialize)]
+struct CityBody {
+    #[serde(default)]
+    names: Option<CityNames>,
+}
+
+#[derive(Deserialize)]
+struct CityNames {
+    #[serde(default)]
+    en: Option<String>,
+}
+
+fn lookup_field<T, F>(reader: &maxminddb::Reader<Vec<u8>>, addr: &str, pick: F) -> String
+where
+    T: for<'de> Deserialize<'de>,
+    F: FnOnce(T) -> Option<String>,
+{
+    let Ok(ip) = addr.parse::<IpAddr>() else {
+        return String::new();
+    };
+    let Ok(result) = reader.lookup(ip) else {
+        return String::new();
+    };
+    match result.decode::<T>() {
+        Ok(Some(row)) => pick(row).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Куда отправить один span. Без endpoint сеть не открывается.
+#[derive(Clone)]
+pub struct OtelExport {
+    pub service: String,
+    pub resource: Vec<OtelAttr>,
+    pub endpoint: Option<OtelUrl>,
+}
+
+impl Default for OtelExport {
+    fn default() -> Self {
+        Self {
+            service: "nginr".to_string(),
+            resource: Vec::new(),
+            endpoint: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for OtelExport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OtelExport")
+            .field("service", &self.service)
+            .field("resource", &self.resource.len())
+            .field("endpoint", &self.endpoint.is_some())
+            .finish()
+    }
+}
+
+/// Имя и значение атрибута. Значение — литерал или уже известная переменная.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OtelAttr {
+    pub name: String,
+    pub value: Template,
+}
+
+/// Адрес сборщика. Схема только http или https, хост обязателен.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OtelUrl {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+#[derive(Default, Clone)]
+pub struct Parts {
+    pub uri: String,
+    pub args: String,
+    pub request_uri: String,
+    pub host: String,
+    pub remote_addr: String,
+    pub scheme: String,
+    pub method: String,
+    pub server_name: String,
+    pub content_length: String,
+    /// Строка протокола для `$request`: `HTTP/1.1`, `HTTP/2.0`, `HTTP/3.0`.
+    pub protocol: String,
+    pub remote_port: String,
+    pub server_addr: String,
+    pub server_port: String,
+    pub https: bool,
+    /// Шестнадцатеричная запись идентификатора запроса (`$request_id`).
+    pub request_id: String,
+    /// Оценка размера запроса: строка запроса + заголовки + Content-Length.
+    pub request_length: u64,
+}
+
+/// Конфигурация FastCGI, из которой считаются `$fastcgi_script_name` и
+/// `$fastcgi_path_info`. В nginx split идёт по `r->uri`, затем к имени
+/// скрипта, оканчивающемуся на `/`, дописывается `fastcgi_index`.
+#[derive(Clone, Debug)]
+pub struct FastcgiPolicy {
+    pub index: Option<String>,
+    pub split: Option<regex::Regex>,
+}
+
+impl FastcgiPolicy {
+    pub fn values(&self, uri: &str) -> (String, String) {
+        let uri = if uri.is_empty() { "/" } else { uri };
+        let (mut script, mut path) = (uri.to_string(), String::new());
+        if let Some(pattern) = &self.split {
+            if let Some(captures) = pattern.captures(uri) {
+                script = captures
+                    .get(1)
+                    .map(|part| part.as_str().to_string())
+                    .unwrap_or_default();
+                path = captures
+                    .get(2)
+                    .map(|part| part.as_str().to_string())
+                    .unwrap_or_default();
+            }
+        }
+        if script.ends_with('/') {
+            if let Some(index) = &self.index {
+                script.push_str(index);
+            }
+        }
+        (script, path)
+    }
+}
+
+#[derive(Clone, Default)]
+struct SecureValues {
+    link: String,
+    expires: String,
+}
+
+pub struct Req<'a> {
+    pub uri: String,
+    pub args: String,
+    pub request_uri: String,
+    pub host: String,
+    pub remote_addr: String,
+    pub scheme: String,
+    pub method: String,
+    pub server_name: String,
+    pub content_length: String,
+    pub protocol: String,
+    pub remote_port: String,
+    pub server_addr: String,
+    pub server_port: String,
+    pub https: bool,
+    pub request_id: String,
+    pub request_length: u64,
+    headers: HeaderMap,
+    pub(super) assigned: HashMap<String, String>,
+    /// Только переменные, объявленные `auth_request_set` и уже получившие
+    /// значение. Снимок этих пар переживает конец запроса для access_log.
+    pub(super) auth_captured: HashMap<String, String>,
+    computed: HashMap<String, String>,
+    stack: Vec<String>,
+    pub(super) captures: [String; 9],
+    pub extra: Vec<HeaderAdd>,
+    pub(super) http: &'a HttpVars,
+    secure: Option<SecureLink>,
+    secure_cache: Option<SecureValues>,
+    secure_evaluating: bool,
+    fastcgi: Option<FastcgiPolicy>,
+    pub redirect_location: String,
+    pub body_text: String,
+    /// Запрос уже был перенаправлен внутри сервера (`rewrite` с подменой URI:
+    /// `last` или `break`, в том числе на уровне server/if). Это единственный
+    /// источник маркера: он не читается из заголовков, query или пути и потому
+    /// не может быть подделан клиентом. Только такой запрос (а также внутренние
+    /// подзапросы auth_request/mirror, которые не создают `Req`) вправе попасть
+    /// в location с `internal;`.
+    pub internal_request: bool,
+    /// Корень (root/alias) текущего location для `$document_root` и
+    /// `$request_filename`. Меняется при внутреннем переходе.
+    document_root: Option<(FileBase, LocationKind)>,
+    access: Option<AccessValues>,
+    /// `$upstream_http_*` отвечает auth-подзапроса; только у подзапроса.
+    upstream_headers: Option<HeaderMap>,
+    /// `$upstream_status` отвечает auth-подзапроса; только у подзапроса.
+    upstream_status: Option<u16>,
+}
+
+impl<'a> Req<'a> {
+    pub fn from_parts(parts: Parts, headers: HeaderMap, http: &'a HttpVars) -> Self {
+        Self {
+            uri: parts.uri,
+            args: parts.args,
+            request_uri: parts.request_uri,
+            host: parts.host,
+            remote_addr: parts.remote_addr,
+            scheme: parts.scheme,
+            method: parts.method,
+            server_name: parts.server_name,
+            content_length: parts.content_length,
+            protocol: parts.protocol,
+            remote_port: parts.remote_port,
+            server_addr: parts.server_addr,
+            server_port: parts.server_port,
+            https: parts.https,
+            request_id: parts.request_id,
+            request_length: parts.request_length,
+            headers,
+            assigned: HashMap::new(),
+            auth_captured: HashMap::new(),
+            computed: HashMap::new(),
+            stack: Vec::new(),
+            captures: std::array::from_fn(|_| String::new()),
+            extra: Vec::new(),
+            http,
+            secure: None,
+            secure_cache: None,
+            secure_evaluating: false,
+            fastcgi: None,
+            redirect_location: String::new(),
+            body_text: String::new(),
+            internal_request: false,
+            document_root: None,
+            access: None,
+            upstream_headers: None,
+            upstream_status: None,
+        }
+    }
+
+    /// Подставить итоговые величины ответа/тела (лог-фаза).
+    pub fn set_access(&mut self, access: AccessValues) {
+        self.access = Some(access);
+    }
+
+    pub fn set_remote(&mut self, addr: String) {
+        if self.remote_addr != addr {
+            self.remote_addr = addr;
+            self.computed.clear();
+        }
+    }
+
+    pub fn bind(&mut self, name: &str, value: String) {
+        self.assigned.insert(name.to_string(), value);
+    }
+
+    /// Явное сохранение `auth_request_set`: в отличие от обычного `bind`,
+    /// фиксирует имя для снимка access_log. Повторное присваивание в том же
+    /// запросе перекрывает прежнее значение, как запись в r->variables.
+    pub(crate) fn bind_auth(&mut self, name: &str, value: String) {
+        self.assigned.insert(name.to_string(), value.clone());
+        self.auth_captured.insert(name.to_string(), value);
+    }
+
+    pub(crate) fn auth_values(&self) -> HashMap<String, String> {
+        self.auth_captured.clone()
+    }
+
+    /// Вычислить `auth_request_set` по завершённому auth-подзапросу.
+    ///
+    /// В nginx complex value раскрывается с `ctx->subrequest`, при этом массив
+    /// переменных общий с основным запросом. Поэтому подзапрос получает копию
+    /// уже присвоенных переменных и собственные request/response-поля, а
+    /// результаты по порядку записываются и в него, и в основной запрос.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_auth_sets(
+        &mut self,
+        sets: &[crate::access::AuthSet],
+        uri: &str,
+        headers: HeaderMap,
+        sent_headers: &HeaderMap,
+        status: u16,
+        upstream: bool,
+    ) -> Result<(), ()> {
+        if sets.is_empty() {
+            return Ok(());
+        }
+        let http = self.http;
+        let mut sub = Req {
+            uri: uri.to_string(),
+            args: String::new(),
+            request_uri: self.request_uri.clone(),
+            host: self.host.clone(),
+            remote_addr: self.remote_addr.clone(),
+            scheme: self.scheme.clone(),
+            method: self.method.clone(),
+            server_name: self.server_name.clone(),
+            content_length: String::new(),
+            protocol: self.protocol.clone(),
+            remote_port: self.remote_port.clone(),
+            server_addr: self.server_addr.clone(),
+            server_port: self.server_port.clone(),
+            https: self.https,
+            request_id: self.request_id.clone(),
+            request_length: 0,
+            headers,
+            assigned: self.assigned.clone(),
+            auth_captured: HashMap::new(),
+            computed: self.computed.clone(),
+            stack: Vec::new(),
+            captures: std::array::from_fn(|_| String::new()),
+            extra: Vec::new(),
+            http,
+            secure: None,
+            secure_cache: None,
+            secure_evaluating: false,
+            fastcgi: None,
+            redirect_location: String::new(),
+            body_text: String::new(),
+            internal_request: true,
+            document_root: None,
+            access: Some(AccessValues {
+                status,
+                sent_headers: sent_headers.clone(),
+                ..AccessValues::default()
+            }),
+            upstream_headers: upstream.then(|| sent_headers.clone()),
+            upstream_status: upstream.then_some(status),
+        };
+        for set in sets {
+            let value = sub.expand(&set.value)?;
+            sub.bind(&set.name, value.clone());
+            self.bind_auth(&set.name, value);
+        }
+        Ok(())
+    }
+
+    /// Задать действующую пару `secure_link`/`secure_link_md5` локации.
+    /// Смена политики (в том числе после rewrite) сбрасывает вычисленное.
+    pub fn set_secure(&mut self, policy: Option<SecureLink>) {
+        self.secure = policy;
+        self.secure_cache = None;
+    }
+
+    /// Задать `fastcgi_index`/`fastcgi_split_path_info` текущей локации.
+    pub fn set_fastcgi(&mut self, policy: Option<FastcgiPolicy>) {
+        self.fastcgi = policy;
+    }
+
+    /// Задать действующий root/alias location. Вызывается перед rewrite-фазой
+    /// каждого location (и server rewrite), чтобы `$document_root` и
+    /// `$request_filename` следовали за внутренними переходами.
+    pub fn set_document_root(&mut self, root: Option<(FileBase, LocationKind)>) {
+        self.document_root = root;
+    }
+
+    pub fn get(&mut self, name: &str) -> String {
+        if let Some(value) = self.assigned.get(name) {
+            return value.clone();
+        }
+        if name == "secure_link" {
+            self.ensure_secure();
+            return self
+                .secure_cache
+                .as_ref()
+                .map(|values| values.link.clone())
+                .unwrap_or_default();
+        }
+        if name == "secure_link_expires" {
+            self.ensure_secure();
+            return self
+                .secure_cache
+                .as_ref()
+                .map(|values| values.expires.clone())
+                .unwrap_or_default();
+        }
+        if name == "fastcgi_script_name" || name == "fastcgi_path_info" {
+            let Some(policy) = &self.fastcgi else {
+                return String::new();
+            };
+            let (script, path) = policy.values(&self.uri);
+            return if name == "fastcgi_script_name" {
+                script
+            } else {
+                path
+            };
+        }
+        if let Some(value) = self.computed.get(name) {
+            return value.clone();
+        }
+        if self.stack.iter().any(|item| item == name) || self.stack.len() >= MAX_DEPTH {
+            return String::new();
+        }
+        if let Some(index) = self.http.maps.iter().position(|item| item.dest == name) {
+            self.stack.push(name.to_string());
+            let value = self.eval_map(index);
+            self.stack.pop();
+            self.computed.insert(name.to_string(), value.clone());
+            return value;
+        }
+        if let Some(index) = self.http.geos.iter().position(|item| item.dest == name) {
+            self.stack.push(name.to_string());
+            let value = self.eval_geo(index);
+            self.stack.pop();
+            self.computed.insert(name.to_string(), value.clone());
+            return value;
+        }
+        if let Some(index) = self.http.splits.iter().position(|item| item.dest == name) {
+            self.stack.push(name.to_string());
+            let value = self.eval_split(index);
+            self.stack.pop();
+            self.computed.insert(name.to_string(), value.clone());
+            return value;
+        }
+        self.builtin(name)
+    }
+
+    fn ensure_secure(&mut self) {
+        if self.secure_cache.is_some() || self.secure_evaluating {
+            return;
+        }
+        let Some(policy) = self.secure.clone() else {
+            return;
+        };
+        self.secure_evaluating = true;
+        let values = self.evaluate_secure(&policy);
+        self.secure_evaluating = false;
+        self.secure_cache = Some(values);
+    }
+
+    fn evaluate_secure(&mut self, policy: &SecureLink) -> SecureValues {
+        let Ok(text) = self.expand(&policy.expires) else {
+            return SecureValues::default();
+        };
+        let (hash_text, expires, expiry) = match text.split_once(',') {
+            Some((hash, expires)) => {
+                let Some(expiry) = parse_expiry(expires) else {
+                    return SecureValues::default();
+                };
+                (hash, expires, Some(expiry))
+            }
+            None => (text.as_str(), "", None),
+        };
+        // nginx выставляет контекст срока до проверки хеша: выражение
+        // secure_link_md5 (и add_header) видят исходную строку срока.
+        self.secure_cache = Some(SecureValues {
+            link: String::new(),
+            expires: expires.to_string(),
+        });
+        let empty = || SecureValues {
+            link: String::new(),
+            expires: expires.to_string(),
+        };
+        if hash_text.len() > 24 {
+            return empty();
+        }
+        let Some(hash) =
+            crate::extra::base64url_decode(hash_text).filter(|bytes| bytes.len() == 16)
+        else {
+            return empty();
+        };
+        let Ok(source) = self.expand(&policy.md5) else {
+            return empty();
+        };
+        let digest = crate::extra::md5_digest(source.as_bytes());
+        if !constant_time_eq(&hash, &digest) {
+            return empty();
+        }
+        let link = if expiry.is_some_and(|expiry| expiry < now_unix()) {
+            "0"
+        } else {
+            "1"
+        };
+        SecureValues {
+            link: link.to_string(),
+            expires: expires.to_string(),
+        }
+    }
+
+    fn builtin(&self, name: &str) -> String {
+        if let Some(header) = name.strip_prefix("upstream_http_") {
+            return self
+                .upstream_headers
+                .as_ref()
+                .map(|headers| header_value(headers, header))
+                .unwrap_or_default();
+        }
+        if name == "upstream_status" {
+            return self
+                .upstream_status
+                .map(|status| status.to_string())
+                .unwrap_or_default();
+        }
+        if let Some(arg) = name.strip_prefix("arg_") {
+            return arg_value(&self.args, arg);
+        }
+        if let Some(header) = name.strip_prefix("http_") {
+            return header_value(&self.headers, header);
+        }
+        if let Some(cookie) = name.strip_prefix("cookie_") {
+            return cookie_value(&self.headers, cookie);
+        }
+        if let Some(header) = name.strip_prefix("sent_http_") {
+            return self
+                .access
+                .as_ref()
+                .map(|access| header_value(&access.sent_headers, header))
+                .unwrap_or_default();
+        }
+        match name {
+            "uri" | "document_uri" => self.uri.clone(),
+            "request_uri" => self.request_uri.clone(),
+            "args" => self.args.clone(),
+            "host" => self.host.clone(),
+            "remote_addr" | "binary_remote_addr" => self.remote_addr.clone(),
+            "scheme" => self.scheme.clone(),
+            "request_method" => self.method.clone(),
+            "server_name" => self.server_name.clone(),
+            "content_length" => self.content_length.clone(),
+            "content_type" => header_value(&self.headers, "content-type"),
+            "remote_port" => self.remote_port.clone(),
+            "server_addr" => self.server_addr.clone(),
+            "server_port" => self.server_port.clone(),
+            "https" => {
+                if self.https {
+                    "on".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            "is_args" => {
+                if self.args.is_empty() {
+                    String::new()
+                } else {
+                    "?".to_string()
+                }
+            }
+            "request_id" => self.request_id.clone(),
+            "request" => format!("{} {} {}", self.method, self.request_uri, self.protocol),
+            "request_length" => self.request_length.to_string(),
+            "time_local" => log_time_local(),
+            "remote_user" => remote_user(&self.headers),
+            "status" => self
+                .access
+                .as_ref()
+                .map(|access| access.status.to_string())
+                .unwrap_or_default(),
+            "request_time" => self
+                .access
+                .as_ref()
+                .map(|access| format!("{:.3}", access.request_time.as_secs_f64()))
+                .unwrap_or_default(),
+            "body_bytes_sent" => self
+                .access
+                .as_ref()
+                .map(|access| access.body_bytes_sent.to_string())
+                .unwrap_or_default(),
+            "bytes_sent" => self
+                .access
+                .as_ref()
+                .map(|access| access.bytes_sent.to_string())
+                .unwrap_or_default(),
+            "geoip_country_code" => self.http.geoip.country_code(&self.remote_addr),
+            "geoip_city" => self.http.geoip.city_name(&self.remote_addr),
+            "document_root" => self
+                .document_root
+                .as_ref()
+                .map(|(base, _)| base.path().to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "request_filename" => self
+                .document_root
+                .as_ref()
+                .map(|(base, kind)| request_filename(base, kind, &self.uri))
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn expand(&mut self, template: &Template) -> Result<String, ()> {
+        let mut out = String::new();
+        for piece in &template.pieces {
+            let part = match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::Var(name) => self.get(name),
+                Piece::Capture(index) => self
+                    .captures
+                    .get(usize::from(*index) - 1)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            if out.len().saturating_add(part.len()) > MAX_EXPAND {
+                return Err(());
+            }
+            out.push_str(&part);
+        }
+        Ok(out)
+    }
+}
+
+fn parse_expiry(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = text.parse().ok()?;
+    (value > 0).then_some(value)
+}
+
+/// Сравнение 16-байтовых MD5 без раннего выхода.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    std::hint::black_box(difference) == 0
+}
+
+fn now_unix() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn strip_prefix_remainder<'a>(prefix: &str, uri: &'a str) -> &'a str {
+    if uri.len() < prefix.len() || !uri.starts_with(prefix) {
+        return "";
+    }
+    &uri[prefix.len()..]
+}
+
+/// `$request_filename`: root + uri целиком либо alias + остаток URI после
+/// префикса location. Как и файловый runtime, не выпускает `..`/`:`, чтобы
+/// URI с dot-segment не превращался в stat за пределами каталога.
+fn request_filename(base: &FileBase, kind: &LocationKind, uri: &str) -> String {
+    if uri.is_empty()
+        || uri
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.contains(':') || part.contains('\0'))
+    {
+        return String::new();
+    }
+    let base_text = base.path().to_string_lossy();
+    match base {
+        FileBase::Root(_) => {
+            let root = base_text.trim_end_matches(['/', '\\']);
+            format!("{root}{uri}")
+        }
+        FileBase::Alias(_) => {
+            let remainder = match kind {
+                LocationKind::Exact(_) => "",
+                LocationKind::Prefix { path, .. } => strip_prefix_remainder(path, uri),
+                LocationKind::Regex { .. } => return String::new(),
+            };
+            format!("{base_text}{remainder}")
+        }
+    }
+}

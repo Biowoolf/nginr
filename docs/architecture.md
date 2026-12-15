@@ -93,7 +93,7 @@ flowchart TD
 | ACME | `src/acme/` | заказ | сертификат в слотах, токен на время заказа |
 | DNS | `src/dns/` | имя и `ResolverConfig` | `Vec<IpAddr>`; DNS-01/02/03 подключены к parser/proxy_pass (upstream hostname пока только startup OS) |
 | доступ | `src/access.rs` | адрес и заголовки | пуск или отказ |
-| переменные | `src/vars.rs` | шаблон, запрос, итоговый снимок | строка данных, эффект rewrite или строка access-лога |
+| переменные | `src/vars/` | шаблон, запрос, итоговый снимок | строка данных, эффект rewrite или строка access-лога |
 | метрики | `src/metrics/` | `Config`, `Live`, счётчики зон и пулов, `hist`, `trace` | JSON-снимок в target `metrics` или HTTP `/metrics`; Prometheus `/metrics/prometheus`; `/healthz` |
 | гистограммы | `src/hist.rs` | длительности в мс | снимок корзин и приближённых перцентилей |
 | трассировка | `src/trace/` | env `NGINR_TRACE_*`, входящий `traceparent`, события фаз | иерархия спанов, `trace_id`/`span_id` в access log, OTLP/HTTP JSON или protobuf |
@@ -230,6 +230,8 @@ FCGI-03: `fastcgi_pass_request_headers` default on: `HTTP_<UPPER,-→_>`, duplic
 | `bind_doors` | слушает адреса потока |
 | `drive` | TCP в обе стороны, без разбора HTTP |
 | `run_udp` | одна датаграмма клиента на один апстрим |
+
+STREAM-01: `return value;` только в `stream server`, один arg; duplicate return/return+proxy_pass (either order) config error, upstream не нужен, return вне stream server reject; quotes/spaces/empty/Unicode/escapes. `src/stream/reply.rs` — stream-local template с шестью vars `$remote_addr`/`$remote_port`/`$server_addr`/`$server_port`/`$server_name`/`$ssl_preread_server_name` incl `${}`; primary `server_name`; unknown HTTP vars/`$1`/broken `$` config error; bytewise UTF8 per connection/datagram. TCP: PROXY→ssl_preread(if on)→SNI select→allow/deny/limit_conn→local response без upstream socket; write→shutdown FIN, empty sends0/closes, drain incoming ≤200ms, write timeout5s; ssl_preread on waits ClientHello/selects SNI/plaintext no TLS termination. UDP return: per-datagram send_to(peer), vars per peer, access/limit, empty no datagram. Model `Virt.pass Option<Pass>`, `Virt.reply Option<ReturnText>`. Limits: only six vars; remote_addr/port transport peer not realip; unix server_addr/port empty/synthetic peer 127.0.0.1:0; UDP no session state. +9 tests. `src/vars/` разбит на mod/template/parser/runtime/eval/script/log/helpers/tests (17 tests, reexports), `nginx_conf.rs`/`http.rs` остаются крупными.
 
 ### Почта
 

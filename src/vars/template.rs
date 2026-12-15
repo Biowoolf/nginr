@@ -1,0 +1,65 @@
+//! Шаблоны значений: литералы, `$var`/`${var}` и захваты `$1..$9`.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Template {
+    pub(super) pieces: Vec<Piece>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Piece {
+    Text(String),
+    Var(String),
+    Capture(u8),
+}
+
+impl Template {
+    pub fn literal(text: impl Into<String>) -> Self {
+        let text = text.into();
+        if text.is_empty() {
+            Self { pieces: Vec::new() }
+        } else {
+            Self {
+                pieces: vec![Piece::Text(text)],
+            }
+        }
+    }
+
+    pub fn as_static(&self) -> Option<&str> {
+        match self.pieces.as_slice() {
+            [] => Some(""),
+            [Piece::Text(text)] => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Черновик адреса для `return` с перенаправлением: переменные заменены заглушками.
+    pub fn mentions(&self, name: &str) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Var(var) if var == name))
+    }
+
+    pub fn redirect_shape_ok(&self) -> bool {
+        if self
+            .pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Var(_) | Piece::Capture(_)))
+        {
+            return true;
+        }
+        let mut flat = String::new();
+        for piece in &self.pieces {
+            match piece {
+                Piece::Text(text) => flat.push_str(text),
+                Piece::Var(name) if name == "scheme" => flat.push_str("http"),
+                Piece::Var(name)
+                    if matches!(name.as_str(), "uri" | "document_uri" | "request_uri") =>
+                {
+                    flat.push('/');
+                }
+                Piece::Var(_) | Piece::Capture(_) => flat.push('h'),
+            }
+        }
+        flat.starts_with("https://") || flat.starts_with("http://") || flat.starts_with('/')
+    }
+}

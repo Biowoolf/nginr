@@ -7942,7 +7942,6 @@ fn stream_unready(name: &str) -> bool {
                 | "resolver_timeout"
                 | "geo"
                 | "map"
-                | "return"
                 | "geoip_country"
                 | "geoip_city"
                 | "geoip_org"
@@ -8119,6 +8118,7 @@ fn parse_stream_server(
     let mut listens = Vec::new();
     let mut names = Vec::new();
     let mut pass = None;
+    let mut reply: Option<crate::stream::ReturnText> = None;
     for stmt in body {
         let placed = place_of(stmt);
         if let Some(err) = unready_stmt(stmt) {
@@ -8136,6 +8136,17 @@ fn parse_stream_server(
                     return Err(placed.invalid("proxy_pass повторяется"));
                 }
                 pass = Some(parse_stream_pass(args, &placed, upstreams)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "return" => {
+                if reply.is_some() {
+                    return Err(placed.invalid("return повторяется"));
+                }
+                let [value] = args.as_slice() else {
+                    return Err(placed.invalid("return: нужен один аргумент"));
+                };
+                let text = crate::stream::ReturnText::parse(value)
+                    .map_err(|err| placed.invalid(format!("return: {err}")))?;
+                reply = Some(text);
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) || stream_unready(name) => {
                 apply_stream(name, args, &placed, &mut draft)?;
@@ -8157,13 +8168,19 @@ fn parse_stream_server(
     if listens.is_empty() {
         return Err(server_at.invalid("нет listen"));
     }
-    let Some(pass) = pass else {
-        return Err(server_at.invalid("нет proxy_pass"));
+    let (pass, reply) = match (pass, reply) {
+        (Some(_), Some(_)) => {
+            return Err(server_at.invalid("return и proxy_pass несовместимы"));
+        }
+        (None, None) => return Err(server_at.invalid("нет proxy_pass или return")),
+        (Some(pass), None) => (Some(pass), None),
+        (None, Some(reply)) => (None, Some(reply)),
     };
     let virt = Virt {
         names,
         preread: draft.preread.unwrap_or(false),
         pass,
+        reply,
         connect_timeout: draft.connect.unwrap_or_else(|| Duration::from_secs(60)),
         session_timeout: draft.session.unwrap_or_else(|| Duration::from_secs(600)),
         protocol_timeout: draft.protocol.unwrap_or_else(|| Duration::from_secs(30)),

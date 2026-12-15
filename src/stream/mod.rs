@@ -22,6 +22,7 @@ use crate::proxy::Group;
 use crate::trace::{self, SpanKind};
 
 mod preread;
+mod reply;
 mod route;
 mod tcp;
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod tests;
 mod udp;
 
 use self::preread::*;
+pub use self::reply::*;
 use self::route::*;
 pub use self::tcp::*;
 pub use self::udp::*;
@@ -60,7 +62,10 @@ impl std::fmt::Debug for Pass {
 pub struct Virt {
     pub names: Vec<String>,
     pub preread: bool,
-    pub pass: Pass,
+    /// Апстрим; `None` только если задан локальный `return`.
+    pub pass: Option<Pass>,
+    /// Значение `return`: локальный ответ без подключения к апстриму.
+    pub reply: Option<ReturnText>,
     pub connect_timeout: Duration,
     pub session_timeout: Duration,
     pub protocol_timeout: Duration,

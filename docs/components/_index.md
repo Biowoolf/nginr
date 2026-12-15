@@ -19,5 +19,5 @@
 | TLS | `src/tls/` | [tls.md](tls.md) |
 | ACME | `src/acme/` | [acme.md](acme.md) |
 | доступ | `src/access.rs` | [access.md](access.md) |
-| переменные | `src/vars.rs` | [vars.md](vars.md) |
+| переменные | `src/vars/` | [vars.md](vars.md) |
 | запуск | `src/main.rs` | [main.md](main.md) |

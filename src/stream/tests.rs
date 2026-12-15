@@ -579,3 +579,326 @@ async fn trace_splice_counts_bytes_without_payload_attrs() {
         }
     }
 }
+
+fn return_context(peer: SocketAddr, local: Option<SocketAddr>) -> ReturnContext<'static> {
+    ReturnContext {
+        peer,
+        local,
+        server_name: "app.example",
+        sni: Some("sni.example"),
+    }
+}
+
+#[test]
+fn return_template_parses_and_expands_stream_variables() {
+    let peer: SocketAddr = "203.0.113.9:41234".parse().unwrap();
+    let local: SocketAddr = "198.51.100.7:8443".parse().unwrap();
+    let context = return_context(peer, Some(local));
+    let parsed = ReturnText::parse(
+        "$remote_addr:$remote_port $server_addr:$server_port $server_name $ssl_preread_server_name",
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(parsed.expand(&context)).unwrap(),
+        "203.0.113.9:41234 198.51.100.7:8443 app.example sni.example"
+    );
+    assert_eq!(
+        ReturnText::parse("${remote_addr}/x")
+            .unwrap()
+            .expand(&context),
+        b"203.0.113.9/x"
+    );
+    let empty = ReturnText::parse("").unwrap();
+    assert!(empty.expand(&context).is_empty());
+    let no_local = return_context(peer, None);
+    assert_eq!(
+        ReturnText::parse("[$server_addr]:$server_port")
+            .unwrap()
+            .expand(&no_local),
+        b"[]:"
+    );
+    let no_sni = ReturnContext {
+        sni: None,
+        ..context
+    };
+    assert!(ReturnText::parse("$ssl_preread_server_name")
+        .unwrap()
+        .expand(&no_sni)
+        .is_empty());
+    for bad in [
+        "$",
+        "$1",
+        "$ nope",
+        "${remote_addr",
+        "${}",
+        "$http_host",
+        "$upstream_addr",
+        "$arg_x",
+    ] {
+        assert!(ReturnText::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn return_config_validation_is_explicit() {
+    let duplicate = load_err(&stream_conf(
+        "server { listen 127.0.0.1:9; return \"a\"; return \"b\"; }",
+    ));
+    assert!(duplicate.contains("return повторяется"), "{duplicate}");
+    for order in [
+        "server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; return \"a\"; }",
+        "server { listen 127.0.0.1:9; return \"a\"; proxy_pass 127.0.0.1:9; }",
+    ] {
+        let err = load_err(&stream_conf(order));
+        assert!(
+            err.contains("proxy_pass") && err.contains("return"),
+            "{err}"
+        );
+    }
+    for bad in [
+        "server { listen 127.0.0.1:9; }",
+        "server { listen 127.0.0.1:9; return; }",
+        "server { listen 127.0.0.1:9; return a b; }",
+        "server { listen 127.0.0.1:9; return \"a\" \"b\"; }",
+        "server { listen 127.0.0.1:9; return \"$unknown\"; }",
+        "server { listen 127.0.0.1:9; return \"$http_host\"; }",
+        "server { listen 127.0.0.1:9; return \"$upstream_addr\"; }",
+        "server { listen 127.0.0.1:9; return \"$1\"; }",
+        "server { listen 127.0.0.1:9; return \"${remote_addr\"; }",
+        "return \"a\";",
+    ] {
+        let err = load_err(&stream_conf(bad));
+        assert!(!err.is_empty(), "accepted: {bad}");
+    }
+    for ok in [
+        "server { listen 127.0.0.1:9; return \"hello world\"; }",
+        "server { listen 127.0.0.1:9; return \"\"; }",
+        "server { listen 127.0.0.1:9; return \"$remote_addr$remote_port$server_addr$server_port$server_name$ssl_preread_server_name\"; }",
+        "server { listen 127.0.0.1:9; return \"\"; proxy_timeout 2s; ssl_preread on; allow 127.0.0.1; }",
+    ] {
+        let err = load_err(&stream_conf(ok));
+        assert!(err.is_empty(), "{ok}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn tcp_return_literal_closes_without_upstream_connect() {
+    let unused = Echo::tcp(false).await;
+    let text = stream_conf(&format!(
+        "upstream unused {{ server {}; }}\nserver {{ listen 127.0.0.1:0; return \"hello world\"; }}\n",
+        unused.addr
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"hello world");
+
+    // Данные клиента, присланные до ответа, не мешают доставке и FIN:
+    // непрочитанный входной буфер не должен превращать закрытие в RST.
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    client.write_all(b"ignored request").await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"hello world");
+    assert_eq!(unused.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    unused.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_return_expands_connection_variables() {
+    let text = stream_conf(
+        "server { listen 127.0.0.1:0; server_name App.Example; \
+         return \"$remote_addr|$remote_port|$server_addr|$server_port|$server_name|$ssl_preread_server_name\"; }",
+    );
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let local = client.local_addr().unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = format!(
+        "{}|{}|{}|{}|app.example|",
+        local.ip(),
+        local.port(),
+        running.addr.ip(),
+        running.addr.port()
+    );
+    assert_eq!(got, expected.as_bytes());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_return_handles_concurrent_clients() {
+    let running = Running::boot(&stream_conf(
+        "server { listen 127.0.0.1:0; return \"pong:$remote_port\"; }",
+    ))
+    .await;
+    let mut tasks = Vec::new();
+    for _ in 0..24 {
+        let addr = running.addr;
+        tasks.push(tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let local = client.local_addr().unwrap();
+            let mut got = Vec::new();
+            timeout(Duration::from_secs(5), client.read_to_end(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, format!("pong:{}", local.port()).into_bytes());
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_return_empty_value_and_unicode_bytes() {
+    let empty = Running::boot(&stream_conf("server { listen 127.0.0.1:0; return \"\"; }")).await;
+    let mut client = TcpStream::connect(empty.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got.is_empty());
+    empty.stop().await;
+
+    let value = "Привет, мир! ✓";
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; return \"{value}\"; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, value.as_bytes());
+    assert_eq!(got.len(), value.len());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_return_applies_access_rules_before_reply() {
+    let denied = Running::boot(&stream_conf(
+        "server { listen 127.0.0.1:0; allow 203.0.113.5; deny all; return \"secret\"; }",
+    ))
+    .await;
+    let mut client = TcpStream::connect(denied.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        got.is_empty(),
+        "access denied must not leak the return value"
+    );
+    denied.stop().await;
+
+    let allowed = Running::boot(&stream_conf(
+        "server { listen 127.0.0.1:0; allow 127.0.0.1; deny all; return \"allowed\"; }",
+    ))
+    .await;
+    let mut client = TcpStream::connect(allowed.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"allowed");
+    allowed.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_return_with_ssl_preread_replies_plaintext_after_hello() {
+    let text = stream_conf(
+        "server { listen 127.0.0.1:0 default_server; ssl_preread on; return \"default\"; }\n\
+         server { listen 127.0.0.1:0; ssl_preread on; server_name primary.test app.example; \
+         return \"tls:$server_name:$ssl_preread_server_name\"; }",
+    );
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    client
+        .write_all(&client_hello("app.example"))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"tls:primary.test:app.example");
+
+    let mut other = TcpStream::connect(running.addr).await.unwrap();
+    other
+        .write_all(&client_hello("other.example"))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), other.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"default");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn udp_return_expands_variables_without_upstream() {
+    let unused = Echo::udp().await;
+    let text = stream_conf(&format!(
+        "upstream unused {{ server {}; }}\nserver {{ listen 127.0.0.1:0 udp; server_name udp.example; \
+         return \"pong $remote_addr:$remote_port $server_addr:$server_port $server_name\"; }}\n",
+        unused.addr
+    ));
+    let running = Running::boot(&text).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let expected = format!(
+        "pong {}:{} {}:{} udp.example",
+        local.ip(),
+        local.port(),
+        running.addr.ip(),
+        running.addr.port()
+    );
+    for payload in [&b"ping"[..], &b"again"[..]] {
+        socket.send_to(payload, running.addr).await.unwrap();
+        let mut buf = vec![0u8; 256];
+        let (n, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], expected.as_bytes());
+    }
+    assert_eq!(unused.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    unused.shutdown().await;
+
+    let denied = Running::boot(&stream_conf(
+        "server { listen 127.0.0.1:0 udp; allow 203.0.113.5; deny all; return \"secret\"; }",
+    ))
+    .await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(b"ping", denied.addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let received = timeout(Duration::from_millis(300), socket.recv_from(&mut buf)).await;
+    assert!(
+        received.is_err(),
+        "access denied must not answer a datagram"
+    );
+    denied.stop().await;
+}

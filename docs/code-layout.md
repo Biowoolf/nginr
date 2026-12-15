@@ -26,7 +26,7 @@
 | [dns/mod.rs](../src/dns/mod.rs) | async DNS-ядро и интеграция DNS-01/02/03: `Resolver`/`ResolverConfig`, A/AAAA, failover, TTL/negative cache, singleflight; resolver и proxy_pass hostname, upstream hostname при старте. | ~2,4 тыс. строк в каталоге (26 тестов) |
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
 | [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
-| [vars.rs](../src/vars.rs) | Переменные запроса: подстановка в шаблоны, rewrite и access log. | ~1,8 тыс. строк, ~61 КБ |
+| [vars/mod.rs](../src/vars/mod.rs) | Переменные запроса: подстановка в шаблоны, rewrite/if, runtime `Req`/builtins, `map`/`geo`/`split_clients`, access log, `secure_link` и FastCGI; каталог уже разбит на подмодули, подробности ниже. | ~2,8 тыс. строк в каталоге (17 тестов) |
 | [access.rs](../src/access.rs) | Доступ: адреса, Basic (`src/access/{bcrypt,blowfish,password}.rs` — хэши и pure-Rust bcrypt), лимиты соединений/частоты, подмена адреса клиента. | ~1,0 тыс. строк |
 | [hist.rs](../src/hist.rs) | Лёгкие атомарные гистограммы длительностей и их снимки. | ~280 строк |
 | [trace/mod.rs](../src/trace/mod.rs) | Трассировка: W3C Context, спаны, OTLP-экспорт; подробности ниже. | 4 439 строк в каталоге |
@@ -48,6 +48,26 @@
 | [logs.rs](../src/config/logs.rs) | Конфигурация журналирования: `LogLevel`, `LogFile`, `ErrorLog`/`ErrorLogTarget`, `LogFormat`, `AccessLogSink`, `COMBINED_LOG_FORMAT`, task-local `with_request_error_log`, `ErrorLogLayer` и `Config::error_log_layer`. | 335 |
 | [legacy.rs](../src/config/legacy.rs) | Устаревший TOML-формат: `RawConfig`/`RawServer`/`RawLocation`, `parse`, `TryFrom<RawConfig>`, проверки лимитов/путей/регэкспов и сборка `Site`/`Files`. | 576 |
 | [tests.rs](../src/config/tests.rs) | Модульные тесты `config::tests` (13 тестов, сценарии перенесены без изменений). | 236 |
+
+## Каталог `vars/`
+
+Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::vars::*` сохранены
+реэкспортами в [vars/mod.rs](../src/vars/mod.rs). `vars::tests` остаётся модулем модульных
+тестов (17 тестов, сценарии перенесены из `src/vars.rs` без изменений). Каталог разбит по
+реальным обязанностям, а не по номерам строк: шаблоны, разбор, runtime/builtins, вычисление
+`map`/`geo`/`split_clients`, скрипты rewrite/if, лог-фаза и общие декодеры запроса.
+
+| Файл | Ответственность | Строк |
+|---|---|---:|
+| [mod.rs](../src/vars/mod.rs) | Документация, объявления приватных подмодулей, реэкспорты прежних путей `crate::vars::*`, `mod tests`; общие лимиты `MAX_EXPAND`/`MAX_URI`/`MAX_DEPTH`. | 40 |
+| [template.rs](../src/vars/template.rs) | `Template`/`Piece`: литералы, `$var`, `${var}` и захваты `$1..$9`; статическое значение, проверка упоминаний и формы redirect. | 65 |
+| [parser.rs](../src/vars/parser.rs) | Разбор шаблонов `parse_template`/`parse_auth_template`, известные имена (`var_known`, `is_builtin`), `def_name`, компиляция regex (`compile_pattern`, отказ от PCRE backrefs) и доли `split_clients` (`parse_share`). | 240 |
+| [runtime.rs](../src/vars/runtime.rs) | Runtime запроса: `HttpVars`, `GeoIp`, `OtelExport`/`OtelAttr`/`OtelUrl`, `Parts`, `FastcgiPolicy`, `Req`, `from_parts`, `bind`/`auth_request_set`, `secure_link`, `get` и request/response builtins, `expand`, `$document_root`/`$request_filename`. | 763 |
+| [eval.rs](../src/vars/eval.rs) | Правила `map`/`geo`/`split_clients`: `Map`/`MapRegex`, `Geo`, `Split`/`SplitArm`, ленивое вычисление `eval_map`/`eval_geo`/`eval_split` и `crc32`. | 127 |
+| [script.rs](../src/vars/script.rs) | Модель скриптов (`ReturnTo`, `HeaderAdd`, `Op`, `RewriteFlag`, `Cond`, `FileTest`, `Effect`) и исполнение: `run_ops`, rewrite/if/return/set/add_header, условия, файловые проверки, захваты, `accept_rewritten`, `redirect_target`. | 406 |
+| [log.rs](../src/vars/log.rs) | Лог-фаза: `AccessValues`, `LogSnapshot`, `LogEscape`, `expand_log`, `expand_for_log` с редакцией секретов, `sanitize_log_path`, `escape_log`, `$time_local` и `$remote_user` (Basic). | 275 |
+| [helpers.rs](../src/vars/helpers.rs) | Общие декодеры и доступ к данным запроса: `percent_decode`, `arg_value`/`decode_query`, `header_value`, `cookie_value`. | 97 |
+| [tests.rs](../src/vars/tests.rs) | Модульные тесты `vars::tests` (17 тестов: шаблоны/валидация, builtins, лог, secure_link, FastCGI, rewrite/if, файловые проверки). | 752 |
 
 ## Каталог `trace/`
 
@@ -187,19 +207,20 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
 Подмодули приватны; прежние пути `crate::stream::...` сохранены реэкспортами в
 [stream/mod.rs](../src/stream/mod.rs): `BindAddr`, `Pass`, `Virt`, `Seat`, `Spec`, `Runtime`,
 `Meta`, `Bound`, `BindFail`, `Incoming`, `bind_doors`, `accept_conn`, `drive`, `run_udp`.
-`stream::tests` остаётся модулем модульных тестов (15 тестов, сценарии перенесены без
-изменений). TLS-терминации и отдельного TLS-модуля здесь нет: есть только `ssl_preread`
-(разбор SNI из ClientHello) в `preread.rs`. Директивы `return` в stream нет; routing/доступ
+`stream::tests` остаётся модулем модульных тестов (23 теста: 15 перенесённых + STREAM-01).
+TLS-терминации и отдельного TLS-модуля здесь нет: есть только `ssl_preread` (разбор SNI
+из ClientHello) в `preread.rs`. STREAM-01 `return` реализован в `reply.rs`; routing/доступ
 живут в `route.rs`.
 
 | Файл | Ответственность | Строк |
 |---|---|---|
-| [mod.rs](../src/stream/mod.rs) | Документация, объявления подмодулей и реэкспорты; публичные типы `BindAddr`/`Pass`/`Virt`/`Seat`/`Spec`/`Runtime`/`Meta`/`Bound`/`BindFail`/`Incoming`, привязка TCP/UDP/Unix-дверей (`bind_doors`, `bind_one`, `bind_unix*`), `accept_conn` и методы `Bound`. | 268 |
-| [tcp.rs](../src/stream/tcp.rs) | TCP/Unix-сессия: `drive`/`drive_session`/`drive_io`, `End`/`SessionReport`, `apply_end`/`saturating_i64`, `Busy`, `Ahead`/`Counted`, `splice` и подсчёт байтов; открытие upstream (`open_upstream`/`open_tcp`/`open_unix*`) и метка upstream. | 478 |
-| [udp.rs](../src/stream/udp.rs) | UDP worker: `run_udp`/`run_udp_worker`, `forward_udp`, `send_udp`, `UdpReport`, `MAX_DATAGRAM` и выбор адреса привязки. | 153 |
+| [mod.rs](../src/stream/mod.rs) | Документация, объявления подмодулей и реэкспорты; публичные типы `BindAddr`/`Pass`/`Virt`/`Seat`/`Spec`/`Runtime`/`Meta`/`Bound`/`BindFail`/`Incoming`, `Virt.pass Option<Pass>`/`Virt.reply Option<ReturnText>`, привязка TCP/UDP/Unix-дверей (`bind_doors`, `bind_one`, `bind_unix*`), `accept_conn` и методы `Bound`. | 273 |
+| [tcp.rs](../src/stream/tcp.rs) | TCP/Unix-сессия: `drive`/`drive_session`/`drive_io`, `End`/`SessionReport`, `apply_end`/`saturating_i64`, `Busy`, `Ahead`/`Counted`, `splice` и подсчёт байтов; STREAM-01 local reply без upstream socket, write→FIN, drain ≤200ms, write timeout5s; открытие upstream (`open_upstream`/`open_tcp`/`open_unix*`). | 561 |
+| [udp.rs](../src/stream/udp.rs) | UDP worker: `run_udp`/`run_udp_worker`, `forward_udp`, `send_udp`, STREAM-01 per-datagram local reply `send_to(peer)`, `UdpReport`, `MAX_DATAGRAM` и выбор адреса привязки. | 170 |
+| [reply.rs](../src/stream/reply.rs) | STREAM-01 stream-local `return` template: шесть `$remote_addr`/`$remote_port`/`$server_addr`/`$server_port`/`$server_name`/`$ssl_preread_server_name` (incl `${}`), primary server_name, unknown HTTP/`$1`/broken `$` rejected, bytewise UTF8. | 139 |
 | [route.rs](../src/stream/route.rs) | Маршрутизация по SNI/умолчанию (`select_seat`), доверие PROXY-адресу (`peer_trusted`) и допуск доступа (`admit`, `protocol_wait`). | 30 |
 | [preread.rs](../src/stream/preread.rs) | `ssl_preread` без потери байт: чтение ClientHello и разбор SNI (`preread`, `look`, `sni_in`, `host_name`); разбор PROXY v1 (`read_proxy`, `parse_v1`). | 174 |
-| [tests.rs](../src/stream/tests.rs) | Модульные тесты потока (15 тестов, сценарии перенесены без изменений). | 581 |
+| [tests.rs](../src/stream/tests.rs) | Модульные тесты потока (23 теста: 15 перенесённых + STREAM-01 parser/vars/conflicts/real TCP/allow-deny/ssl_preread/UDP/access). | 904 |
 
 ## Каталог `reply/`
 
@@ -311,6 +332,12 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
   `config/mod.rs`; общие типы и значения по умолчанию — в `config/model.rs`; error/access-логи —
   в `config/logs.rs`; устаревший TOML-разбор и проверки — в `config/legacy.rs`. Парсер nginx
   по-прежнему в `nginx_conf.rs` (подключён из `config/mod.rs`).
+- **Переменные запроса:** модель шаблонов и `Piece` — в `vars/template.rs`; разбор шаблонов,
+  имён и regex — в `vars/parser.rs`; `HttpVars`/`Req`/builtins/`secure_link`/`$document_root` —
+  в `vars/runtime.rs`; `map`/`geo`/`split_clients` — в `vars/eval.rs`; модель и исполнение
+  `rewrite`/`if`/`return`/файловых проверок — в `vars/script.rs`; `LogSnapshot`/`log_format`/
+  экранирование — в `vars/log.rs`; общие декодеры запроса — в `vars/helpers.rs`; тесты — в
+  `vars/tests.rs`. Публичные и `pub(crate)` пути — через `vars/mod.rs`.
 - **Переписывание заголовков upstream:** `proxy_redirect`, `proxy_cookie_domain`, `proxy_cookie_path`
   и `proxy_cookie_flags` — в `proxy/rewrite.rs`; оркестрация/pass-through — в `proxy/mod.rs`.
   Правила применяются до кэша; regex replacement captures не поддерживаются.
@@ -396,12 +423,11 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
 |---|---|---|
 | [nginx_conf.rs](../src/nginx_conf.rs) | ~11,5 тыс. строк, ~419 КБ | Самый крупный файл: парсер и сборка конфига. Естественны `nginx_conf/` с тонким диспетчером `build` и группами по контекстам/семействам директив (http/upstream, mail, stream, reply/static, access/tls/acme/extra). |
 | [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
-| [vars.rs](../src/vars.rs) | ~1,8 тыс. строк, ~61 КБ | Вторая волна: делить только при появлении понятной границы (например, модели/парсеры отдельно от применения), после более крупных кандидатов. |
 
-`server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/`, `stream/` и `config/`,
-а также тесты `proxy/tests/` уже разбиты на каталоги (см. выше), поэтому в списке оставшихся
-крупных файлов их больше нет. В таблице выше по-прежнему остаются крупные `nginx_conf.rs`,
-`http.rs` и `vars.rs` — это следующие кандидаты.
+`server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/`, `stream/`, `vars/` и
+`config/`, а также тесты `proxy/tests/` уже разбиты на каталоги (см. выше), поэтому в списке
+оставшихся крупных файлов их больше нет. В таблице выше по-прежнему остаются крупные
+`nginx_conf.rs` и `http.rs` — это следующие кандидаты.
 
 ## Рекомендации по следующим шагам
 

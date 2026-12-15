@@ -105,6 +105,20 @@ pub(super) async fn forward_udp(
     let Some(_guard) = admit(&virt, peer.ip(), &HeaderMap::new()) else {
         return (0, 0);
     };
+    if let Some(reply) = &virt.reply {
+        let context = ReturnContext {
+            peer,
+            local: socket.local_addr().ok(),
+            server_name: virt.names.first().map(String::as_str).unwrap_or(""),
+            sni: None,
+        };
+        let bytes = reply.expand(&context);
+        if bytes.is_empty() {
+            return (0, 0);
+        }
+        let delivered = socket.send_to(&bytes, peer).await.is_ok();
+        return (0, if delivered { bytes.len() as u64 } else { 0 });
+    }
     let Some(upstream) = send_udp(&virt, payload).await else {
         return (0, 0);
     };
@@ -124,7 +138,10 @@ pub(super) async fn forward_udp(
 }
 
 pub(super) async fn send_udp(virt: &Virt, payload: &[u8]) -> Option<UdpSocket> {
-    let addrs = match &virt.pass {
+    let Some(pass) = &virt.pass else {
+        return None;
+    };
+    let addrs = match pass {
         Pass::Direct(addr) => vec![*addr],
         Pass::Group(group) => group.live_addrs(),
         Pass::Unix(_) => return None,

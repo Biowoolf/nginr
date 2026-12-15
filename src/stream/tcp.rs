@@ -1,4 +1,5 @@
 use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone, Copy)]
 pub(super) struct End {
@@ -179,11 +180,12 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
     let _busy = Busy::enter(&active);
     match incoming {
         Incoming::Tcp { socket, peer, meta } => {
-            drive_session(socket, peer, meta, shutdown, "tcp").await
+            let local = socket.local_addr().ok();
+            drive_session(socket, peer, local, meta, shutdown, "tcp").await
         }
         #[cfg(unix)]
         Incoming::Unix { socket, peer, meta } => {
-            drive_session(socket, peer, meta, shutdown, "unix").await
+            drive_session(socket, peer, None, meta, shutdown, "unix").await
         }
     }
 }
@@ -191,6 +193,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
 pub(super) async fn drive_session<C>(
     client: C,
     peer: SocketAddr,
+    local: Option<SocketAddr>,
     meta: Meta,
     shutdown: CancellationToken,
     network: &'static str,
@@ -207,8 +210,11 @@ pub(super) async fn drive_session<C>(
     }
     let context = span.context();
     let recording = span.is_recording();
-    let result =
-        trace::in_context(context, drive_io(client, peer, meta, shutdown, recording)).await;
+    let result = trace::in_context(
+        context,
+        drive_io(client, peer, local, meta, shutdown, recording),
+    )
+    .await;
     if span.is_recording() {
         span.set_i64("bytes_tx", saturating_i64(result.bytes_tx));
         span.set_i64("bytes_rx", saturating_i64(result.bytes_rx));
@@ -223,6 +229,7 @@ pub(super) async fn drive_session<C>(
 pub(super) async fn drive_io<C>(
     mut client: C,
     peer: SocketAddr,
+    local: Option<SocketAddr>,
     meta: Meta,
     shutdown: CancellationToken,
     recording: bool,
@@ -278,8 +285,23 @@ where
     let Some(_guard) = admit(&virt, peer.ip(), &headers) else {
         return report(End::error("access"));
     };
+    if let Some(reply) = &virt.reply {
+        let context = ReturnContext {
+            peer,
+            local,
+            server_name: virt.names.first().map(String::as_str).unwrap_or(""),
+            sni: sni.as_deref(),
+        };
+        let bytes = reply.expand(&context);
+        let mut report = reply_to_client(&mut client, &bytes, &shutdown).await;
+        report.bytes_rx = prefix.len() as u64;
+        return report;
+    }
+    let Some(pass) = &virt.pass else {
+        return report(End::error("no_upstream"));
+    };
     let mut connect_span = trace::start_child("stream.connect", SpanKind::Client);
-    match open_upstream(&virt.pass, virt.connect_timeout, virt.next_upstream).await {
+    match open_upstream(pass, virt.connect_timeout, virt.next_upstream).await {
         Ok(upstream) => {
             let name = if connect_span.is_recording() {
                 Some(upstream_label(&upstream))
@@ -327,6 +349,67 @@ where
             connect_span.finish_with("error");
             report(End::error(kind))
         }
+    }
+}
+
+/// Таймер записи локального ответа. В nginx `return` не использует
+/// `proxy_timeout`: после первой записи ожидание буфера ограничено 5 секундами.
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn send_reply<C>(client: &mut C, bytes: &[u8], written: &mut u64) -> std::io::Result<()>
+where
+    C: AsyncWrite + Unpin,
+{
+    for chunk in bytes.chunks(64 * 1024) {
+        client.write_all(chunk).await?;
+        *written += chunk.len() as u64;
+    }
+    client.shutdown().await
+}
+
+/// Пишет локальный ответ, закрывает запись (FIN) и не открывает апстрим.
+pub(super) async fn reply_to_client<C>(
+    client: &mut C,
+    bytes: &[u8],
+    shutdown: &CancellationToken,
+) -> SessionReport
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut written = 0u64;
+    let outcome = tokio::select! {
+        () = shutdown.cancelled() => None,
+        result = timeout(
+            REPLY_WRITE_TIMEOUT,
+            send_reply(client, bytes, &mut written),
+        ) => Some(result),
+    };
+    let end = match outcome {
+        None => End::aborted("cancel"),
+        Some(Ok(Ok(()))) => End::complete(),
+        Some(Ok(Err(_))) => End::error("io"),
+        Some(Err(_)) => End::error("timeout"),
+    };
+    if end.outcome == "complete" {
+        // FIN уже отправлен. Коротко вычитываем то, что клиент успел прислать
+        // до ответа: иначе close с непрочитанным буфером может дать RST и
+        // оборвать доставку локального ответа.
+        let mut sink = [0u8; 4096];
+        let _ = timeout(Duration::from_millis(200), async {
+            loop {
+                match client.read(&mut sink).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+    }
+    SessionReport {
+        end,
+        bytes_tx: written,
+        bytes_rx: 0,
+        upstream: None,
     }
 }
 
