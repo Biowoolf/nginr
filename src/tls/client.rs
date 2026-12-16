@@ -9,6 +9,7 @@ pub(crate) enum TlsClientOwner {
     Proxy,
     Grpc,
     Stream,
+    Mail,
 }
 
 impl TlsClientOwner {
@@ -17,6 +18,7 @@ impl TlsClientOwner {
             Self::Proxy => "proxy_ssl",
             Self::Grpc => "grpc_ssl",
             Self::Stream => "proxy_ssl",
+            Self::Mail => "proxy_ssl",
         }
     }
 }

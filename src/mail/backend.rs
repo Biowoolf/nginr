@@ -148,6 +148,39 @@ where
         }
     };
     crate::http::disable_nagle(&upstream);
+    match &session.proxy_tls {
+        Some(tls) => {
+            match connect_backend_tls(upstream, tls, backend, session.command_timeout, shutdown)
+                .await
+            {
+                Ok(mut tls) => {
+                    authenticated_tunnel(io, &mut tls, &attempt, session, shutdown, reject).await
+                }
+                Err(end) => {
+                    let _ = send(io, reject, session.command_timeout).await;
+                    Action::Stop(end)
+                }
+            }
+        }
+        None => authenticated_tunnel(io, &mut upstream, &attempt, session, shutdown, reject).await,
+    }
+}
+
+/// После успешного auth_http (и TLS-рукопожатия, если включён proxy_ssl)
+/// отправляет protocol prelude и склеивает клиента с backend. На вход сюда
+/// попадает только уже защищённый или явно разрешённый открытый канал.
+async fn authenticated_tunnel<S, U>(
+    io: &mut S,
+    upstream: &mut U,
+    attempt: &Attempt,
+    session: &Session,
+    shutdown: &CancellationToken,
+    reject: &str,
+) -> Action
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
     let wrote = timeout(
         session.command_timeout,
         upstream.write_all(&attempt.prelude),
@@ -164,14 +197,7 @@ where
     }
     let mut tunnel_span = trace::start_child("mail.tunnel", SpanKind::Client);
     let recording = trace::current().is_some_and(|context| context.is_recording());
-    let report = splice(
-        io,
-        &mut upstream,
-        session.proxy_timeout,
-        shutdown,
-        recording,
-    )
-    .await;
+    let report = splice(io, upstream, session.proxy_timeout, shutdown, recording).await;
     if tunnel_span.is_recording() {
         tunnel_span.set_i64("bytes_tx", saturating_i64(report.bytes_tx));
         tunnel_span.set_i64("bytes_rx", saturating_i64(report.bytes_rx));

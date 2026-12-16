@@ -11433,6 +11433,8 @@ struct MailDraft {
     starttls: Option<StartTls>,
     starttls_here: bool,
     ssl: SslDraft,
+    /// Клиентский TLS к почтовому backend (`proxy_ssl on`).
+    proxy_tls: MailClientTlsDraft,
     server_name: Option<String>,
     server_name_here: bool,
     smtp_capabilities: Option<Vec<String>>,
@@ -11441,6 +11443,23 @@ struct MailDraft {
     pop3_capabilities_here: bool,
     imap_capabilities: Option<Vec<String>>,
     imap_capabilities_here: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MailClientTlsDraft {
+    on: Option<bool>,
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
+    crl: Option<PathBuf>,
+    name: Option<String>,
+    protocols: Option<(bool, bool)>,
+    server_name: Option<bool>,
+    session_reuse: Option<bool>,
+    trusted_ca: Option<PathBuf>,
+    verify: Option<bool>,
+    ciphers: Option<crate::tls::CipherPolicy>,
+    /// `proxy_ssl_*`, уже заданные на этом уровне (duplicate error).
+    seen: Vec<String>,
 }
 
 struct MailBuilt {
@@ -11463,6 +11482,7 @@ fn fresh_mail() -> MailDraft {
         starttls: None,
         starttls_here: false,
         ssl: SslDraft::default(),
+        proxy_tls: MailClientTlsDraft::default(),
         server_name: None,
         server_name_here: false,
         smtp_capabilities: None,
@@ -11486,6 +11506,7 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.smtp_capabilities_here = false;
     child.pop3_capabilities_here = false;
     child.imap_capabilities_here = false;
+    child.proxy_tls.seen.clear();
     child
 }
 
@@ -11501,7 +11522,34 @@ fn is_mail_directive(name: &str) -> bool {
             | "max_errors"
             | "starttls"
     ) || is_mail_ssl_directive(name)
+        || mail_proxy_tls_directive(name)
         || mail_unready(name)
+}
+
+/// Клиентские TLS-директивы mail-прокси (`mail`, `server`). Неподдерживаемые
+/// по смыслу директивы из этого списка отвергаются явно в
+/// `apply_mail_proxy_tls`, а не считаются неизвестными.
+fn mail_proxy_tls_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "proxy_ssl"
+            | "proxy_ssl_certificate"
+            | "proxy_ssl_certificate_key"
+            | "proxy_ssl_crl"
+            | "proxy_ssl_name"
+            | "proxy_ssl_protocols"
+            | "proxy_ssl_server_name"
+            | "proxy_ssl_session_reuse"
+            | "proxy_ssl_trusted_certificate"
+            | "proxy_ssl_verify"
+            | "proxy_ssl_ciphers"
+            | "proxy_ssl_verify_depth"
+            | "proxy_ssl_password_file"
+            | "proxy_ssl_conf_command"
+            | "proxy_ssl_certificate_cache"
+            | "proxy_ssl_key_log"
+            | "proxy_ssl_alpn"
+    )
 }
 
 fn mail_unready(name: &str) -> bool {
@@ -11559,6 +11607,104 @@ fn apply_mail_ssl(
         return Err(placed.invalid("ssl_certificate_compression не поддерживается"));
     }
     apply_ssl(name, args, placed, base, draft)
+}
+
+/// Разбор `proxy_ssl_*` в mail/server. Набор и семантика совпадают со
+/// stream-версией: verify по умолчанию on (безопасный default nginr), SNI по
+/// умолчанию off, resumption по умолчанию on, ciphers — только точный
+/// TLS1.2-allowlist. ALPN почтовым протоколам не нужен и не поддерживается.
+fn apply_mail_proxy_tls(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+    limits: &mut Limits,
+    draft: &mut MailDraft,
+) -> Result<(), ConfigError> {
+    let tls = &mut draft.proxy_tls;
+    match name {
+        "proxy_ssl" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.on = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_certificate" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.certificate = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_certificate_key" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.key = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_crl" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.crl = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_name" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let value = one_string(args, placed)?;
+            if !crate::tls::valid_client_name(&value) {
+                return Err(placed.invalid(
+                    "proxy_ssl_name: только литеральное DNS-имя или IP без порта, схемы, пути и $",
+                ));
+            }
+            tls.name = Some(value);
+        }
+        "proxy_ssl_protocols" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.protocols = Some(parse_proxy_protocols(args, placed)?);
+        }
+        "proxy_ssl_server_name" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.server_name = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_session_reuse" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.session_reuse = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_trusted_certificate" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.trusted_ca = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_verify" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let value = on_off(args, placed, name)?;
+            tls.verify = Some(value);
+            if !value {
+                limits.warnings.insert(
+                    "proxy_ssl_verify off: проверка TLS-сертификата upstream отключена (небезопасно)"
+                        .to_string(),
+                );
+            }
+        }
+        "proxy_ssl_ciphers" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let policy = parse_tls12_ciphers("proxy_ssl_ciphers", args, placed)?;
+            for skipped in &policy.skipped_dhe {
+                limits.warnings.insert(format!(
+                    "proxy_ssl_ciphers: {skipped} не поддерживается (DHE отсутствует в ring) и пропущен"
+                ));
+            }
+            tls.ciphers = Some(policy);
+        }
+        "proxy_ssl_verify_depth"
+        | "proxy_ssl_password_file"
+        | "proxy_ssl_conf_command"
+        | "proxy_ssl_certificate_cache"
+        | "proxy_ssl_key_log"
+        | "proxy_ssl_alpn" => {
+            return Err(placed.invalid(format!("{name} не поддерживается")));
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
 }
 
 fn mail_setting(name: &str) -> bool {
@@ -11800,6 +11946,9 @@ fn parse_mail(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<MailRun
             Stmt::Dir { name, args, .. } if is_mail_ssl_directive(name) => {
                 apply_mail_ssl(name, args, &placed, base, &mut draft.ssl)?;
             }
+            Stmt::Dir { name, args, .. } if mail_proxy_tls_directive(name) => {
+                apply_mail_proxy_tls(name, args, &placed, base, limits, &mut draft)?;
+            }
             Stmt::Dir { name, args, .. } if mail_setting(name) => {
                 apply_mail(name, args, &placed, base, &mut draft)?;
             }
@@ -11880,6 +12029,9 @@ fn parse_mail_server(
             }
             Stmt::Dir { name, args, .. } if is_mail_ssl_directive(name) => {
                 apply_mail_ssl(name, args, &placed, base, &mut local_ssl)?;
+            }
+            Stmt::Dir { name, args, .. } if mail_proxy_tls_directive(name) => {
+                apply_mail_proxy_tls(name, args, &placed, base, limits, &mut draft)?;
             }
             Stmt::Dir { name, args, .. } if mail_setting(name) => {
                 apply_mail(name, args, &placed, base, &mut draft)?;
@@ -12002,6 +12154,43 @@ fn finish_mail_session(
     } else {
         None
     };
+    if draft.proxy_tls.certificate.is_some() != draft.proxy_tls.key.is_some() {
+        return Err(placed
+            .invalid("proxy_ssl_certificate и proxy_ssl_certificate_key задаются только вместе"));
+    }
+    let proxy_tls = if draft.proxy_tls.on.unwrap_or(false) {
+        let source = &draft.proxy_tls;
+        let (tls12, tls13) = source.protocols.unwrap_or((true, true));
+        let request = crate::tls::ClientTlsRequest {
+            // Имя по умолчанию — адрес backend из auth_http — известен только
+            // на соединении; build_client_config его не использует.
+            name: source.name.clone().unwrap_or_default(),
+            server_name: source.server_name.unwrap_or(false),
+            verify: source.verify.unwrap_or(true),
+            trusted: source.trusted_ca.clone(),
+            tls12,
+            tls13,
+            client_cert: source.certificate.clone(),
+            client_key: source.key.clone(),
+            session_reuse: source.session_reuse.unwrap_or(true),
+            ciphers: source.ciphers.clone(),
+            crl: source.crl.clone(),
+            http2: false,
+            // Почтовые протоколы не используют ALPN, поэтому его не предлагаем.
+            alpn: Some(Vec::new()),
+            owner: crate::tls::TlsClientOwner::Mail,
+        };
+        let config =
+            crate::tls::build_client_config(&request).map_err(|message| placed.invalid(message))?;
+        Some(Arc::new(crate::mail::MailProxyTls {
+            config: Arc::new(config),
+            name: source.name.clone(),
+            verify: request.verify,
+            mtls: source.certificate.is_some(),
+        }))
+    } else {
+        None
+    };
     Ok(Session {
         protocol,
         auth_addr: auth.addr,
@@ -12020,6 +12209,7 @@ fn finish_mail_session(
         starttls,
         tls,
         client_auth: verify_client != crate::tls::ClientVerify::Off,
+        proxy_tls,
         server_name: draft.server_name.clone(),
         capabilities,
     })

@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::version::{TLS12, TLS13};
 
 use super::*;
+use tokio::io::ReadBuf;
 use tokio::net::TcpStream;
 
 fn pass_sample() -> &'static str {
@@ -32,22 +35,26 @@ struct Lab {
     backend_task: tokio::task::JoinHandle<()>,
 }
 
+fn fresh_seen() -> Seen {
+    Seen {
+        hits: Arc::new(AtomicU32::new(0)),
+        reached: Arc::new(AtomicBool::new(false)),
+        pass_ok: Arc::new(AtomicBool::new(false)),
+        method: Arc::new(Mutex::new(String::new())),
+        user: Arc::new(Mutex::new(String::new())),
+        protocol: Arc::new(Mutex::new(String::new())),
+        attempt: Arc::new(Mutex::new(String::new())),
+        client_ip: Arc::new(Mutex::new(String::new())),
+    }
+}
+
 impl Lab {
     async fn open(status: &'static str) -> Self {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
         let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let auth_addr = auth.local_addr().unwrap();
-        let seen = Seen {
-            hits: Arc::new(AtomicU32::new(0)),
-            reached: Arc::new(AtomicBool::new(false)),
-            pass_ok: Arc::new(AtomicBool::new(false)),
-            method: Arc::new(Mutex::new(String::new())),
-            user: Arc::new(Mutex::new(String::new())),
-            protocol: Arc::new(Mutex::new(String::new())),
-            attempt: Arc::new(Mutex::new(String::new())),
-            client_ip: Arc::new(Mutex::new(String::new())),
-        };
+        let seen = fresh_seen();
         let stop = CancellationToken::new();
         let backend_task = spawn_backend(
             backend,
@@ -676,6 +683,7 @@ async fn trace_mail_session_children_are_safe() {
         starttls: StartTls::Off,
         tls: None,
         client_auth: false,
+        proxy_tls: None,
         server_name: None,
         capabilities: Vec::new(),
     });
@@ -1917,4 +1925,1186 @@ async fn imap_capability_implicit_tls_has_custom_caps_without_starttls() {
     assert_eq!(read_line(&mut tls).await, "c2 OK");
     server.running.stop().await;
     lab.shutdown().await;
+}
+
+// ---------- proxy_ssl: TLS-клиент к backend почтового прокси ----------
+
+struct AuthLab {
+    auth_addr: SocketAddr,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl AuthLab {
+    async fn open(backend: SocketAddr) -> Self {
+        let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let task = spawn_auth(auth, backend, "OK", fresh_seen(), stop.clone());
+        Self {
+            auth_addr,
+            stop,
+            task,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+    }
+}
+
+struct ProxyPki {
+    _dir: tempfile::TempDir,
+    ca_path: PathBuf,
+    other_ca_path: PathBuf,
+    client_cert_path: PathBuf,
+    client_key_path: PathBuf,
+    crl_path: PathBuf,
+    ca_der: CertificateDer<'static>,
+    server_cert_pem: String,
+    server_key_pem: String,
+}
+
+impl ProxyPki {
+    fn new() -> Self {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["mail-proxy-test-ca.invalid".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let mut other_params =
+            rcgen::CertificateParams::new(vec!["other-mail-ca.invalid".to_string()]).unwrap();
+        other_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        other_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let other_cert = other_params.self_signed(&other_key).unwrap();
+
+        let server_key = rcgen::KeyPair::generate().unwrap();
+        let mut server_params = rcgen::CertificateParams::new(vec![
+            "backend.test".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .unwrap();
+        server_params.serial_number = Some(rcgen::SerialNumber::from(4242u64));
+        server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        server_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyEncipherment,
+        ];
+        let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let mut client_params =
+            rcgen::CertificateParams::new(vec!["mail-client.invalid".to_string()]).unwrap();
+        client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        client_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+
+        let crl = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2025, 1, 1),
+            next_update: rcgen::date_time_ymd(2035, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(4242u64),
+                revocation_time: rcgen::date_time_ymd(2025, 1, 1),
+                reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let other_ca_path = dir.path().join("other-ca.pem");
+        let client_cert_path = dir.path().join("client.pem");
+        let client_key_path = dir.path().join("client.key");
+        let crl_path = dir.path().join("revoked.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&other_ca_path, other_cert.pem()).unwrap();
+        std::fs::write(&client_cert_path, client_cert.pem()).unwrap();
+        std::fs::write(&client_key_path, client_key.serialize_pem()).unwrap();
+        std::fs::write(&crl_path, crl.pem().unwrap()).unwrap();
+        Self {
+            _dir: dir,
+            ca_path,
+            other_ca_path,
+            client_cert_path,
+            client_key_path,
+            crl_path,
+            ca_der: CertificateDer::from(ca_cert.der().to_vec()),
+            server_cert_pem: server_cert.pem(),
+            server_key_pem: server_key.serialize_pem(),
+        }
+    }
+
+    fn server_config(
+        &self,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        require_client: bool,
+    ) -> Arc<rustls::ServerConfig> {
+        use rustls::pki_types::pem::PemObject;
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(self.server_cert_pem.as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(self.server_key_pem.as_bytes()).unwrap();
+        let provider = crate::tls::ring_provider();
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(versions)
+            .unwrap();
+        let builder = if require_client {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(self.ca_der.clone()).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        Arc::new(builder.with_single_cert(certs, key).unwrap())
+    }
+}
+
+#[derive(Clone, Default)]
+struct WireLog {
+    /// Сырые байты, прочитанные сервером из сокета (до расшифровки TLS).
+    read: Arc<Mutex<Vec<u8>>>,
+}
+
+impl WireLog {
+    fn read_bytes(&self) -> Vec<u8> {
+        self.read
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+}
+
+/// Записывает всё, что mail-прокси отправил в TCP-сокет до TLS-расшифровки.
+/// Нужен, чтобы проверить отсутствие plaintext prelude при ошибке рукопожатия.
+struct RecordingStream {
+    inner: TcpStream,
+    log: WireLog,
+}
+
+impl RecordingStream {
+    fn new(inner: TcpStream, log: WireLog) -> Self {
+        Self { inner, log }
+    }
+}
+
+impl AsyncRead for RecordingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let newly = buf.filled()[before..].to_vec();
+            if !newly.is_empty() {
+                self.log
+                    .read
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .extend_from_slice(&newly);
+            }
+        }
+        result
+    }
+}
+
+impl AsyncWrite for RecordingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MailTlsSeen {
+    sni: Option<String>,
+    handshake: String,
+    version: &'static str,
+    cipher: String,
+    client_cert: bool,
+    lines: Vec<String>,
+}
+
+/// TLS backend почтового прокси. После рукопожатия читает prelude (число
+/// строк зависит от протокола), отвечает `READY`, затем на `PING` — `PONG`.
+struct MailTlsMock {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<MailTlsSeen>>>,
+    wires: Arc<Mutex<Vec<WireLog>>>,
+    attempts: Arc<AtomicU32>,
+    failures: Arc<AtomicU32>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MailTlsMock {
+    async fn start(config: Arc<rustls::ServerConfig>, protocol: Protocol) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let prelude_lines = match protocol {
+            Protocol::Imap => 1usize,
+            Protocol::Pop3 => 2,
+            Protocol::Smtp => 3,
+        };
+        let seen: Arc<Mutex<Vec<MailTlsSeen>>> = Arc::new(Mutex::new(Vec::new()));
+        let wires: Arc<Mutex<Vec<WireLog>>> = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(AtomicU32::new(0));
+        let failures = Arc::new(AtomicU32::new(0));
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let seen_loop = Arc::clone(&seen);
+        let wires_loop = Arc::clone(&wires);
+        let opened = Arc::clone(&attempts);
+        let failed = Arc::clone(&failures);
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = stop.cancelled() => break,
+                    result = listener.accept() => result,
+                };
+                let Ok((socket, _)) = accepted else {
+                    break;
+                };
+                opened.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let seen = Arc::clone(&seen_loop);
+                let wires = Arc::clone(&wires_loop);
+                let failed = Arc::clone(&failed);
+                tokio::spawn(async move {
+                    let wire = WireLog::default();
+                    wires
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(wire.clone());
+                    let recording = RecordingStream::new(socket, wire);
+                    let accepted =
+                        match timeout(Duration::from_secs(5), acceptor.accept(recording)).await {
+                            Ok(Ok(tls)) => tls,
+                            _ => {
+                                failed.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                        };
+                    let mut tls = accepted;
+                    let (sni, handshake, version, cipher, client_cert) = {
+                        let connection = tls.get_ref().1;
+                        (
+                            connection.server_name().map(str::to_string),
+                            format!("{:?}", connection.handshake_kind()),
+                            crate::tls::version_name(connection.protocol_version()),
+                            connection
+                                .negotiated_cipher_suite()
+                                .map(|suite| format!("{:?}", suite.suite()))
+                                .unwrap_or_default(),
+                            connection
+                                .peer_certificates()
+                                .is_some_and(|certs| !certs.is_empty()),
+                        )
+                    };
+                    let idx = {
+                        let mut list = seen.lock().unwrap_or_else(|err| err.into_inner());
+                        list.push(MailTlsSeen {
+                            sni,
+                            handshake,
+                            version,
+                            cipher,
+                            client_cert,
+                            lines: Vec::new(),
+                        });
+                        list.len() - 1
+                    };
+                    for _ in 0..prelude_lines {
+                        let line = read_line(&mut tls).await;
+                        if line.is_empty() {
+                            return;
+                        }
+                        seen.lock().unwrap_or_else(|err| err.into_inner())[idx]
+                            .lines
+                            .push(line);
+                    }
+                    if tls.write_all(b"READY\r\n").await.is_err() {
+                        return;
+                    }
+                    loop {
+                        let line = read_line(&mut tls).await;
+                        if line.is_empty() {
+                            break;
+                        }
+                        let reply = if line.contains("PING") {
+                            "PONG\r\n".to_string()
+                        } else {
+                            format!("ACK {line}\r\n")
+                        };
+                        seen.lock().unwrap_or_else(|err| err.into_inner())[idx]
+                            .lines
+                            .push(line);
+                        if tls.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Self {
+            addr,
+            seen,
+            wires,
+            attempts,
+            failures,
+            shutdown,
+            task,
+        }
+    }
+
+    fn seen(&self) -> Vec<MailTlsSeen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn wires(&self) -> Vec<WireLog> {
+        self.wires
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn attempts(&self) -> u32 {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
+    fn failures(&self) -> u32 {
+        self.failures.load(Ordering::SeqCst)
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+async fn wait_for(condition: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(condition(), "условие не выполнилось за 3 секунды");
+}
+
+fn protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Imap => "imap",
+        Protocol::Pop3 => "pop3",
+        Protocol::Smtp => "smtp",
+    }
+}
+
+async fn smtp_auth_exchange<S>(io: &mut S)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    io.write_all(b"AUTH LOGIN\r\n").await.unwrap();
+    assert!(
+        read_line(io).await.starts_with("334"),
+        "нет запроса имени SMTP"
+    );
+    let user = crate::access::base64_encode(b"alice");
+    io.write_all(format!("{user}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(
+        read_line(io).await.starts_with("334"),
+        "нет запроса пароля SMTP"
+    );
+    let pass = crate::access::base64_encode(pass_sample().as_bytes());
+    io.write_all(format!("{pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(io).await, "READY");
+}
+
+/// Полный клиентский login для уже установленного соединения (от приветствия
+/// протокола до ответа backend `READY` после успешного proxy_ssl handshake).
+async fn login_via<S>(io: &mut S, protocol: Protocol)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let pass = pass_sample();
+    match protocol {
+        Protocol::Imap => {
+            assert_eq!(read_line(io).await, "* OK nginr");
+            io.write_all(format!("a1 LOGIN alice {pass}\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(read_line(io).await, "READY");
+        }
+        Protocol::Pop3 => {
+            assert_eq!(read_line(io).await, "+OK nginr");
+            io.write_all(b"USER alice\r\n").await.unwrap();
+            assert_eq!(read_line(io).await, "+OK");
+            io.write_all(format!("PASS {pass}\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(read_line(io).await, "READY");
+        }
+        Protocol::Smtp => {
+            assert_eq!(read_line(io).await, "220 nginr");
+            io.write_all(b"EHLO client\r\n").await.unwrap();
+            let reply = read_smtp_reply(io).await;
+            assert!(
+                reply.last().is_some_and(|line| line.starts_with("250 ")),
+                "EHLO не закончился: {reply:?}"
+            );
+            smtp_auth_exchange(io).await;
+        }
+    }
+}
+
+fn assert_prelude_secret(seen: &MailTlsSeen, protocol: Protocol) {
+    let joined = seen.lines.join("\n");
+    assert!(
+        login_marker(joined.as_bytes()),
+        "backend не получил login поверх TLS: {joined}"
+    );
+    match protocol {
+        Protocol::Smtp => {
+            assert_eq!(seen.lines.first().map(String::as_str), Some("AUTH LOGIN"));
+            assert!(
+                seen.lines.iter().any(|line| {
+                    crate::access::base64_decode(line)
+                        .is_some_and(|bytes| bytes.as_slice() == pass_sample().as_bytes())
+                }),
+                "base64-пароль не дошёл до TLS backend: {joined}"
+            );
+        }
+        _ => assert!(
+            joined.contains(pass_sample()),
+            "пароль не дошёл до TLS backend: {joined}"
+        ),
+    }
+}
+
+fn assert_tls_only_wire(raw: &[u8]) {
+    assert!(
+        raw.len() >= 5,
+        "mail-прокси ничего не отправил в backend: {} байт",
+        raw.len()
+    );
+    assert_eq!(
+        raw[0],
+        0x16,
+        "первый байт провода не TLS ClientHello: {:?}",
+        &raw[..raw.len().min(16)]
+    );
+    for needle in [
+        b"alice".as_slice(),
+        pass_sample().as_bytes(),
+        b"LOGIN",
+        b"USER ",
+        b"AUTH ",
+        b"PASS ",
+    ] {
+        assert!(
+            !raw.windows(needle.len()).any(|window| window == needle),
+            "в сыром сокете backend найден plaintext {:?}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+}
+
+fn proxy_ssl_extra(pki: &ProxyPki, extra: &str) -> String {
+    format!(
+        "proxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\nproxy_ssl_name backend.test;\n{extra}",
+        slash(&pki.ca_path)
+    )
+}
+
+async fn assert_imap_rejected(mock: &MailTlsMock, running: &Running) {
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client
+        .write_all(format!("a1 LOGIN alice {}\r\n", pass_sample()).as_bytes())
+        .await
+        .unwrap();
+    let reply = read_line(&mut client).await;
+    assert!(
+        reply == "a1 NO" || reply.is_empty(),
+        "ошибка proxy_ssl должна завершаться отказом login или закрытием, а не успехом: {reply:?}"
+    );
+    wait_for(|| mock.failures() >= 1).await;
+    assert!(
+        mock.seen().is_empty(),
+        "TLS-сессия не должна была открыться"
+    );
+    let wires = mock.wires();
+    assert_eq!(
+        wires.len(),
+        1,
+        "mail-прокси должен был подключиться один раз"
+    );
+    assert_tls_only_wire(&wires[0].read_bytes());
+    let mut buf = [0u8; 8];
+    let tail = timeout(Duration::from_secs(2), client.read(&mut buf)).await;
+    assert!(
+        matches!(tail, Ok(Ok(0)) | Ok(Err(_))),
+        "после ошибки proxy_ssl клиентское соединение должно закрыться: {tail:?}"
+    );
+}
+
+fn mail_proxy_diag(top: &str, server: &str) -> String {
+    format!(
+        "events {{ worker_connections 8; }}\n\
+         mail {{\n\
+           auth_http http://127.0.0.1:9/auth;\n\
+           {top}\n\
+           server {{\n\
+             listen 127.0.0.1:9;\n\
+             protocol imap;\n\
+             {server}\n\
+           }}\n\
+         }}\n"
+    )
+}
+
+#[test]
+fn mail_proxy_ssl_is_off_by_default_and_profile_is_inert_when_off() {
+    let config = load_ok(&mail_proxy_diag("", ""));
+    assert!(config.mail.doors[0].session.proxy_tls.is_none());
+    assert!(config.warnings.is_empty());
+
+    // Без `proxy_ssl on` профиль не строится: даже несуществующий файл
+    // trusted CA не читается, как и в stream-версии.
+    let config = load_ok(&mail_proxy_diag(
+        "proxy_ssl_trusted_certificate no-such-ca.pem;",
+        "proxy_ssl_certificate no-such-cert.pem; proxy_ssl_certificate_key no-such-key.pem;",
+    ));
+    assert!(config.mail.doors[0].session.proxy_tls.is_none());
+    let config = load_ok(&mail_proxy_diag("proxy_ssl off;", ""));
+    assert!(config.mail.doors[0].session.proxy_tls.is_none());
+}
+
+#[test]
+fn mail_proxy_ssl_inherits_from_mail_and_overrides_in_server() {
+    let pki = ProxyPki::new();
+    let text = format!(
+        "events {{ worker_connections 8; }}\n\
+         mail {{\n\
+           auth_http http://127.0.0.1:9/auth;\n\
+           proxy_ssl on;\n\
+           proxy_ssl_trusted_certificate \"{}\";\n\
+           proxy_ssl_name inherited.test;\n\
+           proxy_ssl_server_name on;\n\
+           proxy_ssl_protocols TLSv1.2;\n\
+           server {{ listen 127.0.0.1:9; protocol imap; }}\n\
+           server {{ listen 127.0.0.1:10; protocol smtp; proxy_ssl off; }}\n\
+           server {{ listen 127.0.0.1:11; protocol pop3;\n\
+             proxy_ssl_name override.test;\n\
+             proxy_ssl_server_name off;\n\
+             proxy_ssl_session_reuse off;\n\
+           }}\n\
+         }}\n",
+        slash(&pki.ca_path)
+    );
+    let config = load_ok(&text);
+    let inherited = config.mail.doors[0].session.proxy_tls.as_ref().unwrap();
+    assert_eq!(inherited.name.as_deref(), Some("inherited.test"));
+    assert!(inherited.verify);
+    assert!(inherited.config.enable_sni);
+    assert!(!inherited.mtls);
+
+    assert!(config.mail.doors[1].session.proxy_tls.is_none());
+
+    let overridden = config.mail.doors[2].session.proxy_tls.as_ref().unwrap();
+    assert_eq!(overridden.name.as_deref(), Some("override.test"));
+    assert!(overridden.verify);
+    assert!(!overridden.config.enable_sni);
+    assert!(!overridden.mtls);
+}
+
+#[test]
+fn mail_proxy_ssl_defaults_are_verify_on_sni_off_and_verify_off_warns() {
+    let secure = load_ok(&mail_proxy_diag("proxy_ssl on;", ""));
+    let profile = secure.mail.doors[0].session.proxy_tls.as_ref().unwrap();
+    assert!(profile.verify, "безопасный default nginr — verify on");
+    assert_eq!(profile.name, None);
+    assert!(!profile.config.enable_sni, "SNI default off");
+    assert!(!profile.mtls);
+    assert!(secure.warnings.is_empty(), "{:?}", secure.warnings);
+
+    let insecure = load_ok(&mail_proxy_diag(
+        "proxy_ssl on;\nproxy_ssl_verify off;\nproxy_ssl_server_name on;",
+        "",
+    ));
+    let profile = insecure.mail.doors[0].session.proxy_tls.as_ref().unwrap();
+    assert!(!profile.verify);
+    assert!(profile.config.enable_sni);
+    assert!(
+        insecure
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("proxy_ssl_verify off")),
+        "{:?}",
+        insecure.warnings
+    );
+    // Предупреждение о явном небезопасном off не зависит от proxy_ssl on.
+    let flagged = load_ok(&mail_proxy_diag("proxy_ssl_verify off;", ""));
+    assert!(flagged.mail.doors[0].session.proxy_tls.is_none());
+    assert!(
+        flagged
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("proxy_ssl_verify off")),
+        "{:?}",
+        flagged.warnings
+    );
+}
+
+#[test]
+fn mail_proxy_ssl_rejects_bad_values_duplicates_and_unsupported() {
+    let cases = [
+        ("proxy_ssl maybe;", "proxy_ssl"),
+        ("proxy_ssl;", "нужен один аргумент"),
+        ("proxy_ssl_verify maybe;", "proxy_ssl_verify"),
+        ("proxy_ssl_server_name maybe;", "proxy_ssl_server_name"),
+        ("proxy_ssl_session_reuse maybe;", "proxy_ssl_session_reuse"),
+        ("proxy_ssl_name \"bad:443\";", "proxy_ssl_name"),
+        ("proxy_ssl_name $host;", "proxy_ssl_name"),
+        ("proxy_ssl_name \"\";", "proxy_ssl_name"),
+        ("proxy_ssl_protocols TLSv1.1;", "proxy_ssl_protocols"),
+        ("proxy_ssl_protocols TLSv1.4;", "proxy_ssl_protocols"),
+        ("proxy_ssl_protocols;", "proxy_ssl_protocols"),
+        ("proxy_ssl_ciphers DEFAULT;", "proxy_ssl_ciphers"),
+        ("proxy_ssl_ciphers HIGH;", "proxy_ssl_ciphers"),
+        ("proxy_ssl on; proxy_ssl on;", "proxy_ssl повторяется"),
+        (
+            "proxy_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;\n\
+             proxy_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256;",
+            "proxy_ssl_ciphers повторяется",
+        ),
+        (
+            "proxy_ssl_verify_depth 2;",
+            "proxy_ssl_verify_depth не поддерживается",
+        ),
+        (
+            "proxy_ssl_password_file pass.txt;",
+            "proxy_ssl_password_file не поддерживается",
+        ),
+        (
+            "proxy_ssl_conf_command Options x;",
+            "proxy_ssl_conf_command не поддерживается",
+        ),
+        (
+            "proxy_ssl_certificate_cache max=1;",
+            "proxy_ssl_certificate_cache не поддерживается",
+        ),
+        (
+            "proxy_ssl_key_log keys.log;",
+            "proxy_ssl_key_log не поддерживается",
+        ),
+        ("proxy_ssl_alpn smtp;", "proxy_ssl_alpn не поддерживается"),
+        (
+            "proxy_ssl_trusted_certificate $file;",
+            "proxy_ssl_trusted_certificate",
+        ),
+    ];
+    for (server, expected) in cases {
+        let err = load_err(&mail_proxy_diag("", server));
+        assert!(err.contains(expected), "{server} -> {err}");
+    }
+
+    let pki = ProxyPki::new();
+    let cert = slash(&pki.client_cert_path);
+    let key = slash(&pki.client_key_path);
+    let ca = slash(&pki.ca_path);
+    let cases = [
+        (
+            format!("proxy_ssl on; proxy_ssl_certificate \"{cert}\";"),
+            "proxy_ssl_certificate и proxy_ssl_certificate_key",
+        ),
+        (
+            format!("proxy_ssl on; proxy_ssl_certificate_key \"{key}\";"),
+            "proxy_ssl_certificate и proxy_ssl_certificate_key",
+        ),
+        (
+            format!(
+                "proxy_ssl on; proxy_ssl_verify off; proxy_ssl_trusted_certificate \"{ca}\";"
+            ),
+            "proxy_ssl_trusted_certificate несовместим с proxy_ssl_verify off",
+        ),
+        (
+            format!(
+                "proxy_ssl on; proxy_ssl_verify off; proxy_ssl_name backend.test; proxy_ssl_crl \"{}\";",
+                slash(&pki.crl_path)
+            ),
+            "proxy_ssl_crl несовместим с proxy_ssl_verify off",
+        ),
+        (
+            "proxy_ssl on; proxy_ssl_name backend.test;\n\
+             proxy_ssl_trusted_certificate no-such-ca.pem;"
+                .to_string(),
+            "proxy_ssl_trusted_certificate",
+        ),
+        (
+            format!(
+                "proxy_ssl on; proxy_ssl_name backend.test; proxy_ssl_certificate \"{}\";\n\
+                 proxy_ssl_certificate_key \"{key}\";",
+                slash(&pki.other_ca_path)
+            ),
+            "proxy_ssl_certificate/proxy_ssl_certificate_key",
+        ),
+    ];
+    for (top, expected) in cases {
+        let err = load_err(&mail_proxy_diag(&top, ""));
+        assert!(err.contains(expected), "{top} -> {err}");
+    }
+
+    // Предупреждение о DHE-наборе, который ring не исполняет, как в stream.
+    let warn = load_ok(&mail_proxy_diag(
+        "proxy_ssl on;\n\
+         proxy_ssl_ciphers DHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256;",
+        "",
+    ));
+    assert!(
+        warn.warnings
+            .iter()
+            .any(|warning| warning.contains("DHE-RSA-AES128-GCM-SHA256")),
+        "{:?}",
+        warn.warnings
+    );
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_wraps_smtp_pop3_imap_backend_and_forwards_tunnel() {
+    let pki = ProxyPki::new();
+    let server_config = pki.server_config(&[&TLS12, &TLS13], false);
+    for protocol in [Protocol::Smtp, Protocol::Pop3, Protocol::Imap] {
+        let mock = MailTlsMock::start(server_config.clone(), protocol).await;
+        let auth = AuthLab::open(mock.addr).await;
+        let extra = proxy_ssl_extra(&pki, "proxy_ssl_server_name on;\n");
+        let running =
+            Running::boot(&mail_conf(protocol_name(protocol), auth.auth_addr, &extra)).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, protocol).await;
+        client.write_all(b"PING\r\n").await.unwrap();
+        assert_eq!(read_line(&mut client).await, "PONG");
+
+        let seen = mock.seen();
+        assert_eq!(seen.len(), 1, "{protocol:?}");
+        assert_eq!(seen[0].sni.as_deref(), Some("backend.test"));
+        assert_prelude_secret(&seen[0], protocol);
+        assert!(!seen[0].client_cert);
+        assert!(seen[0].lines.iter().any(|line| line == "PING"), "{seen:?}");
+        assert_eq!(mock.failures(), 0);
+
+        running.stop().await;
+        auth.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_default_name_uses_auth_server_address() {
+    let pki = ProxyPki::new();
+    let mock =
+        MailTlsMock::start(pki.server_config(&[&TLS12, &TLS13], false), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = format!(
+        "proxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\n",
+        slash(&pki.ca_path)
+    );
+    let running = Running::boot(&mail_conf("imap", auth.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_prelude_secret(&seen[0], Protocol::Imap);
+    assert_eq!(seen[0].sni, None, "SNI по умолчанию off");
+
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_sends_sni_only_when_server_name_is_on() {
+    let pki = ProxyPki::new();
+    let server_config = pki.server_config(&[&TLS12, &TLS13], false);
+    for (flag, expected) in [("off", None), ("on", Some("backend.test"))] {
+        let mock = MailTlsMock::start(server_config.clone(), Protocol::Imap).await;
+        let auth = AuthLab::open(mock.addr).await;
+        let extra = format!(
+            "proxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\n\
+             proxy_ssl_name backend.test;\nproxy_ssl_server_name {flag};\n",
+            slash(&pki.ca_path)
+        );
+        let running = Running::boot(&mail_conf("imap", auth.auth_addr, &extra)).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+        let seen = mock.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].sni.as_deref(), expected, "server_name {flag}");
+        assert_prelude_secret(&seen[0], Protocol::Imap);
+
+        running.stop().await;
+        auth.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_verify_rejects_wrong_ca_and_name_without_plaintext() {
+    let pki = ProxyPki::new();
+    let server_config = pki.server_config(&[&TLS12, &TLS13], false);
+    let cases = [
+        (slash(&pki.other_ca_path), "backend.test"),
+        (slash(&pki.ca_path), "wrong.test"),
+    ];
+    for (ca, name) in cases {
+        let mock = MailTlsMock::start(server_config.clone(), Protocol::Imap).await;
+        let auth = AuthLab::open(mock.addr).await;
+        let extra = format!(
+            "proxy_ssl on;\nproxy_ssl_trusted_certificate \"{ca}\";\nproxy_ssl_name {name};\n"
+        );
+        let running = Running::boot(&mail_conf("imap", auth.auth_addr, &extra)).await;
+        assert_imap_rejected(&mock, &running).await;
+        assert_eq!(mock.attempts(), 1, "CA {ca}, name {name}");
+
+        running.stop().await;
+        auth.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_verify_off_accepts_wrong_name_and_warns() {
+    let pki = ProxyPki::new();
+    let mock =
+        MailTlsMock::start(pki.server_config(&[&TLS12, &TLS13], false), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = "proxy_ssl on;\nproxy_ssl_verify off;\n\
+                 proxy_ssl_name wrong.test;\nproxy_ssl_server_name on;\n";
+    let text = mail_conf("imap", auth.auth_addr, extra);
+    let config = load_ok(&text);
+    assert!(
+        config
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("proxy_ssl_verify off")),
+        "{:?}",
+        config.warnings
+    );
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].sni.as_deref(), Some("wrong.test"));
+    assert_prelude_secret(&seen[0], Protocol::Imap);
+
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_mtls_requires_and_presents_client_certificate() {
+    let pki = ProxyPki::new();
+    let server_config = pki.server_config(&[&TLS12, &TLS13], true);
+
+    let mock = MailTlsMock::start(server_config.clone(), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, ""),
+    ))
+    .await;
+    assert_imap_rejected(&mock, &running).await;
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+
+    let mock = MailTlsMock::start(server_config, Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = format!(
+        "proxy_ssl_certificate \"{}\";\nproxy_ssl_certificate_key \"{}\";\n",
+        slash(&pki.client_cert_path),
+        slash(&pki.client_key_path)
+    );
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, &extra),
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].client_cert,
+        "backend не увидел клиентский сертификат"
+    );
+    assert_prelude_secret(&seen[0], Protocol::Imap);
+
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_session_reuse_is_on_by_default_and_can_be_disabled() {
+    let pki = ProxyPki::new();
+    let server_config = pki.server_config(&[&TLS12, &TLS13], false);
+
+    let mock = MailTlsMock::start(server_config.clone(), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, ""),
+    ))
+    .await;
+    for _ in 0..2 {
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+        client.write_all(b"PING\r\n").await.unwrap();
+        assert_eq!(read_line(&mut client).await, "PONG");
+    }
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].handshake.contains("Full"), "{seen:?}");
+    assert!(
+        seen[1].handshake.contains("Resumed"),
+        "TLS session resumption is on by default: {seen:?}"
+    );
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+
+    let mock = MailTlsMock::start(server_config, Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = "proxy_ssl_session_reuse off;\n";
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, extra),
+    ))
+    .await;
+    for _ in 0..2 {
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+        client.write_all(b"PING\r\n").await.unwrap();
+        assert_eq!(read_line(&mut client).await, "PONG");
+    }
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].handshake.contains("Full"), "{seen:?}");
+    assert!(
+        seen[1].handshake.contains("Full") && !seen[1].handshake.contains("Resumed"),
+        "proxy_ssl_session_reuse off must disable TLS resumption: {seen:?}"
+    );
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_crl_rejects_revoked_server_certificate() {
+    let pki = ProxyPki::new();
+    let mock =
+        MailTlsMock::start(pki.server_config(&[&TLS12, &TLS13], false), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = format!("proxy_ssl_crl \"{}\";\n", slash(&pki.crl_path));
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, &extra),
+    ))
+    .await;
+    assert_imap_rejected(&mock, &running).await;
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_ssl_enforces_tls12_ciphers_and_protocol_versions() {
+    let pki = ProxyPki::new();
+    let both = pki.server_config(&[&TLS12, &TLS13], false);
+
+    let mock = MailTlsMock::start(both, Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = "proxy_ssl_protocols TLSv1.2;\n\
+                 proxy_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;\n";
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, extra),
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].version, "TLSv1.2");
+    assert!(
+        seen[0]
+            .cipher
+            .contains("ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
+        "{}",
+        seen[0].cipher
+    );
+    assert_prelude_secret(&seen[0], Protocol::Imap);
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+
+    // Сервер только TLS1.3, клиент разрешает только TLS1.2 — handshake обязан упасть.
+    let mock = MailTlsMock::start(pki.server_config(&[&TLS13], false), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, "proxy_ssl_protocols TLSv1.2;\n"),
+    ))
+    .await;
+    assert_imap_rejected(&mock, &running).await;
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+
+    // Сертификат ECDSA, а allowlist оставляет только RSA-набор TLS1.2 — общих
+    // наборов нет, fallback на другой cipher не происходит.
+    let mock = MailTlsMock::start(pki.server_config(&[&TLS12], false), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = "proxy_ssl_protocols TLSv1.2;\n\
+                 proxy_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256;\n";
+    let running = Running::boot(&mail_conf(
+        "imap",
+        auth.auth_addr,
+        &proxy_ssl_extra(&pki, extra),
+    ))
+    .await;
+    assert_imap_rejected(&mock, &running).await;
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_client_with_proxy_ssl_backend() {
+    let pki = ProxyPki::new();
+    let mock =
+        MailTlsMock::start(pki.server_config(&[&TLS12, &TLS13], false), Protocol::Imap).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = proxy_ssl_extra(&pki, "");
+    let implicit = boot_implicit("imap", auth.auth_addr, &extra).await;
+    let connector = mail_connector(implicit.der.clone());
+    let tcp = TcpStream::connect(implicit.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("IMAP implicit TLS handshake завис")
+    .expect("IMAP implicit TLS handshake не прошёл");
+    login_via(&mut tls, Protocol::Imap).await;
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_prelude_secret(&seen[0], Protocol::Imap);
+
+    implicit.running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_starttls_client_with_proxy_ssl_backend() {
+    let pki = ProxyPki::new();
+    let mock =
+        MailTlsMock::start(pki.server_config(&[&TLS12, &TLS13], false), Protocol::Smtp).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!(
+        "starttls on;\n{}\n{}",
+        tls_directives(&cert, &key),
+        proxy_ssl_extra(&pki, "")
+    );
+    let running = Running::boot(&mail_conf("smtp", auth.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    client.write_all(b"EHLO client\r\n").await.unwrap();
+    let reply = read_smtp_reply(&mut client).await;
+    assert!(
+        reply.iter().any(|line| line.contains("STARTTLS")),
+        "{reply:?}"
+    );
+    client.write_all(b"STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    let connector = mail_connector(issued.der.clone());
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("SMTP STARTTLS handshake завис")
+    .expect("SMTP STARTTLS handshake не прошёл");
+    tls.write_all(b"EHLO client\r\n").await.unwrap();
+    let _ = read_smtp_reply(&mut tls).await;
+    smtp_auth_exchange(&mut tls).await;
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_prelude_secret(&seen[0], Protocol::Smtp);
+
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
 }

@@ -100,6 +100,9 @@ pub struct Session {
     pub tls: Option<Arc<ServerConfig>>,
     /// Для TLS-профиля включена проверка клиентского сертификата.
     pub client_auth: bool,
+    /// Клиентский TLS до почтового backend (`proxy_ssl on`). Без него после
+    /// auth_http соединение к backend остаётся открытым текстом.
+    pub proxy_tls: Option<Arc<MailProxyTls>>,
     /// Имя из `server_name`. Без него SMTP остаётся `220 nginr`.
     pub server_name: Option<String>,
     /// Итоговый список `smtp_capabilities` / `pop3_capabilities` /
@@ -117,6 +120,7 @@ impl std::fmt::Debug for Session {
             .field("starttls", &self.starttls)
             .field("tls", &self.tls.is_some())
             .field("client_auth", &self.client_auth)
+            .field("proxy_tls", &self.proxy_tls.is_some())
             .field("max_errors", &self.max_errors)
             .finish_non_exhaustive()
     }
