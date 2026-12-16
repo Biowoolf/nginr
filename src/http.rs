@@ -4231,7 +4231,7 @@ async fn open_mapped_inner(
     }
     if is_dir {
         if spec.autoindex {
-            return match extra::autoindex(&base, &candidate, uri, spec).await {
+            return match extra::autoindex(&base, &candidate, uri, query, spec).await {
                 Ok(page) => page_response(StatusCode::OK, page.content_type, page.body, head),
                 Err(status) => error_response(files, status, head, reply, headers).await,
             };

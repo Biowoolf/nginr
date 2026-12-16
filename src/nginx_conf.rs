@@ -10816,6 +10816,10 @@ struct ExtraDraft {
     exact_size: Option<bool>,
     localtime: Option<bool>,
     format: Option<IndexFormat>,
+    autoindex_local: bool,
+    exact_size_local: bool,
+    localtime_local: bool,
+    format_local: bool,
     random_index: Option<bool>,
     stub_status: bool,
     referers: Option<Referers>,
@@ -10865,6 +10869,10 @@ fn fresh_extra() -> ExtraDraft {
         exact_size: None,
         localtime: None,
         format: None,
+        autoindex_local: false,
+        exact_size_local: false,
+        localtime_local: false,
+        format_local: false,
         random_index: None,
         stub_status: false,
         referers: None,
@@ -10904,6 +10912,10 @@ fn fresh_extra() -> ExtraDraft {
 
 fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     let mut child = parent.clone();
+    child.autoindex_local = false;
+    child.exact_size_local = false;
+    child.localtime_local = false;
+    child.format_local = false;
     child.secure_secret_local = false;
     child.secure_link_local = false;
     child.secure_link_md5_local = false;
@@ -11050,10 +11062,34 @@ fn apply_extra(
         return Err(placed.invalid(format!("директива {name} не в этом блоке")));
     }
     match name {
-        "autoindex" => draft.autoindex = Some(on_off(args, placed, name)?),
-        "autoindex_exact_size" => draft.exact_size = Some(on_off(args, placed, name)?),
-        "autoindex_localtime" => draft.localtime = Some(on_off(args, placed, name)?),
-        "autoindex_format" => draft.format = Some(parse_index_format(args, placed)?),
+        "autoindex" => {
+            if draft.autoindex_local {
+                return Err(placed.invalid("autoindex повторяется"));
+            }
+            draft.autoindex = Some(on_off(args, placed, name)?);
+            draft.autoindex_local = true;
+        }
+        "autoindex_exact_size" => {
+            if draft.exact_size_local {
+                return Err(placed.invalid("autoindex_exact_size повторяется"));
+            }
+            draft.exact_size = Some(on_off(args, placed, name)?);
+            draft.exact_size_local = true;
+        }
+        "autoindex_localtime" => {
+            if draft.localtime_local {
+                return Err(placed.invalid("autoindex_localtime повторяется"));
+            }
+            draft.localtime = Some(on_off(args, placed, name)?);
+            draft.localtime_local = true;
+        }
+        "autoindex_format" => {
+            if draft.format_local {
+                return Err(placed.invalid("autoindex_format повторяется"));
+            }
+            draft.format = Some(parse_index_format(args, placed)?);
+            draft.format_local = true;
+        }
         "random_index" => draft.random_index = Some(on_off(args, placed, name)?),
         "stub_status" => {
             if !args.is_empty() {
@@ -11647,8 +11683,8 @@ fn parse_index_format(args: &[String], placed: &Placed) -> Result<IndexFormat, C
         "html" => Ok(IndexFormat::Html),
         "json" => Ok(IndexFormat::Json),
         "xml" => Ok(IndexFormat::Xml),
-        "jsonp" => Err(placed.invalid("autoindex_format: jsonp ещё не принимается")),
-        _ => Err(placed.invalid("autoindex_format: html, json или xml")),
+        "jsonp" => Ok(IndexFormat::Jsonp),
+        _ => Err(placed.invalid("autoindex_format: html, json, jsonp или xml")),
     }
 }
 

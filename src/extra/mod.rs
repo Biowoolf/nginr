@@ -88,6 +88,7 @@ impl Live {
 pub enum IndexFormat {
     Html,
     Json,
+    Jsonp,
     Xml,
 }
 

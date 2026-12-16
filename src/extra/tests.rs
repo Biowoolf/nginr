@@ -7,7 +7,10 @@ use crate::trace;
 #[test]
 fn rounded_size_and_utc_stamp() {
     assert_eq!(human_size(12), "12");
-    assert_eq!(human_size(1536), "2K");
+    // nginx показывает байты до 10000, затем округляет K/M/G.
+    assert_eq!(human_size(1536), "1536");
+    assert_eq!(human_size(10_000), "10K");
+    assert_eq!(human_size(1_048_576), "1M");
     assert_eq!(stamp(Some(UNIX_EPOCH), false), "01-Jan-1970 00:00");
 }
 
@@ -278,7 +281,8 @@ async fn directory_lists_a_file_and_does_not_link_outside() {
     let page = body_of(&html);
     assert!(html.contains("HTTP/1.1 200"), "{html}");
     assert!(page.contains("href=\"shown.txt\""), "{page}");
-    assert!(page.contains("2K"), "{page}");
+    assert!(page.contains("1536"), "{page}");
+    assert!(!page.contains("2K"), "{page}");
     assert!(!page.contains("href=\"../\""), "{page}");
     assert!(!page.contains("href=\"a..b\""), "{page}");
     assert!(!page.contains("outside.txt"), "{page}");
@@ -336,6 +340,404 @@ async fn random_index_returns_one_of_the_files() {
     assert!(empty.contains("HTTP/1.1 403"), "{empty}");
     assert!(!body_of(&empty).contains("ALPHA-FILE"), "{empty}");
     running.stop().await;
+}
+
+#[tokio::test]
+async fn autoindex_exact_size_html_boundaries_and_default_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    std::fs::create_dir(&root_dir).unwrap();
+    let sizes: [(u64, &str); 6] = [
+        (0, "      0"),
+        (1, "      1"),
+        (1023, "   1023"),
+        (1024, "   1024"),
+        (1536, "   1536"),
+        (1_048_576, "     1M"),
+    ];
+    for &(size, _) in &sizes {
+        std::fs::write(root_dir.join(format!("f{size}")), vec![b'x'; size as usize]).unwrap();
+    }
+    std::fs::create_dir(root_dir.join("sub")).unwrap();
+    let root = slash(&root_dir);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; location /exact/ {{ alias \"{root}\"; autoindex on; }} location /brief/ {{ alias \"{root}\"; autoindex on; autoindex_exact_size off; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let exact = ask(running.addr, &get("/exact/", &[])).await;
+    assert!(exact.contains("HTTP/1.1 200"), "{exact}");
+    let exact_page = body_of(&exact);
+    let brief = ask(running.addr, &get("/brief/", &[])).await;
+    assert!(brief.contains("HTTP/1.1 200"), "{brief}");
+    let brief_page = body_of(&brief);
+    for &(size, brief_field) in &sizes {
+        let name = format!(">f{size}</a>");
+        let exact_line = exact_page
+            .lines()
+            .find(|line| line.contains(&name))
+            .unwrap_or_else(|| panic!("нет {name}: {exact_page}"));
+        assert!(
+            exact_line.ends_with(&format!(" {:>19}", size)),
+            "{exact_line}"
+        );
+        let brief_line = brief_page
+            .lines()
+            .find(|line| line.contains(&name))
+            .unwrap_or_else(|| panic!("нет {name}: {brief_page}"));
+        assert!(
+            brief_line.ends_with(&format!(" {brief_field}")),
+            "{brief_line}"
+        );
+    }
+    let exact_dir = exact_page
+        .lines()
+        .find(|line| line.contains(">sub/</a>"))
+        .unwrap();
+    assert!(exact_dir.ends_with(&format!(" {:>19}", "-")), "{exact_dir}");
+    let brief_dir = brief_page
+        .lines()
+        .find(|line| line.contains(">sub/</a>"))
+        .unwrap();
+    assert!(brief_dir.ends_with(&format!(" {:>7}", "-")), "{brief_dir}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn autoindex_localtime_and_json_xml_ignore_html_only_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    std::fs::create_dir(&root_dir).unwrap();
+    let fixed = UNIX_EPOCH + Duration::from_secs(1_577_934_245);
+    let file = root_dir.join("when.bin");
+    std::fs::write(&file, vec![b'x'; 20_000]).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(fixed)
+        .unwrap();
+    let root = slash(&root_dir);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; location /utc/ {{ alias \"{root}\"; autoindex on; }} location /local/ {{ alias \"{root}\"; autoindex on; autoindex_localtime on; }} location /json/ {{ alias \"{root}\"; autoindex on; autoindex_format json; autoindex_exact_size off; autoindex_localtime on; }} location /xml/ {{ alias \"{root}\"; autoindex on; autoindex_format xml; autoindex_exact_size off; autoindex_localtime on; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let utc_page = ask(running.addr, &get("/utc/", &[])).await;
+    let utc_body = body_of(&utc_page);
+    let local_page = ask(running.addr, &get("/local/", &[])).await;
+    let local_body = body_of(&local_page);
+    let utc_stamp = stamp(Some(fixed), false);
+    let local_stamp = stamp(Some(fixed), true);
+    let utc_line = utc_body
+        .lines()
+        .find(|line| line.contains(">when.bin</a>"))
+        .unwrap();
+    let local_line = local_body
+        .lines()
+        .find(|line| line.contains(">when.bin</a>"))
+        .unwrap();
+    assert!(utc_line.contains(&utc_stamp), "{utc_line}");
+    assert!(local_line.contains(&local_stamp), "{local_line}");
+    assert!(
+        utc_line.ends_with(&format!(" {:>19}", 20_000)),
+        "{utc_line}"
+    );
+    assert!(
+        local_line.ends_with(&format!(" {:>19}", 20_000)),
+        "{local_line}"
+    );
+    if utc_stamp != local_stamp {
+        assert!(!utc_line.contains(&local_stamp), "{utc_line}");
+        assert!(!local_line.contains(&utc_stamp), "{local_line}");
+    }
+
+    let json = ask(running.addr, &get("/json/", &[])).await;
+    assert!(
+        json.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{json}"
+    );
+    let json_body = body_of(&json);
+    assert!(json_body.contains("\"name\":\"when.bin\""), "{json_body}");
+    assert!(json_body.contains("\"size\":20000"), "{json_body}");
+    assert!(
+        json_body.contains("\"mtime\":\"Thu, 02 Jan 2020 03:04:05 GMT\""),
+        "{json_body}"
+    );
+
+    let xml = ask(running.addr, &get("/xml/", &[])).await;
+    assert!(
+        xml.to_ascii_lowercase()
+            .contains("content-type: text/xml; charset=utf-8"),
+        "{xml}"
+    );
+    let xml_body = body_of(&xml);
+    assert!(
+        xml_body.contains("<file mtime=\"2020-01-02T03:04:05Z\" size=\"20000\">when.bin</file>"),
+        "{xml_body}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn autoindex_jsonp_callback_validation_head_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    let list_dir = root_dir.join("list");
+    std::fs::create_dir_all(&list_dir).unwrap();
+    std::fs::create_dir(root_dir.join("empty")).unwrap();
+    let fixed = UNIX_EPOCH + Duration::from_secs(1_577_934_245);
+    let file = list_dir.join("hello.txt");
+    std::fs::write(&file, vec![b'x'; 20_000]).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(fixed)
+        .unwrap();
+    let root = slash(&root_dir);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; location /list/ {{ autoindex on; autoindex_format jsonp; autoindex_exact_size off; autoindex_localtime on; }} location /empty/ {{ autoindex on; autoindex_format jsonp; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let expected_json = concat!(
+        "[\r\n",
+        "{ \"name\":\"hello.txt\", \"type\":\"file\", ",
+        "\"mtime\":\"Thu, 02 Jan 2020 03:04:05 GMT\", \"size\":20000 }\r\n",
+        "]"
+    );
+    let listed = ask(running.addr, &get("/list/?callback=show", &[])).await;
+    assert!(listed.contains("HTTP/1.1 200"), "{listed}");
+    assert!(
+        listed
+            .to_ascii_lowercase()
+            .contains("content-type: application/javascript"),
+        "{listed}"
+    );
+    assert_eq!(
+        body_of(&listed),
+        format!("/* callback */\r\nshow({expected_json});")
+    );
+
+    let empty = ask(running.addr, &get("/empty/?callback=cb", &[])).await;
+    assert!(empty.contains("HTTP/1.1 200"), "{empty}");
+    assert!(
+        empty
+            .to_ascii_lowercase()
+            .contains("content-type: application/javascript"),
+        "{empty}"
+    );
+    assert_eq!(body_of(&empty), "/* callback */\r\ncb([\r\n]);");
+
+    for target in [
+        "/list/",
+        "/list/?callback=",
+        "/list/?callback",
+        "/list/?other=1",
+        "/list/?callback=&callback=show",
+    ] {
+        let response = ask(running.addr, &get(target, &[])).await;
+        assert!(response.contains("HTTP/1.1 200"), "{target}: {response}");
+        let lower = response.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: application/json"),
+            "{target}: {response}"
+        );
+        let body = body_of(&response);
+        assert_eq!(body, expected_json, "{target}");
+    }
+
+    let case_and_duplicate = ask(
+        running.addr,
+        &get("/list/?x=1&CALLBACK=First.ok_2&callback=second", &[]),
+    )
+    .await;
+    assert!(
+        body_of(&case_and_duplicate).starts_with("/* callback */\r\nFirst.ok_2([\r\n"),
+        "{case_and_duplicate}"
+    );
+    let allowed = "a".repeat(128);
+    let longest = ask(
+        running.addr,
+        &get(&format!("/list/?callback={allowed}"), &[]),
+    )
+    .await;
+    assert!(longest.contains("HTTP/1.1 200"), "{longest}");
+    assert!(
+        body_of(&longest).starts_with(&format!("/* callback */\r\n{allowed}([\r\n")),
+        "{longest}"
+    );
+
+    for query in [
+        "callback=foo-bar",
+        "callback=a%22b",
+        "callback=alert(1)",
+        "callback=a$b",
+        "callback=%3Cscript%3E",
+        "callback=a+b",
+        "callback=a%2Eb",
+    ] {
+        let response = ask(running.addr, &get(&format!("/list/?{query}"), &[])).await;
+        assert!(response.contains("HTTP/1.1 400"), "{query}: {response}");
+    }
+    let too_long = "a".repeat(129);
+    let rejected = ask(
+        running.addr,
+        &get(&format!("/list/?callback={too_long}"), &[]),
+    )
+    .await;
+    assert!(rejected.contains("HTTP/1.1 400"), "{rejected}");
+
+    let get_response = ask(running.addr, &get("/list/?callback=show", &[])).await;
+    let body_length = body_of(&get_response).len();
+    let head_response = ask(
+        running.addr,
+        "HEAD /list/?callback=show HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head_response.contains("HTTP/1.1 200"), "{head_response}");
+    let head_lower = head_response.to_ascii_lowercase();
+    assert!(
+        head_lower.contains("content-type: application/javascript"),
+        "{head_response}"
+    );
+    assert!(
+        head_lower.contains(&format!("content-length: {body_length}")),
+        "{head_response}"
+    );
+    assert_eq!(body_of(&head_response), "");
+    running.stop().await;
+}
+
+#[test]
+fn autoindex_options_parse_inherit_override_and_reject_bad_values() {
+    let parse = |text: &str| -> crate::config::Config {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        crate::config::load(path).unwrap()
+    };
+    let extra_at = |config: &crate::config::Config, path: &str| -> Extra {
+        config
+            .sites
+            .iter()
+            .flat_map(|site| site.locations.iter())
+            .find(|location| {
+                matches!(
+                    &location.kind,
+                    crate::config::LocationKind::Prefix { path: prefix, .. }
+                        if prefix == path
+                )
+            })
+            .unwrap_or_else(|| panic!("нет location {path}"))
+            .extra
+            .clone()
+    };
+
+    let defaults = parse(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; root /tmp; location / { autoindex on; } } }",
+    );
+    let extra = extra_at(&defaults, "/");
+    assert!(extra.autoindex);
+    assert!(extra.exact_size);
+    assert!(!extra.localtime);
+    assert_eq!(extra.format, IndexFormat::Html);
+
+    let inherited = parse(concat!(
+        "events { worker_connections 8; } http {",
+        "autoindex on; autoindex_exact_size off; autoindex_localtime on; ",
+        "autoindex_format jsonp;",
+        "server { listen 127.0.0.1:9; root /tmp;",
+        " location /inherited/ { }",
+        " location /overridden/ { autoindex off; autoindex_exact_size on; ",
+        "autoindex_localtime off; autoindex_format xml; }",
+        "} }"
+    ));
+    let http_inherited = extra_at(&inherited, "/inherited/");
+    assert!(http_inherited.autoindex);
+    assert!(!http_inherited.exact_size);
+    assert!(http_inherited.localtime);
+    assert_eq!(http_inherited.format, IndexFormat::Jsonp);
+    let location_overridden = extra_at(&inherited, "/overridden/");
+    assert!(!location_overridden.autoindex);
+    assert!(location_overridden.exact_size);
+    assert!(!location_overridden.localtime);
+    assert_eq!(location_overridden.format, IndexFormat::Xml);
+
+    let server_set = parse(concat!(
+        "events { worker_connections 8; } http {",
+        "autoindex on; autoindex_exact_size off;",
+        "server { listen 127.0.0.1:9; root /tmp; ",
+        "autoindex_localtime off; autoindex_format json;",
+        " location /server-inherited/ { }",
+        " location /server-overridden/ { autoindex_format html; }",
+        "} }"
+    ));
+    let server_inherited = extra_at(&server_set, "/server-inherited/");
+    assert!(server_inherited.autoindex);
+    assert!(!server_inherited.exact_size);
+    assert!(!server_inherited.localtime);
+    assert_eq!(server_inherited.format, IndexFormat::Json);
+    let location_format = extra_at(&server_set, "/server-overridden/");
+    assert!(location_format.autoindex);
+    assert!(!location_format.exact_size);
+    assert!(!location_format.localtime);
+    assert_eq!(location_format.format, IndexFormat::Html);
+
+    let base = |body: &str| {
+        format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; root /tmp; location / {{ {body} }} }} }}"
+        )
+    };
+    for (body, name) in [
+        ("autoindex on; autoindex off;", "autoindex"),
+        (
+            "autoindex_exact_size on; autoindex_exact_size off;",
+            "autoindex_exact_size",
+        ),
+        (
+            "autoindex_localtime on; autoindex_localtime off;",
+            "autoindex_localtime",
+        ),
+        (
+            "autoindex_format html; autoindex_format json;",
+            "autoindex_format",
+        ),
+    ] {
+        let err = load_err(&base(body));
+        assert!(
+            err.contains(name) && err.contains("повторяется"),
+            "{body}: {err}"
+        );
+    }
+    for (body, name) in [
+        ("autoindex maybe;", "autoindex"),
+        ("autoindex_exact_size yes;", "autoindex_exact_size"),
+        ("autoindex_localtime 1;", "autoindex_localtime"),
+        ("autoindex_format yaml;", "autoindex_format"),
+    ] {
+        let err = load_err(&base(body));
+        assert!(err.contains(name), "{body}: {err}");
+    }
+    for body in [
+        "autoindex;",
+        "autoindex on off;",
+        "autoindex_exact_size;",
+        "autoindex_localtime on off;",
+        "autoindex_format;",
+        "autoindex_format json xml;",
+    ] {
+        let err = load_err(&base(body));
+        assert!(!err.trim().is_empty(), "{body}");
+    }
 }
 
 #[tokio::test]
@@ -640,11 +1042,11 @@ fn not_yet_accepted_directive_fails_load() {
     );
     assert!(err.contains("secure_link"), "{err}");
     assert!(err.contains("ещё не принимается"), "{err}");
-    let jsonp = load_err(
-        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; autoindex_format jsonp; } } }\n",
+    let geoip = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; geoip_org country.dat; } } }\n",
     );
-    assert!(jsonp.contains("jsonp"), "{jsonp}");
-    assert!(jsonp.contains("ещё не принимается"), "{jsonp}");
+    assert!(geoip.contains("geoip_org"), "{geoip}");
+    assert!(geoip.contains("ещё не принимается"), "{geoip}");
 }
 
 #[test]
