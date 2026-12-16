@@ -270,7 +270,7 @@ async fn directory_lists_a_file_and_does_not_link_outside() {
     write_conf(
         dir.path(),
         &format!(
-            "server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ autoindex on; autoindex_exact_size off; }} location /json/ {{ alias \"{root}\"; autoindex on; autoindex_format json; }} }}"
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ autoindex on; autoindex_exact_size off; }} location /json/ {{ alias \"{root}\"; autoindex on; autoindex_format json; }} location /xml/ {{ alias \"{root}\"; autoindex on; autoindex_format xml; }} }}"
         ),
     );
     let running = Running::boot(dir.path()).await;
@@ -287,9 +287,27 @@ async fn directory_lists_a_file_and_does_not_link_outside() {
     assert!(!body_of(&file).contains("<html"));
     let json = ask(running.addr, &get("/json/", &[])).await;
     let list = body_of(&json);
-    assert!(list.starts_with('['), "{list}");
-    assert!(list.contains("\"shown.txt\""), "{list}");
+    assert!(json.contains("content-type: application/json"), "{json}");
+    assert!(list.starts_with("[\r\n"), "{list}");
+    assert!(list.contains("\"name\":\"shown.txt\""), "{list}");
+    assert!(list.contains("\"type\":\"file\""), "{list}");
+    assert!(list.contains("\"size\":1536"), "{list}");
+    assert!(list.ends_with("\"size\":1536 }\r\n]"), "{list}");
     assert!(!list.contains('<'), "{list}");
+    let xml = ask(running.addr, &get("/xml/", &[])).await;
+    let doc = body_of(&xml);
+    assert!(xml.contains("HTTP/1.1 200"), "{xml}");
+    assert!(
+        xml.contains("content-type: text/xml; charset=utf-8"),
+        "{xml}"
+    );
+    assert!(
+        doc.starts_with("<?xml version=\"1.0\"?>\r\n<list>\r\n"),
+        "{doc}"
+    );
+    assert!(doc.contains(">shown.txt</file>"), "{doc}");
+    assert!(doc.contains(" size=\"1536\""), "{doc}");
+    assert!(doc.ends_with("</list>\r\n"), "{doc}");
     running.stop().await;
 }
 
@@ -622,10 +640,11 @@ fn not_yet_accepted_directive_fails_load() {
     );
     assert!(err.contains("secure_link"), "{err}");
     assert!(err.contains("ещё не принимается"), "{err}");
-    let xml = load_err(
-        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; autoindex_format xml; } } }\n",
+    let jsonp = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; autoindex_format jsonp; } } }\n",
     );
-    assert!(xml.contains("ещё не принимается"), "{xml}");
+    assert!(jsonp.contains("jsonp"), "{jsonp}");
+    assert!(jsonp.contains("ещё не принимается"), "{jsonp}");
 }
 
 #[test]

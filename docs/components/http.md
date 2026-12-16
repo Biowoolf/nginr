@@ -32,6 +32,8 @@ EDGE-REALIP-01: HTTP listen ... proxy_protocol plain HTTP and H2c accepted; ssl/
 
 GRPC-01: `grpc_pass` locations may have files/error_page with `grpc_intercept_errors` (default off; effective error_page root/alias/server; status>=300 replaces grpc response incl headers/body/trailers dropped; 401 keeps WWW-Authenticate; off/unmatched unchanged). grpc_hide/pass header defaults/merge, ignore_headers stored no runtime X-Accel limitation; grpc_set_header resolved after access with vars/templates. grpc_bind/socket_keepalive via shared transport/keepalive; TLS config shared with proxy.
 
+P2-05a partial (P2-05 remains open): `autoindex_format html|json|xml` accepted; default html existing; jsonp explicitly reject «ещё не принимается». JSON byte layout: `[` + entries `{ "name":…, "type":"directory|file|other", "mtime":"HTTP-date GMT"[, "size":N] }` CRLF before each record/commas between, last comma removed, tail CRLF `]`; Content-Type application/json; empty dir `[\r\n]`. XML: `<?xml version="1.0"?>\r\n<list>\r\n` + `<directory|file|other mtime="YYYY-MM-DDTHH:MM:SSZ"[ size="N"]>name</…>\r\n` + `</list>\r\n`; Content-Type text/xml; charset=utf-8; names HTML-entity escaped. JSON escaping ngx_escape_json (backslash/quote, \n\r\t\b\f 2-char, other <=0x1f \u00XX uppercase hex). Dates UTC via time crate epoch_utc. Sorting nginx cmp_entries: directories first then name. Row.file new. Tests byte-exact JSON/XML vs nginx1.27.4, escaping, UTC, live XML content-type/size; old xml reject test changed to jsonp reject. +5 lib tests 889→894 (extra39). NOT implemented autoindex_exact_size, autoindex_local_time, jsonp. Last built image iter49.
+
 ## Зависимости
 
 `config`, `reply`, `proxy`, `grpc`, `apps`, `acme`, `access`, `vars`.

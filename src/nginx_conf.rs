@@ -11646,8 +11646,9 @@ fn parse_index_format(args: &[String], placed: &Placed) -> Result<IndexFormat, C
     match one_string(args, placed)?.as_str() {
         "html" => Ok(IndexFormat::Html),
         "json" => Ok(IndexFormat::Json),
-        "xml" | "jsonp" => Err(placed.invalid("autoindex_format: ещё не принимается")),
-        _ => Err(placed.invalid("autoindex_format: html или json")),
+        "xml" => Ok(IndexFormat::Xml),
+        "jsonp" => Err(placed.invalid("autoindex_format: jsonp ещё не принимается")),
+        _ => Err(placed.invalid("autoindex_format: html, json или xml")),
     }
 }
 
