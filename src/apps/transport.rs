@@ -31,6 +31,10 @@ pub(super) enum Fail {
     /// Memcached sent a syntactically invalid response (nginx
     /// `invalid_response` / `NGX_HTTP_UPSTREAM_FT_INVALID_HEADER`).
     InvalidResponse,
+    /// FastCGI/SCGI/uWSGI sent a malformed response header before the
+    /// response was accepted (nginx `invalid_header`). Kept separate from
+    /// `Error`/`InvalidResponse`: retries only when that flag is configured.
+    InvalidHeader,
     /// Memcached `END` without a VALUE (nginx `not_found`, HTTP 404).
     NotFound,
 }
@@ -174,6 +178,7 @@ pub(super) fn may_retry(miss: &Miss, app: &App) -> bool {
         Fail::Timeout => app.next_timeout,
         Fail::Error => app.next_error,
         Fail::InvalidResponse => app.next_invalid_response,
+        Fail::InvalidHeader => app.next_invalid_header,
         Fail::NotFound => app.next_not_found,
     };
     if !allowed {
@@ -200,6 +205,7 @@ pub(super) fn status_of(fail: Fail) -> StatusCode {
         Fail::Timeout => StatusCode::GATEWAY_TIMEOUT,
         Fail::Error => StatusCode::BAD_GATEWAY,
         Fail::InvalidResponse => StatusCode::BAD_GATEWAY,
+        Fail::InvalidHeader => StatusCode::BAD_GATEWAY,
         Fail::NotFound => StatusCode::NOT_FOUND,
     }
 }
@@ -445,9 +451,9 @@ pub(super) async fn try_one(
                             response_trace.finish(outcome, None, None);
                             attempt.finish(outcome);
                             Err(Miss {
-                                fail: Fail::Error,
+                                fail: Fail::InvalidHeader,
                                 sent: body_sent,
-                                saw_response: true,
+                                saw_response: false,
                             })
                         }
                     },

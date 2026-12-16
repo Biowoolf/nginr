@@ -40,6 +40,19 @@ pub(super) async fn read_http(
     };
     let head = buf[..head_end].to_vec();
     let mut body = buf[body_at..].to_vec();
+    // A syntactically malformed HTTP header block is nginx's
+    // NGX_HTTP_UPSTREAM_INVALID_HEADER (`invalid_header`), not a generic I/O
+    // error: detect it before the Content-Length requirement below so the
+    // response can still be retried on the next upstream when configured.
+    if parse_response_head(&head, &[]).is_err() {
+        return Err((
+            ReadFailure {
+                fail: Fail::InvalidHeader,
+                kind: "protocol",
+            },
+            false,
+        ));
+    }
     let Some(need) = content_length_header(&head) else {
         return Err((ReadFailure::protocol(), true));
     };

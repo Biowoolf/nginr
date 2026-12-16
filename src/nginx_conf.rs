@@ -5569,6 +5569,38 @@ fn parse_upstream(
         } = spec;
         // `resolve` on a numeric address is ignored by nginx (the address is
         // already known); it does not become a DNS-backed slot.
+        if let Some(path) = unix_socket_suffix(&address) {
+            if !http_context {
+                return Err(placed.invalid(format!(
+                    "server {address}: unix-сокет поддерживается только в http upstream"
+                )));
+            }
+            if resolve {
+                return Err(placed.invalid(format!(
+                    "server {address}: resolve несовместим с unix-сокетом"
+                )));
+            }
+            if path.is_empty()
+                || !path.starts_with('/')
+                || path
+                    .bytes()
+                    .any(|byte| byte == 0 || byte.is_ascii_control())
+            {
+                return Err(placed.invalid(format!("server {address}: unix:/путь к сокету")));
+            }
+            peers.push(Peer {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                weight,
+                max_fails,
+                fail_timeout,
+                backup,
+                down,
+                route,
+                dynamic: None,
+                unix: Some(PathBuf::from(path)),
+            });
+            continue;
+        }
         if !resolve {
             if let Ok(addr) = socket_from_host(&address) {
                 peers.push(Peer {
@@ -5580,6 +5612,7 @@ fn parse_upstream(
                     down,
                     route,
                     dynamic: None,
+                    unix: None,
                 });
                 continue;
             }
@@ -5593,6 +5626,7 @@ fn parse_upstream(
                 down,
                 route,
                 dynamic: None,
+                unix: None,
             });
             continue;
         }
@@ -5624,6 +5658,7 @@ fn parse_upstream(
                     port,
                     Arc::clone(resolver),
                 )),
+                unix: None,
             });
         } else {
             // Without `resolve` the hostname is still resolved once at
@@ -5644,6 +5679,7 @@ fn parse_upstream(
                     down,
                     route: route.clone(),
                     dynamic: None,
+                    unix: None,
                 });
             }
         }
@@ -7053,6 +7089,10 @@ struct ProtoDraft {
     next_error: bool,
     next_timeout: bool,
     next_non_idempotent: bool,
+    /// `*_next_upstream invalid_header` for FastCGI/SCGI/uWSGI (nginx
+    /// `NGX_HTTP_UPSTREAM_FT_INVALID_HEADER`); memcached rejects the token and
+    /// uses `invalid_response`.
+    next_invalid_header: bool,
     intercept_errors: Option<bool>,
     intercept_errors_local: bool,
     next_upstream_timeout: Option<Duration>,
@@ -7128,6 +7168,7 @@ fn fresh_proto() -> ProtoDraft {
         next_error: true,
         next_timeout: true,
         next_non_idempotent: false,
+        next_invalid_header: false,
         intercept_errors: None,
         intercept_errors_local: false,
         next_upstream_timeout: None,
@@ -7499,6 +7540,7 @@ fn parse_app_next(
         draft.next_error = false;
         draft.next_timeout = false;
         draft.next_non_idempotent = false;
+        draft.next_invalid_header = false;
         draft.next_invalid_response = false;
         draft.next_not_found = false;
         draft.next_off = false;
@@ -7511,6 +7553,7 @@ fn parse_app_next(
         draft.next_error = false;
         draft.next_timeout = false;
         draft.next_non_idempotent = false;
+        draft.next_invalid_header = false;
         draft.next_invalid_response = false;
         draft.next_not_found = false;
         draft.next_off = true;
@@ -7521,6 +7564,7 @@ fn parse_app_next(
             "error" => draft.next_error = !draft.next_off,
             "timeout" => draft.next_timeout = !draft.next_off,
             "non_idempotent" if !memcached => draft.next_non_idempotent = !draft.next_off,
+            "invalid_header" if !memcached => draft.next_invalid_header = !draft.next_off,
             "invalid_response" if memcached => draft.next_invalid_response = !draft.next_off,
             "not_found" if memcached => draft.next_not_found = !draft.next_off,
             _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
@@ -7598,17 +7642,13 @@ fn parse_app_pass(name: &str, args: &[String], placed: &Placed) -> Result<Parsed
         "memcached_pass" => ("memcached_pass", crate::apps::Kind::Memcached),
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     };
-    let unix_prefix = raw
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unix:"));
-    let target = if unix_prefix {
+    let target = if let Some(path) = unix_socket_suffix(&raw) {
         // Unix-сокет поддерживают все три HTTP-протокола приложений
         // (ngx_http_{fastcgi,scgi,uwsgi}_module, like nginx); memcached
         // сохраняет прежний отказ.
         if kind == crate::apps::Kind::Memcached {
             return Err(placed.invalid(format!("{name}: unix ещё не принимается")));
         }
-        let path = &raw[5..];
         if path.is_empty()
             || !path.starts_with('/')
             || path
@@ -7638,6 +7678,13 @@ fn parse_app_pass(name: &str, args: &[String], placed: &Placed) -> Result<Parsed
     })
 }
 
+/// `unix:/path` prefix (case-insensitive scheme, like the pass directives).
+fn unix_socket_suffix(raw: &str) -> Option<&str> {
+    raw.get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("unix:"))
+        .map(|_| &raw[5..])
+}
+
 fn app_socket(text: &str) -> Result<SocketAddr, ()> {
     // Numeric `ip:port` / `[ipv6]:port`. Everything else (including
     // `localhost`) goes through `hostname_with_port` and the startup system
@@ -7665,11 +7712,7 @@ fn build_app(
                 .get(name.as_str())
                 .cloned()
                 .ok_or_else(|| ConfigError::Invalid(format!("нет upstream {name}")))?;
-            let addrs = group
-                .live_addrs()
-                .into_iter()
-                .map(crate::apps::Endpoint::Tcp)
-                .collect();
+            let addrs = group.live_endpoints();
             (addrs, Some(group))
         }
         AppTarget::Host { host, port } => {
@@ -7714,6 +7757,7 @@ fn build_app(
         next_error: proto.next_error,
         next_timeout: proto.next_timeout,
         next_non_idempotent: proto.next_non_idempotent,
+        next_invalid_header: proto.next_invalid_header,
         intercept_errors: proto.intercept_errors.unwrap_or(false),
         next_upstream_timeout: proto.next_upstream_timeout.unwrap_or(Duration::ZERO),
         next_upstream_tries: proto.next_upstream_tries.unwrap_or(0),
@@ -17196,7 +17240,8 @@ mod tests {
                 "error",
                 "timeout",
                 "non_idempotent",
-                "error timeout non_idempotent",
+                "invalid_header",
+                "error timeout non_idempotent invalid_header",
                 "off",
             ] {
                 let result = config_with_location(&format!(
@@ -17204,18 +17249,11 @@ mod tests {
                 ));
                 assert!(result.is_ok(), "{family} {flags}: {:?}", result.err());
             }
-            // FCGI-02 shipped error|timeout|non_idempotent|off. The remaining
-            // nginx bitmask values (including invalid_header and http_*) are
-            // still explicitly rejected, exactly like fastcgi_next_upstream.
+            // error|timeout|non_idempotent|invalid_header|off is the supported
+            // open-source subset; the remaining nginx bitmask values (http_*,
+            // updating, denied) are still explicitly rejected.
             for flags in [
-                "invalid_header",
-                "http_500",
-                "http_503",
-                "http_403",
-                "http_404",
-                "http_429",
-                "updating",
-                "denied",
+                "http_500", "http_503", "http_403", "http_404", "http_429", "updating", "denied",
             ] {
                 let error = config_with_location(&format!(
                     "location /a {{ {pass} {family}_next_upstream {flags}; }}"
@@ -17228,6 +17266,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn app_next_upstream_invalid_header_defaults_inherit_accumulate_and_off() {
+        let default = config_with_location("location /a { fastcgi_pass 127.0.0.1:9; }").unwrap();
+        assert_eq!(
+            default.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_next_upstream(),
+            (true, true, false, false)
+        );
+        for family in ["fastcgi", "scgi", "uwsgi"] {
+            let pass = format!("{family}_pass 127.0.0.1:9;");
+            let config = text_config(&format!(
+                r#"events {{}} http {{
+                    {family}_next_upstream invalid_header;
+                    server {{
+                        listen 127.0.0.1:9; root t;
+                        location /inherit {{ {pass} }}
+                        location /add {{
+                            {pass}
+                            {family}_next_upstream error;
+                            {family}_next_upstream timeout;
+                        }}
+                        location /replace {{ {pass} {family}_next_upstream timeout; }}
+                        location /off {{
+                            {pass}
+                            {family}_next_upstream invalid_header error;
+                            {family}_next_upstream off;
+                        }}
+                    }}
+                }} "#
+            ))
+            .unwrap();
+            let locations = &config.sites[0].locations;
+            // http's invalid_header is inherited when the location has no
+            // directive of its own...
+            assert_eq!(
+                locations[0].app.as_ref().unwrap().test_next_upstream(),
+                (false, false, false, true),
+                "{family} inherit"
+            );
+            // ...the first local occurrence replaces it, repeated occurrences
+            // at the same level accumulate (nginx bitmask setter)...
+            assert_eq!(
+                locations[1].app.as_ref().unwrap().test_next_upstream(),
+                (true, true, false, false),
+                "{family} accumulate"
+            );
+            assert_eq!(
+                locations[2].app.as_ref().unwrap().test_next_upstream(),
+                (false, true, false, false),
+                "{family} replace"
+            );
+            // ...and `off` clears every bit.
+            assert_eq!(
+                locations[3].app.as_ref().unwrap().test_next_upstream(),
+                (false, false, false, false),
+                "{family} off"
+            );
+        }
+        // invalid_header is a FastCGI/SCGI/uWSGI bit; memcached keeps its own
+        // `invalid_response` token and must still reject invalid_header.
+        let error = config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; memcached_next_upstream invalid_header; }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("ещё не принимается"), "{error}");
     }
 
     #[test]

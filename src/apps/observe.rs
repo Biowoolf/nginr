@@ -48,7 +48,7 @@ fn annotate_response(span: &mut Span, status: StatusCode, bytes: usize) {
 pub(super) fn outcome_for_failure(fail: Fail, kind: &'static str) -> AppOutcome {
     match fail {
         Fail::Timeout => AppOutcome::Timeout(kind),
-        Fail::Error | Fail::InvalidResponse => AppOutcome::Error(kind),
+        Fail::Error | Fail::InvalidResponse | Fail::InvalidHeader => AppOutcome::Error(kind),
         Fail::NotFound => AppOutcome::Complete,
     }
 }

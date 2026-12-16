@@ -98,6 +98,10 @@ pub struct Peer {
     /// Present for `server hostname:port ... resolve`; `addr` is then only a
     /// placeholder carrying the configured port and is never dialled.
     pub(crate) dynamic: Option<Arc<DynamicPeer>>,
+    /// `server unix:/path;` in an upstream block. `addr` is then only a
+    /// placeholder; the endpoint is dialled only by the application protocols
+    /// (FastCGI), the HTTP balancer skips it.
+    pub(crate) unix: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -333,7 +337,7 @@ impl Group {
         let mut primary = Vec::new();
         let mut backup = Vec::new();
         for peer in &self.peers {
-            if peer.down {
+            if peer.down || peer.unix.is_some() {
                 continue;
             }
             let target = if peer.backup {
@@ -352,6 +356,35 @@ impl Group {
         primary
     }
 
+    /// Endpoints the application protocols can dial: TCP peers and
+    /// `server unix:/path;` peers in configured order (primary, then backup),
+    /// with `resolve` slots expanded to their current addresses. The HTTP
+    /// balancer (see [`Group::live_addrs`]) only sees the TCP ones.
+    pub(crate) fn live_endpoints(&self) -> Vec<crate::apps::Endpoint> {
+        let mut primary = Vec::new();
+        let mut backup = Vec::new();
+        for peer in &self.peers {
+            if peer.down {
+                continue;
+            }
+            let target = if peer.backup {
+                &mut backup
+            } else {
+                &mut primary
+            };
+            if let Some(path) = &peer.unix {
+                target.push(crate::apps::Endpoint::Unix(path.clone()));
+            } else if let Some(dynamic) = &peer.dynamic {
+                let state = lock(&dynamic.state);
+                target.extend(state.addrs.iter().copied().map(crate::apps::Endpoint::Tcp));
+            } else {
+                target.push(crate::apps::Endpoint::Tcp(peer.addr));
+            }
+        }
+        primary.extend(backup);
+        primary
+    }
+
     /// Whether this group has any `server ... resolve` slot.
     pub(crate) fn has_dynamic(&self) -> bool {
         self.peers.iter().any(|peer| peer.dynamic.is_some())
@@ -361,7 +394,7 @@ impl Group {
     /// (including the last successfully resolved addresses).
     pub(crate) fn has_addr(&self, addr: SocketAddr) -> bool {
         self.peers.iter().any(|peer| {
-            if peer.down {
+            if peer.down || peer.unix.is_some() {
                 return false;
             }
             match &peer.dynamic {
@@ -369,6 +402,14 @@ impl Group {
                 None => peer.addr == addr,
             }
         })
+    }
+
+    /// Whether this group has a live `server unix:/path;` peer (used by the
+    /// FastCGI keepalive pool to validate the endpoint).
+    pub(crate) fn has_unix(&self, path: &std::path::Path) -> bool {
+        self.peers
+            .iter()
+            .any(|peer| !peer.down && peer.unix.as_deref() == Some(path))
     }
 
     /// Refresh every `resolve` slot through the async DNS core. A successful
@@ -422,7 +463,7 @@ impl Group {
         if !saw_dynamic {
             return Ok(());
         }
-        if self.live_addrs().is_empty() {
+        if self.live_endpoints().is_empty() {
             if let Some(error) = last_error {
                 return Err(error);
             }
@@ -443,6 +484,10 @@ impl Group {
         let mut blocked = Vec::new();
         for (index, peer) in self.peers.iter().enumerate() {
             if peer.down {
+                continue;
+            }
+            if peer.unix.is_some() {
+                blocked.push(index);
                 continue;
             }
             let any = match &peer.dynamic {
@@ -523,7 +568,7 @@ impl Group {
         let now = Instant::now();
         let mut found = false;
         for (index, peer) in self.peers.iter().enumerate() {
-            if peer.down {
+            if peer.down || peer.unix.is_some() {
                 continue;
             }
             let matches = match &peer.dynamic {
@@ -638,7 +683,7 @@ fn addr_available(inner: &Inner, index: usize, addr: SocketAddr, now: Instant) -
 /// Whether the slot has at least one currently available address.
 fn peer_available(peers: &[Peer], inner: &Inner, index: usize, now: Instant) -> bool {
     let peer = &peers[index];
-    if peer.down {
+    if peer.down || peer.unix.is_some() {
         return false;
     }
     match &peer.dynamic {
@@ -702,7 +747,7 @@ pub(super) fn choose(
     let mut best: Option<usize> = None;
     let mut best_weight = i32::MIN;
     for (index, peer) in peers.iter().enumerate() {
-        if tried.contains(&index) || peer.down || peer.backup != backup {
+        if tried.contains(&index) || peer.down || peer.unix.is_some() || peer.backup != backup {
             continue;
         }
         if !peer_available(peers, inner, index, now) {
@@ -843,7 +888,12 @@ pub(super) fn sticky_peer(
     let value = cookie?;
     let now = Instant::now();
     group.peers.iter().enumerate().find_map(|(index, peer)| {
-        if tried.contains(&index) || peer.down || peer.backup || peer_id(peer) != value {
+        if tried.contains(&index)
+            || peer.down
+            || peer.unix.is_some()
+            || peer.backup
+            || peer_id(peer) != value
+        {
             return None;
         }
         if !peer_available(&group.peers, inner, index, now) {
@@ -866,6 +916,7 @@ pub(super) fn eligible(
         .filter(|(index, peer)| {
             !tried.contains(index)
                 && !peer.down
+                && peer.unix.is_none()
                 && peer.backup == backup
                 && peer_available(peers, inner, *index, now)
         })
@@ -1065,6 +1116,9 @@ pub(super) fn peer_id(peer: &Peer) -> String {
 
 /// Logical identity of a configured peer, stable across DNS address changes.
 fn peer_identity(peer: &Peer) -> String {
+    if let Some(unix) = &peer.unix {
+        return format!("unix:{}", unix.display());
+    }
     match &peer.dynamic {
         Some(dynamic) => format!("{}:{}", dynamic.host, dynamic.port),
         None => peer.addr.to_string(),

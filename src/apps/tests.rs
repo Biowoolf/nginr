@@ -284,7 +284,10 @@ const FCGI_FAILOVER: &str =
 
 /// Читает один FastCGI-запрос из постоянного соединения: все записи до
 /// пустого FCGI_STDIN включительно. None — EOF/ошибка (сервер закрыл conn).
-async fn read_fcgi_request(socket: &mut TcpStream) -> Option<Vec<u8>> {
+async fn read_fcgi_request<S>(socket: &mut S) -> Option<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut raw = Vec::new();
     loop {
         let mut header = [0u8; 8];
@@ -477,6 +480,7 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
             down: false,
             route: None,
             dynamic: None,
+            unix: None,
         }],
         keepalive,
         Duration::from_secs(60),
@@ -500,6 +504,7 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         next_error: false,
         next_timeout: false,
         next_non_idempotent: false,
+        next_invalid_header: false,
         intercept_errors: false,
         next_upstream_timeout: Duration::ZERO,
         next_upstream_tries: 0,
@@ -602,6 +607,7 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         next_error: false,
         next_timeout: false,
         next_non_idempotent: false,
+        next_invalid_header: false,
         intercept_errors: false,
         next_upstream_timeout: Duration::ZERO,
         next_upstream_tries: 0,
@@ -5684,4 +5690,569 @@ async fn fastcgi_upstream_server_resolve_follows_dns_ttl() {
     one.stop().await;
     two.stop().await;
     dns.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// P2 PHP/FastCGI: `fastcgi_next_upstream invalid_header` and the Unix-socket
+// keepalive pool.
+// ---------------------------------------------------------------------------
+
+/// One-shot FastCGI door that always writes the bytes returned by `reply`
+/// (after reading the request), then closes.
+async fn raw_fcgi_door(reply: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Door {
+    let reply = Arc::new(reply);
+    accept_loop(move |mut socket: TcpStream| {
+        let reply = Arc::clone(&reply);
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() {
+                let _ = socket.write_all(&reply()).await;
+            }
+        });
+    })
+    .await
+}
+
+/// TCP upstream pair `[bad, healthy]`; invalid_header must retry only when
+/// configured and the malformed header must be classified separately from a
+/// plain `error`.
+#[tokio::test]
+async fn fastcgi_next_upstream_invalid_header_retries_malformed_cgi_headers() {
+    for bad_head in [
+        "BadHeaderNoColon\r\n\r\n",
+        "HTTP/1.1 not-a-code\r\nContent-Length: 0\r\n\r\n",
+        "Status: nope\r\n\r\n",
+    ] {
+        let bad = raw_fcgi_door(move || fcgi_stdout(bad_head)).await;
+        let good = ok_fcgi_door("invalid-header-ok").await;
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {}; server {}; }}",
+                bad.addr, good.addr
+            ),
+            "fastcgi_pass u;\nfastcgi_next_upstream invalid_header;",
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "{bad_head:?}: {response}"
+        );
+        assert!(
+            response.contains("invalid-header-ok"),
+            "{bad_head:?}: {response}"
+        );
+        assert_eq!(bad.accepts.load(Ordering::SeqCst), 1, "{bad_head:?}");
+        assert_eq!(good.accepts.load(Ordering::SeqCst), 1, "{bad_head:?}");
+        running.stop().await;
+        bad.stop().await;
+        good.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn fastcgi_next_upstream_invalid_header_default_off_separate_and_bounded() {
+    // Default next_upstream (error timeout) has invalid_header off: the first
+    // 502 is final and the healthy peer is never contacted.
+    let bad = raw_fcgi_door(|| fcgi_stdout("BadHeaderNoColon\r\n\r\n")).await;
+    let good = ok_fcgi_door("must-not-see").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+
+    // `error` alone does not enable invalid_header retries.
+    let bad = raw_fcgi_door(|| fcgi_stdout("BadHeaderNoColon\r\n\r\n")).await;
+    let good = ok_fcgi_door("must-not-see").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream error;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+
+    // next_upstream_tries 1 leaves no budget for the retry.
+    let bad = raw_fcgi_door(|| fcgi_stdout("BadHeaderNoColon\r\n\r\n")).await;
+    let good = ok_fcgi_door("must-not-see").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream invalid_header;\nfastcgi_next_upstream_tries 1;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+
+    // A request with a body was already sent upstream: nginx requires
+    // `non_idempotent` in addition to invalid_header before retrying it.
+    let post =
+        "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 4\r\n\r\nping";
+    let bad = raw_fcgi_door(|| fcgi_stdout("BadHeaderNoColon\r\n\r\n")).await;
+    let good = ok_fcgi_door("must-not-see").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream invalid_header;",
+    ))
+    .await;
+    let response = ask(running.addr, post).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+
+    let bad = raw_fcgi_door(|| fcgi_stdout("BadHeaderNoColon\r\n\r\n")).await;
+    let good = ok_fcgi_door("post-invalid-header-ok").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream invalid_header non_idempotent;",
+    ))
+    .await;
+    let response = ask(running.addr, post).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("post-invalid-header-ok"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_invalid_header_stops_once_cgi_headers_were_accepted() {
+    // Valid CGI head + partial body, then EOF before FCGI_END_REQUEST: the
+    // response has started, so even every retry flag must not reach peer 2.
+    let broken = raw_fcgi_door(|| {
+        fcgi_record(
+            FCGI_STDOUT,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab",
+        )
+        .unwrap()
+    })
+    .await;
+    let good = ok_fcgi_door("after-headers").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            broken.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream invalid_header error timeout non_idempotent;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(!response.contains("after-headers"), "{response}");
+    assert_eq!(
+        good.accepts.load(Ordering::SeqCst),
+        0,
+        "accepted CGI headers commit the attempt"
+    );
+    running.stop().await;
+    broken.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_invalid_header_classifies_malformed_records_before_headers() {
+    for case in 0..4 {
+        // Bad record version, zero-length STDOUT before the header is done,
+        // END_REQUEST before any header, and an oversized header block:
+        // nginx classifies all of these as invalid_header.
+        let bad = raw_fcgi_door(move || match case {
+            0 => {
+                let mut out = fcgi_stdout(FCGI_PAGE);
+                out[0] = 2;
+                out
+            }
+            1 => fcgi_record(FCGI_STDOUT, &[]).unwrap(),
+            2 => fcgi_record(FCGI_END, &[0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            _ => {
+                let mut out = fcgi_record(FCGI_STDOUT, &vec![b'a'; 60_000]).unwrap();
+                out.extend(fcgi_record(FCGI_STDOUT, &vec![b'a'; 10_000]).unwrap());
+                out.extend(fcgi_record(FCGI_END, &[0, 0, 0, 0, 0, 0, 0, 0]).unwrap());
+                out
+            }
+        })
+        .await;
+        let good = ok_fcgi_door("record-invalid-ok").await;
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {}; server {}; }}",
+                bad.addr, good.addr
+            ),
+            "fastcgi_pass u;\nfastcgi_next_upstream invalid_header;",
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "case {case}: {response}"
+        );
+        assert!(
+            response.contains("record-invalid-ok"),
+            "case {case}: {response}"
+        );
+        assert_eq!(good.accepts.load(Ordering::SeqCst), 1, "case {case}");
+        running.stop().await;
+        bad.stop().await;
+        good.stop().await;
+    }
+
+    // The same bad record version with only `error`: no retry.
+    let bad = raw_fcgi_door(|| {
+        let mut out = fcgi_stdout(FCGI_PAGE);
+        out[0] = 2;
+        out
+    })
+    .await;
+    let good = ok_fcgi_door("must-not-see").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream error;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_eof_before_any_header_is_error_not_invalid_header() {
+    // Peer accepts the request and closes without writing a byte: nginx
+    // reports FT_ERROR here, so invalid_header alone must not retry.
+    let dropped = accept_loop(|mut socket: TcpStream| {
+        tokio::spawn(async move {
+            let _ = read_fcgi_request(&mut socket).await;
+            drop(socket);
+        });
+    })
+    .await;
+    let good = ok_fcgi_door("must-not-see").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            dropped.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream invalid_header;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    dropped.stop().await;
+    good.stop().await;
+
+    // With `error` configured the same EOF is retried on the healthy peer.
+    let dropped = accept_loop(|mut socket: TcpStream| {
+        tokio::spawn(async move {
+            let _ = read_fcgi_request(&mut socket).await;
+            drop(socket);
+        });
+    })
+    .await;
+    let good = ok_fcgi_door("eof-retry-ok").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; server {}; }}",
+            dropped.addr, good.addr
+        ),
+        "fastcgi_pass u;\nfastcgi_next_upstream error;",
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("eof-retry-ok"), "{response}");
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    dropped.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_uwsgi_next_upstream_invalid_header_retries_malformed_head() {
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let bad = adapter_door(kind, |_| b"BadHeaderNoColon\r\n\r\n".to_vec()).await;
+        let good = adapter_door(kind, |_| adapter_http("200 OK", "adapter-invalid-ok")).await;
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {}; server {}; }}",
+                bad.addr, good.addr
+            ),
+            &format!("{pass} u;\n{family}_next_upstream invalid_header;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{family}: {response}");
+        assert!(
+            response.contains("adapter-invalid-ok"),
+            "{family}: {response}"
+        );
+        assert_eq!(hit_count(&good), 1, "{family}");
+        running.stop().await;
+        bad.stop().await;
+        good.stop().await;
+
+        let bad = adapter_door(kind, |_| b"BadHeaderNoColon\r\n\r\n".to_vec()).await;
+        let good = adapter_door(kind, |_| adapter_http("200 OK", "must-not-see")).await;
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {}; server {}; }}",
+                bad.addr, good.addr
+            ),
+            &format!("{pass} u;\n{family}_next_upstream error;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{family}: {response}");
+        assert_eq!(
+            hit_count(&good),
+            0,
+            "{family}: error must not imply invalid_header"
+        );
+        running.stop().await;
+        bad.stop().await;
+        good.stop().await;
+    }
+}
+
+#[test]
+fn fastcgi_upstream_unix_server_is_parsed_cross_platform() {
+    let config = load_ok(&conf(
+        "upstream u { server unix:/tmp/nginr-php.sock; keepalive 4; }",
+        "fastcgi_keep_conn on;\nfastcgi_pass u;",
+    ));
+    let app = config.sites[0].locations[0].app.as_ref().unwrap();
+    assert_eq!(
+        app.test_group_endpoints(),
+        vec![Endpoint::Unix("/tmp/nginr-php.sock".into())]
+    );
+    assert_eq!(app.test_pool_settings(), Some((4, Duration::from_secs(60))));
+
+    // A mixed group keeps both the TCP and the Unix peers in config order.
+    let config = load_ok(&conf(
+        "upstream u { server 127.0.0.1:9; server unix:/tmp/nginr-php2.sock; keepalive 4; }",
+        "fastcgi_pass u;",
+    ));
+    let app = config.sites[0].locations[0].app.as_ref().unwrap();
+    assert_eq!(
+        app.test_group_endpoints(),
+        vec![
+            Endpoint::Tcp("127.0.0.1:9".parse().unwrap()),
+            Endpoint::Unix("/tmp/nginr-php2.sock".into())
+        ]
+    );
+
+    for bad in [
+        "unix:",
+        "unix:relative.sock",
+        "unix:/tmp/with\u{1}control.sock",
+    ] {
+        let err = load_err(&conf(
+            &format!("upstream u {{ server {bad}; }}"),
+            "fastcgi_pass u;",
+        ));
+        assert!(err.contains("unix:/путь"), "{bad:?}: {err}");
+    }
+    let err = load_err(&conf(
+        "resolver 127.0.0.1; upstream u { server unix:/tmp/nginr-php3.sock resolve; }",
+        "fastcgi_pass u;",
+    ));
+    assert!(err.contains("resolve"), "{err}");
+}
+
+#[test]
+fn fcgi_pool_key_distinguishes_unix_paths_tcp_and_protocol() {
+    use super::pool::Key;
+    let a = Key {
+        kind: Kind::Fastcgi,
+        addr: Endpoint::Unix("/tmp/a.sock".into()),
+    };
+    let b = Key {
+        kind: Kind::Fastcgi,
+        addr: Endpoint::Unix("/tmp/b.sock".into()),
+    };
+    let tcp = Key {
+        kind: Kind::Fastcgi,
+        addr: Endpoint::Tcp("127.0.0.1:9000".parse().unwrap()),
+    };
+    let scgi = Key {
+        kind: Kind::Scgi,
+        addr: Endpoint::Unix("/tmp/a.sock".into()),
+    };
+    assert_eq!(a, a.clone());
+    assert_ne!(a, b);
+    assert_ne!(a, tcp);
+    assert_ne!(a, scgi);
+    assert_ne!(scgi, tcp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fastcgi_unix_upstream_keepalive_pool_reuses_connection_and_applies_limits() {
+    use tokio::net::UnixListener;
+
+    struct UnixDoor {
+        accepts: Arc<AtomicU32>,
+        requests: Arc<AtomicU32>,
+        shutdown: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn unix_door(path: &std::path::Path) -> UnixDoor {
+        // A Unix listener does not unlink its pathname on drop; the test
+        // re-binds the same socket path across sub-cases.
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path).unwrap();
+        let accepts = Arc::new(AtomicU32::new(0));
+        let requests = Arc::new(AtomicU32::new(0));
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let opened = Arc::clone(&accepts);
+        let accepted_requests = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = stop.cancelled() => break,
+                    result = listener.accept() => result,
+                };
+                let Ok((mut socket, _)) = accepted else { break };
+                opened.fetch_add(1, Ordering::SeqCst);
+                let requests = Arc::clone(&accepted_requests);
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = stop.cancelled() => {}
+                        () = async move {
+                            while read_fcgi_request(&mut socket).await.is_some() {
+                                requests.fetch_add(1, Ordering::SeqCst);
+                                if socket.write_all(&fcgi_stdout(FCGI_PAGE)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
+                });
+            }
+        });
+        UnixDoor {
+            accepts,
+            requests,
+            shutdown,
+            task,
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("php.sock");
+    let socket = path.display().to_string();
+
+    // keep_conn on + upstream keepalive N: both requests reuse one Unix conn.
+    let door = unix_door(&path).await;
+    let running = Running::boot(&conf(
+        &format!("upstream u {{ server unix:{socket}; keepalive 2; }}\nfastcgi_keep_conn on;"),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(response.matches("pool-ok").count(), 1, "{response}");
+    }
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1, "unix conn reused");
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.shutdown.cancel();
+    let _ = door.task.await;
+
+    // keepalive off: the same upstream opens a new Unix connection per request.
+    let door = unix_door(&path).await;
+    let running = Running::boot(&conf(
+        &format!("upstream u {{ server unix:{socket}; keepalive 2; }}"),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.shutdown.cancel();
+    let _ = door.task.await;
+
+    // keepalive_requests 1 closes the Unix connection after its only request.
+    let door = unix_door(&path).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server unix:{socket}; keepalive 4; keepalive_requests 1; }}\nfastcgi_keep_conn on;"
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.shutdown.cancel();
+    let _ = door.task.await;
+
+    // Direct fastcgi_pass unix:/path has no upstream keepalive module: with
+    // keep_conn on nginx still opens a new connection per request.
+    let door = unix_door(&path).await;
+    let running = Running::boot(&conf(
+        "fastcgi_keep_conn on;",
+        &format!("fastcgi_pass unix:{socket};"),
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.shutdown.cancel();
+    let _ = door.task.await;
 }

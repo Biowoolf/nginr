@@ -100,6 +100,10 @@ pub struct App {
     next_error: bool,
     next_timeout: bool,
     next_non_idempotent: bool,
+    /// `fastcgi_next_upstream invalid_header` (nginx bitmask
+    /// `NGX_HTTP_UPSTREAM_FT_INVALID_HEADER`). FastCGI/SCGI/uWSGI only;
+    /// memcached uses `invalid_response` instead.
+    next_invalid_header: bool,
     /// `fastcgi_intercept_errors on` (nginx default off).
     intercept_errors: bool,
     /// `fastcgi_next_upstream_timeout`; zero disables the limit.
@@ -159,6 +163,7 @@ pub(crate) struct Spec {
     pub next_error: bool,
     pub next_timeout: bool,
     pub next_non_idempotent: bool,
+    pub next_invalid_header: bool,
     pub intercept_errors: bool,
     pub next_upstream_timeout: Duration,
     pub next_upstream_tries: u32,
@@ -191,6 +196,7 @@ pub(crate) fn open(spec: Spec) -> App {
         next_error: spec.next_error,
         next_timeout: spec.next_timeout,
         next_non_idempotent: spec.next_non_idempotent,
+        next_invalid_header: spec.next_invalid_header,
         intercept_errors: spec.intercept_errors,
         next_upstream_timeout: spec.next_upstream_timeout,
         next_upstream_tries: spec.next_upstream_tries,
@@ -220,8 +226,9 @@ impl App {
     /// Upstream-блок для пула FastCGI. Пул включается только при
     /// `fastcgi_keep_conn on` и `keepalive N` в этом блоке (N > 0). Прямой
     /// адрес, `fastcgi_keep_conn off` и upstream без `keepalive` дают None:
-    /// соединение закрывается после ответа, как в nginx. Unix-сокет не входит
-    /// в upstream-группу (её серверы — TCP), поэтому пул для него не ведётся.
+    /// соединение закрывается после ответа, как в nginx. Peer'ы upstream-блока
+    /// бывают и Unix-сокетами (`server unix:/path;`) — они входят в тот же
+    /// пул группы, ключ пула различает TCP-адрес и путь сокета.
     /// Протоколы SCGI и uWSGI не определяют семантику постоянных соединений
     /// (nginx docs, ngx_http_upstream_module), поэтому их ответы завершаются
     /// EOF и соединение всегда закрывается: даже upstream `keepalive N` для
@@ -230,11 +237,15 @@ impl App {
         if self.kind != Kind::Fastcgi || !self.keep_conn {
             return None;
         }
-        let Endpoint::Tcp(addr) = addr else {
-            return None;
-        };
         let group = self.group.as_ref()?;
-        if group.keepalive == 0 || !group.has_addr(*addr) {
+        if group.keepalive == 0 {
+            return None;
+        }
+        let in_group = match addr {
+            Endpoint::Tcp(addr) => group.has_addr(*addr),
+            Endpoint::Unix(path) => group.has_unix(path),
+        };
+        if !in_group {
             return None;
         }
         Some(group)
@@ -262,6 +273,26 @@ impl App {
             self.pass_request_headers,
             self.pass_request_body,
         )
+    }
+
+    /// `(error, timeout, non_idempotent, invalid_header)` bits of
+    /// `*_next_upstream`.
+    #[cfg(test)]
+    pub(crate) fn test_next_upstream(&self) -> (bool, bool, bool, bool) {
+        (
+            self.next_error,
+            self.next_timeout,
+            self.next_non_idempotent,
+            self.next_invalid_header,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_group_endpoints(&self) -> Vec<Endpoint> {
+        self.group
+            .as_ref()
+            .map(|group| group.live_endpoints())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -372,7 +403,7 @@ pub(crate) async fn forward(
                     return text_response(crate::proxy::resolve_error_status(&error));
                 }
             }
-            group.live_addrs().into_iter().map(Endpoint::Tcp).collect()
+            group.live_endpoints()
         }
         None => app.addrs.clone(),
     };
