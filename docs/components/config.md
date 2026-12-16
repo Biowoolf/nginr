@@ -83,6 +83,8 @@ P2-04i mail resolver (P2-04 remains open realip/XCLIENT/auth methods): mail/serv
 
 M1 mail realip и входной PROXY protocol: в mail server `listen address:port [ssl] [proxy_protocol]` — оба флага в любом порядке, повтор каждого флага и повтор `address:port` отвергаются, `unix:` не принимается. `set_real_ip_from address|CIDR` — mail/server, один IPv4/IPv6-адрес или CIDR через `access::parse_net`; наследуется, первая директива на уровне server заменяет унаследованный список, следующие дописываются, по умолчанию пуст. `real_ip_header` и `real_ip_recursive` в mail не принимаются. `MailDraft.real_ip_from`/`real_ip_from_here` → `Session.real_ip_from`; `parse_mail_listen` → `MailBuilt.listens`/`MailDoor`/`Incoming.proxy_protocol`.
 
+M8 `smtp_greeting_delay time;`: mail/server, ровно один аргумент; msec-слот `0`/`ms`/обычные единицы `parse_time`, cap 365 дней, default 0, составная `1h30m` отвергается. Значение наследуется, своя директива уровня заменяет inherited, повтор на уровне — ошибка. `MailDraft.smtp_greeting_delay`/`_here` → `Session.greeting_delay`; применяется только при `Protocol::Smtp`, POP3/IMAP значение игнорируют. Вне mail директива неизвестна.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

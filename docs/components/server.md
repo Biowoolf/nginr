@@ -26,6 +26,8 @@ P2-06c error_log syslog (P2-06 remains open OTel/$otel_* etc): reuses P2-06b Sys
 
 M1 mail PROXY protocol: при флаге `proxy_protocol` у mail listener `mail::drive` вызывает общий `server::proxy_protocol::read_header` до TLS-рукопожатия и до приветствия/STARTTLS с `session.command_timeout` (mail `timeout`), а не с HTTP-таймаутами. Ошибка чтения закрывает соединение без приветствия, `auth_http` и backend; прочитанный хвост возвращает `Prefixed` из `mail/session.rs`, `proxy_protocol::scope` держит `ProxyInfo` на всё соединение, `auth_request` читает `proxy_protocol::current()`. HTTP-путь, лимиты парсера и флаги HTTP listen не менялись.
 
+M8 `smtp_greeting_delay`: `mail/protocol.rs::talk` при `greet && Protocol::Smtp && greeting_delay > 0` до первого SMTP greeting ждёт `timeout(greeting_delay, io.read)`; клиентские байты раньше срока отбрасываются, ответ ровно `503 5.5.0 Improper use of SMTP command pipelining\r\n`, соединение закрывается без greeting/auth_http/backend; EOF/IO до срока — закрытие без greeting; истёкший таймер даёт обычное приветствие. Для implicit TLS отсчёт идёт после TLS handshake, для STARTTLS — только у первого приветствия до TLS (`talk(..., greet=false)` после upgrade). Задержка не меняет `command_timeout`.
+
 ## Зависимости
 
 `config`, `http`, `tls`. Разбор кадров остаётся в hyper.

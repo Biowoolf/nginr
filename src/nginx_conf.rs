@@ -11582,6 +11582,8 @@ struct MailDraft {
     command_timeout_here: bool,
     proxy_timeout: Option<Duration>,
     proxy_timeout_here: bool,
+    smtp_greeting_delay: Option<Duration>,
+    smtp_greeting_delay_here: bool,
     max_errors: Option<u32>,
     max_errors_here: bool,
     starttls: Option<StartTls>,
@@ -11649,6 +11651,8 @@ fn fresh_mail() -> MailDraft {
         command_timeout_here: false,
         proxy_timeout: None,
         proxy_timeout_here: false,
+        smtp_greeting_delay: None,
+        smtp_greeting_delay_here: false,
         max_errors: None,
         max_errors_here: false,
         starttls: None,
@@ -11681,6 +11685,7 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.auth_timeout_here = false;
     child.command_timeout_here = false;
     child.proxy_timeout_here = false;
+    child.smtp_greeting_delay_here = false;
     child.max_errors_here = false;
     child.starttls_here = false;
     child.server_name_here = false;
@@ -11763,7 +11768,6 @@ fn mail_unready(name: &str) -> bool {
         "imap_auth"
             | "pop3_auth"
             | "smtp_auth"
-            | "smtp_greeting_delay"
             | "proxy_pass_error_message"
             | "proxy_protocol"
             | "proxy_smtp_auth"
@@ -11916,6 +11920,7 @@ fn mail_setting(name: &str) -> bool {
             | "auth_http_timeout"
             | "timeout"
             | "proxy_timeout"
+            | "smtp_greeting_delay"
             | "max_errors"
             | "starttls"
             | "smtp_capabilities"
@@ -11976,6 +11981,13 @@ fn apply_mail(
             &mut draft.proxy_timeout,
             &mut draft.proxy_timeout_here,
             proxy_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "smtp_greeting_delay" => set_once(
+            &mut draft.smtp_greeting_delay,
+            &mut draft.smtp_greeting_delay_here,
+            cache_lock_time(name, args, placed)?,
             placed,
             name,
         ),
@@ -12530,6 +12542,7 @@ fn finish_mail_session(
         proxy_timeout: draft
             .proxy_timeout
             .unwrap_or_else(|| Duration::from_secs(600)),
+        greeting_delay: draft.smtp_greeting_delay.unwrap_or(Duration::ZERO),
         max_errors: draft.max_errors.unwrap_or(5),
         starttls,
         tls,

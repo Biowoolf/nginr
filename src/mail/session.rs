@@ -166,6 +166,9 @@ pub struct Session {
     pub auth_timeout: Duration,
     pub command_timeout: Duration,
     pub proxy_timeout: Duration,
+    /// `smtp_greeting_delay`: пауза перед первым SMTP-приветствием, пока
+    /// клиент не пришлёт байты раньше времени. Ноль — приветствие сразу.
+    pub greeting_delay: Duration,
     pub max_errors: u32,
     pub starttls: StartTls,
     pub tls: Option<Arc<ServerConfig>>,

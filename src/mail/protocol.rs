@@ -41,6 +41,47 @@ pub(super) async fn talk<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // nginx задерживает только первое SMTP-приветствие (STARTTLS после
+    // upgrade идёт с greet=false). Любые байты раньше срока означают
+    // pipelining до приветствия: отбрасываем их, отвечаем 503 и закрываем
+    // соединение, не открывая backend.
+    if greet && session.protocol == Protocol::Smtp && !session.greeting_delay.is_zero() {
+        let mut probe = [0u8; 1024];
+        let ready = tokio::select! {
+            () = shutdown.cancelled() => return Talk::Stop(End::aborted("cancel")),
+            result = timeout(session.greeting_delay, io.read(&mut probe)) => result,
+        };
+        match ready {
+            Err(_) => {}
+            Ok(Ok(0)) => return Talk::Stop(End::aborted("client_closed")),
+            Ok(Ok(_)) => {
+                let sent = send(
+                    io,
+                    "503 5.5.0 Improper use of SMTP command pipelining\r\n",
+                    session.command_timeout,
+                )
+                .await;
+                if !sent {
+                    return Talk::Stop(End::error("io"));
+                }
+                // Не оставляем непрочитанный pipelined ввод в сокете: иначе
+                // close может уйти RST и клиент не успеет получить 503.
+                // Сначала отправляем FIN/close_notify, затем ограниченно
+                // вычитываем остаток до EOF или короткого grace-таймаута.
+                let _ = io.shutdown().await;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                let mut sink = [0u8; 1024];
+                loop {
+                    match tokio::time::timeout_at(deadline, io.read(&mut sink)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(_)) => {}
+                    }
+                }
+                return Talk::Stop(End::complete());
+            }
+            Ok(Err(_)) => return Talk::Stop(End::error("io")),
+        }
+    }
     if greet {
         let mut greeting = trace::start_child("mail.greeting", SpanKind::Internal);
         let greeting_text = match session.protocol {

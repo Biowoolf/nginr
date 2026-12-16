@@ -337,6 +337,251 @@ async fn imap_login_reaches_backend() {
     lab.shutdown().await;
 }
 
+#[test]
+fn smtp_greeting_delay_parses_inherits_overrides_and_rejects_invalid() {
+    let config = |top: &str, first: &str, second: &str| {
+        format!(
+            "events {{ worker_connections 8; }}\nmail {{\n{top}\n\
+             server {{ listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; {first} }}\n\
+             server {{ listen 127.0.0.1:10; protocol imap; auth_http http://127.0.0.1:9/b; {second} }}\n}}\n"
+        )
+    };
+    let default = load_ok(&config("", "", ""));
+    assert_eq!(default.mail.doors[0].session.greeting_delay, Duration::ZERO);
+    assert_eq!(default.mail.doors[1].session.greeting_delay, Duration::ZERO);
+
+    let inherited = load_ok(&config("smtp_greeting_delay 250ms;", "", ""));
+    assert_eq!(
+        inherited.mail.doors[0].session.greeting_delay,
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        inherited.mail.doors[1].session.greeting_delay,
+        Duration::from_millis(250)
+    );
+
+    let overridden = load_ok(&config(
+        "smtp_greeting_delay 250ms;",
+        "smtp_greeting_delay 2s;",
+        "",
+    ));
+    assert_eq!(
+        overridden.mail.doors[0].session.greeting_delay,
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        overridden.mail.doors[1].session.greeting_delay,
+        Duration::from_millis(250)
+    );
+
+    let zero = load_ok(&config("", "smtp_greeting_delay 0;", ""));
+    assert_eq!(zero.mail.doors[0].session.greeting_delay, Duration::ZERO);
+
+    for directive in [
+        "smtp_greeting_delay;",
+        "smtp_greeting_delay 1s 2s;",
+        "smtp_greeting_delay -1ms;",
+        "smtp_greeting_delay nonsense;",
+        "smtp_greeting_delay 1h30m;",
+        "smtp_greeting_delay 366d;",
+    ] {
+        let text = format!(
+            "events {{ worker_connections 8; }}\nmail {{ server {{ listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; {directive} }} }}\n"
+        );
+        let err = load_err(&text);
+        assert!(!err.is_empty(), "accepted invalid directive: {directive}");
+        assert!(
+            err.contains("smtp_greeting_delay")
+                || err.contains("нужен один аргумент")
+                || err.contains("не время"),
+            "{directive} -> {err}"
+        );
+    }
+    let duplicate = load_err(&config(
+        "",
+        "smtp_greeting_delay 1s; smtp_greeting_delay 2s;",
+        "",
+    ));
+    assert!(duplicate.contains("smtp_greeting_delay"), "{duplicate}");
+    assert!(duplicate.contains("повторяется"), "{duplicate}");
+
+    let http = load_err("events { worker_connections 8; } http { smtp_greeting_delay 1s; }\n");
+    assert!(http.contains("smtp_greeting_delay"), "{http}");
+    assert!(http.contains("неизвестная директива"), "{http}");
+}
+
+#[tokio::test]
+async fn smtp_greeting_delay_waits_then_allows_normal_auth() {
+    let lab = Lab::open("OK").await;
+    let extra = "smtp_greeting_delay 200ms;\n";
+    let running = Running::boot(&mail_conf("smtp", lab.auth_addr, extra)).await;
+    let started = std::time::Instant::now();
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let greeting = timeout(Duration::from_secs(2), read_line(&mut client))
+        .await
+        .expect("SMTP greeting after delay hung");
+    assert_eq!(greeting, "220 nginr");
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "SMTP greeting came before greeting_delay: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+
+    client.write_all(b"EHLO client\r\n").await.unwrap();
+    assert_eq!(
+        read_smtp_reply(&mut client).await,
+        vec!["250-nginr", "250 AUTH LOGIN PLAIN"]
+    );
+    let mut plain = vec![0];
+    plain.extend_from_slice(b"alice");
+    plain.push(0);
+    plain.extend_from_slice(pass_sample().as_bytes());
+    let raw = crate::access::base64_encode(&plain);
+    client
+        .write_all(format!("AUTH PLAIN {raw}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut client).await, "READY");
+    assert!(lab.seen.reached.load(Ordering::SeqCst), "AUTH не дошёл");
+    assert_auth(&lab.seen, "plain", "smtp");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn smtp_greeting_delay_rejects_early_command_without_greeting_or_backend() {
+    let lab = Lab::open("OK").await;
+    let extra = "smtp_greeting_delay 5s;\n";
+    let running = Running::boot(&mail_conf("smtp", lab.auth_addr, extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    // Больше одного чтения discard-буфера и несколько pipelined команд:
+    // остаток не должен привести к RST вместо доставленного 503.
+    let early = format!("EHLO {}\r\nNOOP\r\n", "A".repeat(2048));
+    client.write_all(early.as_bytes()).await.unwrap();
+    let denied = timeout(Duration::from_secs(2), read_line(&mut client))
+        .await
+        .expect("early SMTP command was not rejected before greeting_delay");
+    assert_eq!(denied, "503 5.5.0 Improper use of SMTP command pipelining");
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(2), client.read_to_end(&mut rest))
+        .await
+        .expect("connection stayed open after 503")
+        .unwrap();
+    assert!(rest.is_empty(), "unexpected trailing bytes: {rest:?}");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(lab.seen.text(&lab.seen.raw_request), "");
+    assert!(!lab.seen.reached.load(Ordering::SeqCst));
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn smtp_greeting_delay_client_eof_and_non_smtp_are_unaffected() {
+    let lab = Lab::open("OK").await;
+    let extra = "smtp_greeting_delay 5s;\n";
+    let smtp = Running::boot(&mail_conf("smtp", lab.auth_addr, extra)).await;
+    let mut client = TcpStream::connect(smtp.addr).await.unwrap();
+    client.shutdown().await.unwrap();
+    let closed = timeout(Duration::from_secs(2), read_line(&mut client))
+        .await
+        .expect("server did not close after client EOF during greeting_delay");
+    assert_eq!(closed, "");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(lab.seen.text(&lab.seen.raw_request), "");
+    smtp.stop().await;
+
+    let pop3 = Running::boot(&mail_conf("pop3", lab.auth_addr, extra)).await;
+    let mut client = TcpStream::connect(pop3.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK nginr");
+    pop3.stop().await;
+
+    let imap = Running::boot(&mail_conf("imap", lab.auth_addr, extra)).await;
+    let mut client = TcpStream::connect(imap.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    imap.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn smtp_greeting_delay_applies_after_implicit_tls_handshake() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit("smtp", lab.auth_addr, "smtp_greeting_delay 250ms;").await;
+    let connector = mail_connector(server.der.clone());
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("SMTP TLS handshake завис")
+    .expect("SMTP TLS handshake не прошёл");
+    let started = std::time::Instant::now();
+    assert_eq!(read_line(&mut tls).await, "220 nginr");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "greeting_delay was not applied after implicit TLS: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn smtp_greeting_delay_only_before_starttls_first_greeting() {
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!(
+        "smtp_greeting_delay 2s;\nstarttls on;\n{}",
+        tls_directives(&cert, &key)
+    );
+    let running = Running::boot(&mail_conf("smtp", lab.auth_addr, &extra)).await;
+    let started = std::time::Instant::now();
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "first SMTP greeting was not delayed: {:?}",
+        started.elapsed()
+    );
+    client.write_all(b"EHLO client\r\n").await.unwrap();
+    let ehlo = read_smtp_reply(&mut client).await;
+    assert!(
+        ehlo.iter().any(|line| line.ends_with("STARTTLS")),
+        "{ehlo:?}"
+    );
+    client.write_all(b"STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    let connector = mail_connector(issued.der.clone());
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("SMTP STARTTLS handshake завис")
+    .expect("SMTP STARTTLS handshake не прошёл");
+    tls.write_all(b"EHLO client\r\n").await.unwrap();
+    let reply = timeout(Duration::from_secs(1), read_smtp_reply(&mut tls))
+        .await
+        .expect("greeting_delay must not delay commands after STARTTLS");
+    assert!(
+        reply.first().is_some_and(|line| line.starts_with("250-")),
+        "{reply:?}"
+    );
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "221 nginr");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    lab.shutdown().await;
+}
+
 #[tokio::test]
 async fn pop3_user_pass_reaches_backend() {
     let lab = Lab::open("OK").await;
@@ -717,6 +962,7 @@ async fn trace_mail_session_children_are_safe() {
         auth_timeout: Duration::from_secs(2),
         command_timeout: Duration::from_secs(2),
         proxy_timeout: Duration::from_millis(500),
+        greeting_delay: Duration::ZERO,
         max_errors: 3,
         starttls: StartTls::Off,
         tls: None,
