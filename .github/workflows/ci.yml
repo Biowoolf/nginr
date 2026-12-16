@@ -58,7 +58,7 @@ jobs:
         run: cargo build --locked --all-targets
       - name: cargo test (Linux)
         if: runner.os == 'Linux'
-        run: cargo test --locked
+        run: cargo test --locked -- --test-threads=1
       - name: cargo test (Windows, sequential)
         if: runner.os == 'Windows'
         run: cargo test --locked -- --test-threads=1

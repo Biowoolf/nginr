@@ -12,5 +12,5 @@ docker run --rm `
     -w /work `
     -e CARGO_TARGET_DIR=/tmp/nginr-target `
     rust:1-bookworm `
-    cargo test
+    cargo test -- --test-threads=1
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

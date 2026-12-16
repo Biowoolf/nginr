@@ -60,7 +60,9 @@ clippy-test:
   script:
     - cargo clippy --locked --all-targets -- -D warnings
     - cargo build --locked --all-targets
-    - cargo test --locked
+    # Тот же serial-режим, что и обязательный локальный/контейнерный прогон:
+    # параллельные timing/IO-тесты имеют гонки захвата логов и коротких таймаутов.
+    - cargo test --locked -- --test-threads=1
 
 python-tests:
   stage: test
