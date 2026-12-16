@@ -1,6 +1,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use super::Config;
 
@@ -52,6 +53,20 @@ impl LogLevel {
 pub struct LogFile {
     path: PathBuf,
     file: Mutex<std::fs::File>,
+    /// `access_log buffer=...` этого пути. nginx хранит буфер в общем
+    /// `ngx_open_file_t`, поэтому несколько `access_log` на один файл
+    /// делят его и обязаны иметь одинаковые buffer/flush/gzip.
+    access_buffer: Mutex<Option<AccessLogBuffer>>,
+}
+
+struct AccessLogBuffer {
+    data: Vec<u8>,
+    capacity: usize,
+    flush: Option<Duration>,
+    gzip: Option<u32>,
+    /// Эпоха запланированного таймера; `None` — таймера нет.
+    timer: Option<u64>,
+    next_timer: u64,
 }
 
 impl std::fmt::Debug for LogFile {
@@ -72,6 +87,7 @@ impl LogFile {
         Ok(Arc::new(Self {
             path: path.to_path_buf(),
             file: Mutex::new(file),
+            access_buffer: Mutex::new(None),
         }))
     }
 
@@ -95,6 +111,189 @@ impl LogFile {
         if let Err(err) = result {
             eprintln!("запись в {} не удалась: {err}", self.path.display());
         }
+    }
+
+    /// Включить буферизацию access-лога на этом пути. Повторное объявление с
+    /// теми же параметрами допустимо (как в nginx), с другими — ошибка.
+    pub fn configure_access_buffer(
+        &self,
+        capacity: usize,
+        flush: Option<Duration>,
+        gzip: Option<u32>,
+    ) -> Result<(), ()> {
+        if capacity == 0 {
+            return Err(());
+        }
+        let mut slot = self
+            .access_buffer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            let same =
+                existing.capacity == capacity && existing.flush == flush && existing.gzip == gzip;
+            return if same { Ok(()) } else { Err(()) };
+        }
+        *slot = Some(AccessLogBuffer {
+            data: Vec::new(),
+            capacity,
+            flush,
+            gzip,
+            timer: None,
+            next_timer: 0,
+        });
+        Ok(())
+    }
+
+    /// Дописать готовую строку access-лога. При настроенном буфере строка
+    /// ждёт в памяти до переполнения/таймера/остановки; без буфера пишется
+    /// сразу. Строка попадает в файл целиком под общей блокировкой.
+    pub fn write_access_line(self: &Arc<Self>, line: &str) {
+        let mut data = Vec::with_capacity(line.len() + 1);
+        data.extend_from_slice(line.as_bytes());
+        data.push(b'\n');
+        let mut slot = self
+            .access_buffer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(buffer) = slot.as_mut() else {
+            drop(slot);
+            self.write_access_raw(&data, None);
+            return;
+        };
+        if buffer.data.len().saturating_add(data.len()) > buffer.capacity {
+            self.flush_access_buffer(buffer);
+        }
+        if data.len() <= buffer.capacity {
+            if buffer.data.is_empty() {
+                if let Some(interval) = buffer.flush {
+                    let epoch = buffer.next_timer;
+                    buffer.next_timer = buffer.next_timer.wrapping_add(1);
+                    buffer.timer = Some(epoch);
+                    schedule_access_flush(Arc::downgrade(self), interval, epoch);
+                }
+            }
+            buffer.data.extend_from_slice(&data);
+            return;
+        }
+        // Строка больше буфера: nginx снимает таймер и пишет её напрямую.
+        buffer.timer = None;
+        let gzip = buffer.gzip;
+        drop(slot);
+        self.write_access_raw(&data, gzip);
+    }
+
+    /// Принудительно сбросить накопленный буфер access-лога. Вызывается при
+    /// штатной остановке сервера; без буфера — no-op.
+    pub fn flush_access(&self) {
+        let mut slot = self
+            .access_buffer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(buffer) = slot.as_mut() {
+            buffer.timer = None;
+            self.flush_access_buffer(buffer);
+        }
+    }
+
+    fn flush_access_epoch(&self, epoch: u64) {
+        let mut slot = self
+            .access_buffer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(buffer) = slot.as_mut() else {
+            return;
+        };
+        if buffer.timer != Some(epoch) {
+            return;
+        }
+        buffer.timer = None;
+        self.flush_access_buffer(buffer);
+    }
+
+    fn flush_access_buffer(&self, buffer: &mut AccessLogBuffer) {
+        if buffer.data.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut buffer.data);
+        self.write_access_raw(&pending, buffer.gzip);
+        pending.clear();
+        buffer.data = pending;
+    }
+
+    fn write_access_raw(&self, data: &[u8], gzip: Option<u32>) {
+        let compressed;
+        let payload: &[u8] = match gzip {
+            Some(level) => {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
+                if let Err(err) = encoder.write_all(data) {
+                    eprintln!(
+                        "сжатие access-лога {} не удалось: {err}",
+                        self.path.display()
+                    );
+                    return;
+                }
+                compressed = match encoder.finish() {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!(
+                            "сжатие access-лога {} не удалось: {err}",
+                            self.path.display()
+                        );
+                        return;
+                    }
+                };
+                &compressed
+            }
+            None => data,
+        };
+        let result = {
+            let mut file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            file.write_all(payload)
+        };
+        if let Err(err) = result {
+            eprintln!("запись в {} не удалась: {err}", self.path.display());
+        }
+    }
+}
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        let mut slot = self
+            .access_buffer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(buffer) = slot.as_mut() {
+            buffer.timer = None;
+            self.flush_access_buffer(buffer);
+        }
+    }
+}
+
+/// Таймер `flush=` как в nginx: срабатывает один раз, не продлевается каждой
+/// строкой и переустанавливается после сброса/переполнения буфера. В
+/// Tokio-задаче используется таймер runtime, вне него — обычный поток.
+fn schedule_access_flush(file: Weak<LogFile>, interval: Duration, epoch: u64) {
+    let run = move || {
+        if let Some(file) = file.upgrade() {
+            file.flush_access_epoch(epoch);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep(interval).await;
+            run();
+        });
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("nginr-access-log-flush".to_string())
+            .spawn(move || {
+                std::thread::sleep(interval);
+                run();
+            });
     }
 }
 
@@ -170,12 +369,18 @@ pub struct AccessLogSink {
     pub path: PathBuf,
     pub format: Arc<LogFormat>,
     pub file: Arc<LogFile>,
+    /// `if=condition`: пустое значение или ровно `0` подавляет запись.
+    pub condition: Option<crate::vars::Template>,
 }
 
 impl AccessLogSink {
-    /// Отрисовать и записать одну строку по итоговому снимку запроса.
-    pub fn write(&self, log: &crate::vars::LogSnapshot, access: &crate::vars::AccessValues) {
-        let render = || -> Option<String> {
+    fn with_request<R>(
+        &self,
+        log: &crate::vars::LogSnapshot,
+        access: &crate::vars::AccessValues,
+        f: impl FnOnce(&mut crate::vars::Req<'_>) -> R,
+    ) -> R {
+        let render = || {
             let mut req = crate::vars::Req::from_parts(
                 log.parts.clone(),
                 log.headers.clone(),
@@ -189,20 +394,35 @@ impl AccessLogSink {
             for (name, value) in &log.auth_vars {
                 req.bind(name, value.clone());
             }
-            req.expand_log(&self.format.template, self.format.escape)
-                .ok()
+            f(&mut req)
         };
         // `$proxy_protocol_*` вычисляются из task-local текущего TCP-соединения.
         // Снимок мог быть создан в H2-задаче и отрисован позже уже в задаче
         // hyper, поэтому для лог-фазы выставляем сохранённые данные заново.
-        let line = match log.proxy {
+        match log.proxy {
             Some(info) => crate::server::proxy_protocol::sync_scope(info, render),
             None => render(),
-        };
+        }
+    }
+
+    /// Отрисовать и записать одну строку по итоговому снимку запроса.
+    pub fn write(&self, log: &crate::vars::LogSnapshot, access: &crate::vars::AccessValues) {
+        if let Some(condition) = &self.condition {
+            let pass = self
+                .with_request(log, access, |req| req.expand(condition).ok())
+                .is_some_and(|value| !value.is_empty() && value != "0");
+            if !pass {
+                return;
+            }
+        }
+        let line = self.with_request(log, access, |req| {
+            req.expand_log(&self.format.template, self.format.escape)
+                .ok()
+        });
         let Some(line) = line else {
             return;
         };
-        self.file.write_line(&line);
+        self.file.write_access_line(&line);
     }
 }
 
@@ -345,6 +565,32 @@ impl Config {
         ErrorLogLayer {
             fallback: self.error_log.clone(),
             active,
+        }
+    }
+}
+
+impl Config {
+    /// Сбросить все накопленные буферы `access_log`. Вызывается после
+    /// штатной остановки сервера; оставшиеся без сервера `LogFile`
+    /// сбрасываются в `Drop`.
+    pub fn flush_access_logs(&self) {
+        fn flush_site(site: &crate::config::Site) {
+            for sink in &site.reply.access_logs {
+                sink.file.flush_access();
+            }
+            for location in &site.locations {
+                for sink in &location.reply.access_logs {
+                    sink.file.flush_access();
+                }
+            }
+        }
+        for site in &self.sites {
+            flush_site(site);
+        }
+        for endpoint in &self.others {
+            for site in &endpoint.sites {
+                flush_site(site);
+            }
         }
     }
 }

@@ -1039,13 +1039,15 @@ fn log_file_handle(
     Ok(file)
 }
 
-/// `access_log path [format] | off;`. `buffer=`, `gzip`, `flush=`, `if=`
-/// распознаются и отвергаются с явным сообщением (в этот пакет не входят).
+/// `access_log path [format [buffer=size] [gzip[=level]] [flush=time]
+/// [if=condition]] | off;`. Параметры после формата можно задавать в любом
+/// порядке; как и в nginx, повторы перекрывают предыдущее значение.
 fn apply_access_log(
     args: &[String],
     placed: &Placed,
     draft: &mut ReplyDraft,
     limits: &mut Limits,
+    known: &HashSet<String>,
 ) -> Result<(), ConfigError> {
     if args.is_empty() {
         return Err(placed.invalid("access_log: путь или off"));
@@ -1066,29 +1068,91 @@ fn apply_access_log(
         draft.access_log_own = true;
         return Ok(());
     }
+    if args[0].starts_with("syslog:") {
+        return Err(placed.invalid("access_log: syslog не поддерживается"));
+    }
     let path = Path::new(&args[0]);
     if args[0].contains('$') {
         return Err(placed.invalid("access_log: переменные в пути ещё не принимаются"));
     }
-    let mut index = 1;
     let mut format_name = "combined";
+    let mut index = 1;
+    // nginx всегда считает второй аргумент именем формата: параметры без
+    // формата (`access_log path buffer=...`) — это неизвестный формат.
     if let Some(candidate) = args.get(index) {
-        if !candidate.contains('=') {
-            format_name = candidate.as_str();
-            index += 1;
-        }
+        format_name = candidate.as_str();
+        index += 1;
     }
     let Some(format) = limits.log_formats.get(format_name).cloned() else {
         return Err(placed.invalid(format!("access_log: неизвестный формат {format_name}")));
     };
-    if let Some(arg) = args.get(index) {
-        let key = arg.split('=').next().unwrap_or(arg);
-        if matches!(key, "buffer" | "gzip" | "flush" | "if") {
-            return Err(placed.invalid(format!("access_log: параметр {arg} ещё не принимается")));
+    let mut buffer_size: Option<u64> = None;
+    let mut flush: Option<Duration> = None;
+    let mut gzip: Option<u32> = None;
+    let mut condition = None;
+    for arg in &args[index..] {
+        if let Some(value) = arg.strip_prefix("buffer=") {
+            let size = parse_access_log_buffer(value)
+                .map_err(|()| placed.invalid(format!("access_log: неверный buffer={value}")))?;
+            buffer_size = Some(size);
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("flush=") {
+            let time = parse_access_log_flush(value)
+                .map_err(|()| placed.invalid(format!("access_log: неверный flush={value}")))?;
+            flush = Some(time);
+            continue;
+        }
+        if arg == "gzip" {
+            gzip = Some(1);
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("gzip=") {
+            let level: u32 = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+                value
+                    .parse()
+                    .map_err(|_| placed.invalid(format!("access_log: неверный gzip={value}")))?
+            } else {
+                return Err(placed.invalid(format!("access_log: неверный gzip={value}")));
+            };
+            if !(1..=9).contains(&level) {
+                return Err(placed.invalid(format!("access_log: неверный gzip={value}")));
+            }
+            gzip = Some(level);
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("if=") {
+            condition = Some(
+                vars::parse_template(value, false, known)
+                    .map_err(|err| placed.invalid(format!("access_log if: {err}")))?,
+            );
+            continue;
         }
         return Err(placed.invalid(format!("access_log: неизвестный параметр {arg}")));
     }
+    // nginx: `gzip` без buffer включает буфер по умолчанию 64k, а `flush`
+    // без buffer (в том числе без неявного gzip-буфера) — ошибка конфига.
+    if gzip.is_some() && buffer_size.is_none() {
+        buffer_size = Some(64 * 1024);
+    }
+    if flush.is_some() && buffer_size.is_none() {
+        return Err(placed.invalid(format!(
+            "access_log: для {} не задан buffer",
+            path.display()
+        )));
+    }
     let file = log_file_handle(limits, path, placed, "access_log")?;
+    if let Some(size) = buffer_size {
+        let capacity = usize::try_from(size)
+            .map_err(|_| placed.invalid(format!("access_log: слишком большой buffer={size}")))?;
+        file.configure_access_buffer(capacity, flush, gzip)
+            .map_err(|()| {
+                placed.invalid(format!(
+                    "access_log: файл {} уже определён с другими параметрами buffer/flush/gzip",
+                    path.display()
+                ))
+            })?;
+    }
     if !draft.access_log_own {
         draft.access_logs = Some(Vec::new());
         draft.access_log_own = true;
@@ -1100,8 +1164,88 @@ fn apply_access_log(
             path: path.to_path_buf(),
             format,
             file,
+            condition,
         }));
     Ok(())
+}
+
+/// `buffer=size` по правилам `ngx_parse_size`: целое без знака и
+/// необязательный суффикс k/K или m/M. Ноль и отрицательное — ошибка.
+fn parse_access_log_buffer(text: &str) -> Result<u64, ()> {
+    let (digits, scale) = if let Some(digits) = text.strip_suffix(['k', 'K']) {
+        (digits, 1024u64)
+    } else if let Some(digits) = text.strip_suffix(['m', 'M']) {
+        (digits, 1024 * 1024)
+    } else {
+        (text, 1)
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    let number: u64 = digits.parse().map_err(|_| ())?;
+    let size = number.checked_mul(scale).ok_or(())?;
+    if size == 0 || usize::try_from(size).is_err() {
+        return Err(());
+    }
+    Ok(size)
+}
+
+/// `flush=time` как `ngx_parse_time(..., 0)`: результат в миллисекундах,
+/// поддерживаются составные значения (`1h30m`), единицы w/d/h/m/s/ms.
+/// Месяцы и годы в миллисекундном формате nginx не принимает.
+fn parse_access_log_flush(text: &str) -> Result<Duration, ()> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut value: u64 = 0;
+    let mut has_digits = false;
+    let mut last_rank = 0u8;
+    let mut total_ms: u64 = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_digit() {
+            has_digits = true;
+            value = value
+                .checked_mul(10)
+                .and_then(|current| current.checked_add(u64::from(byte - b'0')))
+                .ok_or(())?;
+            if value > i64::MAX as u64 {
+                return Err(());
+            }
+            index += 1;
+            continue;
+        }
+        let (rank, unit_ms, width) = match byte {
+            b'w' => (1u8, 7 * 24 * 60 * 60 * 1000u64, 1usize),
+            b'd' => (2, 24 * 60 * 60 * 1000, 1),
+            b'h' => (3, 60 * 60 * 1000, 1),
+            b'm' if bytes.get(index + 1) == Some(&b's') => (6, 1, 2),
+            b'm' => (4, 60 * 1000, 1),
+            b's' => (5, 1000, 1),
+            b' ' => {
+                index += 1;
+                continue;
+            }
+            _ => return Err(()),
+        };
+        if !has_digits || rank <= last_rank {
+            return Err(());
+        }
+        let component = value.checked_mul(unit_ms).ok_or(())?;
+        total_ms = total_ms.checked_add(component).ok_or(())?;
+        value = 0;
+        has_digits = false;
+        last_rank = rank;
+        index += width;
+    }
+    if has_digits {
+        // Хвостовое число без единицы nginx трактует как секунды.
+        let component = value.checked_mul(1000).ok_or(())?;
+        total_ms = total_ms.checked_add(component).ok_or(())?;
+    }
+    if total_ms == 0 {
+        return Err(());
+    }
+    Ok(Duration::from_millis(total_ms))
 }
 
 /// `error_log path|stderr|off [level];`. Уровень по умолчанию — error.
@@ -1225,7 +1369,7 @@ fn parse_http(
                 inherit.reply.error_log = error_log.clone();
             }
             Stmt::Dir { name, args, .. } if name == "access_log" => {
-                apply_access_log(args, &placed, &mut inherit.reply, limits)?;
+                apply_access_log(args, &placed, &mut inherit.reply, limits, &log_known)?;
             }
             Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
                 let value = one_size(args, &placed)?;
@@ -1459,6 +1603,7 @@ fn parse_http(
                     limits,
                     base,
                     &known,
+                    &log_known,
                     &mut owners,
                     rewrite_log,
                 )?);
@@ -2019,12 +2164,14 @@ struct BuiltLocation {
     extra: ExtraDraft,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_server(
     body: &[Stmt],
     inherit: &Inherit,
     limits: &mut Limits,
     base: &Path,
     known: &HashSet<String>,
+    log_known: &HashSet<String>,
     owners: &mut HashMap<String, &'static str>,
     rewrite_log: bool,
 ) -> Result<BuiltServer, ConfigError> {
@@ -2160,7 +2307,7 @@ fn parse_server(
                 apply_error_log(args, &placed, limits, &mut server.reply.error_log)?;
             }
             Stmt::Dir { name, args, .. } if name == "access_log" => {
-                apply_access_log(args, &placed, &mut server.reply, limits)?;
+                apply_access_log(args, &placed, &mut server.reply, limits, log_known)?;
             }
             Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
                 let value = one_size(args, &placed)?;
@@ -2250,6 +2397,7 @@ fn parse_server(
                     base,
                     &mut ScriptCtx {
                         known,
+                        log_known,
                         owners,
                         rewrite_log: server.rewrite_log,
                     },
@@ -2343,6 +2491,7 @@ struct Inherited<'a> {
 
 struct ScriptCtx<'a> {
     known: &'a HashSet<String>,
+    log_known: &'a HashSet<String>,
     owners: &'a mut HashMap<String, &'static str>,
     rewrite_log: bool,
 }
@@ -2463,7 +2612,7 @@ fn parse_location_block(
                 apply_error_log(args, &placed, limits, &mut location.reply.error_log)?;
             }
             Stmt::Dir { name, args, .. } if name == "access_log" => {
-                apply_access_log(args, &placed, &mut location.reply, limits)?;
+                apply_access_log(args, &placed, &mut location.reply, limits, script.log_known)?;
             }
             Stmt::Dir { name, args, .. } if name == "client_max_body_size" => {
                 let value = one_size(args, &placed)?;
@@ -15660,13 +15809,14 @@ mod tests {
         let err = text_config(&base("log_format empty;")).unwrap_err();
         assert!(err.to_string().contains("пустая строка"), "{err}");
         let err =
-            text_config(&base(&format!("access_log \"{log}\" combined buffer=32k;"))).unwrap_err();
-        assert!(err.to_string().contains("ещё не принимается"), "{err}");
-        let err = text_config(&base(&format!("access_log \"{log}\" combined gzip;"))).unwrap_err();
-        assert!(err.to_string().contains("ещё не принимается"), "{err}");
+            text_config(&base(&format!("access_log \"{log}\" combined buffer=0;"))).unwrap_err();
+        assert!(err.to_string().contains("buffer"), "{err}");
         let err =
-            text_config(&base(&format!("access_log \"{log}\" combined if=$status;"))).unwrap_err();
-        assert!(err.to_string().contains("ещё не принимается"), "{err}");
+            text_config(&base(&format!("access_log \"{log}\" combined gzip=10;"))).unwrap_err();
+        assert!(err.to_string().contains("gzip"), "{err}");
+        let err =
+            text_config(&base(&format!("access_log \"{log}\" combined if=$nosuch;"))).unwrap_err();
+        assert!(err.to_string().contains("$nosuch"), "{err}");
         // log_format только в http.
         let err = text_config(
             "events {} http { server { listen 127.0.0.1:9; root t; log_format x '$status'; } }",
@@ -15730,6 +15880,129 @@ mod tests {
         let sink = &config.sites[0].locations[0].reply.access_logs[0];
         assert_eq!(sink.format.name, "dyn");
         assert_eq!(sink.format.escape, LogEscape::Json);
+    }
+
+    #[test]
+    fn access_log_options_parse_validate_and_share_per_path_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut serial = 0usize;
+        let mut parse = |directives: &str| -> Result<Config, ConfigError> {
+            let log = log_path(&dir.path().join(format!("case-{serial}.log")));
+            serial += 1;
+            let directives = directives.replace("@LOG@", &log);
+            text_config(&format!(
+                "events {{}} http {{ log_format test '$status'; server {{ listen 127.0.0.1:9; root t; location / {{ {directives} }} }} }}"
+            ))
+        };
+
+        // Параметры после формата допустимы в любом порядке; gzip без buffer
+        // включает буфер по умолчанию, flush без buffer — ошибка.
+        for options in [
+            "buffer=32k",
+            "buffer=64K flush=1s",
+            "flush=1s gzip",
+            "gzip=9 buffer=1m",
+            "if=$status",
+            "if=$status$uri",
+            "buffer=8k flush=1h30m gzip=6 if=$status",
+            "buffer=1024",
+            "gzip",
+            "gzip=9 flush=1s",
+            "gzip=1 gzip=9 buffer=1k buffer=2k flush=1s flush=2s if=$status if=$uri",
+            "flush=100ms gzip=3 buffer=4k",
+        ] {
+            let result = parse(&format!("access_log \"@LOG@\" test {options};"));
+            assert!(result.is_ok(), "{options}: {:?}", result.err());
+        }
+
+        let config =
+            parse("access_log \"@LOG@\" test buffer=8k flush=1h30m gzip=6 if=$status$uri;")
+                .unwrap();
+        let sink = &config.sites[0].locations[0].reply.access_logs[0];
+        assert_eq!(sink.format.name, "test");
+        assert!(sink.condition.is_some());
+        assert_eq!(
+            sink.file.path(),
+            Path::new(&log_path(&dir.path().join("case-12.log")))
+        );
+
+        let config = parse("access_log \"@LOG@\" test;").unwrap();
+        assert!(config.sites[0].locations[0].reply.access_logs[0]
+            .condition
+            .is_none());
+        let config = parse("access_log \"@LOG@\";").unwrap();
+        assert_eq!(
+            config.sites[0].locations[0].reply.access_logs[0]
+                .format
+                .name,
+            "combined"
+        );
+
+        for (options, needle) in [
+            ("buffer=0", "buffer"),
+            ("buffer=-1", "buffer"),
+            ("buffer=1g", "buffer"),
+            ("buffer=", "buffer"),
+            ("buffer=abc", "buffer"),
+            ("buffer=1.5k", "buffer"),
+            ("flush=1s", "buffer"),
+            ("flush=0", "flush"),
+            ("flush=0s", "flush"),
+            ("flush=abc", "flush"),
+            ("flush=1M", "flush"),
+            ("flush=1y", "flush"),
+            ("gzip=0", "gzip"),
+            ("gzip=10", "gzip"),
+            ("gzip=", "gzip"),
+            ("gzip=x", "gzip"),
+            ("gzip=-1", "gzip"),
+            ("if=$nosuch", "$nosuch"),
+            ("unknown=1", "неизвестный параметр"),
+            ("buffer", "неизвестный параметр"),
+            ("gzipfoo", "неизвестный параметр"),
+        ] {
+            let err = parse(&format!("access_log \"@LOG@\" test {options};")).unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "{options}: {needle}: {err}"
+            );
+        }
+
+        let err = parse("access_log syslog:server=127.0.0.1;").unwrap_err();
+        assert!(err.to_string().contains("syslog"), "{err}");
+        let err = parse("access_log \"@LOG@\" buffer=1k;").unwrap_err();
+        assert!(err.to_string().contains("неизвестный формат"), "{err}");
+
+        // Один путь — один буфер: одинаковые параметры и несколько директив
+        // допустимы, конфликтующие — ошибка nginx.
+        let config = parse(
+            "access_log \"@LOG@\" test buffer=1k flush=1s; access_log \"@LOG@\" test buffer=1k flush=1s;",
+        )
+        .unwrap();
+        assert_eq!(config.sites[0].locations[0].reply.access_logs.len(), 2);
+        let config =
+            parse("access_log \"@LOG@\" test buffer=1k; access_log \"@LOG@\" test;").unwrap();
+        assert_eq!(config.sites[0].locations[0].reply.access_logs.len(), 2);
+        let err =
+            parse("access_log \"@LOG@\" test buffer=1k; access_log \"@LOG@\" test buffer=2k;")
+                .unwrap_err();
+        assert!(err.to_string().contains("другими параметрами"), "{err}");
+        let err = parse("access_log \"@LOG@\" test buffer=64k; access_log \"@LOG@\" test gzip;")
+            .unwrap_err();
+        assert!(err.to_string().contains("другими параметрами"), "{err}");
+
+        // Условие наследуется вместе с приёмником.
+        let inherited_log = log_path(&dir.path().join("inherited.log"));
+        let inherited = text_config(&format!(
+            "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; access_log \"{inherited_log}\" combined if=$status; location / {{}} }} }}"
+        ))
+        .unwrap();
+        let inherited_sink = &inherited.sites[0].locations[0].reply.access_logs[0];
+        assert!(inherited_sink.condition.is_some());
+        assert!(Arc::ptr_eq(
+            inherited_sink,
+            &inherited.sites[0].reply.access_logs[0]
+        ));
     }
 
     #[test]

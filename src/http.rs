@@ -9320,6 +9320,7 @@ mod tests {
                 escape: vars::LogEscape::Default,
             }),
             file: LogFile::open(&path).unwrap(),
+            condition: None,
         })
     }
 
@@ -9668,6 +9669,384 @@ mod tests {
 
         shutdown.cancel();
         serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_buffer_full_flush_timer_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"buffered body").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let buffered_path = dir.path().join("buffered.log");
+        let timer_path = dir.path().join("timer.log");
+        let buffered_text = buffered_path.display().to_string().replace('\\', "/");
+        let timer_text = timer_path.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format line '$status|$uri|$body_bytes_sent';
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        access_log "{buffered_text}" line buffer=64;
+                        access_log "{timer_text}" line buffer=4k flush=120ms;
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let request = "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        let (response, _) = h1_exchange(addr, request).await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        // flush=120ms: строка должна попасть на диск по таймеру без остановки.
+        let timer = wait_log_lines(&timer_path, 1).await;
+        assert_eq!(timer.lines().count(), 1, "{timer:?}");
+        assert_eq!(timer.trim_end(), "200|/index.html|13");
+        // Без flush и без переполнения строка остаётся в памяти.
+        assert!(
+            std::fs::read(&buffered_path).unwrap().is_empty(),
+            "buffer-only access_log не должен писать до переполнения"
+        );
+
+        // 5 строк по 19 байт при buffer=64: на 4-й происходит сброс первых
+        // трёх строк, затем в буфере остаются 2 строки до остановки.
+        for _ in 0..4 {
+            let (response, _) = h1_exchange(addr, request).await;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        }
+        let before = std::fs::read_to_string(&buffered_path).unwrap();
+        assert_eq!(before.lines().count(), 3, "{before:?}");
+        assert!(before.lines().all(|line| line == "200|/index.html|13"));
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        let after = std::fs::read_to_string(&buffered_path).unwrap();
+        assert_eq!(after.lines().count(), 5, "{after:?}");
+        assert!(after.lines().all(|line| line == "200|/index.html|13"));
+        let timer_after = std::fs::read_to_string(&timer_path).unwrap();
+        assert_eq!(timer_after.lines().count(), 5, "{timer_after:?}");
+    }
+
+    fn read_multi_gzip_log(path: &std::path::Path) -> String {
+        use std::io::Read as _;
+        let bytes = std::fs::read(path).unwrap();
+        assert!(!bytes.is_empty(), "{} пуст", path.display());
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "{} не gzip", path.display());
+        let mut decoder = flate2::read::MultiGzDecoder::new(bytes.as_slice());
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_gzip_levels_if_conditions_and_duplicate_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for sub in ["cond", "gzip", "dup"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+            std::fs::write(root.join(sub).join("index.html"), b"ok").unwrap();
+        }
+        let root_text = root.display().to_string().replace('\\', "/");
+        let path = |name: &str| {
+            dir.path()
+                .join(name)
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        };
+        let cond = path("cond.log");
+        let a = path("a.log");
+        let b = path("b.log");
+        let status_log = path("status.log");
+        let all = path("all.log");
+        let g1 = path("g1.log");
+        let g9 = path("g9.log");
+        let gd = path("gd.log");
+        let dup = path("dup.log");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format cl '$status|$uri|$arg_log|$arg_a|$arg_b';
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location /cond/ {{
+                            access_log "{cond}" cl if=$arg_log;
+                            access_log "{a}" cl if=$arg_a;
+                            access_log "{b}" cl if=$arg_b;
+                            access_log "{status_log}" cl if=$status;
+                            access_log "{all}" cl;
+                        }}
+                        location /gzip/ {{
+                            access_log "{g1}" cl buffer=128 gzip=1;
+                            access_log "{g9}" cl buffer=128 gzip=9;
+                            access_log "{gd}" cl gzip;
+                        }}
+                        location /dup/ {{
+                            access_log "{dup}" cl;
+                            access_log "{dup}" cl;
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        // if=...: пусто и ровно "0" не пишут, "1", "00" и "yes" пишут.
+        for query in [
+            "log=1",
+            "log=0",
+            "log=",
+            "log=yes",
+            "log=00",
+            "log=0&a=1&b=1",
+            "a=1&b=0",
+            "a=0&b=1",
+        ] {
+            let request = format!(
+                "GET /cond/index.html?{query} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+            );
+            let (response, _) = h1_exchange(addr, &request).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "{query}: {response}"
+            );
+        }
+        let cond_text = wait_log_lines(&dir.path().join("cond.log"), 3).await;
+        assert_eq!(cond_text.lines().count(), 3, "{cond_text:?}");
+        let logged: Vec<&str> = cond_text
+            .lines()
+            .map(|line| line.split('|').nth(2).unwrap())
+            .collect();
+        assert_eq!(logged, ["1", "yes", "00"], "{cond_text:?}");
+        let a_text = wait_log_lines(&dir.path().join("a.log"), 2).await;
+        assert_eq!(a_text.lines().count(), 2, "{a_text:?}");
+        assert!(a_text
+            .lines()
+            .all(|line| line.split('|').nth(3) == Some("1")));
+        let b_text = wait_log_lines(&dir.path().join("b.log"), 2).await;
+        assert_eq!(b_text.lines().count(), 2, "{b_text:?}");
+        assert!(b_text
+            .lines()
+            .all(|line| line.split('|').nth(4) == Some("1")));
+        let status_text = wait_log_lines(&dir.path().join("status.log"), 8).await;
+        assert_eq!(status_text.lines().count(), 8, "{status_text:?}");
+        let all_text = wait_log_lines(&dir.path().join("all.log"), 8).await;
+        assert_eq!(all_text.lines().count(), 8, "{all_text:?}");
+
+        // gzip: уровни 1 и 9 с маленьким буфером (несколько gzip members),
+        // gzip без buffer — неявный буфер 64k, поэтому до остановки пуст.
+        for _ in 0..5 {
+            let request = "GET /gzip/index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+            let (response, _) = h1_exchange(addr, request).await;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !std::fs::read(dir.path().join("g1.log")).unwrap().is_empty(),
+            "buffer=128 должен был сброситься на 5-й строке"
+        );
+        assert!(
+            std::fs::read(dir.path().join("gd.log")).unwrap().is_empty(),
+            "gzip без buffer держит 64k в памяти до остановки"
+        );
+
+        // Два access_log на один путь и формат пишут две строки.
+        let request = "GET /dup/index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        let (response, _) = h1_exchange(addr, request).await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let dup_text = wait_log_lines(&dir.path().join("dup.log"), 2).await;
+        assert_eq!(dup_text.lines().count(), 2, "{dup_text:?}");
+        let lines: Vec<&str> = dup_text.lines().collect();
+        assert_eq!(lines[0], lines[1]);
+        assert!(lines[0].starts_with("200|/dup/index.html|"), "{dup_text:?}");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        for path in [
+            &dir.path().join("g1.log"),
+            &dir.path().join("g9.log"),
+            &dir.path().join("gd.log"),
+        ] {
+            let text = read_multi_gzip_log(path);
+            assert_eq!(text.lines().count(), 5, "{}: {text:?}", path.display());
+            assert!(
+                text.lines()
+                    .all(|line| line.starts_with("200|/gzip/index.html|")),
+                "{}: {text:?}",
+                path.display()
+            );
+        }
+        // Условия независимы для каждого sink и не меняются после остановки.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cond.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("all.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_buffered_concurrent_lines_stay_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"concurrent").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let log_text = dir
+            .path()
+            .join("concurrent.log")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format cc '$request_id|$status|$uri|$arg_n';
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        access_log "{log_text}" cc buffer=256;
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..24u32 {
+            let request = format!(
+                "GET /index.html?n={index} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+            );
+            tasks.spawn(async move { h1_exchange(addr, &request).await });
+        }
+        let mut completed = 0;
+        while let Some(result) = tasks.join_next().await {
+            let (response, _) = result.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+            completed += 1;
+        }
+        assert_eq!(completed, 24);
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        let text = std::fs::read_to_string(dir.path().join("concurrent.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 24, "{text:?}");
+        let mut seen = std::collections::BTreeSet::new();
+        for line in lines {
+            let fields: Vec<&str> = line.split('|').collect();
+            assert_eq!(fields.len(), 4, "склеенная строка: {line:?}");
+            assert_eq!(fields[0].len(), 16, "{line:?}");
+            assert!(fields[0].bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_eq!(fields[1], "200", "{line:?}");
+            assert_eq!(fields[2], "/index.html", "{line:?}");
+            let n: u32 = fields[3].parse().unwrap();
+            assert!(n < 24, "{line:?}");
+            assert!(seen.insert(n), "дубль строки {line:?}");
+        }
+        assert_eq!(seen.len(), 24);
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_buffer_flushes_when_last_sink_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_text = dir
+            .path()
+            .join("drop.log")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{}}
+                http {{
+                    log_format line '$status|$uri';
+                    server {{
+                        listen 127.0.0.1:9;
+                        root t;
+                        access_log "{log_text}" line buffer=1k;
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let sink = Arc::clone(&config.sites[0].reply.access_logs[0]);
+        let snapshot = unit_log_snapshot(HeaderMap::new());
+        let access = vars::AccessValues {
+            status: 200,
+            request_time: Duration::from_millis(1),
+            body_bytes_sent: 2,
+            bytes_sent: 3,
+            sent_headers: HeaderMap::new(),
+        };
+        sink.write(&snapshot, &access);
+        assert!(
+            std::fs::read(dir.path().join("drop.log"))
+                .unwrap()
+                .is_empty(),
+            "буфер ещё в памяти"
+        );
+        drop(sink);
+        assert!(
+            std::fs::read(dir.path().join("drop.log"))
+                .unwrap()
+                .is_empty(),
+            "config ещё владеет sink"
+        );
+        drop(config);
+        let text = std::fs::read_to_string(dir.path().join("drop.log")).unwrap();
+        assert_eq!(text.trim_end(), "200|/stream", "{text:?}");
     }
 
     fn gzip_fixture(data: &[u8]) -> Vec<u8> {

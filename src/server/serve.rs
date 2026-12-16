@@ -164,6 +164,7 @@ impl Server {
         }
 
         drain(&mut tasks, self.config.shutdown_timeout).await;
+        self.config.flush_access_logs();
         tracing::info!("остановлен");
         Ok(())
     }
