@@ -35,7 +35,7 @@ pub use model::FALLBACK_CONTENT_TYPE;
 pub use model::{
     AddHeader, BodyEdit, BodyJail, ClientBody, ContentTypes, DisableSymlinks, Endpoint, Expires,
     FileBase, Files, Gzip, GzipStatic, Http2, Http3, HttpCore, IfModifiedSince, Location,
-    LocationKind, Reply, ReturnTo, ServerTokens, Site, TlsSetup, TryItem,
+    LocationKind, Reply, ReturnTo, ServerTokens, Site, SubFilter, TlsSetup, TryItem,
 };
 
 #[derive(Debug, Clone)]

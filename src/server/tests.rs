@@ -914,6 +914,100 @@ async fn add_header_replaces_inherits_and_respects_always() {
 }
 
 #[tokio::test]
+async fn add_header_inherit_merge_order_and_duplicates_on_h1_and_h2() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["", "merge", "off", "offown", "on"] {
+        let dir = if name.is_empty() {
+            root.path().to_path_buf()
+        } else {
+            root.path().join(name)
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "HOME").unwrap();
+    }
+    let config = |h2: &str| {
+        format!(
+            "events {{ worker_connections 16; }} http {{ add_header X-Http from-http; server {{ listen 127.0.0.1:0{h2}; root {}; add_header X-Srv from-srv; add_header X-Dup from-srv; location / {{ add_header X-Loc from-loc; }} location /merge/ {{ add_header_inherit merge; add_header X-Loc from-loc; add_header X-Loc2 from-loc2; add_header X-Dup from-loc; }} location /off/ {{ add_header_inherit off; }} location /offown/ {{ add_header_inherit off; add_header X-Own own; }} location /on/ {{ add_header_inherit on; }} }} }}",
+            slash(root.path())
+        )
+    };
+
+    let h1 = Live::boot(&config("")).await;
+    let merged = raw(h1.addr, b"GET /merge/ HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let (head, body) = split_message(&merged);
+    assert_eq!(body, b"HOME");
+    assert!(!head.contains("x-http:"), "{head}");
+    let loc = head.find("x-loc: from-loc").expect(&head);
+    let loc2 = head.find("x-loc2: from-loc2").expect(&head);
+    let dup_loc = head.find("x-dup: from-loc").expect(&head);
+    let srv = head.find("x-srv: from-srv").expect(&head);
+    let dup_srv = head.find("x-dup: from-srv").expect(&head);
+    // Разные имена идут в порядке merge: собственные location, затем server.
+    // HeaderMap группирует значения одинаковых имён у первого вхождения, но
+    // их порядок внутри имени — сначала location, затем server.
+    assert!(loc < loc2 && loc2 < srv, "{head}");
+    assert!(dup_loc < dup_srv, "{head}");
+    assert_eq!(head.matches("x-dup:").count(), 2, "{head}");
+    let off = raw(h1.addr, b"GET /off/ HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let (head, body) = split_message(&off);
+    assert_eq!(body, b"HOME");
+    assert!(!head.contains("x-srv:"), "{head}");
+    assert!(!head.contains("x-dup:"), "{head}");
+    assert!(!head.contains("x-loc:"), "{head}");
+    let offown = raw(h1.addr, b"GET /offown/ HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let (head, _) = split_message(&offown);
+    assert!(head.contains("x-own: own"), "{head}");
+    assert!(!head.contains("x-srv:"), "{head}");
+    let on = raw(h1.addr, b"GET /on/ HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let (head, _) = split_message(&on);
+    assert!(head.contains("x-srv: from-srv"), "{head}");
+    assert!(head.contains("x-dup: from-srv"), "{head}");
+    assert!(!head.contains("x-http:"), "{head}");
+    h1.stop().await;
+
+    let h2 = Live::boot(&config(" http2")).await;
+    let tcp = TcpStream::connect(h2.addr).await.unwrap();
+    let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let request = hyper::Request::builder().uri("/merge/").body(()).unwrap();
+    let (response, _send) = client.send_request(request, true).unwrap();
+    let response = timeout(Duration::from_secs(3), response)
+        .await
+        .expect("h2 timeout")
+        .unwrap();
+    assert_eq!(response.status(), hyper::StatusCode::OK);
+    assert!(!response.headers().contains_key("x-http"));
+    assert_eq!(
+        response.headers().get("x-loc").unwrap().to_str().unwrap(),
+        "from-loc"
+    );
+    assert_eq!(
+        response.headers().get("x-srv").unwrap().to_str().unwrap(),
+        "from-srv"
+    );
+    let dup: Vec<&str> = response
+        .headers()
+        .get_all("x-dup")
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert_eq!(dup, vec!["from-loc", "from-srv"]);
+    let mut body = response.into_body();
+    let mut data = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        data.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(chunk.len());
+    }
+    assert_eq!(data, b"HOME");
+    drop(body);
+    drop(client);
+    driver.abort();
+    let _ = driver.await;
+    h2.stop().await;
+}
+
+#[tokio::test]
 async fn gzip_proxied_any_compresses_and_off_does_not() {
     let body = "p".repeat(80);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

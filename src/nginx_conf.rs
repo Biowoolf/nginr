@@ -7824,11 +7824,16 @@ fn build_app(
 
 #[derive(Clone)]
 struct BodyDraft {
-    search: Option<String>,
-    replacement: vars::Template,
-    search_local: bool,
+    filters: Vec<crate::config::SubFilter>,
+    /// `sub_filter` уже задан на этом уровне: первый локальный очищает
+    /// унаследованный список, следующие добавляются к нему (nginx 1.9.4).
+    filters_local: bool,
     once: Option<bool>,
+    once_local: bool,
+    last_modified: Option<bool>,
+    last_modified_local: bool,
     types: Option<Vec<String>>,
+    types_local: bool,
     before: Option<String>,
     before_local: bool,
     after: Option<String>,
@@ -7839,11 +7844,14 @@ struct BodyDraft {
 
 fn fresh_body() -> BodyDraft {
     BodyDraft {
-        search: None,
-        replacement: vars::Template::literal(""),
-        search_local: false,
+        filters: Vec::new(),
+        filters_local: false,
         once: None,
+        once_local: false,
+        last_modified: None,
+        last_modified_local: false,
         types: None,
+        types_local: false,
         before: None,
         before_local: false,
         after: None,
@@ -7855,7 +7863,10 @@ fn fresh_body() -> BodyDraft {
 
 fn child_body(parent: &BodyDraft) -> BodyDraft {
     let mut child = parent.clone();
-    child.search_local = false;
+    child.filters_local = false;
+    child.once_local = false;
+    child.last_modified_local = false;
+    child.types_local = false;
     child.before_local = false;
     child.after_local = false;
     child
@@ -7873,9 +7884,9 @@ fn finish_body(draft: &BodyDraft) -> BodyEdit {
         types.push("text/html".to_string());
     }
     BodyEdit {
-        sub_search: draft.search.clone(),
-        sub_replacement: draft.replacement.clone(),
+        sub_filters: draft.filters.clone(),
         sub_once: draft.once.unwrap_or(true),
+        sub_last_modified: draft.last_modified.unwrap_or(false),
         sub_types: types,
         before: draft.before.clone(),
         after: draft.after.clone(),
@@ -7911,27 +7922,67 @@ fn apply_body(
 ) -> Result<(), ConfigError> {
     match name {
         "sub_filter" => {
-            if draft.search_local && draft.search.is_some() {
-                return Err(placed.invalid("sub_filter повторяется"));
-            }
             if args.len() != 2 {
                 return Err(placed.invalid("sub_filter: строка и замена"));
             }
             if args[0].is_empty() {
                 return Err(placed.invalid("sub_filter: пустая строка"));
             }
+            if draft.filters_local && draft.filters.len() == 255 {
+                return Err(placed.invalid("sub_filter: не более 255 строк"));
+            }
+            // nginx приводит аргумент-шаблон к нижнему регистру до компиляции
+            // complex value, поэтому имена переменных в шаблоне тоже становятся
+            // строчными; раскрытый шаблон фильтр дополнительно привёл к нижнему.
+            let search = args[0].to_ascii_lowercase();
+            let search =
+                vars::parse_template(&search, false, known).map_err(|err| placed.invalid(err))?;
             let replacement =
                 vars::parse_template(&args[1], false, known).map_err(|err| placed.invalid(err))?;
-            draft.search = Some(args[0].clone());
-            draft.replacement = replacement;
-            draft.search_local = true;
-        }
-        "sub_filter_once" => draft.once = Some(on_off(args, placed, name)?),
-        "sub_filter_types" => draft.types = Some(body_types(args, placed)?),
-        "sub_filter_last_modified" => {
-            if one_string(args, placed)? != "off" {
-                return Err(placed.invalid(format!("{name} ещё не принимается")));
+            if !draft.filters_local {
+                draft.filters.clear();
+                draft.filters_local = true;
             }
+            draft.filters.push(crate::config::SubFilter {
+                search,
+                replacement,
+            });
+        }
+        "sub_filter_once" => {
+            if draft.once_local {
+                return Err(placed.invalid("sub_filter_once повторяется"));
+            }
+            draft.once = Some(on_off(args, placed, name)?);
+            draft.once_local = true;
+        }
+        "sub_filter_types" => {
+            let mut types = body_types(args, placed)?;
+            if draft.types_local {
+                if let Some(existing) = draft.types.as_mut() {
+                    if existing.len() == 1 && existing[0] == "*" {
+                        // nginx после `*` игнорирует остальные аргументы и
+                        // последующие sub_filter_types на том же уровне.
+                    } else if types.len() == 1 && types[0] == "*" {
+                        *existing = types;
+                    } else {
+                        for item in types.drain(..) {
+                            if !existing.iter().any(|known| known == &item) {
+                                existing.push(item);
+                            }
+                        }
+                    }
+                }
+            } else {
+                draft.types = Some(types);
+                draft.types_local = true;
+            }
+        }
+        "sub_filter_last_modified" => {
+            if draft.last_modified_local {
+                return Err(placed.invalid("sub_filter_last_modified повторяется"));
+            }
+            draft.last_modified = Some(on_off(args, placed, name)?);
+            draft.last_modified_local = true;
         }
         "add_before_body" => {
             set_body_uri(
@@ -8039,6 +8090,9 @@ fn body_types(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigErr
     }
     let mut out = Vec::new();
     for arg in args {
+        if arg == "*" {
+            return Ok(vec!["*".to_string()]);
+        }
         let base = arg
             .split(';')
             .next()
@@ -8073,6 +8127,14 @@ const CORE_MERGE_SLASHES: u32 = 1 << 8;
 const CORE_UNDERSCORES_IN_HEADERS: u32 = 1 << 9;
 const CORE_IGNORE_INVALID_HEADERS: u32 = 1 << 10;
 const CORE_CHUNKED_TRANSFER_ENCODING: u32 = 1 << 11;
+
+/// `add_header_inherit on|off|merge` (nginx 1.29.3+).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderInherit {
+    On,
+    Off,
+    Merge,
+}
 
 #[derive(Clone)]
 struct ReplyDraft {
@@ -8115,7 +8177,8 @@ struct ReplyDraft {
     limit_rate_after: Option<u64>,
     headers: Vec<AddHeader>,
     own_headers: Vec<AddHeader>,
-    inherit_merge: Option<bool>,
+    headers_inherit: HeaderInherit,
+    headers_inherit_local: bool,
     keepalive_timeout: Option<Duration>,
     keepalive_requests: Option<u32>,
     slice: Option<u64>,
@@ -8166,7 +8229,8 @@ fn fresh_reply() -> ReplyDraft {
         limit_rate_after: None,
         headers: Vec::new(),
         own_headers: Vec::new(),
-        inherit_merge: None,
+        headers_inherit: HeaderInherit::On,
+        headers_inherit_local: false,
         keepalive_timeout: None,
         keepalive_requests: None,
         slice: None,
@@ -8179,20 +8243,28 @@ fn fresh_reply() -> ReplyDraft {
 
 fn effective_headers(draft: &ReplyDraft) -> Vec<AddHeader> {
     if draft.own_headers.is_empty() {
+        if draft.headers_inherit == HeaderInherit::Off {
+            return Vec::new();
+        }
         return draft.headers.clone();
     }
-    if draft.inherit_merge == Some(true) {
-        let mut all = draft.headers.clone();
-        all.extend(draft.own_headers.iter().cloned());
-        return all;
+    match draft.headers_inherit {
+        // nginx: ngx_array_push_n(conf->headers, prev->headers->nelts) —
+        // сначала заголовки текущего уровня, затем унаследованные.
+        HeaderInherit::Merge => {
+            let mut all = draft.own_headers.clone();
+            all.extend(draft.headers.iter().cloned());
+            all
+        }
+        HeaderInherit::On | HeaderInherit::Off => draft.own_headers.clone(),
     }
-    draft.own_headers.clone()
 }
 
 fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
     let mut child = parent.clone();
     child.headers = effective_headers(parent);
     child.own_headers.clear();
+    child.headers_inherit_local = false;
     child.access_log_own = false;
     child.gunzip_local = false;
     child.expires_local = false;
@@ -8599,12 +8671,17 @@ fn apply_reply(
             .own_headers
             .push(parse_add_header(args, placed, known)?),
         "add_header_inherit" => {
+            if draft.headers_inherit_local {
+                return Err(placed.invalid("add_header_inherit повторяется"));
+            }
             let value = one_string(args, placed)?;
-            draft.inherit_merge = Some(match value.as_str() {
-                "merge" => true,
-                "replace" => false,
-                _ => return Err(placed.invalid("add_header_inherit: ещё не принимается")),
-            });
+            draft.headers_inherit = match value.as_str() {
+                "on" => HeaderInherit::On,
+                "off" => HeaderInherit::Off,
+                "merge" => HeaderInherit::Merge,
+                _ => return Err(placed.invalid("add_header_inherit: on, off или merge")),
+            };
+            draft.headers_inherit_local = true;
         }
         "keepalive_timeout" => {
             if args.len() != 1 {
@@ -13104,6 +13181,325 @@ mod tests {
             text_config("http { gzip_disable '(a)\\1'; server { listen 127.0.0.1:9; root t; } }")
                 .unwrap_err();
         assert!(backref.to_string().contains("обратная ссылка"), "{backref}");
+    }
+
+    fn header_pairs(reply: &Reply) -> Vec<(String, String)> {
+        reply
+            .headers
+            .iter()
+            .map(|header| {
+                (
+                    header.name.clone(),
+                    header.value.as_static().unwrap_or("<var>").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn add_header_inherit_modes_follow_nginx_merge_order() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                add_header X-Http http;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    add_header X-Srv srv;
+                    location /default/ {}
+                    location /own/ { add_header X-Loc loc; }
+                    location /merge/ {
+                        add_header_inherit merge;
+                        add_header X-Loc loc;
+                        add_header X-Loc2 loc2;
+                    }
+                    location /merge-none/ { add_header_inherit merge; }
+                    location /off/ { add_header_inherit off; }
+                    location /off-own/ {
+                        add_header_inherit off;
+                        add_header X-Loc loc;
+                    }
+                    location /on/ {
+                        add_header_inherit on;
+                        add_header X-Loc loc;
+                    }
+                    location /on-none/ { add_header_inherit on; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let named = |name: &str| {
+            let location = config.sites[0]
+                .locations
+                .iter()
+                .find(|location| {
+                    matches!(&location.kind, super::super::LocationKind::Prefix { path, .. } if path == name)
+                })
+                .unwrap();
+            header_pairs(&location.reply)
+        };
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(named("/default/"), vec![pair("X-Srv", "srv")]);
+        assert_eq!(named("/own/"), vec![pair("X-Loc", "loc")]);
+        // nginx добавляет родительские заголовки в конец массива текущего
+        // уровня: собственные первыми, затем унаследованные (стабильный порядок).
+        assert_eq!(
+            named("/merge/"),
+            vec![
+                pair("X-Loc", "loc"),
+                pair("X-Loc2", "loc2"),
+                pair("X-Srv", "srv"),
+            ]
+        );
+        assert_eq!(named("/merge-none/"), vec![pair("X-Srv", "srv")]);
+        assert!(named("/off/").is_empty());
+        assert_eq!(named("/off-own/"), vec![pair("X-Loc", "loc")]);
+        assert_eq!(named("/on/"), vec![pair("X-Loc", "loc")]);
+        assert_eq!(named("/on-none/"), vec![pair("X-Srv", "srv")]);
+    }
+
+    #[test]
+    fn add_header_inherit_mode_is_itself_inherited() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                add_header_inherit merge;
+                add_header X-Http http;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    add_header X-Srv srv;
+                    location /a/ {}
+                    location /b/ { add_header X-B b; }
+                    location /c/ {
+                        add_header_inherit on;
+                        add_header X-C c;
+                    }
+                    location /d/ { add_header_inherit off; }
+                    location /e/ {
+                        add_header_inherit off;
+                        add_header X-E e;
+                    }
+                    location /f/ {
+                        add_header_inherit merge;
+                        add_header X-F f;
+                    }
+                    location /g/ { add_header_inherit on; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let named = |name: &str| {
+            let location = config.sites[0]
+                .locations
+                .iter()
+                .find(|location| {
+                    matches!(&location.kind, super::super::LocationKind::Prefix { path, .. } if path == name)
+                })
+                .unwrap();
+            header_pairs(&location.reply)
+        };
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(
+            named("/a/"),
+            vec![pair("X-Srv", "srv"), pair("X-Http", "http")]
+        );
+        assert_eq!(
+            named("/b/"),
+            vec![
+                pair("X-B", "b"),
+                pair("X-Srv", "srv"),
+                pair("X-Http", "http"),
+            ]
+        );
+        assert_eq!(named("/c/"), vec![pair("X-C", "c")]);
+        assert!(named("/d/").is_empty());
+        assert_eq!(named("/e/"), vec![pair("X-E", "e")]);
+        assert_eq!(
+            named("/f/"),
+            vec![
+                pair("X-F", "f"),
+                pair("X-Srv", "srv"),
+                pair("X-Http", "http"),
+            ]
+        );
+        assert_eq!(
+            named("/g/"),
+            vec![pair("X-Srv", "srv"), pair("X-Http", "http")]
+        );
+    }
+
+    #[test]
+    fn add_header_inherit_rejects_duplicates_invalid_values_and_contexts() {
+        let base = "http { server { listen 127.0.0.1:9; root t; location / {";
+        for directive in [
+            "add_header_inherit on; add_header_inherit merge;",
+            "add_header_inherit merge; add_header_inherit off;",
+        ] {
+            let error = text_config(&format!("{base} {directive} }} }} }}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("add_header_inherit повторяется"), "{error}");
+        }
+        for (directive, needle) in [
+            ("add_header_inherit;", "один аргумент"),
+            ("add_header_inherit replace;", "add_header_inherit"),
+            ("add_header_inherit merge on;", "один аргумент"),
+            ("add_header_inherit On;", "add_header_inherit"),
+        ] {
+            let error = text_config(&format!("{base} {directive} }} }} }}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(needle), "{directive} -> {error}");
+        }
+        assert!(text_config("events { add_header_inherit on; }").is_err());
+        assert!(text_config(
+            "http { server { listen 127.0.0.1:9; root t; location / { if ($uri) { add_header_inherit on; } } } }"
+        )
+        .is_err());
+        // Значение можно переопределить на дочернем уровне сколько угодно раз.
+        assert!(text_config(
+            "http { add_header_inherit merge; server { listen 127.0.0.1:9; root t; add_header_inherit on; location / { add_header_inherit merge; } } }"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn sub_filter_parser_collects_pairs_variables_and_inherited_options() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                sub_filter PARENT_R $host;
+                sub_filter ONCE_P $uri;
+                sub_filter_once off;
+                sub_filter_last_modified on;
+                sub_filter_types text/plain application/json;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    location /inherit/ {}
+                    location /own/ {
+                        sub_filter A one;
+                        sub_filter B two;
+                        sub_filter_once on;
+                        sub_filter_last_modified off;
+                        sub_filter_types text/css;
+                    }
+                    location /vars/ {
+                        sub_filter $arg_search $arg_replace;
+                        sub_filter_once off;
+                    }
+                    location /types/ {
+                        sub_filter_types text/css;
+                        sub_filter_types application/json text/css;
+                        sub_filter_types *;
+                        sub_filter_types text/xml;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let body = |name: &str| {
+            config.sites[0]
+                .locations
+                .iter()
+                .find(|location| {
+                    matches!(&location.kind, super::super::LocationKind::Prefix { path, .. } if path == name)
+                })
+                .unwrap()
+                .reply
+                .body
+                .clone()
+        };
+        let inherited = body("/inherit/");
+        let searches: Vec<&str> = inherited
+            .sub_filters
+            .iter()
+            .map(|pair| pair.search.as_static().unwrap())
+            .collect();
+        assert_eq!(searches, vec!["parent_r", "once_p"]);
+        assert!(!inherited.sub_once);
+        assert!(inherited.sub_last_modified);
+        assert!(inherited.sub_types.iter().any(|item| item == "text/plain"));
+        assert!(inherited
+            .sub_types
+            .iter()
+            .any(|item| item == "application/json"));
+        assert!(inherited.sub_types.iter().any(|item| item == "text/html"));
+
+        let own = body("/own/");
+        let searches: Vec<&str> = own
+            .sub_filters
+            .iter()
+            .map(|pair| pair.search.as_static().unwrap())
+            .collect();
+        assert_eq!(searches, vec!["a", "b"]);
+        assert!(own.sub_once);
+        assert!(!own.sub_last_modified);
+        assert_eq!(own.sub_types, vec!["text/css", "text/html"]);
+
+        let vars = body("/vars/");
+        assert_eq!(vars.sub_filters.len(), 1);
+        assert!(vars.sub_filters[0].search.as_static().is_none());
+        assert!(vars.sub_filters[0].replacement.as_static().is_none());
+
+        assert_eq!(
+            body("/types/").sub_types,
+            vec!["*".to_string(), "text/html".to_string()]
+        );
+        let defaults = text_config(
+            "http { server { listen 127.0.0.1:9; root t; location / { sub_filter a b; } } }",
+        )
+        .unwrap();
+        let plain = &defaults.sites[0].locations[0].reply.body;
+        assert!(plain.sub_once);
+        assert!(!plain.sub_last_modified);
+        assert_eq!(plain.sub_types, vec!["text/html".to_string()]);
+        assert_eq!(plain.sub_filters.len(), 1);
+    }
+
+    #[test]
+    fn sub_filter_parser_rejects_duplicates_bad_values_and_too_many_pairs() {
+        let base = "http { server { listen 127.0.0.1:9; root t; location / {";
+        for (directive, needle) in [
+            ("sub_filter_once on; sub_filter_once off;", "повторяется"),
+            (
+                "sub_filter_last_modified on; sub_filter_last_modified off;",
+                "повторяется",
+            ),
+            ("sub_filter_once maybe;", "on или off"),
+            ("sub_filter_last_modified maybe;", "on или off"),
+            ("sub_filter only_one_argument;", "строка и замена"),
+            ("sub_filter \"\" replacement;", "пустая строка"),
+            ("sub_filter a $nope;", "$nope"),
+            ("sub_filter $nope replacement;", "$nope"),
+        ] {
+            let error = text_config(&format!("{base} {directive} }} }} }}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(needle), "{directive} -> {error}");
+        }
+        assert!(text_config("events { sub_filter a b; }").is_err());
+        assert!(text_config(
+            "http { server { listen 127.0.0.1:9; root t; location / { if ($uri) { sub_filter a b; } } } }"
+        )
+        .is_err());
+        let mut pairs = String::new();
+        for index in 0..255 {
+            pairs.push_str(&format!("sub_filter p{index} r{index};\n"));
+        }
+        assert!(text_config(&format!("{base}\n{pairs} }} }} }}")).is_ok());
+        pairs.push_str("sub_filter one_too_many r;\n");
+        let error = text_config(&format!("{base}\n{pairs} }} }} }}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("255"), "{error}");
     }
 
     #[tokio::test]

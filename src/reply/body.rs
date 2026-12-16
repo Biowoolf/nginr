@@ -14,7 +14,7 @@ use crate::trace;
 
 use super::files::insert_side;
 use super::ssi::ssi_bytes;
-use super::util::{attr_i64, content_length, find_bytes, full_body, set_len};
+use super::util::{attr_i64, content_length, full_body, set_len};
 use super::OutMeta;
 
 fn apply_charset(headers: &mut HeaderMap) {
@@ -50,7 +50,7 @@ pub(super) async fn edit_body(
     edit: &BodyEdit,
     max_body: u64,
 ) -> Response<RespBody> {
-    let want_sub = edit.sub_search.is_some();
+    let want_sub = !edit.sub_filters.is_empty();
     let want_add = edit.before.is_some() || edit.after.is_some();
     let want_charset = edit.charset_utf8;
     if !want_sub && !edit.ssi && !want_add && !want_charset {
@@ -92,13 +92,22 @@ async fn edit_body_inner(
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let len = content_length(response.headers());
     let small = len.is_some_and(|size| size < max_body);
     let head = *meta.method == Method::HEAD;
-    let want_sub = edit.sub_search.is_some();
-    let scan_sub = !head && want_sub && small && media_ok(kind, &edit.sub_types);
-    let scan_ssi = !head && edit.ssi && small && media_is_html(kind);
+    let want_sub = !edit.sub_filters.is_empty();
+    // nginx `ngx_http_sub_header_filter`: фильтр включается, если пары заданы,
+    // Content-Length не ноль и тип содержимого подходит. Заголовки-валидаторы
+    // меняются сразу в header filter, ещё до того как стало известно, была ли
+    // хоть одна замена в теле.
+    let sub_eligible = want_sub && len != Some(0) && media_ok(&kind, &edit.sub_types);
+    if sub_eligible {
+        apply_sub_filter_headers(response.headers_mut(), edit.sub_last_modified);
+    }
+    let scan_sub = !head && sub_eligible && small;
+    let scan_ssi = !head && edit.ssi && small && media_is_html(&kind);
     if span.is_recording() {
         span.set_bool("scan_sub", scan_sub);
         span.set_bool("scan_ssi", scan_ssi);
@@ -153,29 +162,20 @@ async fn edit_body_inner(
         ssi_span.finish_with("complete");
     }
     if scan_sub {
-        if let Some(search) = &edit.sub_search {
-            if let Some(replacement) = edit.sub_replacement.as_static() {
-                let mut sub_span = span.start_child("body.sub_filter", trace::SpanKind::Internal);
-                let before = bytes.len();
-                let recording = sub_span.is_recording();
-                let (next, replacements, occurrences) = substitute(
-                    &bytes,
-                    search.as_bytes(),
-                    replacement.as_bytes(),
-                    edit.sub_once,
-                    recording,
-                );
-                bytes = next;
-                if recording {
-                    sub_span.set_i64("bytes_in", attr_i64(before));
-                    sub_span.set_i64("bytes_out", attr_i64(bytes.len()));
-                    sub_span.set_i64("occurrences", attr_i64(occurrences));
-                    sub_span.set_i64("replacements", attr_i64(replacements));
-                    sub_span.set_bool("once", edit.sub_once);
-                }
-                sub_span.finish_with("complete");
-            }
+        let mut sub_span = span.start_child("body.sub_filter", trace::SpanKind::Internal);
+        let before = bytes.len();
+        let recording = sub_span.is_recording();
+        let (next, replacements, occurrences) =
+            substitute(&bytes, &edit.sub_filters, edit.sub_once, recording);
+        bytes = next;
+        if recording {
+            sub_span.set_i64("bytes_in", attr_i64(before));
+            sub_span.set_i64("bytes_out", attr_i64(bytes.len()));
+            sub_span.set_i64("occurrences", attr_i64(occurrences));
+            sub_span.set_i64("replacements", attr_i64(replacements));
+            sub_span.set_bool("once", edit.sub_once);
         }
+        sub_span.finish_with("complete");
     }
     if !prefix.is_empty() || !suffix.is_empty() {
         let mut all = prefix;
@@ -194,7 +194,11 @@ async fn edit_body_inner(
 }
 fn media_ok(header_value: &str, types: &[String]) -> bool {
     let base = header_value.split(';').next().unwrap_or("").trim();
+    if base.is_empty() {
+        return false;
+    }
     base.eq_ignore_ascii_case("text/html")
+        || types.iter().any(|item| item == "*")
         || types.iter().any(|item| item.eq_ignore_ascii_case(base))
 }
 
@@ -205,6 +209,40 @@ fn media_is_html(header_value: &str) -> bool {
         .unwrap_or("")
         .trim()
         .eq_ignore_ascii_case("text/html")
+}
+
+/// `sub_filter` header filter: off/default удаляет Last-Modified и ETag,
+/// on сохраняет Last-Modified и переводит strong ETag в weak (nginx
+/// `ngx_http_weak_etag`), как бы ни закончилась замена в теле.
+fn apply_sub_filter_headers(headers: &mut HeaderMap, keep_last_modified: bool) {
+    if !keep_last_modified {
+        headers.remove(header::LAST_MODIFIED);
+        headers.remove(header::ETAG);
+        return;
+    }
+    let values: Vec<HeaderValue> = headers.get_all(header::ETAG).iter().cloned().collect();
+    if values.is_empty() {
+        return;
+    }
+    headers.remove(header::ETAG);
+    for value in values {
+        let bytes = value.as_bytes();
+        if bytes.len() > 2 && bytes.starts_with(b"W/") {
+            headers.append(header::ETAG, value);
+            continue;
+        }
+        // ngx_http_weak_etag: ETag не в кавычках (например, мусор от
+        // upstream) не ослабляется, а удаляется.
+        if bytes.first() != Some(&b'"') {
+            continue;
+        }
+        let mut weak = Vec::with_capacity(bytes.len() + 2);
+        weak.extend_from_slice(b"W/");
+        weak.extend_from_slice(bytes);
+        if let Ok(weak) = HeaderValue::from_bytes(&weak) {
+            headers.append(header::ETAG, weak);
+        }
+    }
 }
 
 fn bump_length(
@@ -244,45 +282,80 @@ fn glue(response: Response<RespBody>, prefix: Vec<u8>, suffix: Vec<u8>) -> Respo
 }
 fn substitute(
     body: &[u8],
-    search: &[u8],
-    replacement: &[u8],
+    filters: &[crate::config::SubFilter],
     once: bool,
     count_all: bool,
 ) -> (Vec<u8>, usize, usize) {
-    if search.is_empty() {
+    let mut usable: Vec<(&[u8], &[u8])> = Vec::with_capacity(filters.len());
+    for filter in filters {
+        let Some(search) = filter.search.as_static() else {
+            continue;
+        };
+        let Some(replacement) = filter.replacement.as_static() else {
+            continue;
+        };
+        // Раскрытый шаблон поиска может оказаться пустым: nginx dynamic
+        // branch пропускает такой фильтр целиком (и не считает его в once).
+        if search.is_empty() {
+            continue;
+        }
+        usable.push((search.as_bytes(), replacement.as_bytes()));
+    }
+    if usable.is_empty() {
         return (body.to_vec(), 0, 0);
     }
-    let mut out = Vec::new();
-    let mut rest = body;
-    let mut replacements = 0usize;
-    while let Some(pos) = find_bytes(rest, search) {
-        out.extend_from_slice(&rest[..pos]);
-        out.extend_from_slice(replacement);
-        rest = &rest[pos + search.len()..];
-        replacements += 1;
-        if once {
-            break;
-        }
-    }
-    out.extend_from_slice(rest);
+    let (next, replacements) = scan_replace(body, &usable, once);
     let occurrences = if once && count_all {
-        replacements + count_matches(rest, search)
+        scan_replace(body, &usable, false).1
     } else {
         replacements
     };
-    (out, replacements, occurrences)
+    (next, replacements, occurrences)
 }
 
-fn count_matches(mut rest: &[u8], search: &[u8]) -> usize {
-    if search.is_empty() {
-        return 0;
+/// Один лево-правый проход по исходному телу, как в `ngx_http_sub_parse`:
+/// в каждой позиции проверяются все пары в порядке конфигурации, побеждает
+/// первая совпавшая. Замена не сканируется повторно. При `once` каждая пара
+/// применяется не более одного раза (nginx ведёт `ctx->sub[i].data`).
+fn scan_replace(body: &[u8], filters: &[(&[u8], &[u8])], once: bool) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(body.len());
+    let mut applied = vec![false; filters.len()];
+    let mut remaining = filters.len();
+    let mut replacements = 0usize;
+    let mut index = 0usize;
+    while index < body.len() {
+        if once && remaining == 0 {
+            out.extend_from_slice(&body[index..]);
+            break;
+        }
+        let mut chosen = None;
+        for (slot, (search, _)) in filters.iter().enumerate() {
+            if once && applied[slot] {
+                continue;
+            }
+            if index + search.len() > body.len() {
+                continue;
+            }
+            if body[index..index + search.len()].eq_ignore_ascii_case(search) {
+                chosen = Some(slot);
+                break;
+            }
+        }
+        let Some(slot) = chosen else {
+            out.push(body[index]);
+            index += 1;
+            continue;
+        };
+        let (search, replacement) = filters[slot];
+        out.extend_from_slice(replacement);
+        index += search.len();
+        replacements += 1;
+        if once && !applied[slot] {
+            applied[slot] = true;
+            remaining -= 1;
+        }
     }
-    let mut count = 0usize;
-    while let Some(pos) = find_bytes(rest, search) {
-        count += 1;
-        rest = &rest[pos + search.len()..];
-    }
-    count
+    (out, replacements)
 }
 enum GluePhase {
     Prefix,

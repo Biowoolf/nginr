@@ -3761,10 +3761,23 @@ fn bake_reply_with(
     }
     out.headers = headers;
     out.body.doc_uri = req.uri.clone();
-    if out.body.sub_search.is_some() {
-        if let Ok(text) = req.expand(&out.body.sub_replacement) {
-            out.body.sub_replacement = vars::Template::literal(text);
+    if !out.body.sub_filters.is_empty() {
+        let mut baked = Vec::with_capacity(out.body.sub_filters.len());
+        for pair in &out.body.sub_filters {
+            // nginx: complex value обеих частей раскрывается на запрос;
+            // раскрытый шаблон поиска дополнительно приводится к нижнему
+            // регистру (сравнение всегда регистронезависимое).
+            let (Ok(search), Ok(replacement)) =
+                (req.expand(&pair.search), req.expand(&pair.replacement))
+            else {
+                continue;
+            };
+            baked.push(crate::config::SubFilter {
+                search: vars::Template::literal(search.to_ascii_lowercase()),
+                replacement: vars::Template::literal(replacement),
+            });
         }
+        out.body.sub_filters = baked;
     }
     (out, deferred)
 }

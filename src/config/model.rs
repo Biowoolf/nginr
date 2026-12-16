@@ -339,12 +339,23 @@ impl Default for ClientBody {
     }
 }
 
-/// Правка тела ответа: одна замена, вставка файла, charset и урезанный SSI.
+/// Пара `sub_filter`: что искать (уже приведённый к нижнему регистру шаблон)
+/// и чем заменить. Обе части могут содержать переменные; в `bake_reply` они
+/// раскрываются в литералы один раз на запрос.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubFilter {
+    pub search: crate::vars::Template,
+    pub replacement: crate::vars::Template,
+}
+
+/// Правка тела ответа: замены `sub_filter`, вставка файла, charset и урезанный SSI.
 #[derive(Debug, Clone)]
 pub struct BodyEdit {
-    pub sub_search: Option<String>,
-    pub sub_replacement: crate::vars::Template,
+    pub sub_filters: Vec<SubFilter>,
     pub sub_once: bool,
+    /// `sub_filter_last_modified on`: сохранить Last-Modified и ослабить ETag
+    /// (nginx `ngx_http_weak_etag`) вместо удаления обоих заголовков.
+    pub sub_last_modified: bool,
     pub sub_types: Vec<String>,
     pub before: Option<String>,
     pub after: Option<String>,
@@ -365,9 +376,9 @@ pub struct BodyJail {
 impl Default for BodyEdit {
     fn default() -> Self {
         Self {
-            sub_search: None,
-            sub_replacement: crate::vars::Template::literal(""),
+            sub_filters: Vec::new(),
             sub_once: true,
+            sub_last_modified: false,
             sub_types: vec!["text/html".to_string()],
             before: None,
             after: None,

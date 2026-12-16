@@ -54,8 +54,10 @@ fn single_range_and_unsatisfiable() {
 
 fn edited(search: &str, replacement: &str, once: bool, types: &[&str]) -> Reply {
     let mut reply = Reply::default();
-    reply.body.sub_search = Some(search.to_string());
-    reply.body.sub_replacement = crate::vars::Template::literal(replacement);
+    reply.body.sub_filters.push(crate::config::SubFilter {
+        search: crate::vars::Template::literal(search.to_ascii_lowercase()),
+        replacement: crate::vars::Template::literal(replacement),
+    });
     reply.body.sub_once = once;
     reply.body.sub_types = types.iter().map(|item| (*item).to_string()).collect();
     reply
@@ -130,6 +132,230 @@ async fn replacement_crlf_stays_in_the_body() {
     assert!(response.headers().get("x-injected").is_none());
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.as_ref(), b"a\r\nX-Injected: 1");
+}
+
+fn add_sub(reply: &mut Reply, search: &str, replacement: &str) {
+    reply.body.sub_filters.push(crate::config::SubFilter {
+        search: crate::vars::Template::literal(search.to_string()),
+        replacement: crate::vars::Template::literal(replacement),
+    });
+    reply.body.sub_types = vec!["text/html".to_string()];
+}
+
+fn with_validators(mut response: Response<RespBody>) -> Response<RespBody> {
+    response
+        .headers_mut()
+        .insert(header::ETAG, HeaderValue::from_static("\"strong\""));
+    response.headers_mut().insert(
+        header::LAST_MODIFIED,
+        HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    response
+}
+
+#[tokio::test]
+async fn sub_filter_multiple_pairs_scan_once_left_to_right_without_rescan() {
+    // При совпадении в одной позиции побеждает пара, заданная раньше;
+    // проход идёт по исходному телу, а не по результату предыдущей замены.
+    let mut longest_first = Reply::default();
+    add_sub(&mut longest_first, "aa", "X");
+    add_sub(&mut longest_first, "a", "Y");
+    longest_first.body.sub_once = false;
+    let out = rendered(page(b"aaa", "text/html"), &longest_first, 1024).await;
+    assert_eq!(
+        out.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"XY"
+    );
+
+    let mut shortest_first = Reply::default();
+    add_sub(&mut shortest_first, "a", "Y");
+    add_sub(&mut shortest_first, "aa", "X");
+    shortest_first.body.sub_once = false;
+    let out = rendered(page(b"aaa", "text/html"), &shortest_first, 1024).await;
+    assert_eq!(
+        out.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"YYY"
+    );
+
+    let mut chain = Reply::default();
+    add_sub(&mut chain, "foo", "bar");
+    add_sub(&mut chain, "bar", "baz");
+    chain.body.sub_once = false;
+    let out = rendered(page(b"foo bar", "text/html"), &chain, 1024).await;
+    assert_eq!(
+        out.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"bar baz"
+    );
+    let out = rendered(page(b"foo", "text/html"), &chain, 1024).await;
+    assert_eq!(
+        out.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"bar"
+    );
+
+    // once — по одному применению каждой пары, а не «только первая замена».
+    let mut once = Reply::default();
+    add_sub(&mut once, "foo", "1");
+    add_sub(&mut once, "bar", "2");
+    once.body.sub_once = true;
+    let out = rendered(page(b"foo foo bar bar", "text/html"), &once, 1024).await;
+    assert_eq!(
+        out.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"1 foo 2 bar"
+    );
+
+    // Одинаковые пары — отдельные элементы массива nginx: каждая применяется
+    // один раз, пока once не исчерпает все пары.
+    let mut duplicate = Reply::default();
+    add_sub(&mut duplicate, "x", "1");
+    add_sub(&mut duplicate, "x", "2");
+    duplicate.body.sub_once = true;
+    let out = rendered(page(b"x x x", "text/html"), &duplicate, 1024).await;
+    assert_eq!(
+        out.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"1 2 x"
+    );
+
+    let mut caseless = Reply::default();
+    add_sub(&mut caseless, "FOO", "BAR");
+    caseless.body.sub_once = false;
+    let out = rendered(page(b"foo FoO FOO", "text/html"), &caseless, 1024).await;
+    assert_eq!(
+        out.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"BAR BAR BAR"
+    );
+}
+
+#[tokio::test]
+async fn sub_filter_rewrites_validators_in_the_header_filter_like_nginx() {
+    let reply = edited("foo", "BAR", true, &["text/html"]);
+    let matched = rendered(with_validators(page(b"foo", "text/html")), &reply, 1024).await;
+    assert!(matched.headers().get(header::ETAG).is_none());
+    assert!(matched.headers().get(header::LAST_MODIFIED).is_none());
+    assert_eq!(
+        matched
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"BAR"
+    );
+
+    // nginx очищает валидаторы в header filter ещё до прохода по телу:
+    // отсутствие совпадения при off их не возвращает.
+    let missed = rendered(with_validators(page(b"zzz", "text/html")), &reply, 1024).await;
+    assert!(missed.headers().get(header::ETAG).is_none());
+    assert!(missed.headers().get(header::LAST_MODIFIED).is_none());
+    assert_eq!(
+        missed
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"zzz"
+    );
+
+    let mut on = edited("foo", "BAR", true, &["text/html"]);
+    on.body.sub_last_modified = true;
+    let matched_on = rendered(with_validators(page(b"foo", "text/html")), &on, 1024).await;
+    assert_eq!(
+        matched_on.headers().get(header::ETAG).unwrap(),
+        "W/\"strong\""
+    );
+    assert_eq!(
+        matched_on.headers().get(header::LAST_MODIFIED).unwrap(),
+        "Wed, 21 Oct 2015 07:28:00 GMT"
+    );
+    assert_eq!(
+        matched_on
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"BAR"
+    );
+    let missed_on = rendered(with_validators(page(b"zzz", "text/html")), &on, 1024).await;
+    assert_eq!(
+        missed_on.headers().get(header::ETAG).unwrap(),
+        "W/\"strong\""
+    );
+    assert_eq!(
+        missed_on.headers().get(header::LAST_MODIFIED).unwrap(),
+        "Wed, 21 Oct 2015 07:28:00 GMT"
+    );
+
+    let mut weak = with_validators(page(b"foo", "text/html"));
+    weak.headers_mut()
+        .insert(header::ETAG, HeaderValue::from_static("W/\"weak\""));
+    let weak = rendered(weak, &on, 1024).await;
+    assert_eq!(weak.headers().get(header::ETAG).unwrap(), "W/\"weak\"");
+    assert!(weak.headers().get(header::LAST_MODIFIED).is_some());
+
+    // ngx_http_weak_etag удаляет ETag, который не начинается с кавычки.
+    let mut unquoted = with_validators(page(b"foo", "text/html"));
+    unquoted
+        .headers_mut()
+        .insert(header::ETAG, HeaderValue::from_static("unquoted"));
+    let unquoted = rendered(unquoted, &on, 1024).await;
+    assert!(unquoted.headers().get(header::ETAG).is_none());
+    assert!(unquoted.headers().get(header::LAST_MODIFIED).is_some());
+
+    // Другой MIME-тип и пустое тело — фильтр не включается вообще.
+    let mut other = edited("foo", "BAR", true, &["text/plain"]);
+    other.body.sub_last_modified = false;
+    let css = rendered(with_validators(page(b"foo", "text/css")), &other, 1024).await;
+    assert_eq!(css.headers().get(header::ETAG).unwrap(), "\"strong\"");
+    assert!(css.headers().get(header::LAST_MODIFIED).is_some());
+    assert_eq!(
+        css.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"foo"
+    );
+    let empty = rendered(with_validators(page(b"", "text/html")), &reply, 1024).await;
+    assert_eq!(empty.headers().get(header::ETAG).unwrap(), "\"strong\"");
+    assert!(empty.headers().get(header::LAST_MODIFIED).is_some());
+}
+
+#[tokio::test]
+async fn sub_filter_types_wildcard_matches_any_nonempty_type_only() {
+    let reply = edited("foo", "BAR", false, &["*"]);
+    let binary = rendered(
+        with_validators(page(b"foo foo", "application/octet-stream")),
+        &reply,
+        1024,
+    )
+    .await;
+    assert!(binary.headers().get(header::ETAG).is_none());
+    assert!(binary.headers().get(header::LAST_MODIFIED).is_none());
+    assert_eq!(
+        binary
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"BAR BAR"
+    );
+    let mut missing = with_validators(page(b"foo", "text/html"));
+    missing.headers_mut().remove(header::CONTENT_TYPE);
+    let missing = rendered(missing, &reply, 1024).await;
+    assert_eq!(missing.headers().get(header::ETAG).unwrap(), "\"strong\"");
+    assert!(missing.headers().get(header::LAST_MODIFIED).is_some());
+    assert_eq!(
+        missing
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"foo"
+    );
 }
 
 #[tokio::test]
@@ -235,7 +461,6 @@ fn charset_koi8r_and_other_body_directives_do_not_start() {
         ("source_charset utf-8;", "source_charset"),
         ("charset_map koi8-r utf-8;", "charset_map"),
         ("ssi_types text/html;", "ssi_types"),
-        ("sub_filter_last_modified on;", "sub_filter_last_modified"),
         ("sub_filter a $nope;", "$nope"),
         ("add_before_body http://127.0.0.1/a;", "локальный URI"),
         ("add_before_body $uri;", "ещё не принимается"),
@@ -339,9 +564,20 @@ async fn body_filters_on_a_live_server() {
 struct Stop(tokio_util::sync::CancellationToken);
 
 async fn ask(addr: std::net::SocketAddr, path: &str) -> String {
+    ask_with(addr, path, &[]).await
+}
+
+async fn ask_with(addr: std::net::SocketAddr, path: &str, extra: &[(&str, &str)]) -> String {
     use tokio::io::AsyncWriteExt;
     let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let request = format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n");
+    for (name, value) in extra {
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
     socket.write_all(request.as_bytes()).await.unwrap();
     let buf = tokio::time::timeout(
         std::time::Duration::from_secs(8),
@@ -358,6 +594,172 @@ fn part(response: &str) -> &str {
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
         .unwrap_or("")
+}
+
+fn response_header(response: &str, name: &str) -> Option<String> {
+    let (head, _) = response.split_once("\r\n\r\n")?;
+    for line in head.split("\r\n").skip(1) {
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case(name) {
+            return Some(value.trim().to_string());
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn sub_filter_variables_expand_per_request_from_args_and_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let www = dir.path().join("www");
+    std::fs::create_dir_all(www.join("empty")).unwrap();
+    std::fs::write(www.join("index.html"), b"foo FOO food").unwrap();
+    std::fs::write(www.join("empty/page.html"), b"foo foo").unwrap();
+    let root = slash(&www);
+    let conf = format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nmap $arg_to $target {{ default default; bar MAPPED; }}\nserver {{\nlisten 127.0.0.1:0;\nroot \"{root}\";\nlocation / {{ sub_filter $arg_from $target; sub_filter_once off; sub_filter_last_modified on; }}\nlocation /empty/ {{ sub_filter $arg_unset X; sub_filter_once off; sub_filter_last_modified on; }}\n}}\n}}\n"
+    );
+    let conf_path = dir.path().join("nginx.conf");
+    std::fs::write(&conf_path, conf).unwrap();
+    let config = crate::config::load(&conf_path).unwrap();
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    let stop = Stop(shutdown);
+
+    // Раскрытый шаблон поиска тоже приводится к нижнему регистру, как в
+    // dynamic branch nginx; замена берётся из map и раскрывается на запрос.
+    let first = ask(addr, "/?from=FOO&to=bar").await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert_eq!(part(&first), "MAPPED MAPPED MAPPEDd");
+    let lower = first.to_ascii_lowercase();
+    assert!(lower.contains("etag: w/\""), "{lower}");
+    assert!(lower.contains("last-modified:"), "{lower}");
+
+    let second = ask(addr, "/?from=foo&to=nothing").await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert_eq!(part(&second), "default default defaultd");
+
+    // Переменная поиска раскрылась в пустую строку: nginx пропускает такую
+    // пару целиком, тело остаётся исходным.
+    let missing = ask(addr, "/").await;
+    assert!(missing.starts_with("HTTP/1.1 200"), "{missing}");
+    assert_eq!(part(&missing), "foo FOO food");
+
+    let unset = ask(addr, "/empty/page.html").await;
+    assert_eq!(part(&unset), "foo foo");
+    assert!(unset.to_ascii_lowercase().contains("etag: w/\""));
+
+    stop.0.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn sub_filter_last_modified_and_conditionals_on_a_live_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let www = dir.path().join("www");
+    for name in ["strip", "keep", "plain", "all"] {
+        std::fs::create_dir_all(www.join(name)).unwrap();
+        std::fs::write(www.join(name).join("page.html"), b"foo foo").unwrap();
+    }
+    let root = slash(&www);
+    let conf = format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nserver {{\nlisten 127.0.0.1:0;\nroot \"{root}\";\nlocation /strip/ {{ sub_filter foo BAR; }}\nlocation /keep/ {{ sub_filter foo BAR; sub_filter_last_modified on; }}\nlocation /plain/ {{ }}\nlocation /all/ {{ sub_filter foo BAR; sub_filter_once off; sub_filter_last_modified on; }}\n}}\n}}\n"
+    );
+    let conf_path = dir.path().join("nginx.conf");
+    std::fs::write(&conf_path, conf).unwrap();
+    let config = crate::config::load(&conf_path).unwrap();
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    let stop = Stop(shutdown);
+
+    let plain = ask(addr, "/plain/page.html").await;
+    assert_eq!(part(&plain), "foo foo");
+    let original_etag = response_header(&plain, "etag").expect("etag");
+    let original_lm = response_header(&plain, "last-modified").expect("last-modified");
+    assert!(original_etag.starts_with('"'), "{original_etag}");
+
+    let strip = ask(addr, "/strip/page.html").await;
+    assert!(strip.starts_with("HTTP/1.1 200"), "{strip}");
+    assert_eq!(part(&strip), "BAR foo");
+    assert!(response_header(&strip, "etag").is_none(), "{strip}");
+    assert!(
+        response_header(&strip, "last-modified").is_none(),
+        "{strip}"
+    );
+
+    let keep = ask(addr, "/keep/page.html").await;
+    assert!(keep.starts_with("HTTP/1.1 200"), "{keep}");
+    assert_eq!(part(&keep), "BAR foo");
+    let weak_etag = format!("W/{original_etag}");
+    assert_eq!(
+        response_header(&keep, "etag").as_deref(),
+        Some(weak_etag.as_str())
+    );
+    assert_eq!(
+        response_header(&keep, "last-modified").as_deref(),
+        Some(original_lm.as_str())
+    );
+
+    let all = ask(addr, "/all/page.html").await;
+    assert_eq!(part(&all), "BAR BAR");
+
+    // Условные запросы обрабатываются not_modified-фильтром до sub_filter:
+    // 304 сохраняет исходные strong ETag и Last-Modified.
+    let inm = ask_with(
+        addr,
+        "/strip/page.html",
+        &[("If-None-Match", original_etag.as_str())],
+    )
+    .await;
+    assert!(inm.starts_with("HTTP/1.1 304"), "{inm}");
+    assert_eq!(
+        response_header(&inm, "etag").as_deref(),
+        Some(original_etag.as_str())
+    );
+    assert_eq!(
+        response_header(&inm, "last-modified").as_deref(),
+        Some(original_lm.as_str())
+    );
+    let weak_inm = ask_with(
+        addr,
+        "/strip/page.html",
+        &[("If-None-Match", weak_etag.as_str())],
+    )
+    .await;
+    assert!(weak_inm.starts_with("HTTP/1.1 304"), "{weak_inm}");
+    let ims = ask_with(
+        addr,
+        "/keep/page.html",
+        &[("If-Modified-Since", original_lm.as_str())],
+    )
+    .await;
+    assert!(ims.starts_with("HTTP/1.1 304"), "{ims}");
+    assert_eq!(
+        response_header(&ims, "etag").as_deref(),
+        Some(original_etag.as_str())
+    );
+    let mismatch = ask_with(
+        addr,
+        "/strip/page.html",
+        &[("If-None-Match", "\"not-the-etag\"")],
+    )
+    .await;
+    assert!(mismatch.starts_with("HTTP/1.1 200"), "{mismatch}");
+    assert_eq!(part(&mismatch), "BAR foo");
+    assert!(response_header(&mismatch, "etag").is_none());
+    assert!(response_header(&mismatch, "last-modified").is_none());
+
+    stop.0.cancel();
+    task.await.unwrap();
 }
 
 fn trace_attr<'a>(span: &'a trace::SpanData, key: &str) -> Option<&'a trace::AttributeValue> {
@@ -1666,9 +2068,13 @@ async fn gunzip_precedes_sub_filter_and_gzip() {
     let plain = b"foo foo";
     let compressed = gzip_bytes(plain);
     let mut reply = gunzip_reply();
-    reply.body.sub_search = Some("foo".to_string());
-    reply.body.sub_replacement = crate::vars::Template::literal("BAR");
+    reply.body.sub_filters.push(crate::config::SubFilter {
+        search: crate::vars::Template::literal("foo"),
+        replacement: crate::vars::Template::literal("BAR"),
+    });
     reply.body.sub_types = vec!["text/plain".to_string()];
+    // on сохраняет уже ослабленный gunzip ETag; off удалил бы оба валидатора.
+    reply.body.sub_last_modified = true;
     let (status, headers, body) = run_gunzip(
         &reply,
         Method::GET,
