@@ -39,6 +39,7 @@
 ### Docs
 
 - Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите. (0e3112f)
+- Удалены хвостовые пробелы в записях журнала оптимизации об upstream keepalive.
 
 ### Security
 
@@ -50,7 +51,7 @@
 
 ### Fixed
 
-- `fail_timeout` upstream разбирается как nginx-время в миллисекундах (0/250ms, предел 365d, default10s), `max_fails` default1; удалён старый ослабленный all-failed retry..
+- `fail_timeout` upstream разбирается как nginx-время в миллисекундах (0/250ms, предел 365d, default10s), `max_fails` default1; удалён старый ослабленный all-failed retry.
 
 ## История — 2026-12-16
 
