@@ -22,6 +22,8 @@ const MAX_DEPTH: usize = 8;
 
 pub(crate) use eval::{select_geo, select_map};
 pub use eval::{Geo, GeoRange, Map, MapPrefixMask, MapRegex, Split, SplitArm};
+pub use log::render_log_with;
+pub(crate) use log::{log_msec, log_time_iso8601, log_time_local_at};
 pub use log::{sanitize_log_path, AccessValues, LogEscape, LogSnapshot};
 pub use parser::{
     compile_pattern, def_name, is_builtin, is_stream_builtin, parse_auth_template, parse_share,

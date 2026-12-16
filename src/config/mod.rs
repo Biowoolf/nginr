@@ -24,13 +24,13 @@ use legacy::{
     MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS, MIN_HEADER_BYTES,
     MIN_TIMEOUT_SECS,
 };
-pub(crate) use logs::with_request_error_log;
 #[allow(unused_imports)]
 pub use logs::ErrorLogLayer;
 pub use logs::{
     syslog_facility, syslog_severity, AccessLogDestination, AccessLogSink, ErrorLog,
     ErrorLogTarget, LogFile, LogFormat, LogLevel, SyslogServer, SyslogSink, COMBINED_LOG_FORMAT,
 };
+pub(crate) use logs::{system_hostname, with_request_error_log};
 #[allow(unused_imports)]
 pub use logs::{SYSLOG_FACILITIES, SYSLOG_SEVERITIES};
 #[allow(unused_imports)]

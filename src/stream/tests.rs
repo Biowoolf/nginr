@@ -666,7 +666,7 @@ fn return_template_parses_and_expands_stream_variables() {
         "${remote_addr",
         "${}",
         "$http_host",
-        "$upstream_addr",
+        "$host",
         "$arg_x",
     ] {
         assert!(ReturnText::parse(bad).is_err(), "{bad}");
@@ -696,7 +696,7 @@ fn return_config_validation_is_explicit() {
         "server { listen 127.0.0.1:9; return \"a\" \"b\"; }",
         "server { listen 127.0.0.1:9; return \"$unknown\"; }",
         "server { listen 127.0.0.1:9; return \"$http_host\"; }",
-        "server { listen 127.0.0.1:9; return \"$upstream_addr\"; }",
+        "server { listen 127.0.0.1:9; return \"$host\"; }",
         "server { listen 127.0.0.1:9; return \"$1\"; }",
         "server { listen 127.0.0.1:9; return \"${remote_addr\"; }",
         "return \"a\";",
@@ -2306,7 +2306,7 @@ fn stream_map_geo_include_and_forward_variable_references_work() {
         server_name: "include.test",
         sni: Some("a.example.com"),
     };
-    let mut vars = StreamVars::new(&virt.var_catalog, &context);
+    let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &context);
     vars.bind("late", "LATE".to_string());
     assert_eq!(vars.get("inc_map"), "inc-wild:LATE");
     assert_eq!(vars.get("inc_geo"), "ten");
@@ -2314,7 +2314,7 @@ fn stream_map_geo_include_and_forward_variable_references_work() {
         sni: Some("other.test"),
         ..context
     };
-    let mut vars = StreamVars::new(&virt.var_catalog, &other);
+    let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &other);
     vars.bind("late", "LATE".to_string());
     assert_eq!(vars.get("inc_map"), "inc-miss:LATE");
 }
@@ -3115,4 +3115,799 @@ async fn stream_proxy_half_close_on_idle_timeout_closes_stalled_upstream() {
     running.stop().await;
     backend.abort();
     let _ = backend.await;
+}
+
+// ---------------------------------------------------------------------------
+// P2-04h: stream log_format / access_log и финальные runtime-переменные.
+// ---------------------------------------------------------------------------
+
+fn stream_log_path(dir: &std::path::Path, name: &str) -> String {
+    dir.join(name).to_string_lossy().replace('\\', "/")
+}
+
+fn stream_log_text(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+async fn stream_wait_log_lines(path: &std::path::Path, want: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = stream_log_text(path);
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if lines.len() >= want {
+            return lines;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "нет {want} строк в {}: {text:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Секунды с миллисекундным разрешением: целая часть и ровно 3 цифры.
+fn stream_is_seconds_ms(text: &str) -> bool {
+    let Some((whole, fraction)) = text.split_once('.') else {
+        return false;
+    };
+    !whole.is_empty()
+        && whole.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction.len() == 3
+        && fraction.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `16/Dec/2026:21:36:41 +0300` (Common Log Format, локальное время).
+fn stream_is_time_local(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 26 {
+        return false;
+    }
+    if bytes[2] != b'/'
+        || bytes[6] != b'/'
+        || bytes[11] != b':'
+        || bytes[14] != b':'
+        || bytes[17] != b':'
+        || bytes[20] != b' '
+        || (bytes[21] != b'+' && bytes[21] != b'-')
+    {
+        return false;
+    }
+    if !bytes[3..6].iter().all(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    [
+        0usize, 1, 7, 8, 9, 10, 12, 13, 15, 16, 18, 19, 22, 23, 24, 25,
+    ]
+    .iter()
+    .all(|&index| bytes[index].is_ascii_digit())
+}
+
+/// `2026-12-16T21:36:41+03:00` (ISO 8601, локальное время).
+fn stream_is_iso8601(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 25 {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || (bytes[19] != b'+' && bytes[19] != b'-')
+        || bytes[22] != b':'
+    {
+        return false;
+    }
+    [
+        0usize, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 23, 24,
+    ]
+    .iter()
+    .all(|&index| bytes[index].is_ascii_digit())
+}
+
+#[test]
+fn stream_log_format_and_access_log_parser_contexts_inheritance_and_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = stream_log_path(dir.path(), "top.log");
+    let own = stream_log_path(dir.path(), "own.log");
+    let body = format!(
+        "log_format custom escape=json '$remote_addr|$status|$upstream_addr|$session_time';\n\
+         log_format plain escape=none '$remote_addr';\n\
+         access_log \"{top}\" custom;\n\
+         server {{ listen 127.0.0.1:31001; proxy_pass 127.0.0.1:9; }}\n\
+         server {{ listen 127.0.0.1:31002; proxy_pass 127.0.0.1:9; access_log \"{own}\" plain if=$status; }}\n\
+         server {{ listen 127.0.0.1:31003; proxy_pass 127.0.0.1:9; access_log off; }}\n"
+    );
+    let config = load_config(&stream_conf(&body));
+
+    // Server без собственного access_log наследует набор блока stream.
+    let inherited = &stream_virt_on(&config, 31001).access_logs;
+    assert_eq!(inherited.len(), 1);
+    assert_eq!(inherited[0].format.name, "custom");
+    assert_eq!(inherited[0].format.escape, crate::vars::LogEscape::Json);
+    assert!(inherited[0].format.template.mentions("status"));
+    assert!(inherited[0].format.template.mentions("upstream_addr"));
+    assert!(!inherited[0].format.template.mentions("uri"));
+    assert!(inherited[0].condition.is_none());
+    assert_eq!(inherited[0].path(), Some(std::path::Path::new(&top)));
+
+    // Собственный access_log заменяет унаследованный набор целиком.
+    let local = &stream_virt_on(&config, 31002).access_logs;
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].format.name, "plain");
+    assert_eq!(local[0].format.escape, crate::vars::LogEscape::None);
+    assert!(local[0].condition.is_some());
+    assert_eq!(local[0].path(), Some(std::path::Path::new(&own)));
+
+    // `access_log off` на server отменяет наследование.
+    assert!(stream_virt_on(&config, 31003).access_logs.is_empty());
+}
+
+#[test]
+fn stream_log_format_accepts_stream_map_geo_and_set_variables_and_late_declarations() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = stream_log_path(dir.path(), "map.log");
+    let body = format!(
+        "map $remote_port $mapped {{ default ok; }}\n\
+         geo $remote_addr $located {{ default here; }}\n\
+         log_format m '$mapped|$located|$local_set';\n\
+         log_format late '$remote_addr $status';\n\
+         access_log \"{log}\" m;\n\
+         server {{ listen 127.0.0.1:31004; set $local_set yes; proxy_pass 127.0.0.1:9; access_log \"{log}\" late if=$mapped$local_set; }}\n"
+    );
+    let config = load_config(&stream_conf(&body));
+    let virt = stream_virt_on(&config, 31004);
+    assert_eq!(virt.access_logs.len(), 1);
+    assert_eq!(virt.access_logs[0].format.name, "late");
+    assert!(virt.access_logs[0].format.template.mentions("remote_addr"));
+    assert!(virt.access_logs[0].condition.is_some());
+    // `late` объявлен после дочернего server, но до `access_log` в тексте —
+    // предварительный сбор форматов потока это разрешает, как и в HTTP-разборе.
+    let top = load_config(&stream_conf(&format!(
+        "log_format top '$mapped|$local_set';\nmap $remote_port $mapped {{ default ok; }}\nserver {{ listen 127.0.0.1:31005; set $local_set yes; proxy_pass 127.0.0.1:9; access_log \"{log}\" top; }}\n"
+    )));
+    let top_virt = stream_virt_on(&top, 31005);
+    assert_eq!(top_virt.access_logs.len(), 1);
+    assert!(top_virt.access_logs[0].format.template.mentions("mapped"));
+    assert!(top_virt.access_logs[0]
+        .format
+        .template
+        .mentions("local_set"));
+}
+
+#[test]
+fn stream_log_name_combined_is_user_defined_and_namespace_is_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = stream_log_path(dir.path(), "combined.log");
+    let text = stream_conf(&format!(
+        "log_format combined '$remote_addr $status';\n\
+         server {{ listen 127.0.0.1:31006; proxy_pass 127.0.0.1:9; access_log \"{log}\" combined; }}"
+    ));
+    let config = load_config(&text);
+    let sink = &stream_virt_on(&config, 31006).access_logs[0];
+    assert_eq!(sink.format.name, "combined");
+    assert!(sink.format.template.mentions("status"));
+    assert!(!sink.format.template.mentions("request"));
+
+    // HTTP-формат не виден в stream.
+    let http_only = format!(
+        "events {{}}\nhttp {{ log_format httponly '$status'; server {{ listen 127.0.0.1:31007; root t; }} }}\nstream {{ server {{ listen 127.0.0.1:31008; proxy_pass 127.0.0.1:9; access_log \"{log}\" httponly; }} }}\n"
+    );
+    let err = load_err(&http_only);
+    assert!(
+        err.contains("httponly") && err.contains("неизвестный формат"),
+        "{err}"
+    );
+
+    // Stream-формат не виден в HTTP.
+    let http_log = stream_log_path(dir.path(), "http.log");
+    let stream_only = format!(
+        "events {{}}\nhttp {{ server {{ listen 127.0.0.1:31009; root t; access_log \"{http_log}\" streamonly; }} }}\nstream {{ log_format streamonly '$remote_addr'; server {{ listen 127.0.0.1:31010; proxy_pass 127.0.0.1:9; }} }}\n"
+    );
+    let err = load_err(&stream_only);
+    assert!(
+        err.contains("streamonly") && err.contains("неизвестный формат"),
+        "{err}"
+    );
+}
+
+#[test]
+fn stream_log_format_and_access_log_reject_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = stream_log_path(dir.path(), "bad.log");
+    let cases = vec![
+        (
+            "log_format x '$host'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }"
+                .to_string(),
+            "$host",
+        ),
+        (
+            "log_format x '$uri'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "$uri",
+        ),
+        (
+            "log_format x '$request'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "$request",
+        ),
+        (
+            "log_format x '$http_user_agent'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "$http_user_agent",
+        ),
+        (
+            "log_format x '$upstream_first_byte_time'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "$upstream_first_byte_time",
+        ),
+        (
+            "log_format x '$nosuch'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "$nosuch",
+        ),
+        (
+            format!("server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\"; }}"),
+            "log format is not specified",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" nosuch; }}"),
+            "nosuch",
+        ),
+        (
+            "log_format x '$remote_addr'; log_format x '$status'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "повторяется",
+        ),
+        (
+            "server { listen 127.0.0.1:9; log_format x '$remote_addr'; proxy_pass 127.0.0.1:9; }".to_string(),
+            "log_format",
+        ),
+        (
+            "log_format x escape=weird '$remote_addr'; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "escape=default|json|none",
+        ),
+        (
+            "log_format x; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }".to_string(),
+            "пустая строка",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" x buffer=0; }}"),
+            "buffer",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" x gzip=10; }}"),
+            "gzip",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" x flush=1s; }}"),
+            "buffer",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" x if=$nosuch; }}"),
+            "$nosuch",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" x if=$host; }}"),
+            "$host",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" x; access_log off; }}"),
+            "off",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}\" x buffer=1k; access_log \"{log}\" x buffer=2k; }}"),
+            "buffer/flush/gzip",
+        ),
+        (
+            format!("log_format x '$remote_addr'; server {{ listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; access_log \"{log}$remote_addr\" x; }}"),
+            "переменные в пути",
+        ),
+    ];
+    for (body, needle) in cases {
+        let err = load_err(&stream_conf(&body));
+        assert!(
+            !err.is_empty() && err.contains(needle),
+            "body={body:?} needle={needle:?} err={err:?}"
+        );
+    }
+}
+
+#[test]
+fn stream_and_http_access_logs_share_file_buffer_settings_and_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = stream_log_path(dir.path(), "shared.log");
+    let both = |stream_buffer: &str| {
+        format!(
+            "events {{}}\n\
+             http {{ log_format h '$status'; server {{ listen 127.0.0.1:31020; root t; access_log \"{log}\" h buffer=1k flush=1s gzip=3; }} }}\n\
+             stream {{ log_format s '$status'; server {{ listen 127.0.0.1:31021; proxy_pass 127.0.0.1:9; access_log \"{log}\" s buffer={stream_buffer} flush=1s gzip=3; }} }}\n"
+        )
+    };
+    // Один и тот же путь с одинаковыми buffer/flush/gzip допустим в обоих
+    // модулях: LogFile и его буфер общие.
+    let config = load_config(&both("1k"));
+    assert_eq!(stream_virt_on(&config, 31021).access_logs.len(), 1);
+    assert_eq!(config.sites[0].reply.access_logs.len(), 1);
+
+    // Другие параметры на том же пути — ошибка конфигурации, как в nginx.
+    let err = load_err(&both("2k"));
+    assert!(err.contains("buffer/flush/gzip"), "{err}");
+}
+
+#[tokio::test]
+async fn tcp_access_log_echo_has_exact_final_variables_and_one_line() {
+    let echo = Echo::tcp(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("tcp.log");
+    let log = stream_log_path(dir.path(), "tcp.log");
+    let format = "log_format main '$remote_addr|$remote_port|$server_addr|$server_port|$protocol|$status|$bytes_sent|$bytes_received|$session_time|$upstream_addr|$upstream_bytes_sent|$upstream_bytes_received|$upstream_connect_time|$upstream_session_time|$time_local|$msec|$time_iso8601';";
+    let text = stream_conf(&format!(
+        "{format}\nserver {{\nlisten 127.0.0.1:0;\nproxy_pass {};\naccess_log \"{log}\" main;\n}}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let local = client.local_addr().unwrap();
+    let payload = b"stream-log-payload";
+    client.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, payload);
+    drop(client);
+
+    let lines = stream_wait_log_lines(&log_file, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let fields: Vec<&str> = lines[0].split('|').collect();
+    assert_eq!(fields.len(), 17, "{:?}", lines[0]);
+    let len = payload.len().to_string();
+    assert_eq!(fields[0], "127.0.0.1");
+    assert_eq!(fields[1], local.port().to_string());
+    assert_eq!(fields[2], "127.0.0.1");
+    assert_eq!(fields[3], running.addr.port().to_string());
+    assert_eq!(fields[4], "TCP");
+    assert_eq!(fields[5], "200");
+    assert_eq!(fields[6], len);
+    assert_eq!(fields[7], len);
+    assert!(stream_is_seconds_ms(fields[8]), "{:?}", fields[8]);
+    assert_eq!(fields[9], echo.addr.to_string());
+    assert_eq!(fields[10], len);
+    assert_eq!(fields[11], len);
+    assert!(stream_is_seconds_ms(fields[12]), "{:?}", fields[12]);
+    assert!(stream_is_seconds_ms(fields[13]), "{:?}", fields[13]);
+    assert!(stream_is_time_local(fields[14]), "{:?}", fields[14]);
+    assert!(stream_is_seconds_ms(fields[15]), "{:?}", fields[15]);
+    assert!(stream_is_iso8601(fields[16]), "{:?}", fields[16]);
+
+    running.stop().await;
+    assert_eq!(stream_log_text(&log_file).lines().count(), 1);
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_return_access_log_has_no_upstream_and_final_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain_file = dir.path().join("return.log");
+    let json_file = dir.path().join("return-json.log");
+    let no_up_file = dir.path().join("return-no-up.log");
+    let plain = stream_log_path(dir.path(), "return.log");
+    let json = stream_log_path(dir.path(), "return-json.log");
+    let no_up = stream_log_path(dir.path(), "return-no-up.log");
+    let plain_format = "log_format ret '$protocol|$status|$bytes_sent|$bytes_received|$upstream_addr|$upstream_bytes_sent|$upstream_bytes_received|$upstream_connect_time|$upstream_session_time';";
+    let json_format = r#"log_format ret_json escape=json '{"ua":"$upstream_addr","ct":"$upstream_connect_time","st":"$status","bs":"$bytes_sent"}';"#;
+    let text = stream_conf(&format!(
+        "{plain_format}\n{json_format}\nserver {{\nlisten 127.0.0.1:0;\nreturn \"hello\";\n\
+         access_log \"{plain}\" ret;\naccess_log \"{json}\" ret_json;\naccess_log \"{no_up}\" ret if=$upstream_addr;\n}}\n"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut got = [0u8; 5];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"hello");
+    drop(client);
+
+    let lines = stream_wait_log_lines(&plain_file, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0], "TCP|200|5|0|-|-|-|-|-");
+    let json_lines = stream_wait_log_lines(&json_file, 1).await;
+    assert_eq!(json_lines[0], r#"{"ua":"","ct":"","st":"200","bs":"5"}"#);
+    // if=$upstream_addr: значение not_found в условии — пусто, запись
+    // подавлена; файл открыт при разборе конфига, но остаётся пустым.
+    assert!(stream_log_text(&no_up_file).is_empty());
+
+    running.stop().await;
+    assert_eq!(stream_log_text(&plain_file).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn tcp_access_log_failed_connect_is_502_with_attempted_peer() {
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("failed.log");
+    let log = stream_log_path(dir.path(), "failed.log");
+    let format = "log_format failed '$status|$upstream_addr|$upstream_connect_time|$upstream_session_time|$upstream_bytes_sent|$upstream_bytes_received|$bytes_sent|$bytes_received';";
+    let text = stream_conf(&format!(
+        "{format}\nserver {{\nlisten 127.0.0.1:0;\nproxy_pass {dead};\nproxy_connect_timeout 2s;\naccess_log \"{log}\" failed;\n}}\n"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = timeout(Duration::from_secs(3), client.read_to_end(&mut buf)).await;
+    drop(client);
+
+    let lines = stream_wait_log_lines(&log_file, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let fields: Vec<&str> = lines[0].split('|').collect();
+    assert_eq!(fields.len(), 8, "{:?}", lines[0]);
+    assert_eq!(fields[0], "502");
+    assert_eq!(fields[1], dead.to_string());
+    assert_eq!(fields[2], "-");
+    assert!(stream_is_seconds_ms(fields[3]), "{:?}", fields[3]);
+    assert_eq!(&fields[4..], ["0", "0", "0", "0"]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_access_log_idle_timeout_is_200_and_written_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (_socket, _peer) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("timeout.log");
+    let log = stream_log_path(dir.path(), "timeout.log");
+    let format = "log_format idle '$status|$bytes_received|$bytes_sent|$upstream_addr|$upstream_session_time';";
+    let text = stream_conf(&format!(
+        "{format}\nserver {{\nlisten 127.0.0.1:0;\nproxy_pass {upstream};\nproxy_timeout 250ms;\naccess_log \"{log}\" idle;\n}}\n"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    timeout(Duration::from_secs(3), client.write_all(b"x"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .expect("proxy_timeout не закрыл сессию")
+        .unwrap();
+    assert!(got.is_empty());
+    drop(client);
+
+    let lines = stream_wait_log_lines(&log_file, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let fields: Vec<&str> = lines[0].split('|').collect();
+    assert_eq!(fields.len(), 5, "{:?}", lines[0]);
+    assert_eq!(fields[0], "200");
+    assert_eq!(fields[1], "1");
+    assert_eq!(fields[2], "0");
+    assert_eq!(fields[3], upstream.to_string());
+    assert!(stream_is_seconds_ms(fields[4]), "{:?}", fields[4]);
+    let seconds: f64 = fields[4].parse().unwrap();
+    assert!(seconds >= 0.2, "proxy_timeout слишком рано: {seconds}");
+
+    running.stop().await;
+    backend.abort();
+    let _ = backend.await;
+    assert_eq!(stream_log_text(&log_file).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn access_log_if_and_map_use_final_status_and_bytes() {
+    let echo = Echo::tcp(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let status_file = dir.path().join("status.log");
+    let bytes_file = dir.path().join("bytes.log");
+    let map_file = dir.path().join("map.log");
+    let early_file = dir.path().join("early.log");
+    let status_log = stream_log_path(dir.path(), "status.log");
+    let bytes_log = stream_log_path(dir.path(), "bytes.log");
+    let map_log = stream_log_path(dir.path(), "map.log");
+    let early_log = stream_log_path(dir.path(), "early.log");
+    let text = stream_conf(&format!(
+        "map $status $status_ok {{ 200 1; default 0; }}\n\
+         log_format gate '$status|$bytes_received|$bytes_sent';\n\
+         log_format early '$early|$status_ok|$status|$bytes_received';\n\
+         server {{\nlisten 127.0.0.1:0;\nset $early $status_ok;\nproxy_pass {};\n\
+         access_log \"{status_log}\" gate if=$status;\n\
+         access_log \"{bytes_log}\" gate if=$bytes_received;\n\
+         access_log \"{map_log}\" gate if=$status_ok;\n\
+         access_log \"{early_log}\" early if=$status_ok;\n}}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let payload = b"conditional-final-bytes";
+    client.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(client);
+
+    let len = payload.len();
+    let expected_gate = format!("200|{len}|{len}");
+    for file in [&status_file, &bytes_file, &map_file] {
+        let lines = stream_wait_log_lines(file, 1).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], expected_gate);
+    }
+    // $early был вычислен через map ещё в set-фазе и остался "0"; сам map в
+    // лог-фазе пересчитан по финальному $status → "1". if=$status_ok тоже
+    // видит финальное значение (иначе файл был бы пуст).
+    let early_lines = stream_wait_log_lines(&early_file, 1).await;
+    assert_eq!(early_lines[0], format!("0|1|200|{len}"));
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_access_log_concurrent_sessions_stay_intact_across_multiple_sinks() {
+    let echo = Echo::tcp(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let a_file = dir.path().join("a.log");
+    let b_file = dir.path().join("b.log");
+    let a_log = stream_log_path(dir.path(), "a.log");
+    let b_log = stream_log_path(dir.path(), "b.log");
+    let text = stream_conf(&format!(
+        "log_format many '$remote_port|$bytes_received|$status';\n\
+         server {{\nlisten 127.0.0.1:0;\nproxy_pass {};\n\
+         access_log \"{a_log}\" many;\naccess_log \"{b_log}\" many;\n}}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(12));
+    let mut tasks = Vec::new();
+    for index in 0..12 {
+        let addr = running.addr;
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            let payload = format!("concurrent-{index:02}");
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let port = client.local_addr().unwrap().port();
+            client.write_all(payload.as_bytes()).await.unwrap();
+            let mut got = vec![0u8; payload.len()];
+            timeout(Duration::from_secs(3), client.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, payload.as_bytes());
+            // Держим все соединения открытыми одновременно, чтобы локальные
+            // порты гарантированно различались и сессии пересекались.
+            barrier.wait().await;
+            drop(client);
+            port
+        }));
+    }
+    let mut ports = std::collections::HashSet::new();
+    for task in tasks {
+        assert!(
+            ports.insert(task.await.unwrap()),
+            "порты клиентов повторились"
+        );
+    }
+    assert_eq!(ports.len(), 12);
+
+    for file in [&a_file, &b_file] {
+        let lines = stream_wait_log_lines(file, 12).await;
+        assert_eq!(lines.len(), 12, "{lines:?}");
+        let mut seen = std::collections::HashSet::new();
+        for line in &lines {
+            let fields: Vec<&str> = line.split('|').collect();
+            assert_eq!(fields.len(), 3, "{line:?}");
+            assert_eq!(fields[1], "13", "{line:?}");
+            assert_eq!(fields[2], "200", "{line:?}");
+            let port: u16 = fields[0].parse().unwrap();
+            assert!(seen.insert(port), "дубликат строки/порта: {line:?}");
+        }
+        assert_eq!(seen, ports);
+    }
+
+    running.stop().await;
+    assert_eq!(stream_log_text(&a_file).lines().count(), 12);
+    assert_eq!(stream_log_text(&b_file).lines().count(), 12);
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_access_log_reuses_buffer_flush_timer_and_gzip() {
+    use std::io::Read as _;
+
+    let echo = Echo::tcp(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let plain_file = dir.path().join("plain.log");
+    let gzip_file = dir.path().join("gzip.log");
+    let plain_log = stream_log_path(dir.path(), "plain.log");
+    let gzip_log = stream_log_path(dir.path(), "gzip.log");
+    let text = stream_conf(&format!(
+        "log_format buffered '$remote_addr|$status|$bytes_sent|$bytes_received';\n\
+         server {{\nlisten 127.0.0.1:0;\nproxy_pass {};\n\
+         access_log \"{plain_log}\" buffered buffer=256 flush=100ms;\n\
+         access_log \"{gzip_log}\" buffered buffer=256 gzip;\n}}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let payload = b"buffer-test";
+    client.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(client);
+
+    // flush=100ms срабатывает без остановки сервера (таймер общего LogFile).
+    let lines = stream_wait_log_lines(&plain_file, 1).await;
+    assert_eq!(
+        lines[0],
+        format!("127.0.0.1|200|{}|{}", payload.len(), payload.len())
+    );
+    // gzip+буфер без flush остаётся в памяти до штатной остановки; после
+    // остановки буфер сбрасывается gzip-потоком, который можно распаковать.
+    running.stop().await;
+    let bytes = std::fs::read(&gzip_file).unwrap();
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes.as_slice());
+    let mut decoded = String::new();
+    decoder.read_to_string(&mut decoded).unwrap();
+    assert_eq!(decoded.lines().count(), 1, "{decoded:?}");
+    assert_eq!(
+        decoded.trim_end(),
+        format!("127.0.0.1|200|{}|{}", payload.len(), payload.len())
+    );
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_dynamic_proxy_pass_access_log_records_selected_peer() {
+    let echo = Echo::tcp(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("dynamic.log");
+    let log = stream_log_path(dir.path(), "dynamic.log");
+    let text = stream_conf(&format!(
+        "map $remote_port $dest {{ default {}; }}\n\
+         log_format dyn '$status|$upstream_addr|$upstream_connect_time|$bytes_received';\n\
+         server {{\nlisten 127.0.0.1:0;\nproxy_pass $dest;\naccess_log \"{log}\" dyn;\n}}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    roundtrip(running.addr, b"dynamic-log").await;
+    // roundtrip возвращает управление после чтения ответа, но соединение ещё
+    // открыто; закрываем клиента новым соединением с явным drop.
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    client.write_all(b"dynamic-log-2").await.unwrap();
+    let mut got = vec![0u8; 13];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(client);
+
+    let lines = stream_wait_log_lines(&log_file, 2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        let fields: Vec<&str> = line.split('|').collect();
+        assert_eq!(fields.len(), 4, "{line:?}");
+        assert_eq!(fields[0], "200");
+        assert_eq!(fields[1], echo.addr.to_string());
+        assert!(stream_is_seconds_ms(fields[2]), "{:?}", fields[2]);
+        assert_ne!(fields[2], "-");
+    }
+    assert!(lines.iter().any(|line| line.ends_with("|11")));
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn udp_access_log_is_emitted_per_datagram_with_protocol_udp() {
+    let echo = Echo::udp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("udp.log");
+    let log = stream_log_path(dir.path(), "udp.log");
+    let text = stream_conf(&format!(
+        "log_format udp '$protocol|$status|$bytes_sent|$bytes_received|$upstream_addr|$upstream_bytes_sent|$upstream_bytes_received|$upstream_connect_time|$upstream_session_time';\n\
+         server {{\nlisten 127.0.0.1:0 udp;\nproxy_pass {};\naccess_log \"{log}\" udp;\n}}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 128];
+    for payload in [&b"one"[..], &b"a-longer-datagram"[..]] {
+        socket.send_to(payload, running.addr).await.unwrap();
+        let (n, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], payload);
+    }
+    let lines = stream_wait_log_lines(&log_file, 2).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let expected_lengths = ["3", "17"];
+    for (line, expected) in lines.iter().zip(expected_lengths) {
+        let fields: Vec<&str> = line.split('|').collect();
+        assert_eq!(fields.len(), 9, "{line:?}");
+        assert_eq!(fields[0], "UDP");
+        assert_eq!(fields[1], "200");
+        assert_eq!(fields[2], expected, "{line:?}");
+        assert_eq!(fields[3], expected, "{line:?}");
+        assert_eq!(fields[4], echo.addr.to_string());
+        assert_eq!(fields[5], expected, "{line:?}");
+        assert_eq!(fields[6], expected, "{line:?}");
+        assert!(stream_is_seconds_ms(fields[7]), "{:?}", fields[7]);
+        assert!(stream_is_seconds_ms(fields[8]), "{:?}", fields[8]);
+    }
+    // Каждый датаграмм — отдельный «сеанс» в текущей модели: счётчики не
+    // накапливаются между датаграммами (в отличие от UDP-сессии nginx).
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_access_log_reuses_syslog_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let syslog_addr = receiver.local_addr().unwrap();
+    let log_format = "log_format sys '$status|$protocol|$bytes_received';";
+    let text = stream_conf(&format!(
+        "{log_format}\nserver {{\nlisten 127.0.0.1:0;\nreturn \"ok\";\n\
+         access_log syslog:server={syslog_addr},tag=streamlog sys;\n}}\n"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut got = [0u8; 2];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"ok");
+    drop(client);
+
+    let mut buf = [0u8; 1024];
+    let (n, _) = timeout(Duration::from_secs(3), receiver.recv_from(&mut buf))
+        .await
+        .expect("syslog access_log не отправлен")
+        .unwrap();
+    let message = String::from_utf8_lossy(&buf[..n]);
+    // facility local7 (23) * 8 + severity info (6) = 190.
+    assert!(message.starts_with("<190>"), "{message:?}");
+    assert!(message.contains(" streamlog: "), "{message:?}");
+    assert!(message.ends_with("streamlog: 200|TCP|0"), "{message:?}");
+    running.stop().await;
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stream_tls_handshake_failure_is_logged_as_500() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "log-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "log", &["localhost"]);
+    let log_file = dir.path().join("tls-fail.log");
+    let log = stream_log_path(dir.path(), "tls-fail.log");
+    let text = stream_conf(&format!(
+        "log_format tls '$status|$protocol|$bytes_sent|$bytes_received|$remote_addr';\n\
+         server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\n\
+         ssl_handshake_timeout 2s;\nreturn \"never\";\naccess_log \"{log}\" tls;\n}}\n",
+        tls_path(&cert),
+        tls_path(&key)
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let _ = client.write_all(b"this is not a TLS ClientHello\r\n").await;
+    let mut buf = Vec::new();
+    let _ = timeout(Duration::from_secs(3), client.read_to_end(&mut buf)).await;
+    drop(client);
+
+    let lines = stream_wait_log_lines(&log_file, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0], "500|TCP|0|0|127.0.0.1");
+    running.stop().await;
 }

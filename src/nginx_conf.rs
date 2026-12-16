@@ -991,6 +991,7 @@ fn parse_log_format(
     args: &[String],
     placed: &Placed,
     known: &HashSet<String>,
+    stream: bool,
 ) -> Result<Arc<LogFormat>, ConfigError> {
     let Some(name) = args.first() else {
         return Err(placed.invalid("log_format: имя формата"));
@@ -1015,8 +1016,12 @@ fn parse_log_format(
         return Err(placed.invalid("log_format: пустая строка формата"));
     }
     let joined = rest.concat();
-    let template = vars::parse_template(&joined, false, known)
-        .map_err(|err| placed.invalid(format!("log_format {name}: {err}")))?;
+    let template = if stream {
+        vars::parse_stream_template(&joined, false, known)
+    } else {
+        vars::parse_template(&joined, false, known)
+    }
+    .map_err(|err| placed.invalid(format!("log_format {name}: {err}")))?;
     Ok(Arc::new(LogFormat {
         name: name.clone(),
         template,
@@ -1058,6 +1063,61 @@ fn apply_access_log(
     limits: &mut Limits,
     known: &HashSet<String>,
 ) -> Result<(), ConfigError> {
+    // Форматы HTTP живут в общем `limits.log_formats` (включая встроенный
+    // combined). Копия карты нужна, чтобы дальше заимствовать `limits`
+    // изменяемо для общего обработчика файлов.
+    let formats = limits.log_formats.clone();
+    apply_access_log_with(
+        args,
+        placed,
+        &mut draft.access_logs,
+        &mut draft.access_log_own,
+        limits,
+        &formats,
+        known,
+        Some("combined"),
+        false,
+    )
+}
+
+fn apply_stream_access_log(
+    args: &[String],
+    placed: &Placed,
+    draft: &mut StreamDraft,
+    limits: &mut Limits,
+    formats: &HashMap<String, Arc<LogFormat>>,
+    known: &HashSet<String>,
+) -> Result<(), ConfigError> {
+    apply_access_log_with(
+        args,
+        placed,
+        &mut draft.access_logs,
+        &mut draft.access_log_own,
+        limits,
+        formats,
+        known,
+        // В nginx stream нет встроенного формата combined: второй аргумент
+        // (имя формата) обязателен, иначе "log format is not specified".
+        None,
+        true,
+    )
+}
+
+/// Общий разбор `access_log` для HTTP и stream: `off`, syslog, файл,
+/// buffer/gzip/flush, `if=`. Отличия только в таблице форматов, наборе
+/// известных переменных и обязательности имени формата.
+#[allow(clippy::too_many_arguments)]
+fn apply_access_log_with(
+    args: &[String],
+    placed: &Placed,
+    logs: &mut Option<Vec<Arc<AccessLogSink>>>,
+    own: &mut bool,
+    limits: &mut Limits,
+    formats: &HashMap<String, Arc<LogFormat>>,
+    known: &HashSet<String>,
+    default_format: Option<&'static str>,
+    stream: bool,
+) -> Result<(), ConfigError> {
     if args.is_empty() {
         return Err(placed.invalid("access_log: путь или off"));
     }
@@ -1065,16 +1125,11 @@ fn apply_access_log(
         if args.len() != 1 {
             return Err(placed.invalid("access_log: off не сочетается с параметрами"));
         }
-        if draft.access_log_own
-            && draft
-                .access_logs
-                .as_ref()
-                .is_some_and(|sinks| !sinks.is_empty())
-        {
+        if *own && logs.as_ref().is_some_and(|sinks| !sinks.is_empty()) {
             return Err(placed.invalid("access_log off вместе с другими access_log"));
         }
-        draft.access_logs = Some(Vec::new());
-        draft.access_log_own = true;
+        *logs = Some(Vec::new());
+        *own = true;
         return Ok(());
     }
     let syslog = if args[0].starts_with("syslog:") {
@@ -1090,15 +1145,18 @@ fn apply_access_log(
         }
         Some(Path::new(&args[0]))
     };
-    let mut format_name = "combined";
+    let mut format_name = default_format;
     let mut index = 1;
     // nginx всегда считает второй аргумент именем формата: параметры без
     // формата (`access_log path buffer=...`) — это неизвестный формат.
     if let Some(candidate) = args.get(index) {
-        format_name = candidate.as_str();
+        format_name = Some(candidate.as_str());
         index += 1;
     }
-    let Some(format) = limits.log_formats.get(format_name).cloned() else {
+    let Some(format_name) = format_name else {
+        return Err(placed.invalid("access_log: не задан формат (log format is not specified)"));
+    };
+    let Some(format) = formats.get(format_name).cloned() else {
         return Err(placed.invalid(format!("access_log: неизвестный формат {format_name}")));
     };
     let mut buffer_size: Option<u64> = None;
@@ -1137,10 +1195,13 @@ fn apply_access_log(
             continue;
         }
         if let Some(value) = arg.strip_prefix("if=") {
-            condition = Some(
+            let parsed = if stream {
+                vars::parse_stream_template(value, false, known)
+            } else {
                 vars::parse_template(value, false, known)
-                    .map_err(|err| placed.invalid(format!("access_log if: {err}")))?,
-            );
+            };
+            condition =
+                Some(parsed.map_err(|err| placed.invalid(format!("access_log if: {err}")))?);
             continue;
         }
         return Err(placed.invalid(format!("access_log: неизвестный параметр {arg}")));
@@ -1160,7 +1221,8 @@ fn apply_access_log(
             return Err(placed.invalid("access_log: logs to syslog cannot be buffered"));
         }
         push_access_log_sink(
-            draft,
+            logs,
+            own,
             AccessLogSink {
                 format,
                 destination: AccessLogDestination::Syslog(syslog),
@@ -1185,7 +1247,8 @@ fn apply_access_log(
             })?;
     }
     push_access_log_sink(
-        draft,
+        logs,
+        own,
         AccessLogSink {
             format,
             destination: AccessLogDestination::File {
@@ -1200,15 +1263,16 @@ fn apply_access_log(
 
 /// Добавить приёмник в текущий контекст. Первый собственный `access_log`
 /// отменяет наследование; несколько директив на одном уровне копятся.
-fn push_access_log_sink(draft: &mut ReplyDraft, sink: AccessLogSink) {
-    if !draft.access_log_own {
-        draft.access_logs = Some(Vec::new());
-        draft.access_log_own = true;
+fn push_access_log_sink(
+    logs: &mut Option<Vec<Arc<AccessLogSink>>>,
+    own: &mut bool,
+    sink: AccessLogSink,
+) {
+    if !*own {
+        *logs = Some(Vec::new());
+        *own = true;
     }
-    draft
-        .access_logs
-        .get_or_insert_with(Vec::new)
-        .push(Arc::new(sink));
+    logs.get_or_insert_with(Vec::new).push(Arc::new(sink));
 }
 
 /// `syslog:server=address[,facility=...][,severity=...][,tag=...][,nohostname]`
@@ -1474,7 +1538,7 @@ fn parse_http(
         if let Stmt::Dir { name, args, .. } = stmt {
             if name == "log_format" {
                 let placed = place_of(stmt);
-                let format = parse_log_format(args, &placed, &log_known)?;
+                let format = parse_log_format(args, &placed, &log_known, false)?;
                 if limits.log_formats.contains_key(&format.name) {
                     return Err(placed.invalid(format!("log_format {} повторяется", format.name)));
                 }
@@ -10275,6 +10339,11 @@ struct StreamDraft {
     handshake_timeout_here: bool,
     /// Клиентский TLS для `proxy_ssl on` (stream/server).
     proxy_tls: StreamClientTlsDraft,
+    /// `access_log` уровня stream/server: `None` — наследовать, `Some`
+    /// замещает унаследованный набор целиком; пустой вектор — `off`.
+    access_logs: Option<Vec<Arc<AccessLogSink>>>,
+    /// Были ли уже директивы `access_log` именно на этом уровне.
+    access_log_own: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -10347,6 +10416,8 @@ fn fresh_stream() -> StreamDraft {
         handshake_timeout: None,
         handshake_timeout_here: false,
         proxy_tls: StreamClientTlsDraft::default(),
+        access_logs: None,
+        access_log_own: false,
     }
 }
 
@@ -10368,6 +10439,7 @@ fn child_stream(parent: &StreamDraft) -> StreamDraft {
     child.alpn_here = false;
     child.handshake_timeout_here = false;
     child.proxy_tls.seen.clear();
+    child.access_log_own = false;
     child
 }
 
@@ -10804,12 +10876,34 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
     collect_var_names(body, &mut known);
     let mut owners: HashMap<String, &'static str> = HashMap::new();
     let mut catalog = StreamVarsCatalog::default();
+    // `log_format` в nginx имеет контекст только stream (не server) и живёт
+    // в собственном пространстве имён: HTTP-форматы (включая встроенный
+    // combined) stream не видит и наоборот. Как и в HTTP-разборе проекта,
+    // форматы собираются заранее, чтобы `access_log` мог ссылаться на
+    // объявленный ниже формат.
+    let mut formats: HashMap<String, Arc<LogFormat>> = HashMap::new();
+    for stmt in body {
+        if let Stmt::Dir { name, args, .. } = stmt {
+            if name == "log_format" {
+                let placed = place_of(stmt);
+                let format = parse_log_format(args, &placed, &known, true)?;
+                if formats.contains_key(&format.name) {
+                    return Err(placed.invalid(format!("log_format {} повторяется", format.name)));
+                }
+                formats.insert(format.name.clone(), format);
+            }
+        }
+    }
     for stmt in body {
         let placed = place_of(stmt);
         if let Some(err) = unready_stmt(stmt) {
             return Err(err);
         }
         match stmt {
+            Stmt::Dir { name, .. } if name == "log_format" => {}
+            Stmt::Dir { name, args, .. } if name == "access_log" => {
+                apply_stream_access_log(args, &placed, &mut draft, limits, &formats, &known)?;
+            }
             Stmt::Dir { name, args, .. } if name == "limit_conn_zone" => {
                 // В stream переменных-http нет: ключ проверяется только по
                 // встроенным переменным адреса.
@@ -10898,6 +10992,7 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
                     &known,
                     &mut owners,
                     &catalog,
+                    &formats,
                 )?;
                 push_stream_server(&mut specs, &mut tls_drafts, built, &placed)?;
             }
@@ -10923,6 +11018,7 @@ fn parse_stream_server(
     known: &HashSet<String>,
     owners: &mut HashMap<String, &'static str>,
     catalog: &Arc<StreamVarsCatalog>,
+    formats: &HashMap<String, Arc<LogFormat>>,
 ) -> Result<StreamBuilt, ConfigError> {
     let mut draft = child_stream(parent);
     let mut listens = Vec::new();
@@ -10964,6 +11060,9 @@ fn parse_stream_server(
             }
             Stmt::Dir { name, args, .. } if name == "set" => {
                 sets.push(parse_stream_set(args, &placed, known, owners)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "access_log" => {
+                apply_stream_access_log(args, &placed, &mut draft, limits, formats, known)?;
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) || stream_unready(name) => {
                 apply_stream(name, args, &placed, base, limits, &mut draft)?;
@@ -11058,6 +11157,7 @@ fn parse_stream_server(
             .unwrap_or_else(|| Duration::from_secs(60)),
         sets,
         var_catalog: Arc::clone(catalog),
+        access_logs: draft.access_logs.clone().unwrap_or_default(),
     };
     Ok(StreamBuilt {
         listens,

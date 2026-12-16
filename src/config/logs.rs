@@ -779,7 +779,7 @@ impl SyslogSink {
 /// Имя хоста, которое nginx кладёт в заголовок (`cycle->hostname` из
 /// gethostname()). Без libc/unsafe: ядро Linux отдаёт его в /proc, Windows —
 /// в COMPUTERNAME; fallback — localhost.
-fn system_hostname() -> String {
+pub(crate) fn system_hostname() -> String {
     fn from_file(path: &str) -> Option<String> {
         std::fs::read_to_string(path)
             .ok()
@@ -864,9 +864,16 @@ impl AccessLogSink {
         let Some(line) = line else {
             return;
         };
+        self.write_line(&line);
+    }
+
+    /// Записать уже отрисованную строку в выбранный приёмник. Общий путь для
+    /// HTTP- и stream-логов: буфер/gzip/flush файла и syslog ведут себя
+    /// одинаково.
+    pub fn write_line(&self, line: &str) {
         match &self.destination {
-            AccessLogDestination::File { file, .. } => file.write_access_line(&line),
-            AccessLogDestination::Syslog(sink) => sink.send(&line),
+            AccessLogDestination::File { file, .. } => file.write_access_line(line),
+            AccessLogDestination::Syslog(sink) => sink.send(line),
         }
     }
 
@@ -1064,6 +1071,13 @@ impl Config {
         for endpoint in &self.others {
             for site in &endpoint.sites {
                 flush_site(site);
+            }
+        }
+        for spec in &self.stream.specs {
+            for seat in &spec.seats {
+                for sink in &seat.virt.access_logs {
+                    sink.flush();
+                }
             }
         }
     }

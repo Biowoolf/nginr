@@ -148,7 +148,14 @@ pub fn sanitize_log_path(value: &str) -> String {
 }
 
 pub(super) fn log_time_local() -> String {
-    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    log_time_local_at(
+        time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
+    )
+}
+
+/// `$time_local` для уже снятого момента времени. Один снимок времени
+/// используется всеми временными переменными одной строки access-лога.
+pub(crate) fn log_time_local_at(now: time::OffsetDateTime) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -168,6 +175,76 @@ pub(super) fn log_time_local() -> String {
         minutes / 60,
         minutes % 60,
     )
+}
+
+/// `$time_iso8601`: локальное время с смещением, например
+/// `2015-10-21T13:21:34+03:00`.
+pub(crate) fn log_time_iso8601(now: time::OffsetDateTime) -> String {
+    let minutes = now.offset().whole_minutes();
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.unsigned_abs();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        sign,
+        minutes / 60,
+        minutes % 60,
+    )
+}
+
+/// `$msec`: секунды эпохи с миллисекундным разрешением.
+pub(crate) fn log_msec(now: time::OffsetDateTime) -> String {
+    format!("{}.{:03}", now.unix_timestamp(), now.millisecond())
+}
+
+/// Отрисовать `log_format` с nginx-семантикой «переменная не найдена»:
+/// для `escape=default` такая переменная становится `-`, для `json`/`none`
+/// даёт пустую строку. В отличие от `Req::expand_log` (историческое
+/// поведение HTTP) уже найденное пустое значение не превращается в `-`.
+/// HTTP-лог этой функцией не пользуется, поэтому его вывод не меняется.
+pub fn render_log_with<F>(
+    template: &Template,
+    escape: LogEscape,
+    mut lookup: F,
+) -> Result<String, ()>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut out = String::new();
+    for piece in &template.pieces {
+        let part = match piece {
+            Piece::Text(text) => {
+                if out.len().saturating_add(text.len()) > MAX_EXPAND {
+                    return Err(());
+                }
+                out.push_str(text);
+                continue;
+            }
+            Piece::Var(name) => match lookup(name) {
+                None => {
+                    if escape == LogEscape::Default {
+                        "-".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+                Some(value) => escape_log(&value, escape),
+            },
+            // В log_format захваты запрещены парсером; шаблон с ними сюда
+            // попасть не должен.
+            Piece::Capture(_) => return Err(()),
+        };
+        if out.len().saturating_add(part.len()) > MAX_EXPAND {
+            return Err(());
+        }
+        out.push_str(&part);
+    }
+    Ok(out)
 }
 
 /// `$remote_user` — имя пользователя из `Authorization: Basic`.

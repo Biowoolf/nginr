@@ -1,4 +1,6 @@
-use super::variables::{apply_sets, resolve_dynamic_pass};
+use super::variables::{
+    apply_sets, emit_access_log, resolve_dynamic_pass, StreamVars, UpstreamAttempt,
+};
 use super::*;
 
 pub(super) const MAX_DATAGRAM: usize = 64 * 1024;
@@ -40,6 +42,37 @@ pub async fn run_udp(
     span.finish_with(result.end.outcome);
 }
 
+/// Результат обработки одного датаграммного «сеанса». В этой реализации
+/// UDP-датаграммы независимы (нет постоянной сессии по адресу клиента), как и
+/// в `forward_udp`; access_log пишется после обработки каждой датаграммы.
+/// Поэтому `$bytes_*` и времена относятся к одной датаграмме, а не ко всей
+/// последовательности пакетов одного UDP-клиента, как в nginx.
+#[derive(Default)]
+pub(super) struct UdpOutcome {
+    status: u16,
+    /// Байты для upload/download rate-лимитов (как раньше): отправленные
+    /// upstream и доставленные клиенту.
+    rate_tx: u64,
+    rate_rx: u64,
+    /// `$bytes_sent` — доставлено клиенту.
+    log_bytes_sent: u64,
+    /// `$bytes_received` — получено от клиента (размер датаграммы).
+    log_bytes_received: u64,
+    attempts: Vec<UpstreamAttempt>,
+    vars: Option<StreamVars>,
+    logs: Option<Vec<Arc<AccessLogSink>>>,
+}
+
+impl UdpOutcome {
+    fn new(status: u16, received: u64) -> Self {
+        Self {
+            status,
+            log_bytes_received: received,
+            ..Self::default()
+        }
+    }
+}
+
 pub(super) async fn run_udp_worker(
     socket: Arc<UdpSocket>,
     meta: Meta,
@@ -51,6 +84,7 @@ pub(super) async fn run_udp_worker(
     let mut bytes_tx = 0u64;
     let mut bytes_rx = 0u64;
     let mut datagrams = 0u64;
+    let local = socket.local_addr().ok();
     // nginx применяет оба rate-лимита и к UDP: датаграмма не дробится, но
     // следующий приём из сокета задерживается на её размер / rate. Держим общий
     // для направлений момент, раньше которого нельзя читать следующую
@@ -107,7 +141,25 @@ pub(super) async fn run_udp_worker(
             };
         };
         let _busy = Busy::enter(&active);
-        let (tx, rx) = forward_udp(&socket, peer, &payload, &meta, &shutdown).await;
+        let started = Instant::now();
+        let mut outcome = forward_udp(&socket, peer, &payload, &meta, &shutdown).await;
+        let finished = Instant::now();
+        emit_access_log(
+            outcome.vars.take().map(|vars| (vars, outcome.logs.take())),
+            &meta,
+            peer,
+            local,
+            None,
+            "UDP",
+            outcome.status,
+            outcome.log_bytes_sent,
+            outcome.log_bytes_received,
+            std::mem::take(&mut outcome.attempts),
+            started,
+            finished,
+        );
+        let tx = outcome.rate_tx;
+        let rx = outcome.rate_rx;
         let now = tokio::time::Instant::now();
         if upload_rate > 0 && tx > 0 {
             upload_ready = upload_ready.max(now) + udp_delay(tx, upload_rate);
@@ -127,41 +179,70 @@ pub(super) async fn forward_udp(
     payload: &[u8],
     meta: &Meta,
     shutdown: &CancellationToken,
-) -> (u64, u64) {
+) -> UdpOutcome {
+    let received = payload.len() as u64;
     if meta.seats.is_empty() || payload.len() >= MAX_DATAGRAM {
-        return (0, 0);
+        return UdpOutcome::new(500, received);
     }
     let virt = select_seat(&meta.seats, None).virt.clone();
-    let Some(_guard) = admit(&virt, peer.ip(), &HeaderMap::new()) else {
-        return (0, 0);
+    let _guard = match admit(&virt, peer.ip(), &HeaderMap::new()) {
+        Ok(guard) => guard,
+        Err(status) => {
+            // Как TCP: allow/deny — 403, limit_conn — 503; лог-фаза идёт по
+            // default server этого listen (переменные ещё не создавались).
+            return UdpOutcome::new(status, received);
+        }
     };
+    let local = socket.local_addr().ok();
     let context = ReturnContext {
         peer,
-        local: socket.local_addr().ok(),
+        local,
         server_name: virt.names.first().map(String::as_str).unwrap_or(""),
         sni: None,
     };
     // UDP в этой реализации обрабатывает датаграммы независимо, поэтому
     // set/map/geo вычисляются для каждой датаграммы (эквивалент сессии).
-    let Ok(mut variables) = apply_sets(&virt.var_catalog, &virt.sets, &context) else {
-        return (0, 0);
+    let mut variables = match apply_sets(Arc::clone(&virt.var_catalog), &virt.sets, &context) {
+        Ok(variables) => variables,
+        Err(()) => {
+            let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &context);
+            vars.set_protocol("UDP");
+            let mut outcome = UdpOutcome::new(500, received);
+            outcome.vars = Some(vars);
+            outcome.logs = Some(virt.access_logs.clone());
+            return outcome;
+        }
     };
+    variables.set_protocol("UDP");
     if let Some(reply) = &virt.reply {
         let bytes = reply.expand_with(&mut variables);
+        let mut outcome = UdpOutcome::new(200, received);
+        outcome.vars = Some(variables);
+        outcome.logs = Some(virt.access_logs.clone());
         if bytes.is_empty() {
-            return (0, 0);
+            return outcome;
         }
         let delivered = socket.send_to(&bytes, peer).await.is_ok();
-        return (0, if delivered { bytes.len() as u64 } else { 0 });
+        if delivered {
+            outcome.rate_rx = bytes.len() as u64;
+            outcome.log_bytes_sent = bytes.len() as u64;
+        }
+        return outcome;
     }
     let Some(configured_pass) = &virt.pass else {
-        return (0, 0);
+        let mut outcome = UdpOutcome::new(500, received);
+        outcome.vars = Some(variables);
+        outcome.logs = Some(virt.access_logs.clone());
+        return outcome;
     };
     let dynamic_pass;
     let pass = match configured_pass {
         Pass::Dynamic(template) => {
             let Ok(text) = variables.expand(template) else {
-                return (0, 0);
+                let mut outcome = UdpOutcome::new(500, received);
+                outcome.vars = Some(variables);
+                outcome.logs = Some(virt.access_logs.clone());
+                return outcome;
             };
             match resolve_dynamic_pass(&text) {
                 Ok(resolved) => {
@@ -173,36 +254,78 @@ pub(super) async fn forward_udp(
                         upstream = %text,
                         "stream dynamic proxy_pass: ожидается литеральный IP:port или unix:path"
                     );
-                    return (0, 0);
+                    let mut outcome = UdpOutcome::new(500, received);
+                    outcome.vars = Some(variables);
+                    outcome.logs = Some(virt.access_logs.clone());
+                    return outcome;
                 }
             }
         }
         pass => pass,
     };
+    let mut attempts = Vec::new();
     let Some(upstream) = send_udp(
         pass,
         virt.next_upstream,
         payload,
         virt.bind,
         virt.connect_timeout,
+        &mut attempts,
     )
     .await
     else {
-        return (0, 0);
+        let mut outcome = UdpOutcome::new(502, received);
+        outcome.vars = Some(variables);
+        outcome.logs = Some(virt.access_logs.clone());
+        outcome.attempts = attempts;
+        return outcome;
     };
     let bytes_tx = payload.len() as u64;
     let mut reply = vec![0u8; MAX_DATAGRAM];
     let n = tokio::select! {
-        () = shutdown.cancelled() => return (bytes_tx, 0),
+        () = shutdown.cancelled() => {
+            let mut outcome = UdpOutcome::new(200, received);
+            outcome.rate_tx = bytes_tx;
+            if let Some(attempt) = attempts.last_mut() {
+                attempt.bytes_sent = bytes_tx;
+            }
+            outcome.vars = Some(variables);
+            outcome.logs = Some(virt.access_logs.clone());
+            outcome.attempts = attempts;
+            return outcome;
+        }
         result = limited(virt.session_timeout, upstream.recv(&mut reply)) => {
             match result {
                 Ok(Ok(n)) if n < reply.len() => n,
-                _ => return (bytes_tx, 0),
+                // nginx UDP при proxy_timeout без ожидаемого ответа
+                // завершает сессию статусом 502; если ответ получен — 200.
+                _ => {
+                    let mut outcome = UdpOutcome::new(502, received);
+                    outcome.rate_tx = bytes_tx;
+                    if let Some(attempt) = attempts.last_mut() {
+                        attempt.bytes_sent = bytes_tx;
+                    }
+                    outcome.vars = Some(variables);
+                    outcome.logs = Some(virt.access_logs.clone());
+                    outcome.attempts = attempts;
+                    return outcome;
+                }
             }
         }
     };
     let delivered = socket.send_to(&reply[..n], peer).await.is_ok();
-    (bytes_tx, if delivered { n as u64 } else { 0 })
+    let mut outcome = UdpOutcome::new(200, received);
+    outcome.rate_tx = bytes_tx;
+    outcome.log_bytes_sent = if delivered { n as u64 } else { 0 };
+    outcome.rate_rx = outcome.log_bytes_sent;
+    if let Some(attempt) = attempts.last_mut() {
+        attempt.bytes_sent = bytes_tx;
+        attempt.bytes_received = n as u64;
+    }
+    outcome.vars = Some(variables);
+    outcome.logs = Some(virt.access_logs.clone());
+    outcome.attempts = attempts;
+    outcome
 }
 
 pub(super) async fn send_udp(
@@ -211,6 +334,7 @@ pub(super) async fn send_udp(
     payload: &[u8],
     bind: Option<crate::proxy::ProxyBind>,
     limit: Duration,
+    attempts: &mut Vec<UpstreamAttempt>,
 ) -> Option<UdpSocket> {
     let addrs = match pass {
         Pass::Direct(addr) => vec![*addr],
@@ -231,14 +355,36 @@ pub(super) async fn send_udp(
             || unspecified(*addr),
             |local| SocketAddr::new(local.ip, local.port),
         );
+        let started = Instant::now();
         let attempt = async {
             let socket = UdpSocket::bind(local).await?;
             socket.connect(*addr).await?;
             socket.send(payload).await?;
             Ok::<UdpSocket, std::io::Error>(socket)
         };
-        if let Ok(Ok(socket)) = limited(limit, attempt).await {
-            return Some(socket);
+        match limited(limit, attempt).await {
+            Ok(Ok(socket)) => {
+                attempts.push(UpstreamAttempt::connected(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+                return Some(socket);
+            }
+            Ok(Err(_)) => {
+                attempts.push(UpstreamAttempt::failed(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+            }
+            Err(_) => {
+                attempts.push(UpstreamAttempt::failed(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+            }
         }
     }
     None

@@ -120,17 +120,37 @@ pub fn var_known(name: &str, known: &HashSet<String>) -> bool {
 }
 
 /// Встроенные переменные stream-сессии (`ngx_stream_core_module`,
-/// `ngx_stream_ssl_preread_module`). Их ровно шесть; HTTP-каталог здесь
-/// намеренно не используется, чтобы `$host`/`$uri` не принимались в stream.
+/// `ngx_stream_ssl_preread_module`, `ngx_stream_upstream_module`).
+/// HTTP-каталог здесь намеренно не используется, чтобы `$host`/`$uri` не
+/// принимались в stream. Имена взяты из `ngx_stream_core_variables`,
+/// `ngx_stream_upstream_vars` и `ngx_stream_ssl_preread_module`; сложные
+/// SSL/PROXY protocol/connection переменные сюда не входят.
 pub fn is_stream_builtin(name: &str) -> bool {
     matches!(
         name,
         "remote_addr"
+            | "binary_remote_addr"
             | "remote_port"
             | "server_addr"
             | "server_port"
             | "server_name"
             | "ssl_preread_server_name"
+            | "protocol"
+            | "status"
+            | "bytes_sent"
+            | "bytes_received"
+            | "session_time"
+            | "upstream_addr"
+            | "upstream_bytes_sent"
+            | "upstream_bytes_received"
+            | "upstream_connect_time"
+            | "upstream_session_time"
+            | "time_local"
+            | "msec"
+            | "time_iso8601"
+            | "nginx_version"
+            | "pid"
+            | "hostname"
     )
 }
 

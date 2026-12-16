@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{self, Access};
+use crate::config::AccessLogSink;
 use crate::proxy::Group;
 use crate::trace::{self, SpanKind};
 
@@ -101,6 +102,9 @@ pub struct Virt {
     pub sets: Vec<StreamSet>,
     /// Общие определения `map`/`geo` блока `stream`.
     pub var_catalog: Arc<StreamVarsCatalog>,
+    /// Действующие `access_log` этого server'а (пусто — `off`). Наследуются
+    /// из блока `stream`, если server не задал собственный набор.
+    pub access_logs: Vec<Arc<AccessLogSink>>,
 }
 
 #[derive(Debug, Clone)]

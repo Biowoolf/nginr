@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use super::variables::{StreamVars, StreamVarsCatalog};
 
@@ -40,14 +41,14 @@ impl ReturnText {
     }
 
     /// Раскрывает шаблон в уже подготовленной сессии с `map`/`geo`/`set`.
-    pub(crate) fn expand_with(&self, vars: &mut StreamVars<'_>) -> Vec<u8> {
+    pub(crate) fn expand_with(&self, vars: &mut StreamVars) -> Vec<u8> {
         vars.expand(&self.template).unwrap_or_default().into_bytes()
     }
 
     /// Раскрывает шаблон только со встроенными переменными соединения.
     pub fn expand(&self, context: &ReturnContext<'_>) -> Vec<u8> {
-        let catalog = StreamVarsCatalog::default();
-        let mut vars = StreamVars::new(&catalog, context);
+        let catalog = Arc::new(StreamVarsCatalog::default());
+        let mut vars = StreamVars::new(catalog, context);
         self.expand_with(&mut vars)
     }
 }

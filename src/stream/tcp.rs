@@ -1,4 +1,6 @@
-use super::variables::{apply_sets, resolve_dynamic_pass};
+use super::variables::{
+    apply_sets, emit_access_log, resolve_dynamic_pass, StreamVars, UpstreamAttempt,
+};
 use super::*;
 use std::future::Future;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,18 +36,54 @@ impl End {
 
 pub(super) struct SessionReport {
     pub(super) end: End,
+    /// Итоговый `$status` сессии (nginx stream: 200/400/403/500/502/503).
+    pub(super) status: u16,
     pub(super) bytes_tx: u64,
     pub(super) bytes_rx: u64,
     pub(super) upstream: Option<String>,
+    /// Байты, отправленные клиенту (`$bytes_sent`).
+    pub(super) log_bytes_sent: u64,
+    /// Байты, принятые от клиента (`$bytes_received`).
+    pub(super) log_bytes_received: u64,
+    /// Переменные сессии для лог-фазы; `None` — сессия завершилась до
+    /// выбора server (тогда лог пишется по default server этого listen).
+    pub(super) vars: Option<StreamVars>,
+    /// Действующий набор `access_log` выбранного server (`Some(vec![])` —
+    /// явный `off`); `None` — server ещё не выбран.
+    pub(super) logs: Option<Vec<Arc<AccessLogSink>>>,
+    /// Попытки подключения к upstream (для `$upstream_*`).
+    pub(super) attempts: Vec<UpstreamAttempt>,
 }
 
 pub(super) fn report(end: End) -> SessionReport {
     SessionReport {
         end,
+        // Обычный конец и отмена — 200; любая внутренняя ошибка по
+        // умолчанию 500. Явные 400/403/502 выставляются вызывающим.
+        status: if end.outcome == "error" { 500 } else { 200 },
         bytes_tx: 0,
         bytes_rx: 0,
         upstream: None,
+        log_bytes_sent: 0,
+        log_bytes_received: 0,
+        vars: None,
+        logs: None,
+        attempts: Vec::new(),
     }
+}
+
+impl SessionReport {
+    fn status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+}
+
+/// Привязать к отчёту переменные сессии и действующий набор логов server'а.
+fn with_session(mut report: SessionReport, vars: StreamVars, virt: &Virt) -> SessionReport {
+    report.vars = Some(vars);
+    report.logs = Some(virt.access_logs.clone());
+    report
 }
 
 pub(super) fn apply_end(span: &mut trace::Span, end: End) {
@@ -461,8 +499,9 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
     match incoming {
         Incoming::Tcp { socket, peer, meta } => {
             let local = socket.local_addr().ok();
+            let started = Instant::now();
             let Some(setup) = meta.tls.clone() else {
-                drive_session(socket, peer, local, meta, shutdown, "tcp", None).await;
+                drive_session(socket, peer, local, meta, shutdown, "tcp", None, started).await;
                 return;
             };
             // Терминация TLS выполняется до выбора server/virtual host и до
@@ -471,12 +510,31 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
             if let Some((stream, sni)) =
                 accept_stream_tls(socket, &setup, meta.handshake_timeout, peer).await
             {
-                drive_session(stream, peer, local, meta, shutdown, "tcp", sni).await;
+                drive_session(stream, peer, local, meta, shutdown, "tcp", sni, started).await;
+            } else {
+                // nginx: ngx_stream_ssl_handshake_handler финализирует
+                // неудачное рукопожатие со статусом 500 и выполняет лог-фазу.
+                // Байты приложения (после расшифровки) при этом нулевые.
+                emit_access_log(
+                    None,
+                    &meta,
+                    peer,
+                    local,
+                    None,
+                    "TCP",
+                    500,
+                    0,
+                    0,
+                    Vec::new(),
+                    started,
+                    Instant::now(),
+                );
             }
         }
         #[cfg(unix)]
         Incoming::Unix { socket, peer, meta } => {
-            drive_session(socket, peer, None, meta, shutdown, "unix", None).await
+            let started = Instant::now();
+            drive_session(socket, peer, None, meta, shutdown, "unix", None, started).await
         }
     }
 }
@@ -530,6 +588,7 @@ async fn accept_stream_tls(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_session<C>(
     client: C,
     peer: SocketAddr,
@@ -538,6 +597,7 @@ pub(super) async fn drive_session<C>(
     shutdown: CancellationToken,
     network: &'static str,
     tls_sni: Option<String>,
+    started: Instant,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -551,9 +611,10 @@ pub(super) async fn drive_session<C>(
     }
     let context = span.context();
     let recording = span.is_recording();
-    let result = trace::in_context(
+    let fallback_sni = tls_sni.clone();
+    let mut result = trace::in_context(
         context,
-        drive_io(client, peer, local, meta, shutdown, recording, tls_sni),
+        drive_io(client, peer, local, &meta, shutdown, recording, tls_sni),
     )
     .await;
     if span.is_recording() {
@@ -565,13 +626,29 @@ pub(super) async fn drive_session<C>(
     }
     apply_end(&mut span, result.end);
     span.finish_with(result.end.outcome);
+    let finished = Instant::now();
+    let selected = result.vars.take().map(|vars| (vars, result.logs.take()));
+    emit_access_log(
+        selected,
+        &meta,
+        peer,
+        local,
+        fallback_sni.as_deref(),
+        "TCP",
+        result.status,
+        result.log_bytes_sent,
+        result.log_bytes_received,
+        std::mem::take(&mut result.attempts),
+        started,
+        finished,
+    );
 }
 
 pub(super) async fn drive_io<C>(
     mut client: C,
     peer: SocketAddr,
     local: Option<SocketAddr>,
-    meta: Meta,
+    meta: &Meta,
     shutdown: CancellationToken,
     recording: bool,
     tls_sni: Option<String>,
@@ -580,21 +657,21 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
     if meta.seats.is_empty() {
-        return report(End::aborted("empty"));
+        return report(End::aborted("empty")).status(500);
     }
     tracing::debug!(%peer, "поток");
     let header_ip = if meta.proxy_protocol {
-        let wait = protocol_wait(&meta);
+        let wait = protocol_wait(meta);
         match read_proxy(&mut client, wait).await {
             Ok(ip) => Some(ip),
-            Err(()) => return report(End::error("proxy_protocol")),
+            Err(()) => return report(End::error("proxy_protocol")).status(400),
         }
     } else {
         None
     };
     let (prefix, sni) = if meta.preread {
         let mut child = trace::start_child("stream.preread", SpanKind::Internal);
-        match preread(&mut client, protocol_wait(&meta)).await {
+        match preread(&mut client, protocol_wait(meta)).await {
             Ok((prefix, sni)) => {
                 if child.is_recording() {
                     child.set_i64("bytes", saturating_i64(prefix.len() as u64));
@@ -615,8 +692,16 @@ where
         (Vec::new(), tls_sni)
     };
     let virt = select_seat(&meta.seats, sni.as_deref()).virt.clone();
+    let context = ReturnContext {
+        peer,
+        local,
+        server_name: virt.names.first().map(String::as_str).unwrap_or(""),
+        sni: sni.as_deref(),
+    };
     if meta.proxy_protocol && !peer_trusted(&virt.access, peer.ip()) {
-        return report(End::error("access"));
+        let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &context);
+        vars.set_protocol("TCP");
+        return with_session(report(End::error("access")).status(403), vars, &virt);
     }
     let mut headers = HeaderMap::new();
     if let Some(Some(ip)) = header_ip {
@@ -624,34 +709,44 @@ where
             headers.insert(HeaderName::from_static("x-real-ip"), value);
         }
     }
-    let Some(_guard) = admit(&virt, peer.ip(), &headers) else {
-        return report(End::error("access"));
-    };
-    let context = ReturnContext {
-        peer,
-        local,
-        server_name: virt.names.first().map(String::as_str).unwrap_or(""),
-        sni: sni.as_deref(),
+    let _guard = match admit(&virt, peer.ip(), &headers) {
+        Ok(guard) => guard,
+        Err(status) => {
+            // allow/deny завершает сессию 403, limit_conn — 503; set-фаза до
+            // access-фазы не выполняется, поэтому переменные свежие.
+            let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &context);
+            vars.set_protocol("TCP");
+            return with_session(report(End::error("access")).status(status), vars, &virt);
+        }
     };
     // nginx stream rewrite: set выполняется до return/proxy_pass в порядке
     // конфигурации. Каждое соединение получает собственный кэш map/geo.
-    let Ok(mut variables) = apply_sets(&virt.var_catalog, &virt.sets, &context) else {
-        return report(End::error("variables"));
+    let mut variables = match apply_sets(Arc::clone(&virt.var_catalog), &virt.sets, &context) {
+        Ok(variables) => variables,
+        Err(()) => {
+            let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &context);
+            vars.set_protocol("TCP");
+            return with_session(report(End::error("variables")), vars, &virt);
+        }
     };
+    variables.set_protocol("TCP");
     if let Some(reply) = &virt.reply {
         let bytes = reply.expand_with(&mut variables);
         let mut report = reply_to_client(&mut client, &bytes, &shutdown).await;
-        report.bytes_rx = prefix.len() as u64;
-        return report;
+        report.bytes_rx = report.bytes_rx.saturating_add(prefix.len() as u64);
+        report.log_bytes_received = report
+            .log_bytes_received
+            .saturating_add(prefix.len() as u64);
+        return with_session(report, variables, &virt);
     }
     let Some(configured_pass) = &virt.pass else {
-        return report(End::error("no_upstream"));
+        return with_session(report(End::error("no_upstream")), variables, &virt);
     };
     let dynamic_pass;
     let pass = match configured_pass {
         Pass::Dynamic(template) => {
             let Ok(text) = variables.expand(template) else {
-                return report(End::error("variables"));
+                return with_session(report(End::error("variables")), variables, &virt);
             };
             match resolve_dynamic_pass(&text) {
                 Ok(resolved) => {
@@ -661,7 +756,7 @@ where
                         tracing::debug!(
                             "stream dynamic proxy_pass: proxy_ssl несовместим с unix:path"
                         );
-                        return report(End::error("upstream"));
+                        return with_session(report(End::error("upstream")), variables, &virt);
                     }
                     dynamic_pass = resolved;
                     &dynamic_pass
@@ -671,20 +766,22 @@ where
                         upstream = %text,
                         "stream dynamic proxy_pass: ожидается литеральный IP:port или unix:path"
                     );
-                    return report(End::error(kind));
+                    return with_session(report(End::error(kind)), variables, &virt);
                 }
             }
         }
         pass => pass,
     };
     let mut connect_span = trace::start_child("stream.connect", SpanKind::Client);
-    match open_upstream(
+    let mut attempts = Vec::new();
+    match open_upstream_logged(
         pass,
         virt.connect_timeout,
         virt.next_upstream,
         virt.proxy_tls.as_deref(),
         virt.bind,
         virt.socket_keepalive,
+        &mut attempts,
     )
     .await
     {
@@ -719,14 +816,26 @@ where
                 }
             };
             report.upstream = name;
-            report
+            // Единственная успешная попытка получает байты приложения:
+            // upstream_bytes_sent — клиент→upstream, upstream_bytes_received —
+            // upstream→клиент. Неудачные попытки остаются с нулями.
+            if let Some(attempt) = attempts.last_mut() {
+                attempt.bytes_sent = report.log_bytes_received;
+                attempt.bytes_received = report.log_bytes_sent;
+            }
+            report.attempts = attempts;
+            with_session(report, variables, &virt)
         }
         Err(kind) => {
             if connect_span.is_recording() {
                 connect_span.record_error(kind);
             }
             connect_span.finish_with("error");
-            report(End::error(kind))
+            // nginx: исчерпанные попытки подключения / нет живых upstream —
+            // 502; $upstream_addr и времена всё ещё содержат попытки.
+            let mut report = report(End::error(kind)).status(502);
+            report.attempts = attempts;
+            with_session(report, variables, &virt)
         }
     }
 }
@@ -756,6 +865,7 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
 {
     let mut written = 0u64;
+    let mut drained = 0u64;
     let outcome = tokio::select! {
         () = shutdown.cancelled() => None,
         result = timeout(
@@ -763,11 +873,13 @@ where
             send_reply(client, bytes, &mut written),
         ) => Some(result),
     };
-    let end = match outcome {
-        None => End::aborted("cancel"),
-        Some(Ok(Ok(()))) => End::complete(),
-        Some(Ok(Err(_))) => End::error("io"),
-        Some(Err(_)) => End::error("timeout"),
+    // nginx stream: таймаут записи/остановка завершают сессию как 200,
+    // ошибка записи top filter — 500.
+    let (status, end) = match outcome {
+        None => (200, End::aborted("cancel")),
+        Some(Ok(Ok(()))) => (200, End::complete()),
+        Some(Ok(Err(_))) => (500, End::error("io")),
+        Some(Err(_)) => (200, End::error("timeout")),
     };
     if end.outcome == "complete" {
         // FIN уже отправлен. Коротко вычитываем то, что клиент успел прислать
@@ -778,7 +890,7 @@ where
             loop {
                 match client.read(&mut sink).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                    Ok(n) => drained = drained.saturating_add(n as u64),
                 }
             }
         })
@@ -786,9 +898,15 @@ where
     }
     SessionReport {
         end,
+        status,
         bytes_tx: written,
-        bytes_rx: 0,
+        bytes_rx: drained,
         upstream: None,
+        log_bytes_sent: written,
+        log_bytes_received: drained,
+        vars: None,
+        logs: None,
+        attempts: Vec::new(),
     }
 }
 
@@ -809,6 +927,7 @@ pub(super) fn upstream_label(upstream: &Upstream) -> String {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn open_upstream(
     pass: &Pass,
     limit: Duration,
@@ -816,6 +935,20 @@ pub(super) async fn open_upstream(
     tls: Option<&crate::tls::TlsClientProfile>,
     bind: Option<crate::proxy::ProxyBind>,
     keepalive: bool,
+) -> Result<Upstream, &'static str> {
+    let mut attempts = Vec::new();
+    open_upstream_logged(pass, limit, next, tls, bind, keepalive, &mut attempts).await
+}
+
+/// То же, что `open_upstream`, но с журналом всех попыток для `$upstream_*`.
+pub(super) async fn open_upstream_logged(
+    pass: &Pass,
+    limit: Duration,
+    next: bool,
+    tls: Option<&crate::tls::TlsClientProfile>,
+    bind: Option<crate::proxy::ProxyBind>,
+    keepalive: bool,
+    attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<Upstream, &'static str> {
     match pass {
         Pass::Direct(addr) => {
@@ -826,13 +959,23 @@ pub(super) async fn open_upstream(
                 tls,
                 bind,
                 keepalive,
+                attempts,
             )
             .await
         }
         Pass::Group(group) => {
-            open_peer(&group.live_addrs(), limit, next, tls, bind, keepalive).await
+            open_peer(
+                &group.live_addrs(),
+                limit,
+                next,
+                tls,
+                bind,
+                keepalive,
+                attempts,
+            )
+            .await
         }
-        Pass::Unix(path) => open_unix_pass(path, limit).await,
+        Pass::Unix(path) => open_unix_pass(path, limit, attempts).await,
         // Динамический proxy_pass разрешается в drive_io/forward_udp до
         // вызова open_upstream.
         Pass::Dynamic(_) => Err("no_upstream"),
@@ -850,18 +993,20 @@ async fn open_peer(
     tls: Option<&crate::tls::TlsClientProfile>,
     bind: Option<crate::proxy::ProxyBind>,
     keepalive: bool,
+    attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<Upstream, &'static str> {
     if addrs.is_empty() {
         return Err("no_upstream");
     }
     let Some(profile) = tls else {
-        return open_tcp(addrs, limit, next, bind, keepalive)
+        return open_tcp(addrs, limit, next, bind, keepalive, attempts)
             .await
             .map(Upstream::Tcp);
     };
     let count = if next { addrs.len() } else { 1 };
     let mut failure = "no_upstream";
     for addr in addrs.iter().take(count) {
+        let started = Instant::now();
         match limited(limit, async {
             let stream = crate::proxy::connect_upstream(*addr, bind, keepalive).await?;
             crate::http::disable_nagle(&stream);
@@ -870,9 +1015,32 @@ async fn open_peer(
         })
         .await
         {
-            Ok(Ok(stream)) => return Ok(Upstream::Tls(Box::new(stream))),
-            Ok(Err(_)) => failure = "tls",
-            Err(_) => failure = "timeout",
+            Ok(Ok(stream)) => {
+                // nginx выставляет connect_time после завершения TLS-
+                // рукопожатия, поэтому upstream_connect_time включает его.
+                attempts.push(UpstreamAttempt::connected(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+                return Ok(Upstream::Tls(Box::new(stream)));
+            }
+            Ok(Err(_)) => {
+                attempts.push(UpstreamAttempt::failed(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+                failure = "tls";
+            }
+            Err(_) => {
+                attempts.push(UpstreamAttempt::failed(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+                failure = "timeout";
+            }
         }
     }
     Err(failure)
@@ -882,17 +1050,48 @@ async fn open_peer(
 pub(super) async fn open_unix_pass(
     path: &std::path::Path,
     limit: Duration,
+    attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<Upstream, &'static str> {
-    open_unix(path, limit).await.map(Upstream::Unix)
+    let started = Instant::now();
+    match open_unix(path, limit).await {
+        Ok(stream) => {
+            attempts.push(UpstreamAttempt::connected(
+                unix_peer_name(path),
+                started,
+                Instant::now(),
+            ));
+            Ok(Upstream::Unix(stream))
+        }
+        Err(kind) => {
+            attempts.push(UpstreamAttempt::failed(
+                unix_peer_name(path),
+                started,
+                Instant::now(),
+            ));
+            Err(kind)
+        }
+    }
 }
 
 #[cfg(not(unix))]
 pub(super) async fn open_unix_pass(
     path: &std::path::Path,
     limit: Duration,
+    attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<Upstream, &'static str> {
-    let _ = (path, limit);
+    let _ = limit;
+    let started = Instant::now();
+    attempts.push(UpstreamAttempt::failed(
+        unix_peer_name(path),
+        started,
+        Instant::now(),
+    ));
     Err("no_upstream")
+}
+
+/// `$upstream_addr` для unix-сокета в nginx — полное имя `unix:/path`.
+fn unix_peer_name(path: &std::path::Path) -> String {
+    format!("unix:{}", path.display())
 }
 
 pub(super) async fn open_tcp(
@@ -901,6 +1100,7 @@ pub(super) async fn open_tcp(
     next: bool,
     bind: Option<crate::proxy::ProxyBind>,
     keepalive: bool,
+    attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<TcpStream, &'static str> {
     if addrs.is_empty() {
         return Err("no_upstream");
@@ -908,6 +1108,7 @@ pub(super) async fn open_tcp(
     let count = if next { addrs.len() } else { 1 };
     let mut failure = "no_upstream";
     for addr in addrs.iter().take(count) {
+        let started = Instant::now();
         match limited(limit, async {
             let stream = crate::proxy::connect_upstream(*addr, bind, keepalive).await?;
             crate::http::disable_nagle(&stream);
@@ -916,10 +1117,29 @@ pub(super) async fn open_tcp(
         .await
         {
             Ok(Ok(stream)) => {
+                attempts.push(UpstreamAttempt::connected(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
                 return Ok(stream);
             }
-            Ok(Err(_)) => failure = "connect",
-            Err(_) => failure = "timeout",
+            Ok(Err(_)) => {
+                attempts.push(UpstreamAttempt::failed(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+                failure = "connect";
+            }
+            Err(_) => {
+                attempts.push(UpstreamAttempt::failed(
+                    addr.to_string(),
+                    started,
+                    Instant::now(),
+                ));
+                failure = "timeout";
+            }
         }
     }
     Err(failure)
@@ -975,10 +1195,22 @@ where
             }
         }
     };
+    let sent = bytes_rx.load(Ordering::Relaxed);
+    let received = bytes_tx.load(Ordering::Relaxed);
+    // `pump` стоит выше TLS-обёрток: считаются байты приложения после
+    // расшифровки (как stream-переменные nginx, а не TLS-записи на проводе).
     SessionReport {
         end,
-        bytes_tx: bytes_tx.load(Ordering::Relaxed),
-        bytes_rx: bytes_rx.load(Ordering::Relaxed),
+        // nginx завершает прокси-сессию как 200 и при RST/таймауте простоя:
+        // 502 относится к неудачному выбору/подключению upstream.
+        status: 200,
+        bytes_tx: received,
+        bytes_rx: sent,
         upstream: None,
+        log_bytes_sent: sent,
+        log_bytes_received: received,
+        vars: None,
+        logs: None,
+        attempts: Vec::new(),
     }
 }
