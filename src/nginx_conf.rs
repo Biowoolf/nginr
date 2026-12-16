@@ -11584,6 +11584,8 @@ struct MailDraft {
     proxy_timeout_here: bool,
     smtp_greeting_delay: Option<Duration>,
     smtp_greeting_delay_here: bool,
+    proxy_protocol: Option<bool>,
+    proxy_protocol_here: bool,
     max_errors: Option<u32>,
     max_errors_here: bool,
     starttls: Option<StartTls>,
@@ -11653,6 +11655,8 @@ fn fresh_mail() -> MailDraft {
         proxy_timeout_here: false,
         smtp_greeting_delay: None,
         smtp_greeting_delay_here: false,
+        proxy_protocol: None,
+        proxy_protocol_here: false,
         max_errors: None,
         max_errors_here: false,
         starttls: None,
@@ -11686,6 +11690,7 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.command_timeout_here = false;
     child.proxy_timeout_here = false;
     child.smtp_greeting_delay_here = false;
+    child.proxy_protocol_here = false;
     child.max_errors_here = false;
     child.starttls_here = false;
     child.server_name_here = false;
@@ -11769,7 +11774,6 @@ fn mail_unready(name: &str) -> bool {
             | "pop3_auth"
             | "smtp_auth"
             | "proxy_pass_error_message"
-            | "proxy_protocol"
             | "proxy_smtp_auth"
             | "xclient"
     )
@@ -11921,6 +11925,7 @@ fn mail_setting(name: &str) -> bool {
             | "timeout"
             | "proxy_timeout"
             | "smtp_greeting_delay"
+            | "proxy_protocol"
             | "max_errors"
             | "starttls"
             | "smtp_capabilities"
@@ -11988,6 +11993,13 @@ fn apply_mail(
             &mut draft.smtp_greeting_delay,
             &mut draft.smtp_greeting_delay_here,
             cache_lock_time(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_protocol" => set_once(
+            &mut draft.proxy_protocol,
+            &mut draft.proxy_protocol_here,
+            on_off(args, placed, name)?,
             placed,
             name,
         ),
@@ -12548,6 +12560,7 @@ fn finish_mail_session(
         tls,
         client_auth: verify_client != crate::tls::ClientVerify::Off,
         proxy_tls,
+        proxy_protocol_out: draft.proxy_protocol.unwrap_or(false),
         server_name: draft.server_name.clone(),
         capabilities,
         auth_http_headers: draft.auth_headers.clone(),

@@ -177,6 +177,9 @@ pub struct Session {
     /// Клиентский TLS до почтового backend (`proxy_ssl on`). Без него после
     /// auth_http соединение к backend остаётся открытым текстом.
     pub proxy_tls: Option<Arc<MailProxyTls>>,
+    /// `proxy_protocol on`: отправить PROXY v1 в backend до почтового prelude
+    /// (после `proxy_ssl` handshake, если TLS включён).
+    pub proxy_protocol_out: bool,
     /// Имя из `server_name`. Без него SMTP остаётся `220 nginr`.
     pub server_name: Option<String>,
     /// Итоговый список `smtp_capabilities` / `pop3_capabilities` /

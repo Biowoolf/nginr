@@ -28,6 +28,8 @@ M1 mail PROXY protocol: при флаге `proxy_protocol` у mail listener `mai
 
 M8 `smtp_greeting_delay`: `mail/protocol.rs::talk` при `greet && Protocol::Smtp && greeting_delay > 0` до первого SMTP greeting ждёт `timeout(greeting_delay, io.read)`; клиентские байты раньше срока отбрасываются, ответ ровно `503 5.5.0 Improper use of SMTP command pipelining\r\n`, соединение закрывается без greeting/auth_http/backend; EOF/IO до срока — закрытие без greeting; истёкший таймер даёт обычное приветствие. Для implicit TLS отсчёт идёт после TLS handshake, для STARTTLS — только у первого приветствия до TLS (`talk(..., greet=false)` после upgrade). Задержка не меняет `command_timeout`.
 
+M2 исходящий `proxy_protocol on|off`: при `proxy_protocol on` `mail/backend.rs::authenticated_tunnel` после TCP-connect и после `proxy_ssl` handshake (если включён), до prelude, пишет в backend одну строку `mail_proxy_v1_header(peer, local)`: `PROXY TCP4/TCP6` по effective peer и local listener'у клиентского соединения, либо `PROXY UNKNOWN\r\n` при несовпадении семейств/отсутствии local; v2 не пишется. `local_addr` сохраняется в `mail/tls.rs::drive` из `socket.local_addr().ok()` и идёт через `talk`/`State`/`Attempt`. Ошибка или таймаут записи заголовка → protocol reject клиенту, `End::error("io"/"timeout")`, prelude не отправляется; заголовок не входит в `bytes_tx`. Не путать с входящим `listen ... proxy_protocol` (M1).
+
 ## Зависимости
 
 `config`, `http`, `tls`. Разбор кадров остаётся в hyper.

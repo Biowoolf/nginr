@@ -153,6 +153,7 @@ where
         pass,
         protocol: "smtp",
         client_cert_pem: state.client_cert_pem.clone(),
+        local_addr: state.local_addr,
     };
     login(io, session, peer, shutdown, attempt, "535 nginr\r\n").await
 }
@@ -189,6 +190,7 @@ where
         pass,
         protocol: "smtp",
         client_cert_pem: state.client_cert_pem.clone(),
+        local_addr: state.local_addr,
     };
     login(io, session, peer, shutdown, attempt, "535 nginr\r\n").await
 }

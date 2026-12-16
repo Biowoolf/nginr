@@ -337,6 +337,425 @@ async fn imap_login_reaches_backend() {
     lab.shutdown().await;
 }
 
+// ---------- M2: исходящий proxy_protocol on|off в backend ----------
+
+struct M2Backend {
+    addr: SocketAddr,
+    captured: Arc<Mutex<Vec<u8>>>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl M2Backend {
+    async fn start(marker: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_loop = Arc::clone(&captured);
+        let marker = Arc::new(marker);
+        let stop = CancellationToken::new();
+        let stop_loop = stop.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = stop_loop.cancelled() => break,
+                    result = listener.accept() => result,
+                };
+                let Ok((mut socket, _)) = accepted else {
+                    break;
+                };
+                let captured = Arc::clone(&captured_loop);
+                let marker = Arc::clone(&marker);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut matched = false;
+                    loop {
+                        match timeout(Duration::from_millis(750), socket.read(&mut buf)).await {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                *captured.lock().unwrap_or_else(|err| err.into_inner()) =
+                                    raw.clone();
+                                if raw.len() >= marker.len()
+                                    && raw
+                                        .windows(marker.len())
+                                        .any(|part| part == marker.as_slice())
+                                {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if matched {
+                        let _ = socket.write_all(b"READY\r\n").await;
+                        let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            captured,
+            stop,
+            task,
+        }
+    }
+
+    fn captured(&self) -> Vec<u8> {
+        self.captured
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+    }
+}
+
+struct FailFirstWrite {
+    attempts: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsyncRead for FailFirstWrite {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for FailFirstWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(buf.to_vec());
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "injected write error",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn mail_proxy_protocol_outgoing_parses_inherits_overrides_and_rejects_invalid() {
+    let config = |top: &str, first: &str, second: &str| {
+        format!(
+            "events {{ worker_connections 8; }}\nmail {{\n{top}\n\
+             server {{ listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; {first} }}\n\
+             server {{ listen 127.0.0.1:10; protocol imap; auth_http http://127.0.0.1:9/b; {second} }}\n}}\n"
+        )
+    };
+    let default = load_ok(&config("", "", ""));
+    assert!(!default.mail.doors[0].session.proxy_protocol_out);
+    assert!(!default.mail.doors[1].session.proxy_protocol_out);
+
+    let inherited = load_ok(&config("proxy_protocol on;", "", ""));
+    assert!(inherited.mail.doors[0].session.proxy_protocol_out);
+    assert!(inherited.mail.doors[1].session.proxy_protocol_out);
+
+    let overridden = load_ok(&config("proxy_protocol on;", "proxy_protocol off;", ""));
+    assert!(!overridden.mail.doors[0].session.proxy_protocol_out);
+    assert!(overridden.mail.doors[1].session.proxy_protocol_out);
+
+    let enabled = load_ok(&config("proxy_protocol off;", "proxy_protocol on;", ""));
+    assert!(enabled.mail.doors[0].session.proxy_protocol_out);
+    assert!(!enabled.mail.doors[1].session.proxy_protocol_out);
+
+    for directive in [
+        "proxy_protocol;",
+        "proxy_protocol on off;",
+        "proxy_protocol 1;",
+        "proxy_protocol yes;",
+        "proxy_protocol default;",
+    ] {
+        let err = load_err(&config("", directive, ""));
+        assert!(!err.is_empty(), "accepted invalid directive: {directive}");
+        assert!(
+            err.contains("proxy_protocol")
+                || err.contains("нужен один аргумент")
+                || err.contains("on|off"),
+            "{directive} -> {err}"
+        );
+    }
+    let duplicate = load_err(&config("", "proxy_protocol on; proxy_protocol off;", ""));
+    assert!(duplicate.contains("proxy_protocol"), "{duplicate}");
+    assert!(duplicate.contains("повторяется"), "{duplicate}");
+}
+
+#[test]
+fn mail_proxy_v1_header_formats_families_and_unknown() {
+    let peer4: SocketAddr = "203.0.113.9:12345".parse().unwrap();
+    let local4: SocketAddr = "127.0.0.1:2525".parse().unwrap();
+    assert_eq!(
+        String::from_utf8(super::mail_proxy_v1_header(peer4, Some(local4))).unwrap(),
+        "PROXY TCP4 203.0.113.9 127.0.0.1 12345 2525\r\n"
+    );
+    let peer6: SocketAddr = "[2001:db8::9]:23456".parse().unwrap();
+    let local6: SocketAddr = "[2001:db8::1]:143".parse().unwrap();
+    assert_eq!(
+        String::from_utf8(super::mail_proxy_v1_header(peer6, Some(local6))).unwrap(),
+        "PROXY TCP6 2001:db8::9 2001:db8::1 23456 143\r\n"
+    );
+    assert_eq!(
+        super::mail_proxy_v1_header(peer4, Some(local6)),
+        b"PROXY UNKNOWN\r\n"
+    );
+    assert_eq!(
+        super::mail_proxy_v1_header(peer6, Some(local4)),
+        b"PROXY UNKNOWN\r\n"
+    );
+    assert_eq!(
+        super::mail_proxy_v1_header(peer4, None),
+        b"PROXY UNKNOWN\r\n"
+    );
+    assert_eq!(
+        super::mail_proxy_v1_header(peer6, None),
+        b"PROXY UNKNOWN\r\n"
+    );
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_outgoing_ipv4_uses_effective_peer_and_listener() {
+    let backend = M2Backend::start(b"AUTH LOGIN\r\n".to_vec()).await;
+    let auth = AuthLab::open(backend.addr).await;
+    let extra = "set_real_ip_from 127.0.0.1;\nproxy_protocol on;\n";
+    let text = mail_conf_listen(
+        "smtp",
+        auth.auth_addr,
+        "listen 127.0.0.1:0 proxy_protocol;",
+        extra,
+    );
+    let running = Running::boot(&text).await;
+    let listener_port = running.addr.port();
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let incoming = proxy_v1_header("TCP4", "203.0.113.9", "198.51.100.5", 12345, 25);
+    client.write_all(incoming.as_bytes()).await.unwrap();
+    login_via(&mut client, Protocol::Smtp).await;
+    let raw = backend.captured();
+    let expected =
+        format!("PROXY TCP4 203.0.113.9 127.0.0.1 12345 {listener_port}\r\nAUTH LOGIN\r\n");
+    assert!(
+        raw.starts_with(expected.as_bytes()),
+        "backend получил {:?}, ожидалось начало {:?}",
+        String::from_utf8_lossy(&raw),
+        expected
+    );
+    running.stop().await;
+    auth.shutdown().await;
+    backend.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_outgoing_off_sends_only_prelude() {
+    let prelude = format!("a1 LOGIN alice {}\r\n", pass_sample()).into_bytes();
+    let backend = M2Backend::start(prelude.clone()).await;
+    let auth = AuthLab::open(backend.addr).await;
+    let running = Running::boot(&mail_conf("imap", auth.auth_addr, "proxy_protocol off;\n")).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    let raw = backend.captured();
+    assert_eq!(raw, prelude, "off не должен добавлять PROXY в backend");
+    running.stop().await;
+    auth.shutdown().await;
+    backend.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_outgoing_ipv6_uses_client_and_listener_addresses() {
+    if TcpListener::bind("[::1]:0").await.is_err() {
+        return;
+    }
+    let backend = M2Backend::start(b"AUTH LOGIN\r\n".to_vec()).await;
+    let auth = AuthLab::open(backend.addr).await;
+    let running = Running::boot(&mail_conf_listen(
+        "smtp",
+        auth.auth_addr,
+        "listen [::1]:0;",
+        "proxy_protocol on;\n",
+    ))
+    .await;
+    assert!(running.addr.is_ipv6(), "IPv6 listener: {}", running.addr);
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let client_port = client.local_addr().unwrap().port();
+    login_via(&mut client, Protocol::Smtp).await;
+    let raw = backend.captured();
+    let expected = format!(
+        "PROXY TCP6 ::1 ::1 {client_port} {}\r\nAUTH LOGIN\r\n",
+        running.addr.port()
+    );
+    assert!(
+        raw.starts_with(expected.as_bytes()),
+        "IPv6 backend получил {:?}, ожидалось начало {:?}",
+        String::from_utf8_lossy(&raw),
+        expected
+    );
+    running.stop().await;
+    auth.shutdown().await;
+    backend.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_outgoing_unknown_on_family_mismatch() {
+    if TcpListener::bind("[::1]:0").await.is_err() {
+        return;
+    }
+    let prelude = format!("a1 LOGIN alice {}\r\n", pass_sample()).into_bytes();
+    let backend = M2Backend::start(prelude.clone()).await;
+    let auth = AuthLab::open(backend.addr).await;
+    let extra = "set_real_ip_from ::1;\nproxy_protocol on;\n";
+    let running = Running::boot(&mail_conf_listen(
+        "imap",
+        auth.auth_addr,
+        "listen [::1]:0 proxy_protocol;",
+        extra,
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let incoming = proxy_v1_header("TCP4", "203.0.113.9", "198.51.100.5", 12345, 143);
+    client.write_all(incoming.as_bytes()).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    let raw = backend.captured();
+    let mut expected = b"PROXY UNKNOWN\r\n".to_vec();
+    expected.extend_from_slice(&prelude);
+    assert_eq!(
+        raw, expected,
+        "effective IPv4 + IPv6 listener должен дать PROXY UNKNOWN"
+    );
+    running.stop().await;
+    auth.shutdown().await;
+    backend.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_outgoing_is_inside_tls_before_prelude() {
+    let pki = ProxyPki::new();
+    let server_config = pki.server_config(&[&TLS12, &TLS13], false);
+    let mock = MailTlsMock::start_inner(server_config, Protocol::Smtp, true).await;
+    let auth = AuthLab::open(mock.addr).await;
+    let extra = proxy_ssl_extra(&pki, "proxy_protocol on;\n");
+    let running = Running::boot(&mail_conf("smtp", auth.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let client_port = client.local_addr().unwrap().port();
+    login_via(&mut client, Protocol::Smtp).await;
+    let expected = format!(
+        "PROXY TCP4 127.0.0.1 127.0.0.1 {client_port} {}",
+        running.addr.port()
+    );
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].lines.first().map(String::as_str),
+        Some(expected.as_str()),
+        "PROXY v1 должен идти первым внутри TLS"
+    );
+    assert_eq!(seen[0].lines.get(1).map(String::as_str), Some("AUTH LOGIN"));
+    for wire in mock.wires() {
+        let raw = wire.read_bytes();
+        assert!(
+            !raw.windows(6).any(|part| part == b"PROXY "),
+            "PROXY не должен передаваться открытым текстом до TLS"
+        );
+    }
+    assert_eq!(mock.failures(), 0);
+    running.stop().await;
+    auth.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
+    let session = Session {
+        protocol: Protocol::Smtp,
+        auth: AuthEndpoint::literal(
+            "auth.local".into(),
+            1,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ),
+        auth_path: "/auth".into(),
+        auth_timeout: Duration::from_secs(1),
+        command_timeout: Duration::from_secs(1),
+        proxy_timeout: Duration::from_secs(1),
+        greeting_delay: Duration::ZERO,
+        max_errors: 3,
+        starttls: StartTls::Off,
+        tls: None,
+        client_auth: false,
+        proxy_tls: None,
+        proxy_protocol_out: true,
+        server_name: None,
+        capabilities: Vec::new(),
+        auth_http_headers: Vec::new(),
+        auth_http_pass_client_cert: false,
+        real_ip_from: Vec::new(),
+    };
+    let attempt = Attempt {
+        prelude: b"AUTH LOGIN\r\nsecret-prelude-must-not-be-written\r\n".to_vec(),
+        method: "login",
+        user: "alice".into(),
+        pass: "secret".into(),
+        protocol: "smtp",
+        client_cert_pem: None,
+        local_addr: Some("127.0.0.1:2525".parse().unwrap()),
+    };
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let mut upstream = FailFirstWrite {
+        attempts: Arc::clone(&attempts),
+    };
+    let (mut client, mut client_peer) = tokio::io::duplex(1024);
+    let shutdown = CancellationToken::new();
+    let action = authenticated_tunnel(
+        &mut client,
+        &mut upstream,
+        &attempt,
+        "203.0.113.9:12345".parse().unwrap(),
+        &session,
+        &shutdown,
+        "535 nginr\r\n",
+    )
+    .await;
+    match action {
+        Action::Stop(end) => {
+            assert_eq!(end.outcome, "error");
+            assert_eq!(end.kind, Some("io"));
+        }
+        _ => panic!("ошибка записи PROXY должна остановить backend-этап"),
+    }
+    let attempted = attempts
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    assert_eq!(
+        attempted,
+        vec![b"PROXY TCP4 203.0.113.9 127.0.0.1 12345 2525\r\n".to_vec()],
+        "после ошибки записи заголовка prelude не должен даже пытаться писаться"
+    );
+    let mut reply = vec![0u8; 64];
+    let n = timeout(Duration::from_secs(1), client_peer.read(&mut reply))
+        .await
+        .expect("клиент не получил отказ после ошибки записи PROXY")
+        .unwrap();
+    assert_eq!(&reply[..n], b"535 nginr\r\n");
+}
+
 #[test]
 fn smtp_greeting_delay_parses_inherits_overrides_and_rejects_invalid() {
     let config = |top: &str, first: &str, second: &str| {
@@ -968,6 +1387,7 @@ async fn trace_mail_session_children_are_safe() {
         tls: None,
         client_auth: false,
         proxy_tls: None,
+        proxy_protocol_out: false,
         server_name: None,
         capabilities: Vec::new(),
         auth_http_headers: Vec::new(),
@@ -2463,6 +2883,14 @@ struct MailTlsMock {
 
 impl MailTlsMock {
     async fn start(config: Arc<rustls::ServerConfig>, protocol: Protocol) -> Self {
+        Self::start_inner(config, protocol, false).await
+    }
+
+    async fn start_inner(
+        config: Arc<rustls::ServerConfig>,
+        protocol: Protocol,
+        expect_proxy_header: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
@@ -2470,7 +2898,7 @@ impl MailTlsMock {
             Protocol::Imap => 1usize,
             Protocol::Pop3 => 2,
             Protocol::Smtp => 3,
-        };
+        } + usize::from(expect_proxy_header);
         let seen: Arc<Mutex<Vec<MailTlsSeen>>> = Arc::new(Mutex::new(Vec::new()));
         let wires: Arc<Mutex<Vec<WireLog>>> = Arc::new(Mutex::new(Vec::new()));
         let attempts = Arc::new(AtomicU32::new(0));

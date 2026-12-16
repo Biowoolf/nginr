@@ -1,5 +1,29 @@
 use super::*;
 
+/// Исходящий PROXY v1 для backend: адреса и порты клиентского соединения
+/// (effective peer после M1 и локальный listener), не адреса backend-сокета.
+/// v2 здесь не пишется; при несовпадении семейств или отсутствии local —
+/// `PROXY UNKNOWN`.
+pub(super) fn mail_proxy_v1_header(peer: SocketAddr, local: Option<SocketAddr>) -> Vec<u8> {
+    match (peer.ip(), local) {
+        (IpAddr::V4(source), Some(local)) if local.is_ipv4() => format!(
+            "PROXY TCP4 {source} {} {} {}\r\n",
+            local.ip(),
+            peer.port(),
+            local.port()
+        )
+        .into_bytes(),
+        (IpAddr::V6(source), Some(local)) if local.is_ipv6() => format!(
+            "PROXY TCP6 {source} {} {} {}\r\n",
+            local.ip(),
+            peer.port(),
+            local.port()
+        )
+        .into_bytes(),
+        _ => b"PROXY UNKNOWN\r\n".to_vec(),
+    }
+}
+
 pub(super) struct TunnelReport {
     end: End,
     bytes_tx: u64,
@@ -154,7 +178,8 @@ where
                 .await
             {
                 Ok(mut tls) => {
-                    authenticated_tunnel(io, &mut tls, &attempt, session, shutdown, reject).await
+                    authenticated_tunnel(io, &mut tls, &attempt, peer, session, shutdown, reject)
+                        .await
                 }
                 Err(end) => {
                     let _ = send(io, reject, session.command_timeout).await;
@@ -162,17 +187,20 @@ where
                 }
             }
         }
-        None => authenticated_tunnel(io, &mut upstream, &attempt, session, shutdown, reject).await,
+        None => {
+            authenticated_tunnel(io, &mut upstream, &attempt, peer, session, shutdown, reject).await
+        }
     }
 }
 
 /// После успешного auth_http (и TLS-рукопожатия, если включён proxy_ssl)
 /// отправляет protocol prelude и склеивает клиента с backend. На вход сюда
 /// попадает только уже защищённый или явно разрешённый открытый канал.
-async fn authenticated_tunnel<S, U>(
+pub(super) async fn authenticated_tunnel<S, U>(
     io: &mut S,
     upstream: &mut U,
     attempt: &Attempt,
+    client_peer: SocketAddr,
     session: &Session,
     shutdown: &CancellationToken,
     reject: &str,
@@ -181,6 +209,19 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    if session.proxy_protocol_out {
+        let header = mail_proxy_v1_header(client_peer, attempt.local_addr);
+        let wrote = timeout(session.command_timeout, upstream.write_all(&header)).await;
+        let failed = match wrote {
+            Ok(Ok(())) => None,
+            Err(_) => Some("timeout"),
+            Ok(Err(_)) => Some("io"),
+        };
+        if let Some(kind) = failed {
+            let _ = send(io, reject, session.command_timeout).await;
+            return Action::Stop(End::error(kind));
+        }
+    }
     let wrote = timeout(
         session.command_timeout,
         upstream.write_all(&attempt.prelude),

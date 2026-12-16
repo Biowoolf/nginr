@@ -63,6 +63,7 @@ where
                 pass: rest.to_string(),
                 protocol: "pop3",
                 client_cert_pem: state.client_cert_pem.clone(),
+                local_addr: state.local_addr,
             };
             login(io, session, peer, shutdown, attempt, "-ERR\r\n").await
         }

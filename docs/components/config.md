@@ -85,6 +85,8 @@ M1 mail realip и входной PROXY protocol: в mail server `listen address:
 
 M8 `smtp_greeting_delay time;`: mail/server, ровно один аргумент; msec-слот `0`/`ms`/обычные единицы `parse_time`, cap 365 дней, default 0, составная `1h30m` отвергается. Значение наследуется, своя директива уровня заменяет inherited, повтор на уровне — ошибка. `MailDraft.smtp_greeting_delay`/`_here` → `Session.greeting_delay`; применяется только при `Protocol::Smtp`, POP3/IMAP значение игнорируют. Вне mail директива неизвестна.
 
+M2 исходящий `proxy_protocol on|off`: mail/server, только `on|off`, default off, наследуется (первая своя директива уровня заменяет inherited), повтор на уровне — ошибка. Это отдельная директива, не listen-флаг `listen ... proxy_protocol` (M1); оба независимы. `MailDraft.proxy_protocol`/`_here` → `Session.proxy_protocol_out`, директива удалена из `mail_unready`.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

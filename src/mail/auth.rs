@@ -42,6 +42,9 @@ pub(super) struct Attempt {
     /// клиент его предъявил. Значение принадлежит одному соединению и не
     /// хранится в общем `Session`.
     pub(super) client_cert_pem: Option<Vec<u8>>,
+    /// Локальный адрес listener'а исходного клиентского соединения. Нужен
+    /// для исходящей строки PROXY v1 в backend (`proxy_protocol on`).
+    pub(super) local_addr: Option<SocketAddr>,
 }
 
 enum LookupFailure {

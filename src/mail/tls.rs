@@ -213,6 +213,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
         implicit_tls,
         proxy_protocol,
     } = incoming;
+    let local_addr = socket.local_addr().ok();
     let mut peer = socket_peer;
     let mut proxy = None;
     let mut prefix = Vec::new();
@@ -285,7 +286,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
                             true,
                             true,
                             &session,
-                            peer,
+                            MailClient { peer, local_addr },
                             &shutdown,
                             client_cert_pem,
                         )
@@ -298,7 +299,17 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
                     Err(end) => end,
                 }
             } else {
-                match talk(&mut socket, false, true, &session, peer, &shutdown, None).await {
+                match talk(
+                    &mut socket,
+                    false,
+                    true,
+                    &session,
+                    MailClient { peer, local_addr },
+                    &shutdown,
+                    None,
+                )
+                .await
+                {
                     Talk::Upgrade => {
                         let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
                         if handshake.is_recording() {
@@ -322,7 +333,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
                                     true,
                                     false,
                                     &session,
-                                    peer,
+                                    MailClient { peer, local_addr },
                                     &shutdown,
                                     client_cert_pem,
                                 )

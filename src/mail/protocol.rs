@@ -10,6 +10,17 @@ pub(super) struct State {
     /// PEM листового сертификата, предъявленного клиентом в TLS этого
     /// соединения (доступен только при `ssl_verify_client on|optional`).
     pub(super) client_cert_pem: Option<Vec<u8>>,
+    /// Локальный адрес listener'а; переносится в `Attempt` для M2.
+    pub(super) local_addr: Option<SocketAddr>,
+}
+
+/// Адреса клиентской стороны одного соединения. Effective `peer` уже
+/// учитывает доверенный входной PROXY protocol M1; `local_addr` — адрес
+/// listener'а, который M2 переносит в `Attempt` для исходящего PROXY v1.
+#[derive(Clone, Copy)]
+pub(super) struct MailClient {
+    pub(super) peer: SocketAddr,
+    pub(super) local_addr: Option<SocketAddr>,
 }
 
 pub(super) enum Command {
@@ -34,7 +45,7 @@ pub(super) async fn talk<S>(
     secure: bool,
     greet: bool,
     session: &Session,
-    peer: SocketAddr,
+    client: MailClient,
     shutdown: &CancellationToken,
     client_cert_pem: Option<Vec<u8>>,
 ) -> Talk
@@ -104,6 +115,7 @@ where
         pop_user: None,
         pop_line: None,
         client_cert_pem,
+        local_addr: client.local_addr,
     };
     loop {
         if shutdown.is_cancelled() {
@@ -113,7 +125,17 @@ where
             Command::Line(text) => text,
             Command::TooLong(end) | Command::End(end) => return Talk::Stop(end),
         };
-        match dispatch(io, &line, secure, session, peer, shutdown, &mut state).await {
+        match dispatch(
+            io,
+            &line,
+            secure,
+            session,
+            client.peer,
+            shutdown,
+            &mut state,
+        )
+        .await
+        {
             Action::Continue => {}
             Action::Upgrade => return Talk::Upgrade,
             Action::Stop(end) => return Talk::Stop(end),
