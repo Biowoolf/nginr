@@ -352,6 +352,15 @@ impl<'a> Req<'a> {
         }
     }
 
+    /// Сменить `$remote_port` (realip с `proxy_protocol` меняет и порт).
+    /// Зависимые map/geo, как и в `set_remote`, пересчитываются.
+    pub fn set_remote_port(&mut self, port: String) {
+        if self.remote_port != port {
+            self.remote_port = port;
+            self.computed.clear();
+        }
+    }
+
     pub fn bind(&mut self, name: &str, value: String) {
         self.assigned.insert(name.to_string(), value);
     }
@@ -623,6 +632,25 @@ impl<'a> Req<'a> {
             "args" | "query_string" => self.args.clone(),
             "host" => self.host.clone(),
             "remote_addr" | "binary_remote_addr" => self.remote_addr.clone(),
+            // Данные PROXY protocol заголовка текущего TCP-соединения.
+            // Присутствуют даже без set_real_ip_from (в отличие от подмены
+            // $remote_addr через real_ip_header proxy_protocol).
+            "proxy_protocol_addr" => crate::server::proxy_protocol::current()
+                .and_then(|info| info.source)
+                .map(|source| source.ip().to_string())
+                .unwrap_or_default(),
+            "proxy_protocol_port" => crate::server::proxy_protocol::current()
+                .and_then(|info| info.source)
+                .map(|source| source.port().to_string())
+                .unwrap_or_default(),
+            "proxy_protocol_server_addr" => crate::server::proxy_protocol::current()
+                .and_then(|info| info.destination)
+                .map(|destination| destination.ip().to_string())
+                .unwrap_or_default(),
+            "proxy_protocol_server_port" => crate::server::proxy_protocol::current()
+                .and_then(|info| info.destination)
+                .map(|destination| destination.port().to_string())
+                .unwrap_or_default(),
             // $request_scheme is a compatibility alias for $scheme.
             "scheme" | "request_scheme" => self.scheme.clone(),
             "request_method" => self.method.clone(),

@@ -31,6 +31,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- HTTP `listen ... proxy_protocol` для plain HTTP и HTTP/2 cleartext (H2c) с разбором PROXY v1/v2, строгой проверкой заголовков и доверенным `real_ip_header proxy_protocol`; добавлены `$proxy_protocol_addr`/`$proxy_protocol_port` и `$proxy_protocol_server_addr`/`$proxy_protocol_server_port`, а `real_ip_recursive` для заголовочного пути документирован.
+
 ### Docs
 
 - Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите.

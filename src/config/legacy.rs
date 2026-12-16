@@ -101,6 +101,7 @@ impl TryFrom<RawConfig> for Config {
             http_vars: Arc::new(crate::vars::HttpVars::default()),
             http2: Http2::default(),
             http3: Http3::default(),
+            proxy_protocol: false,
             serve_http: true,
             stream: crate::stream::Runtime::default(),
             mail: crate::mail::Runtime::default(),

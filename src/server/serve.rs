@@ -80,6 +80,7 @@ impl Server {
                         let tls = self.doors[index].tls.clone();
                         let http2 = self.doors[index].http2.clone();
                         let alt_svc = self.doors[index].alt_svc.clone();
+                        let proxy_protocol = self.doors[index].proxy_protocol;
                         self.live.accepted();
                         let live = Arc::clone(&self.live);
                         let active = Arc::clone(&self.live.active);
@@ -96,6 +97,7 @@ impl Server {
                                     tls,
                                     http2,
                                     alt_svc,
+                                    proxy_protocol,
                                 },
                                 child_stop,
                                 live,

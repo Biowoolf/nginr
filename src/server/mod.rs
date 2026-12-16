@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicUsize;
 mod background;
 mod dispatch;
 mod listener;
+pub(crate) mod proxy_protocol;
 mod quic;
 mod serve;
 mod shutdown;
@@ -58,6 +59,7 @@ impl Server {
                     config.sites.clone(),
                     config.http2.clone(),
                     config.http3.clone(),
+                    config.proxy_protocol,
                 )
                 .await?,
             );
@@ -69,6 +71,7 @@ impl Server {
                         extra.sites.clone(),
                         extra.http2.clone(),
                         extra.http3.clone(),
+                        extra.proxy_protocol,
                     )
                     .await?,
                 );

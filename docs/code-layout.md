@@ -28,7 +28,7 @@
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
 | [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
 | [vars/mod.rs](../src/vars/mod.rs) | Переменные запроса: подстановка в шаблоны, rewrite/if, runtime `Req`/builtins, `map`/`geo`/`split_clients`, access log, `secure_link` и FastCGI; каталог уже разбит на подмодули, подробности ниже. | ~2,9 тыс. строк в каталоге (18 тестов) |
-| [access.rs](../src/access.rs) | Доступ: адреса, Basic (`src/access/{bcrypt,blowfish,password}.rs`), лимиты соединений/частоты (LIMITS-01 generic key templates, burst/nodelay/delayN, multi-zone max, dry-run/log levels, limit.key_kind/limit.dry_run spans), подмена адреса клиента. | 1 662 |
+| [access.rs](../src/access.rs) | Доступ: адреса, Basic (`src/access/{bcrypt,blowfish,password}.rs`), лимиты соединений/частоты (LIMITS-01 generic key templates, burst/nodelay/delayN, multi-zone max, dry-run/log levels, limit.key_kind/limit.dry_run spans), подмена адреса клиента (EDGE-REALIP-01 header real_ip_recursive + trusted proxy_protocol source/binary_remote_addr/remote_port, untrusted ignore). | 1 691 |
 | [hist.rs](../src/hist.rs) | Лёгкие атомарные гистограммы длительностей и их снимки. | ~280 строк |
 | [trace/mod.rs](../src/trace/mod.rs) | Трассировка: W3C Context, спаны, OTLP-экспорт; подробности ниже. | 4 439 строк в каталоге |
 | [metrics/mod.rs](../src/metrics/mod.rs) | Снимок счётчиков, Prometheus-рендер и HTTP-эндпоинт; подробности ниже. | 2 923 строки в каталоге |
@@ -112,15 +112,16 @@
 
 | Файл | Ответственность | Строк |
 |---|---|---|
-| [mod.rs](../src/server/mod.rs) | Документация, объявления подмодулей, `ServeError`, `Server`, `bind`, `local_addr`/`local_addrs`, `active`; привязка HTTP-дверей. | 147 |
+| [mod.rs](../src/server/mod.rs) | Документация, объявления подмодулей, `ServeError`, `Server`, `bind`, `local_addr`/`local_addrs`, `active`; привязка HTTP-дверей. | 150 |
 | [serve.rs](../src/server/serve.rs) | `Server::serve`: цикл приёма TCP/QUIC/потока/почты, лимит соединений, запуск задач соединений, отмена и остановка. | 168 |
 | [listener.rs](../src/server/listener.rs) | `Door`/`QuicDoor`/`Accepted`, привязка TCP-двери и QUIC-endpoint, `bind_door`, `accept_any`, `accept_quic`. | 119 |
 | [tcp.rs](../src/server/tcp.rs) | TCP-соединение: `TcpServe`/`drive`, TLS-рукопожатие и выбор ALPN, классификация H1/H2 (`classify`, `Prefixed`), запуск `http::serve_connection`/`serve_h2`. | 275 |
+| [proxy_protocol.rs](../src/server/proxy_protocol.rs) | EDGE-REALIP-01: PROXY v1 TCP4/TCP6/UNKNOWN и v2 бинарный разбор LOCAL/PROXY/AF_INET|INET6|UNIX|UNSPEC ports/address/TLV structural; лимиты v1≤107B/v2≤16KiB, deadlines, strict reject, Prefixed leftover. | 426 |
 | [quic.rs](../src/server/quic.rs) | QUIC/HTTP/3: `quic_endpoint`, QUIC-рукопожатие в `drive_quic`, запуск `http::serve_h3`, `close_quic`, лимит uni-потоков. | 127 |
 | [background.rs](../src/server/background.rs) | Фоновые задачи: периодические метрики и HTTP-эндпоинт, ACME `maintain`, UDP-worker потокового прокси. | 94 |
 | [dispatch.rs](../src/server/dispatch.rs) | Диспетчеризация принятых соединений почты и потока: учёт `live`, `permit`, запуск `stream::drive`/`mail::drive`. | 38 |
 | [shutdown.rs](../src/server/shutdown.rs) | `ActiveGuard` (счётчик активных соединений) и `drain`: ожидание задач до `shutdown_timeout`, затем `abort_all`. | 36 |
-| [tests.rs](../src/server/tests.rs) | Модульные тесты сервера (30 тестов, перенесены из старого `server/`). | 2 223 |
+| [tests.rs](../src/server/tests.rs) | Модульные тесты сервера (47 тестов: базовые, HTTP core/body, EDGE-REALIP-01 PROXY protocol parser/resolver/H2c/trusted/untrusted/timeout). | 3 346 |
 
 ## Каталог `grpc/`
 

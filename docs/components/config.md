@@ -31,6 +31,8 @@ APPS-01: parser model http/server/location inherit/override/duplicates for `scgi
 
 MEMCACHED-01 model: `memcached_gzip_flag` decimal u32 bitmask default0; `memcached_bind` static IPv4/[IPv6][:port]|off (vars/params reject); `memcached_socket_keepalive on|off` default off; `memcached_next_upstream` open-source set error|timeout|invalid_response|not_found|off (invalid_header/non_idempotent/denied/http_*/updating reject), timeout/_tries default0 RetryBudget; repeated accumulates/off, first local replaces inherited; HEAD allowed with GET. Nonexistent directives memcached_intercept_errors/pass_request_headers/body and Plus allow_upstream/bind_dynamic reject; memcached_buffer_size rejected P2.
 
+EDGE-REALIP-01 model: HTTP listen ... proxy_protocol accepted for plain HTTP and http2 (H2c); ssl|quic|http3+proxy_protocol explicit reject; Unix listen unavailable; same address repeated listens differing proxy_protocol config error; each Endpoint independent; Config.proxy_protocol first listener. `real_ip_header proxy_protocol` accepted; real_ip_recursive no effect for proxy_protocol. Standalone proxy_protocol on; reject.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

@@ -825,40 +825,53 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         MailRuntime::default()
     };
     let serve_http = http.is_some();
-    let (listen, sites, tls, http2, http3, others, jobs, zones, http_vars, error_log) =
-        if let Some(body) = http {
-            let (endpoints, jobs, zones, http_vars, http_error_log) =
-                parse_http(&body, &mut limits, base, main_error_log)?;
-            let mut endpoints = endpoints.into_iter();
-            let first = endpoints
-                .next()
-                .ok_or_else(|| ConfigError::Invalid("нет listen".into()))?;
-            (
-                first.listen,
-                first.sites,
-                first.tls,
-                first.http2,
-                first.http3,
-                endpoints.collect::<Vec<_>>(),
-                jobs,
-                zones,
-                http_vars,
-                http_error_log,
-            )
-        } else {
-            (
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                Vec::new(),
-                None,
-                super::Http2::default(),
-                super::Http3::default(),
-                Vec::new(),
-                Vec::new(),
-                Arc::new(Zones::default()),
-                Arc::new(crate::vars::HttpVars::default()),
-                main_error_log,
-            )
-        };
+    let (
+        listen,
+        sites,
+        tls,
+        http2,
+        http3,
+        proxy_protocol,
+        others,
+        jobs,
+        zones,
+        http_vars,
+        error_log,
+    ) = if let Some(body) = http {
+        let (endpoints, jobs, zones, http_vars, http_error_log) =
+            parse_http(&body, &mut limits, base, main_error_log)?;
+        let mut endpoints = endpoints.into_iter();
+        let first = endpoints
+            .next()
+            .ok_or_else(|| ConfigError::Invalid("нет listen".into()))?;
+        (
+            first.listen,
+            first.sites,
+            first.tls,
+            first.http2,
+            first.http3,
+            first.proxy_protocol,
+            endpoints.collect::<Vec<_>>(),
+            jobs,
+            zones,
+            http_vars,
+            http_error_log,
+        )
+    } else {
+        (
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Vec::new(),
+            None,
+            super::Http2::default(),
+            super::Http3::default(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Arc::new(Zones::default()),
+            Arc::new(crate::vars::HttpVars::default()),
+            main_error_log,
+        )
+    };
     let header = match (limits.header_small, limits.header_large) {
         (Some(small), Some(large)) if large < small => {
             return Err(ConfigError::Invalid(
@@ -926,6 +939,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         http_vars,
         http2,
         http3,
+        proxy_protocol,
         serve_http,
         stream,
         mail,
@@ -1807,6 +1821,17 @@ fn finish_group(
             .map(|server| finish_http3(&server.http3, server.listen_quic)),
         "http3 различается на одном адресе",
     )?;
+    let proxy_protocol = same_value(
+        servers.iter().map(|server| server.listen_proxy_protocol),
+        "listen proxy_protocol различается на одном адресе",
+    )?;
+    // PROXY protocol читается до HTTP/TLS, поэтому для TLS-порта (и QUIC/HTTP3)
+    // он потребовал бы отдельной pre-TLS обработки. Честно отвергаем.
+    if proxy_protocol && (ssl || quic || http3.on) {
+        return Err(ConfigError::Invalid(
+            "listen proxy_protocol несовместим с ssl/quic/http3 (только plain HTTP)".into(),
+        ));
+    }
     let mut sites = Vec::with_capacity(servers.len());
     let mut identities = Vec::new();
     let mut pending = Vec::new();
@@ -1912,6 +1937,7 @@ fn finish_group(
             tls,
             http2,
             http3,
+            proxy_protocol,
         },
         jobs,
     ))
@@ -1940,6 +1966,7 @@ struct BuiltServer {
     ssl: bool,
     listen_http2: bool,
     listen_quic: bool,
+    listen_proxy_protocol: bool,
     ssl_draft: SslDraft,
     /// В этом server явно стояла хотя бы одна ssl-директива (а не только
     /// унаследованная из http).
@@ -2000,6 +2027,7 @@ fn parse_server(
         ssl: false,
         listen_http2: false,
         listen_quic: false,
+        listen_proxy_protocol: false,
         ssl_draft: SslDraft::default(),
         ssl_explicit: false,
         acme_issuer: None,
@@ -2032,12 +2060,14 @@ fn parse_server(
         let placed = place_of(stmt);
         match stmt {
             Stmt::Dir { name, args, .. } if name == "listen" => {
-                let (addr, default_server, ssl, http2, quic) = parse_listen(args, &placed)?;
+                let (addr, default_server, ssl, http2, quic, proxy_protocol) =
+                    parse_listen(args, &placed)?;
                 if let Some(existing) = server.listen {
                     if existing != addr
                         || server.ssl != ssl
                         || server.listen_http2 != http2
                         || server.listen_quic != quic
+                        || server.listen_proxy_protocol != proxy_protocol
                     {
                         return Err(placed.invalid("listen задан по-разному"));
                     }
@@ -2046,6 +2076,7 @@ fn parse_server(
                     server.ssl = ssl;
                     server.listen_http2 = http2;
                     server.listen_quic = quic;
+                    server.listen_proxy_protocol = proxy_protocol;
                 }
                 if default_server {
                     server.default = true;
@@ -2836,7 +2867,7 @@ fn files_of(
 fn parse_listen(
     args: &[String],
     placed: &Placed,
-) -> Result<(SocketAddr, bool, bool, bool, bool), ConfigError> {
+) -> Result<(SocketAddr, bool, bool, bool, bool, bool), ConfigError> {
     let Some(spec) = args.first() else {
         return Err(placed.invalid("listen без адреса"));
     };
@@ -2844,17 +2875,20 @@ fn parse_listen(
     let mut ssl = false;
     let mut http2 = false;
     let mut quic = false;
+    let mut proxy_protocol = false;
     for flag in &args[1..] {
         match flag.as_str() {
             "default_server" => default_server = true,
             "ssl" => ssl = true,
             "http2" => http2 = true,
             "quic" => quic = true,
-            "proxy_protocol" => {
-                return Err(placed.invalid("proxy_protocol: ещё не принимается"));
-            }
+            "proxy_protocol" => proxy_protocol = true,
             other => return Err(placed.invalid(format!("listen: параметр {other} не принимается"))),
         }
+    }
+    if proxy_protocol && (ssl || quic) {
+        return Err(placed
+            .invalid("listen proxy_protocol несовместим с ssl/quic/http3 (только plain HTTP)"));
     }
     Ok((
         parse_socket(spec).map_err(|err| placed.wrap(err))?,
@@ -2862,6 +2896,7 @@ fn parse_listen(
         ssl,
         http2,
         quic,
+        proxy_protocol,
     ))
 }
 
@@ -8664,10 +8699,11 @@ fn apply_access(
             draft.real_header = Some(match value.as_str() {
                 "X-Real-IP" => RealHeader::XRealIp,
                 "X-Forwarded-For" => RealHeader::XForwardedFor,
-                "proxy_protocol" => {
-                    return Err(placed.invalid("proxy_protocol: ещё не принимается"));
+                "proxy_protocol" => RealHeader::ProxyProtocol,
+                _ => {
+                    return Err(placed
+                        .invalid("real_ip_header: X-Real-IP, X-Forwarded-For или proxy_protocol"))
                 }
-                _ => return Err(placed.invalid("real_ip_header: X-Real-IP или X-Forwarded-For")),
             });
         }
         "real_ip_recursive" => draft.real_recursive = Some(on_off(args, placed, name)?),
@@ -12304,10 +12340,10 @@ mod tests {
         let protocol = text_config(
             "http { server { listen 127.0.0.1:9; root t; real_ip_header proxy_protocol; } }",
         )
-        .unwrap_err();
-        assert!(
-            protocol.to_string().contains("ещё не принимается"),
-            "{protocol}"
+        .unwrap();
+        assert_eq!(
+            protocol.sites[0].access.real_ip.header,
+            RealHeader::ProxyProtocol
         );
         let delay = text_config(
             "http { limit_req_zone $binary_remote_addr zone=one:1m rate=1r/s; server { listen 127.0.0.1:9; root t; limit_req zone=one delay=8; } }",
@@ -12891,8 +12927,8 @@ mod tests {
                 "quic без сертификата",
             ),
             (
-                "http { server { listen 127.0.0.1:9 proxy_protocol; root t; } }",
-                "ещё не принимается",
+                "http { server { listen 127.0.0.1:9 ssl proxy_protocol; root t; } }",
+                "несовместим",
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; http2_max_concurrent_streams 0; } }",
@@ -12937,6 +12973,78 @@ mod tests {
             (
                 "http { server { listen 127.0.0.1:9; root t; http2_recv_buffer_size 256k; } }",
                 "неизвестная директива",
+            ),
+        ];
+        for (text, needle) in cases {
+            let err = text_config(text).unwrap_err();
+            assert!(err.to_string().contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn http_listen_proxy_protocol_accepts_plain_and_rejects_conflicts() {
+        let one = text_config(
+            "http { server { listen 127.0.0.1:9 proxy_protocol; root t; add_header X-P \"$proxy_protocol_addr:$proxy_protocol_port:$proxy_protocol_server_addr:$proxy_protocol_server_port\"; set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol; } }",
+        )
+        .unwrap();
+        assert!(one.proxy_protocol);
+        assert_eq!(
+            one.sites[0].access.real_ip.header,
+            RealHeader::ProxyProtocol
+        );
+        assert!(one.others.is_empty());
+
+        let pair = text_config(
+            "http { server { listen 127.0.0.1:9 proxy_protocol; root t; } server { listen 127.0.0.1:10; root t; } }",
+        )
+        .unwrap();
+        assert!(pair.proxy_protocol);
+        assert_eq!(pair.others.len(), 1);
+        assert!(!pair.others[0].proxy_protocol);
+        assert_eq!(pair.others[0].listen.port(), 10);
+
+        let reversed = text_config(
+            "http { server { listen 127.0.0.1:9; root t; } server { listen 127.0.0.1:10 proxy_protocol; root t; } }",
+        )
+        .unwrap();
+        assert!(!reversed.proxy_protocol);
+        assert!(reversed.others[0].proxy_protocol);
+
+        let same = text_config(
+            "http { server { listen 127.0.0.1:9 proxy_protocol; root t; } server { listen 127.0.0.1:9 proxy_protocol; root t; } }",
+        )
+        .unwrap();
+        assert!(same.proxy_protocol);
+        assert!(same.others.is_empty());
+
+        let cases = [
+            (
+                "http { server { listen 127.0.0.1:9 ssl proxy_protocol; root t; } }",
+                "несовместим",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 quic proxy_protocol; root t; } }",
+                "несовместим",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 proxy_protocol; root t; } server { listen 127.0.0.1:9; root t; } }",
+                "различается",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; listen 127.0.0.1:9 proxy_protocol; root t; } }",
+                "по-разному",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 proxy_protocol bogus; root t; } }",
+                "не принимается",
+            ),
+            (
+                "http { server { listen unix:/tmp/p.sock proxy_protocol; root t; } }",
+                "адрес сокета",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9; root t; proxy_protocol on; } }",
+                "ещё не принимается",
             ),
         ];
         for (text, needle) in cases {

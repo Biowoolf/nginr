@@ -101,6 +101,10 @@ pub async fn serve_connection<IO>(
     let alt_svc = transport.alt_svc;
     let live = transport.live;
     let local = transport.local;
+    // H2-сервис hyper исполняет в собственной задаче, поэтому task-local
+    // соединения не наследуется автоматически: фиксируем его здесь и
+    // выставляем заново вокруг обработки каждого запроса.
+    let connection_proxy = crate::server::proxy_protocol::current();
     let service = service_fn(move |request| {
         let sites = sites.clone();
         let board = board.clone();
@@ -109,10 +113,11 @@ pub async fn serve_connection<IO>(
         let http_vars = Arc::clone(&http_vars);
         let alt_svc = alt_svc.clone();
         let live = Arc::clone(&live);
+        let connection_proxy = connection_proxy;
         async move {
             let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
             let request_id = live.request();
-            let response = handle(
+            let work = handle(
                 request,
                 Call {
                     request_id,
@@ -134,8 +139,11 @@ pub async fn serve_connection<IO>(
                     alt_svc,
                     live: &live,
                 },
-            )
-            .await;
+            );
+            let response = match connection_proxy {
+                Some(info) => crate::server::proxy_protocol::scope(info, Box::pin(work)).await,
+                None => work.await,
+            };
             Ok::<_, std::convert::Infallible>(response)
         }
     });
@@ -195,6 +203,7 @@ pub async fn serve_h2<IO>(
     let alt_svc = transport.alt_svc;
     let live = transport.live;
     let local = transport.local;
+    let connection_proxy = crate::server::proxy_protocol::current();
     let service = service_fn(move |request| {
         let sites = sites.clone();
         let board = board.clone();
@@ -204,37 +213,43 @@ pub async fn serve_h2<IO>(
         let stop_tx = stop_tx.clone();
         let alt_svc = alt_svc.clone();
         let live = Arc::clone(&live);
+        let connection_proxy = connection_proxy;
         async move {
             let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
             let request_id = live.request();
-            let response = H2_CHUNK
-                .scope(chunk, async move {
-                    handle(
-                        request,
-                        Call {
-                            request_id,
-                            peer,
-                            sites: &sites,
-                            challenges: &board,
-                            acme_on,
-                            max_body,
-                            max_response_body,
-                            read_timeout,
-                            max_header: header_limit,
-                            request_number: n,
-                            pace: &pace,
-                            https,
-                            local,
-                            http_vars: &http_vars,
-                            max_field,
-                            h2_idle_ms,
-                            alt_svc,
-                            live: &live,
-                        },
-                    )
-                    .await
-                })
-                .await;
+            // Box: в debug-сборке состояние await-цепочки H2-запроса
+            // (handle → route → auth_request) слишком велико для стека
+            // рабочего потока; упаковка не меняет семантику.
+            let work = Box::pin(H2_CHUNK.scope(chunk, async move {
+                handle(
+                    request,
+                    Call {
+                        request_id,
+                        peer,
+                        sites: &sites,
+                        challenges: &board,
+                        acme_on,
+                        max_body,
+                        max_response_body,
+                        read_timeout,
+                        max_header: header_limit,
+                        request_number: n,
+                        pace: &pace,
+                        https,
+                        local,
+                        http_vars: &http_vars,
+                        max_field,
+                        h2_idle_ms,
+                        alt_svc,
+                        live: &live,
+                    },
+                )
+                .await
+            }));
+            let response = match connection_proxy {
+                Some(info) => crate::server::proxy_protocol::scope(info, work).await,
+                None => work.await,
+            };
             if n >= max_requests {
                 let _ = stop_tx.send(true);
             }
@@ -1036,6 +1051,7 @@ fn note_span(note: Noted<'_>) -> Option<extra::SpanNote> {
     );
     let client = access::client_ip(peer.ip(), &location.access.real_ip, headers);
     req.set_remote(client.to_string());
+    req.set_remote_port(access::client_port(peer, &location.access.real_ip).to_string());
     let name = if let Some(template) = &location.extra.trace.name {
         req.expand(template).unwrap_or_default()
     } else {
@@ -1570,7 +1586,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
     let host = host_option.clone().unwrap_or_default();
     let site = select_site(sites, host_option.as_deref());
     let mut decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
-    let (server_name, remote_ip, secure, fastcgi) = match site {
+    let (server_name, remote_ip, remote_port, secure, fastcgi) = match site {
         Some(site) => {
             if site.reply.core.merge_slashes {
                 decoded = collapse_slashes(&decoded);
@@ -1593,11 +1609,12 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
             (
                 server_name,
                 access::client_ip(peer.ip(), real_ip, headers),
+                access::client_port(peer, real_ip),
                 secure,
                 fastcgi,
             )
         }
-        None => (String::new(), peer.ip(), None, None),
+        None => (String::new(), peer.ip(), peer.port(), None, None),
     };
     let args = target
         .split_once('?')
@@ -1619,7 +1636,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         server_name,
         content_length,
         protocol: request_protocol_line(version).to_string(),
-        remote_port: peer.port().to_string(),
+        remote_port: remote_port.to_string(),
         server_addr: local.ip().to_string(),
         server_port: local.port().to_string(),
         https,
@@ -1631,6 +1648,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         headers: headers.clone(),
         sent_headers: sent_headers.clone(),
         http_vars: Arc::clone(http_vars),
+        proxy: crate::server::proxy_protocol::current(),
         secure,
         fastcgi,
         upstream_cache_status: cache_status
@@ -2075,6 +2093,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         // auth-подзапрос и лимиты для него ещё не запускаются.
         let client = access::client_ip(peer.ip(), &site.access.real_ip, &ask.headers);
         req.set_remote(client.to_string());
+        req.set_remote_port(access::client_port(peer, &site.access.real_ip).to_string());
         let mut ops = site.script.clone();
         ops.push(Op::Return(target.clone()));
         let effect = vars::run_ops(&ops, &mut req, site.rewrite_log);
@@ -2107,6 +2126,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         // return/if из rewrite-фазы server тоже завершает запрос до access.
         let client = access::client_ip(peer.ip(), &site.access.real_ip, &ask.headers);
         req.set_remote(client.to_string());
+        req.set_remote_port(access::client_port(peer, &site.access.real_ip).to_string());
         let reply = bake_reply(&site.reply, &mut req);
         return finish(
             effect_response(server_effect, &req),
@@ -2140,6 +2160,9 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         &ask.headers,
     );
     req.set_remote(initial_client.to_string());
+    req.set_remote_port(
+        access::client_port(peer, &site.locations[index].access.real_ip).to_string(),
+    );
     let server_headers = req.extra.len();
     // nginx: r->uri_changes стартует с 11; server rewrite с `last` тоже
     // считается внутренним переходом (uri_changed), поэтому сразу занимает
@@ -2279,7 +2302,9 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             charged = true;
         }
         req.set_remote(screened.client.to_string());
+        req.set_remote_port(screened.client_port.to_string());
         let client = screened.client;
+        let client_port = screened.client_port;
         let guard = std::mem::take(&mut held_guard);
         let location = &site.locations[index];
         // Для proxy add_header со $upstream_cache_status вычисляется после
@@ -2426,7 +2451,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             // основной, чтобы отложенные add_header видели правильную переменную.
             req.bind("proxy_host", proxy.host_label.clone());
             let ctx = crate::proxy::Ctx {
-                peer: SocketAddr::new(client, peer.port()),
+                peer: SocketAddr::new(client, client_port),
                 max_body,
                 max_header,
                 client_body: reply.client_body.clone(),
@@ -2568,7 +2593,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                 request,
                 grpc,
                 crate::grpc::Ctx {
-                    peer: SocketAddr::new(client, peer.port()),
+                    peer: SocketAddr::new(client, client_port),
                     max_body,
                     http2,
                 },
@@ -2662,6 +2687,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
 
 struct Screened {
     client: std::net::IpAddr,
+    client_port: u16,
     guard: SlotGuard,
     stop: Option<(StatusCode, Option<String>)>,
     /// WWW-Authenticate из ответа auth-подзапроса (401), переносимый в
@@ -2906,6 +2932,7 @@ async fn screen_scoped(
     charge_limits: bool,
 ) -> ScreenOutcome {
     let client = access::client_ip(peer.ip(), &access.real_ip, headers);
+    let client_port = access::client_port(peer, &access.real_ip);
     if !charge_limits {
         let verdict = satisfy(access, client, headers, peer, gate, run_auth, req).await;
         let (stop, challenge) = match verdict.stop {
@@ -2915,6 +2942,7 @@ async fn screen_scoped(
         return ScreenOutcome {
             screened: Screened {
                 client,
+                client_port,
                 guard: SlotGuard::default(),
                 stop,
                 challenge,
@@ -2975,6 +3003,7 @@ async fn screen_scoped(
             return ScreenOutcome {
                 screened: Screened {
                     client,
+                    client_port,
                     guard: SlotGuard::default(),
                     stop: Some((status_code(access.conn_status), None)),
                     challenge: Vec::new(),
@@ -3033,6 +3062,7 @@ async fn screen_scoped(
             return ScreenOutcome {
                 screened: Screened {
                     client,
+                    client_port,
                     guard,
                     stop: Some((status_code(access.req_status), None)),
                     challenge: Vec::new(),
@@ -3072,6 +3102,7 @@ async fn screen_scoped(
     ScreenOutcome {
         screened: Screened {
             client,
+            client_port,
             guard,
             stop,
             challenge,
@@ -3381,7 +3412,7 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
             upstream: false,
         };
     }
-    let client_peer = SocketAddr::new(screened.client, peer.port());
+    let client_peer = SocketAddr::new(screened.client, screened.client_port);
     let headers = sub_headers(headers);
     let upstream = location.proxy.is_some();
     let response = if let Some(proxy) = &location.proxy {
@@ -3546,7 +3577,7 @@ fn request_state<'a>(
             server_name,
             content_length,
             protocol,
-            remote_port: peer.port().to_string(),
+            remote_port: access::client_port(peer, &site.access.real_ip).to_string(),
             server_addr: local.ip().to_string(),
             server_port: local.port().to_string(),
             https,
@@ -9168,6 +9199,7 @@ mod tests {
             headers: HeaderMap::new(),
             sent_headers,
             http_vars: Arc::new(HttpVars::default()),
+            proxy: None,
             secure: None,
             fastcgi: None,
             upstream_cache_status: String::new(),

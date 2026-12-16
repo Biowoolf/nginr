@@ -32,6 +32,7 @@ fn config(max_connections: u32, read_timeout: Duration, shutdown_timeout: Durati
         http_vars: Arc::new(crate::vars::HttpVars::default()),
         http2: crate::config::Http2::default(),
         http3: crate::config::Http3::default(),
+        proxy_protocol: false,
         serve_http: true,
         stream: crate::stream::Runtime::default(),
         mail: crate::mail::Runtime::default(),
@@ -2511,4 +2512,835 @@ impl quinn::UdpPoller for StallPoll {
             Poll::Ready(Ok(()))
         }
     }
+}
+
+// ---- HTTP PROXY protocol (EDGE-REALIP-01) ----
+
+fn pp_v1(src: &str, dst: &str, sport: u16, dport: u16) -> Vec<u8> {
+    format!("PROXY TCP4 {src} {dst} {sport} {dport}\r\n").into_bytes()
+}
+
+fn pp_v1_kind(kind: &str, src: &str, dst: &str, sport: u16, dport: u16) -> Vec<u8> {
+    format!("PROXY {kind} {src} {dst} {sport} {dport}\r\n").into_bytes()
+}
+
+fn pp_v2(command: u8, family: u8, transport: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    out.push(0x20 | command);
+    out.push((family << 4) | transport);
+    out.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn pp_v2_inet(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, tlvs: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&src);
+    payload.extend_from_slice(&dst);
+    payload.extend_from_slice(&sport.to_be_bytes());
+    payload.extend_from_slice(&dport.to_be_bytes());
+    payload.extend_from_slice(tlvs);
+    pp_v2(1, 1, 1, &payload)
+}
+
+fn pp_v2_inet6(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16, tlvs: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&src);
+    payload.extend_from_slice(&dst);
+    payload.extend_from_slice(&sport.to_be_bytes());
+    payload.extend_from_slice(&dport.to_be_bytes());
+    payload.extend_from_slice(tlvs);
+    pp_v2(1, 2, 1, &payload)
+}
+
+fn with_http(header: &[u8], request: &[u8]) -> Vec<u8> {
+    let mut out = header.to_vec();
+    out.extend_from_slice(request);
+    out
+}
+
+#[tokio::test]
+async fn proxy_protocol_v1_parses_and_exposes_variables() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "PP").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; add_header X-PP \"$proxy_protocol_addr|$proxy_protocol_port|$proxy_protocol_server_addr|$proxy_protocol_server_port\" always; }} }}",
+        slash(root.path())
+    ))
+    .await;
+
+    let response = raw(
+        live.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    let (head, body) = split_message(&response);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"PP");
+    assert!(
+        head.contains("x-pp: 203.0.113.9|12345|192.0.2.1|8080"),
+        "{head}"
+    );
+
+    let response = raw(
+        live.addr,
+        &with_http(
+            &pp_v1_kind("TCP6", "2001:db8::9", "2001:db8::1", 23456, 443),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    let (head, body) = split_message(&response);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"PP");
+    assert!(
+        head.contains("x-pp: 2001:db8::9|23456|2001:db8::1|443"),
+        "{head}"
+    );
+
+    let response = raw(live.addr, &with_http(b"PROXY UNKNOWN\r\n", &ask("/", ""))).await;
+    let (head, body) = split_message(&response);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"PP");
+    assert!(head.contains("x-pp: |||"), "{head}");
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_protocol_v2_parses_ipv4_ipv6_local_unix_tlv() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "PP").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; add_header X-PP \"$proxy_protocol_addr|$proxy_protocol_port|$proxy_protocol_server_addr|$proxy_protocol_server_port\" always; }} }}",
+        slash(root.path())
+    ))
+    .await;
+
+    let v4 = pp_v2_inet(
+        [198, 51, 100, 7],
+        [192, 0, 2, 33],
+        1111,
+        80,
+        &[0x01, 0x00, 0x03, b'a', b'b', b'c'],
+    );
+    let response = raw(live.addr, &with_http(&v4, &ask("/", ""))).await;
+    let (head, body) = split_message(&response);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"PP");
+    assert!(
+        head.contains("x-pp: 198.51.100.7|1111|192.0.2.33|80"),
+        "{head}"
+    );
+
+    let src: [u8; 16] = "2001:db8::7"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    let dst: [u8; 16] = "2001:db8::1"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    let v6 = pp_v2_inet6(src, dst, 2222, 443, &[]);
+    let response = raw(live.addr, &with_http(&v6, &ask("/", ""))).await;
+    let (head, body) = split_message(&response);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"PP");
+    assert!(
+        head.contains("x-pp: 2001:db8::7|2222|2001:db8::1|443"),
+        "{head}"
+    );
+
+    for header in [
+        pp_v2(0, 0, 0, &[]),
+        pp_v2(1, 3, 1, &[0u8; 216]),
+        pp_v2(1, 0, 0, &[]),
+    ] {
+        let response = raw(live.addr, &with_http(&header, &ask("/", ""))).await;
+        let (head, body) = split_message(&response);
+        assert!(head.contains("200"), "{head}");
+        assert_eq!(body, b"PP");
+        assert!(head.contains("x-pp: |||"), "{head}");
+    }
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_protocol_fragmented_pipelined_and_extra_bytes_belong_to_http() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "AAA").unwrap();
+    std::fs::write(root.path().join("b.txt"), "BBB").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; }} }}",
+        slash(root.path())
+    ))
+    .await;
+
+    let mut wire = pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080);
+    wire.extend_from_slice(b"GET /a.txt HTTP/1.1\r\nHost: t\r\n\r\nGET /b.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    let mut client = TcpStream::connect(live.addr).await.unwrap();
+    client.set_nodelay(true).unwrap();
+    for chunk in wire.chunks(5) {
+        client.write_all(chunk).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let mut received = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let started = Instant::now();
+    loop {
+        if obtained_both(&received) || started.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        match timeout(Duration::from_millis(500), client.read(&mut tmp)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => received.extend_from_slice(&tmp[..n]),
+            Ok(Err(_)) => break,
+            Err(_) => {}
+        }
+    }
+    let text = String::from_utf8_lossy(&received);
+    assert_eq!(text.matches("AAA").count(), 1, "{text}");
+    assert_eq!(text.matches("BBB").count(), 1, "{text}");
+    assert!(text.contains("200"), "{text}");
+    live.stop().await;
+}
+
+fn obtained_both(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.matches("AAA").count() == 1 && text.matches("BBB").count() == 1
+}
+
+#[tokio::test]
+async fn proxy_protocol_h2c_keeps_connection_vars() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "H2PP").unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let log_path = logs.path().join("access.log");
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ log_format pp '$proxy_protocol_addr|$proxy_protocol_port'; server {{ listen 127.0.0.1:0 proxy_protocol http2; root {}; add_header X-PP \"$proxy_protocol_addr|$proxy_protocol_port\" always; access_log \"{}\" pp; }} }}",
+        slash(root.path()),
+        slash(&log_path)
+    ))
+    .await;
+
+    let mut tcp = TcpStream::connect(live.addr).await.unwrap();
+    tcp.write_all(&pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080))
+        .await
+        .unwrap();
+    let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let request = hyper::Request::builder().uri("/").body(()).unwrap();
+    let (response, _send) = client.send_request(request, true).unwrap();
+    let response = timeout(Duration::from_secs(3), response)
+        .await
+        .expect("h2 таймаут")
+        .unwrap();
+    assert_eq!(response.status(), hyper::StatusCode::OK);
+    assert_eq!(
+        response.headers().get("x-pp").unwrap().to_str().unwrap(),
+        "203.0.113.9|12345"
+    );
+    let mut body = response.into_body();
+    let mut data = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        data.extend_from_slice(&chunk);
+    }
+    assert_eq!(data, b"H2PP");
+    let mut logged = false;
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            if text.contains("203.0.113.9|12345") {
+                logged = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(logged, "H2 access_log потерял $proxy_protocol_*");
+    drop(body);
+    drop(client);
+    driver.abort();
+    let _ = driver.await;
+    live.stop().await;
+}
+
+async fn assert_closed_without_response(addr: SocketAddr, wire: &[u8]) {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let _ = client.write_all(wire).await;
+    let _ = client.shutdown().await;
+    let mut buf = [0u8; 64];
+    match timeout(Duration::from_secs(2), client.read(&mut buf))
+        .await
+        .expect("соединение не закрыто")
+    {
+        Ok(0) => {}
+        Err(_) => {}
+        Ok(n) => panic!(
+            "ожидалось закрытие без ответа, получено {:?}",
+            String::from_utf8_lossy(&buf[..n])
+        ),
+    }
+}
+
+#[tokio::test]
+async fn proxy_protocol_malformed_truncated_and_missing_header_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let http = ask("/", "");
+
+    // Обычный HTTP без PROXY-заголовка: никакого fallback-ответа.
+    assert_closed_without_response(live.addr, &http).await;
+
+    let mut bad_v2_signature = pp_v2_inet([1, 2, 3, 4], [5, 6, 7, 8], 1, 2, &[]);
+    bad_v2_signature[11] = b'X';
+    let mut bad_v2_version = pp_v2_inet([1, 2, 3, 4], [5, 6, 7, 8], 1, 2, &[]);
+    bad_v2_version[12] = 0x31;
+    let mut bad_v2_command = pp_v2_inet([1, 2, 3, 4], [5, 6, 7, 8], 1, 2, &[]);
+    bad_v2_command[12] = 0x22;
+    let mut oversize = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    oversize.extend_from_slice(&[0x21, 0x11, 0xff, 0xff]);
+
+    let mut bad_tlv = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    bad_tlv.extend_from_slice(&1u16.to_be_bytes());
+    bad_tlv.extend_from_slice(&2u16.to_be_bytes());
+    bad_tlv.extend_from_slice(&[0x01, 0x00, 0x05, b'x']);
+    let mut trailing_tlv = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    trailing_tlv.extend_from_slice(&1u16.to_be_bytes());
+    trailing_tlv.extend_from_slice(&2u16.to_be_bytes());
+    trailing_tlv.extend_from_slice(&[0x00, 0x00]);
+
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    for header in [
+        b"PROXY TCP4 1.2.3.4 5.6.7.8 70000 80\r\n".to_vec(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8 abc 80\r\n".to_vec(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8 +80 80\r\n".to_vec(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8 80 80 1\r\n".to_vec(),
+        b"PROXY TCP4 ::1 ::1 80 80\r\n".to_vec(),
+        b"PROXY TCP6 1.2.3.4 5.6.7.8 80 80\r\n".to_vec(),
+        b"PROXY TCP4 1.2.3.4 5.6.7.8 80 80\n".to_vec(),
+        b"PROXY TCP5 1.2.3.4 5.6.7.8 80 80\r\n".to_vec(),
+        b"PROXY  TCP4 1.2.3.4 5.6.7.8 80 80\r\n".to_vec(),
+        b"PROXY\r\n".to_vec(),
+        b"PROXYX TCP4 1.2.3.4 5.6.7.8 80 80\r\n".to_vec(),
+        {
+            let mut long = b"PROXY TCP4 ".to_vec();
+            long.resize(crate::server::proxy_protocol::V1_MAX + 1, b'A');
+            long
+        },
+        bad_v2_signature,
+        bad_v2_version,
+        bad_v2_command,
+        oversize,
+        pp_v2(1, 1, 1, &[0u8; 8]),
+        pp_v2(1, 4, 1, &[0u8; 12]),
+        pp_v2(1, 1, 2, &[0u8; 12]),
+        pp_v2(1, 1, 1, &bad_tlv),
+        pp_v2(1, 1, 1, &trailing_tlv),
+        pp_v2(1, 2, 1, &[0u8; 35]),
+    ] {
+        cases.push(with_http(&header, &http));
+    }
+    // Обрыв v2: подпись без длины и заголовок с недостающими байтами payload.
+    cases.push(b"\r\n\r\n\0\r\nQUIT\n".to_vec());
+    let mut short = pp_v2(1, 1, 1, &[0u8; 12]);
+    short.truncate(short.len() - 3);
+    cases.push(short);
+    for wire in cases {
+        assert_closed_without_response(live.addr, &wire).await;
+    }
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_protocol_header_timeout_closes_connection() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ client_header_timeout 1s; server {{ listen 127.0.0.1:0 proxy_protocol; root {}; }} }}",
+        slash(root.path())
+    ))
+    .await;
+    for partial in [&b""[..], &b"PROXY TCP4 203.0.113.1"[..]] {
+        let mut client = TcpStream::connect(live.addr).await.unwrap();
+        client.write_all(partial).await.unwrap();
+        let started = Instant::now();
+        let mut buf = [0u8; 8];
+        match timeout(Duration::from_secs(4), client.read(&mut buf))
+            .await
+            .expect("соединение не закрыто по таймауту")
+        {
+            Ok(0) => {}
+            Err(_) => {}
+            Ok(n) => panic!("получено {n} байт вместо закрытия"),
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(700),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_protocol_realip_trusted_untrusted_and_xff_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+
+    let trusted = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol; allow 203.0.113.9; deny all; add_header X-Remote \"$remote_addr|$remote_port|$binary_remote_addr|$proxy_protocol_addr\" always; }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let allowed = raw(
+        trusted.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    let (head, body) = split_message(&allowed);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"OK");
+    assert!(
+        head.contains("x-remote: 203.0.113.9|12345|203.0.113.9|203.0.113.9"),
+        "{head}"
+    );
+    let denied = raw(
+        trusted.addr,
+        &with_http(
+            &pp_v1("198.51.100.1", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&denied).0.contains("403"));
+    trusted.stop().await;
+
+    let untrusted = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; set_real_ip_from 10.0.0.0/8; real_ip_header proxy_protocol; allow 203.0.113.9; deny all; add_header X-Remote \"$remote_addr|$remote_port|$proxy_protocol_addr\" always; }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let response = raw(
+        untrusted.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    let (head, _) = split_message(&response);
+    assert!(head.contains("403"), "{head}");
+    let line = head
+        .lines()
+        .find(|line| line.starts_with("x-remote: "))
+        .unwrap_or_else(|| panic!("нет X-Remote: {head}"));
+    assert!(line.starts_with("x-remote: 127.0.0.1|"), "{line}");
+    assert!(line.ends_with("|203.0.113.9"), "{line}");
+    assert!(!line.contains("|12345|"), "{line}");
+    untrusted.stop().await;
+
+    // Существующий X-Forwarded-For path не изменён: заголовок от доверенного
+    // socket peer'а, но не PROXY protocol.
+    let xff = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For; allow 198.51.100.7; deny all; add_header X-Remote \"$remote_addr|$proxy_protocol_addr\" always; }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let allowed = raw(
+        xff.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", "X-Forwarded-For: 198.51.100.7\r\n"),
+        ),
+    )
+    .await;
+    let (head, body) = split_message(&allowed);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"OK");
+    assert!(
+        head.contains("x-remote: 198.51.100.7|203.0.113.9"),
+        "{head}"
+    );
+    let denied = raw(
+        xff.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", "X-Forwarded-For: 198.51.100.8\r\n"),
+        ),
+    )
+    .await;
+    assert!(split_message(&denied).0.contains("403"));
+    xff.stop().await;
+
+    // real_ip_recursive для proxy_protocol не добавляет цепочки: адрес один.
+    let recursive = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol; real_ip_recursive on; allow 203.0.113.9; deny all; }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let response = raw(
+        recursive.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&response).0.contains("200"));
+    recursive.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_protocol_realip_limit_req_uses_effective_address() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+
+    let trusted = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ limit_req_zone $binary_remote_addr zone=one:1m rate=1r/s; server {{ listen 127.0.0.1:0 proxy_protocol; root {}; set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol; location / {{ limit_req zone=one burst=0 nodelay; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let first = raw(
+        trusted.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&first).0.contains("200"));
+    let again = raw(
+        trusted.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&again).0.contains("503"));
+    let other = raw(
+        trusted.addr,
+        &with_http(
+            &pp_v1("203.0.113.10", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&other).0.contains("200"));
+    trusted.stop().await;
+
+    // Недоверенный peer: ключ остаётся socket-адресом, PROXY-источник не
+    // влияет на limit_req.
+    let untrusted = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ limit_req_zone $binary_remote_addr zone=one:1m rate=1r/s; server {{ listen 127.0.0.1:0 proxy_protocol; root {}; set_real_ip_from 10.0.0.0/8; real_ip_header proxy_protocol; location / {{ limit_req zone=one burst=0 nodelay; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let first = raw(
+        untrusted.addr,
+        &with_http(
+            &pp_v1("203.0.113.20", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&first).0.contains("200"));
+    let second = raw(
+        untrusted.addr,
+        &with_http(
+            &pp_v1("203.0.113.21", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&second).0.contains("503"));
+    untrusted.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_protocol_realip_limit_conn_uses_effective_address() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let count = Arc::clone(&arrived);
+    let go = Arc::clone(&release);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let count = Arc::clone(&count);
+            let go = Arc::clone(&go);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+                count.fetch_add(1, Ordering::SeqCst);
+                go.notified().await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ limit_conn_zone $binary_remote_addr zone=c:1m; proxy_connect_timeout 2s; proxy_read_timeout 3s; proxy_send_timeout 2s; server {{ listen 127.0.0.1:0 proxy_protocol; set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol; location / {{ limit_conn c 1; limit_conn_status 429; proxy_pass http://{upstream}; }} }} }}"
+    ))
+    .await;
+    let addr = live.addr;
+    let first_wire = with_http(
+        &pp_v1("203.0.113.30", "192.0.2.1", 12345, 8080),
+        &ask("/", ""),
+    );
+    let first = tokio::spawn(async move { raw(addr, &first_wire).await });
+    timeout(Duration::from_secs(3), async {
+        while arrived.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("первый запрос не дошёл до upstream");
+    let same_source = raw(
+        live.addr,
+        &with_http(
+            &pp_v1("203.0.113.30", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(
+        split_message(&same_source).0.contains("429"),
+        "{}",
+        split_message(&same_source).0
+    );
+    let other_wire = with_http(
+        &pp_v1("203.0.113.31", "192.0.2.1", 12345, 8080),
+        &ask("/", ""),
+    );
+    let other = tokio::spawn(async move { raw(addr, &other_wire).await });
+    timeout(Duration::from_secs(3), async {
+        while arrived.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("другой эффективный адрес не прошёл limit_conn");
+    release.notify_waiters();
+    let first = timeout(Duration::from_secs(4), first)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = timeout(Duration::from_secs(4), other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(split_message(&first).0.contains("200"));
+    assert!(split_message(&other).0.contains("200"));
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_protocol_variables_in_access_log_proxy_and_fastcgi() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "LOG").unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let log_path = logs.path().join("access.log");
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ log_format pp '$proxy_protocol_addr|$proxy_protocol_port|$proxy_protocol_server_addr|$proxy_protocol_server_port'; server {{ listen 127.0.0.1:0 proxy_protocol; root {}; access_log \"{}\" pp; }} }}",
+        slash(root.path()),
+        slash(&log_path)
+    ))
+    .await;
+    let response = raw(
+        live.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&response).0.contains("200"));
+    let mut found = false;
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            if text.contains("203.0.113.9|12345|192.0.2.1|8080") {
+                found = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(found, "access_log не содержит $proxy_protocol_*");
+    live.stop().await;
+
+    // proxy_set_header получает переменные PROXY protocol.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&captured);
+    let task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+            match timeout(Duration::from_millis(200), socket.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => raw.extend_from_slice(&tmp[..n]),
+            }
+        }
+        *cap.lock().unwrap() = raw;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nUP")
+            .await;
+    });
+    let proxy = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ proxy_connect_timeout 2s; proxy_read_timeout 5s; proxy_send_timeout 2s; server {{ listen 127.0.0.1:0 proxy_protocol; location / {{ proxy_pass http://{upstream}; proxy_set_header X-PP \"$proxy_protocol_addr:$proxy_protocol_port\"; proxy_set_header X-PSA \"$proxy_protocol_server_addr:$proxy_protocol_server_port\"; }} }} }}"
+    ))
+    .await;
+    let response = raw(
+        proxy.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    let (head, body) = split_message(&response);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"UP");
+    task.await.unwrap();
+    let seen = String::from_utf8_lossy(&captured.lock().unwrap()).to_ascii_lowercase();
+    assert!(seen.contains("x-pp: 203.0.113.9:12345"), "{seen}");
+    assert!(seen.contains("x-psa: 192.0.2.1:8080"), "{seen}");
+    proxy.stop().await;
+
+    // fastcgi_param получает те же переменные (значения видны в PARAMS).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap = Arc::clone(&captured);
+    let task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match timeout(Duration::from_millis(200), socket.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => raw.extend_from_slice(&tmp[..n]),
+            }
+        }
+        *cap.lock().unwrap() = raw;
+        let page =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nfcgi-pp";
+        let mut out = fcgi_record(6, page);
+        out.extend_from_slice(&fcgi_record(3, &[0u8; 8]));
+        let _ = socket.write_all(&out).await;
+    });
+    let app = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ fastcgi_connect_timeout 2s; fastcgi_read_timeout 5s; server {{ listen 127.0.0.1:0 proxy_protocol; location / {{ fastcgi_pass 127.0.0.1:{}; fastcgi_param PP \"$proxy_protocol_addr|$proxy_protocol_port\"; fastcgi_param PSA \"$proxy_protocol_server_addr|$proxy_protocol_server_port\"; }} }} }}",
+        fcgi.port()
+    ))
+    .await;
+    let response = raw(
+        app.addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    let (head, body) = split_message(&response);
+    assert!(head.contains("200"), "{head}");
+    assert_eq!(body, b"fcgi-pp");
+    task.await.unwrap();
+    let raw = captured.lock().unwrap().clone();
+    assert!(
+        contains_bytes(&raw, b"PP203.0.113.9|12345"),
+        "нет PP в FastCGI PARAMS"
+    );
+    assert!(
+        contains_bytes(&raw, b"PSA192.0.2.1|8080"),
+        "нет PSA в FastCGI PARAMS"
+    );
+    app.stop().await;
+}
+
+fn fcgi_record(kind: u8, content: &[u8]) -> Vec<u8> {
+    let len = content.len() as u16;
+    let pad = ((8 - content.len() % 8) % 8) as u8;
+    let mut out = vec![1, kind, 0, 1];
+    out.extend_from_slice(&len.to_be_bytes());
+    out.push(pad);
+    out.push(0);
+    out.extend_from_slice(content);
+    out.resize(out.len() + usize::from(pad), 0);
+    out
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|part| part == needle)
+}
+
+#[tokio::test]
+async fn proxy_protocol_listener_is_independent_from_other_listens() {
+    // Отдельный plain listener без proxy_protocol продолжает работать, а
+    // listener с proxy_protocol не принимает обычный HTTP.
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(
+        &path,
+        format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 proxy_protocol; root {}; }} server {{ listen 127.0.0.1:{plain_port}; root {}; }} }}",
+            slash(root.path()),
+            slash(root.path())
+        ),
+    )
+    .unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addrs = server.local_addrs();
+    assert_eq!(addrs.len(), 2);
+    let proxy_addr = addrs[0];
+    let plain_addr = addrs[1];
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move { server.serve(token).await.unwrap() });
+
+    let response = raw(plain_addr, &ask("/", "")).await;
+    assert!(split_message(&response).0.contains("200"));
+    assert_closed_without_response(proxy_addr, &ask("/", "")).await;
+    let response = raw(
+        proxy_addr,
+        &with_http(
+            &pp_v1("203.0.113.9", "192.0.2.1", 12345, 8080),
+            &ask("/", ""),
+        ),
+    )
+    .await;
+    assert!(split_message(&response).0.contains("200"));
+
+    shutdown.cancel();
+    task.await.unwrap();
 }

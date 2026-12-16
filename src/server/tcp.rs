@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -20,10 +20,12 @@ pub(super) struct TcpServe {
     pub(super) tls: Option<TlsSetup>,
     pub(super) http2: Http2,
     pub(super) alt_svc: Option<hyper::header::HeaderValue>,
+    /// На этом listener'е перед HTTP обязателен PROXY protocol заголовок.
+    pub(super) proxy_protocol: bool,
 }
 
 pub(super) async fn drive(
-    socket: TcpStream,
+    mut socket: TcpStream,
     peer: SocketAddr,
     job: TcpServe,
     shutdown: CancellationToken,
@@ -35,200 +37,241 @@ pub(super) async fn drive(
         tls,
         http2,
         alt_svc,
+        proxy_protocol,
     } = job;
     let local = socket
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::new(peer.ip(), 0));
     http::disable_nagle(&socket);
-    if let Some(setup) = tls {
-        let mut handshake = crate::trace::start_root("tls.handshake", 0);
-        let mtls = setup.client_auth;
-        if handshake.is_recording() {
-            handshake.set_str("network", "tcp");
-            handshake.set_bool("mtls", mtls);
-        }
-        let acceptor = tokio_rustls::TlsAcceptor::from(setup.config);
-        match timeout(config.read_timeout, acceptor.accept(socket)).await {
-            Ok(Ok(stream)) => {
-                if handshake.is_recording() {
-                    let connection = stream.get_ref().1;
-                    handshake.set_str(
-                        "version",
-                        crate::tls::version_name(connection.protocol_version()),
-                    );
-                    handshake.set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
-                }
-                handshake.finish_with("complete");
-                let chosen = stream
-                    .get_ref()
-                    .1
-                    .alpn_protocol()
-                    .map(|proto| proto.to_vec());
-                match chosen.as_deref() {
-                    Some(b"h2") if http2.on => {
-                        http::serve_h2(
-                            stream,
-                            peer,
-                            &config,
-                            &sites,
-                            shutdown,
-                            http::Transport {
-                                https: true,
-                                alt_svc: alt_svc.clone(),
-                                live: Arc::clone(&live),
-                                local,
-                            },
-                            &http2,
-                        )
-                        .await;
-                    }
-                    Some(b"http/1.1") => {
-                        http::serve_connection(
-                            stream,
-                            peer,
-                            &config,
-                            &sites,
-                            shutdown,
-                            http::Transport {
-                                https: true,
-                                alt_svc: alt_svc.clone(),
-                                live: Arc::clone(&live),
-                                local,
-                            },
-                        )
-                        .await;
-                    }
-                    None if !http2.on => {
-                        http::serve_connection(
-                            stream,
-                            peer,
-                            &config,
-                            &sites,
-                            shutdown,
-                            http::Transport {
-                                https: true,
-                                alt_svc,
-                                live: Arc::clone(&live),
-                                local,
-                            },
-                        )
-                        .await;
-                    }
-                    _ => {}
-                }
+    // PROXY-заголовок читается до всего остального: до TLS/HTTP/2 классификации
+    // и до HTTP-парсера. Всё, что прочитано после заголовка (возможные байты
+    // уже начавшегося запроса), возвращается в поток через Prefixed.
+    let mut prefix = Vec::new();
+    let mut proxy = None;
+    if proxy_protocol {
+        match crate::server::proxy_protocol::read_header(&mut socket, config.read_timeout).await {
+            Ok((info, rest)) => {
+                proxy = Some(info);
+                prefix = rest;
             }
-            Ok(Err(err)) => {
-                if handshake.is_recording() {
-                    handshake.record_error("tls");
-                }
-                handshake.finish_with("error");
-                tracing::debug!(%peer, %err, "tls");
-            }
-            Err(_) => {
-                if handshake.is_recording() {
-                    handshake.record_error("timeout");
-                }
-                handshake.finish_with("error");
-                tracing::debug!(%peer, "tls таймаут");
+            Err(()) => {
+                // Нет/битый/зависший заголовок: закрываем без HTTP-ответа.
+                tracing::debug!(%peer, "proxy_protocol: заголовок не принят");
+                return;
             }
         }
-        return;
     }
-    if http2.on {
-        match classify(socket, http2.recv_timeout).await {
-            Ok(Opened::H2(io)) => {
-                http::serve_h2(
-                    io,
-                    peer,
-                    &config,
-                    &sites,
-                    shutdown,
-                    http::Transport {
-                        https: false,
-                        alt_svc: alt_svc.clone(),
-                        live: Arc::clone(&live),
-                        local,
-                    },
-                    &http2,
-                )
-                .await;
+    let stream = Prefixed {
+        prefix,
+        pos: 0,
+        inner: socket,
+    };
+    let run = async move {
+        if let Some(setup) = tls {
+            let mut handshake = crate::trace::start_root("tls.handshake", 0);
+            let mtls = setup.client_auth;
+            if handshake.is_recording() {
+                handshake.set_str("network", "tcp");
+                handshake.set_bool("mtls", mtls);
             }
-            Ok(Opened::H1(io)) => {
-                http::serve_connection(
-                    io,
-                    peer,
-                    &config,
-                    &sites,
-                    shutdown,
-                    http::Transport {
-                        https: false,
-                        alt_svc,
-                        live: Arc::clone(&live),
-                        local,
-                    },
-                )
-                .await;
+            let acceptor = tokio_rustls::TlsAcceptor::from(setup.config);
+            match timeout(config.read_timeout, acceptor.accept(stream)).await {
+                Ok(Ok(stream)) => {
+                    if handshake.is_recording() {
+                        let connection = stream.get_ref().1;
+                        handshake.set_str(
+                            "version",
+                            crate::tls::version_name(connection.protocol_version()),
+                        );
+                        handshake
+                            .set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
+                    }
+                    handshake.finish_with("complete");
+                    let chosen = stream
+                        .get_ref()
+                        .1
+                        .alpn_protocol()
+                        .map(|proto| proto.to_vec());
+                    match chosen.as_deref() {
+                        Some(b"h2") if http2.on => {
+                            http::serve_h2(
+                                stream,
+                                peer,
+                                &config,
+                                &sites,
+                                shutdown,
+                                http::Transport {
+                                    https: true,
+                                    alt_svc: alt_svc.clone(),
+                                    live: Arc::clone(&live),
+                                    local,
+                                },
+                                &http2,
+                            )
+                            .await;
+                        }
+                        Some(b"http/1.1") => {
+                            http::serve_connection(
+                                stream,
+                                peer,
+                                &config,
+                                &sites,
+                                shutdown,
+                                http::Transport {
+                                    https: true,
+                                    alt_svc: alt_svc.clone(),
+                                    live: Arc::clone(&live),
+                                    local,
+                                },
+                            )
+                            .await;
+                        }
+                        None if !http2.on => {
+                            http::serve_connection(
+                                stream,
+                                peer,
+                                &config,
+                                &sites,
+                                shutdown,
+                                http::Transport {
+                                    https: true,
+                                    alt_svc,
+                                    live: Arc::clone(&live),
+                                    local,
+                                },
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Err(err)) => {
+                    if handshake.is_recording() {
+                        handshake.record_error("tls");
+                    }
+                    handshake.finish_with("error");
+                    tracing::debug!(%peer, %err, "tls");
+                }
+                Err(_) => {
+                    if handshake.is_recording() {
+                        handshake.record_error("timeout");
+                    }
+                    handshake.finish_with("error");
+                    tracing::debug!(%peer, "tls таймаут");
+                }
             }
-            Err(err) => {
-                tracing::debug!(%peer, %err, "http2");
-            }
+            return;
         }
-        return;
+        if http2.on {
+            match classify(stream, http2.recv_timeout).await {
+                Ok(Opened::H2(io)) => {
+                    http::serve_h2(
+                        io,
+                        peer,
+                        &config,
+                        &sites,
+                        shutdown,
+                        http::Transport {
+                            https: false,
+                            alt_svc: alt_svc.clone(),
+                            live: Arc::clone(&live),
+                            local,
+                        },
+                        &http2,
+                    )
+                    .await;
+                }
+                Ok(Opened::H1(io)) => {
+                    http::serve_connection(
+                        io,
+                        peer,
+                        &config,
+                        &sites,
+                        shutdown,
+                        http::Transport {
+                            https: false,
+                            alt_svc,
+                            live: Arc::clone(&live),
+                            local,
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    tracing::debug!(%peer, %err, "http2");
+                }
+            }
+            return;
+        }
+        http::serve_connection(
+            stream,
+            peer,
+            &config,
+            &sites,
+            shutdown,
+            http::Transport {
+                https: false,
+                alt_svc,
+                live,
+                local,
+            },
+        )
+        .await;
+    };
+    match proxy {
+        Some(info) => crate::server::proxy_protocol::scope(info, run).await,
+        None => run.await,
     }
-    http::serve_connection(
-        socket,
-        peer,
-        &config,
-        &sites,
-        shutdown,
-        http::Transport {
-            https: false,
-            alt_svc,
-            live,
-            local,
-        },
-    )
-    .await;
 }
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-enum Opened {
-    H2(Prefixed<TcpStream>),
-    H1(TcpStream),
+enum Opened<S> {
+    H2(Prefixed<S>),
+    H1(Prefixed<S>),
 }
 
-async fn classify(mut socket: TcpStream, wait: Duration) -> io::Result<Opened> {
-    let preface = timeout(wait, preface_arrived(&socket))
-        .await
-        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "таймаут чтения"))??;
-    if preface {
-        let mut exact = [0u8; 24];
-        timeout(wait, socket.read_exact(&mut exact))
-            .await
-            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "таймаут чтения"))??;
-        Ok(Opened::H2(Prefixed {
-            prefix: exact.to_vec(),
-            pos: 0,
-            inner: socket,
-        }))
-    } else {
-        Ok(Opened::H1(socket))
-    }
-}
-
-async fn preface_arrived(socket: &TcpStream) -> io::Result<bool> {
-    let mut buf = [0u8; 24];
+/// Определить, начинается ли поток с HTTP/2 client preface. Уже прочитанные
+/// байты не теряются: и для H1, и для H2 они возвращаются в начало потока.
+async fn classify<S>(mut io: S, wait: Duration) -> io::Result<Opened<S>>
+where
+    S: AsyncRead + Unpin,
+{
+    let start = Instant::now();
+    let mut seen = Vec::with_capacity(H2_PREFACE.len());
+    let mut tmp = [0u8; H2_PREFACE.len()];
     loop {
-        socket.readable().await?;
-        match socket.peek(&mut buf).await {
-            Ok(0) => return Ok(false),
-            Ok(n) if n >= H2_PREFACE.len() => return Ok(&buf[..H2_PREFACE.len()] == H2_PREFACE),
-            Ok(n) if !H2_PREFACE.starts_with(&buf[..n]) => return Ok(false),
-            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-            Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
-            Err(err) => return Err(err),
+        if !H2_PREFACE.starts_with(&seen) {
+            return Ok(Opened::H1(Prefixed {
+                prefix: seen,
+                pos: 0,
+                inner: io,
+            }));
         }
+        if seen.len() == H2_PREFACE.len() {
+            return Ok(Opened::H2(Prefixed {
+                prefix: seen,
+                pos: 0,
+                inner: io,
+            }));
+        }
+        let left = wait.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "таймаут чтения"));
+        }
+        let room = H2_PREFACE.len() - seen.len();
+        let n = match timeout(left, io.read(&mut tmp[..room])).await {
+            Err(_) => return Err(io::Error::new(ErrorKind::TimedOut, "таймаут чтения")),
+            Ok(result) => result?,
+        };
+        if n == 0 {
+            return Ok(Opened::H1(Prefixed {
+                prefix: seen,
+                pos: 0,
+                inner: io,
+            }));
+        }
+        seen.extend_from_slice(&tmp[..n]);
     }
 }
 

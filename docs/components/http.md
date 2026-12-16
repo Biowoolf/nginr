@@ -28,6 +28,8 @@ HTTP-CORE-01: finalizer after polish rewrites Location starting `/` from rewrite
 
 LIMITS-01: per-zone connection/request limiting uses generic key templates (text/vars/map/geo/set/header), evaluated after realip/location rewrite/set; streaming keys remain peer IP; limit_req burst/delay semantics (delay0 all excess, nodelay none, delayN first N not delayed; conflict error; no 1s cap), multi-zone waits=max, mutex not held during await/cancellation; dry_run counts/updates/logs without reject/delay; status default503, log levels info/notice/warn/error default error, delayed one level lower, one event; key_kind/trace `limit.dry_run`; MAX_ZONE_KEYS=100k no eviction. +12 access/parser/runtime tests.
 
+EDGE-REALIP-01: HTTP listen ... proxy_protocol plain HTTP and H2c accepted; ssl/quic/http3+proxy_protocol reject, Unix listen unavailable. Missing/malformed/truncated/oversize/timeout PROXY closes connection without HTTP response/no fallback; leftover bytes via Prefixed H1/H2c. H2 task-local reinstall per request; LogSnapshot carries ProxyInfo so access_log sees $proxy_protocol_*; H2 handle Box::pin avoids debug stack overflow. `$proxy_protocol_addr`/`port`/`server_addr`/`server_port` builtins always available trusted/untrusted all templates; UNKNOWN/LOCAL/UNIX/UNSPEC empty/no addr replace. `real_ip_header proxy_protocol` trusted socket peer only updates remote_addr/binary_remote_addr/remote_port (auth subrequest/proxy ctx too); untrusted keeps peer/ignores realip headers; real_ip_recursive no effect for proxy_protocol.
+
 ## Зависимости
 
 `config`, `reply`, `proxy`, `grpc`, `apps`, `acme`, `access`, `vars`.

@@ -16,6 +16,10 @@ pub struct Endpoint {
     pub tls: Option<TlsSetup>,
     pub http2: Http2,
     pub http3: Http3,
+    /// `listen ... proxy_protocol`: перед HTTP на этом слушающем TCP
+    /// обязателен заголовок PROXY protocol. Поддерживается только plain HTTP
+    /// (без ssl/quic/http3); parser отвергает несовместимые комбинации.
+    pub proxy_protocol: bool,
 }
 
 /// Параметры HTTP/3 одного слушающего сокета.

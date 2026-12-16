@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,6 +65,9 @@ fn delayed_log_level(level: LogLevel) -> LogLevel {
 pub enum RealHeader {
     XRealIp,
     XForwardedFor,
+    /// Адрес из PROXY protocol заголовка этого TCP-соединения. Требует
+    /// доверия по `set_real_ip_from` к реальному socket peer'у.
+    ProxyProtocol,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,6 +675,15 @@ pub fn client_ip(peer: IpAddr, real: &RealIp, headers: &HeaderMap) -> IpAddr {
     if real.from.is_empty() || !real.from.iter().any(|net| net.contains(peer)) {
         return peer;
     }
+    if real.header == RealHeader::ProxyProtocol {
+        // В отличие от HTTP-заголовков PROXY protocol нельзя подделать на
+        // уровне запроса: адрес взят из заголовка соединения. Он всё равно
+        // применяется только для доверенного socket peer'а.
+        return crate::server::proxy_protocol::current()
+            .and_then(|info| info.source)
+            .map(|source| source.ip())
+            .unwrap_or(peer);
+    }
     let Some(addrs) = header_addrs(headers, real.header) else {
         return peer;
     };
@@ -689,10 +701,27 @@ pub fn client_ip(peer: IpAddr, real: &RealIp, headers: &HeaderMap) -> IpAddr {
     peer
 }
 
+/// Порт `$remote_port` после realip. Для `real_ip_header proxy_protocol` nginx
+/// берёт порт из заголовка (как и адрес) только у доверенного peer'а. Для
+/// X-Real-IP/X-Forwarded-For существующий разбор заголовков порт не меняет.
+pub fn client_port(peer: SocketAddr, real: &RealIp) -> u16 {
+    if real.header != RealHeader::ProxyProtocol
+        || real.from.is_empty()
+        || !real.from.iter().any(|net| net.contains(peer.ip()))
+    {
+        return peer.port();
+    }
+    crate::server::proxy_protocol::current()
+        .and_then(|info| info.source)
+        .map(|source| source.port())
+        .unwrap_or_else(|| peer.port())
+}
+
 fn header_addrs(headers: &HeaderMap, which: RealHeader) -> Option<Vec<IpAddr>> {
     let name = match which {
         RealHeader::XRealIp => "x-real-ip",
         RealHeader::XForwardedFor => "x-forwarded-for",
+        RealHeader::ProxyProtocol => return None,
     };
     let mut out = Vec::new();
     let mut seen = false;

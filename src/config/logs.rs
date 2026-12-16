@@ -175,16 +175,30 @@ pub struct AccessLogSink {
 impl AccessLogSink {
     /// Отрисовать и записать одну строку по итоговому снимку запроса.
     pub fn write(&self, log: &crate::vars::LogSnapshot, access: &crate::vars::AccessValues) {
-        let mut req =
-            crate::vars::Req::from_parts(log.parts.clone(), log.headers.clone(), &log.http_vars);
-        req.set_access(access.clone());
-        req.set_secure(log.secure.clone());
-        req.set_fastcgi(log.fastcgi.clone());
-        req.bind("upstream_cache_status", log.upstream_cache_status.clone());
-        for (name, value) in &log.auth_vars {
-            req.bind(name, value.clone());
-        }
-        let Ok(line) = req.expand_log(&self.format.template, self.format.escape) else {
+        let render = || -> Option<String> {
+            let mut req = crate::vars::Req::from_parts(
+                log.parts.clone(),
+                log.headers.clone(),
+                &log.http_vars,
+            );
+            req.set_access(access.clone());
+            req.set_secure(log.secure.clone());
+            req.set_fastcgi(log.fastcgi.clone());
+            req.bind("upstream_cache_status", log.upstream_cache_status.clone());
+            for (name, value) in &log.auth_vars {
+                req.bind(name, value.clone());
+            }
+            req.expand_log(&self.format.template, self.format.escape)
+                .ok()
+        };
+        // `$proxy_protocol_*` вычисляются из task-local текущего TCP-соединения.
+        // Снимок мог быть создан в H2-задаче и отрисован позже уже в задаче
+        // hyper, поэтому для лог-фазы выставляем сохранённые данные заново.
+        let line = match log.proxy {
+            Some(info) => crate::server::proxy_protocol::sync_scope(info, render),
+            None => render(),
+        };
+        let Some(line) = line else {
             return;
         };
         self.file.write_line(&line);

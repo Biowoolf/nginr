@@ -28,6 +28,8 @@ VARS-01 remainder: generic include всех контекстов incl map/geo/sp
 
 LIMITS-01: generic `limit_conn_zone`/`limit_req_zone` key templates use `vars::parse_template` combination text/vars/map/geo/set/headers; empty key skipped; evaluated per zone after realip/location rewrite/set; stream keys peer IP. `limit.key_kind` restored: single `$binary_remote_addr` binary, single `$remote_addr` text, generic/template/literal template; conn/req spans and request span `limit.dry_run`; allowlist restored; limit.rate numeric/limit.active same.
 
+EDGE-REALIP-01: builtins `$proxy_protocol_addr`, `$proxy_protocol_port`, `$proxy_protocol_server_addr`, `$proxy_protocol_server_port` доступны trusted и untrusted во всех шаблонах; UNKNOWN/LOCAL/UNIX/UNSPEC → пустые значения, адрес не заменяется. Нет `$realip_remote_addr`/`$realip_remote_port`/`$proxy_protocol_protocol`/`$proxy_protocol_tlv_*`. Header realip `real_ip_recursive`: `set_real_ip_from` trusted neighbor; default X-Real-IP or XFF; untrusted ignores header, malformed leaves socket peer; X-Real-IP one addr/header (repeated appended), XFF comma split/repeated appended; off default rightmost, on right-to-left skip trusted take first untrusted/all trusted→socket peer; header path remote_port unchanged; proxy_protocol trusted path updates port.
+
 ## Зависимости
 
 Крейт `regex`. Ключ кэша и заголовки прокси берут шаблон отсюда.

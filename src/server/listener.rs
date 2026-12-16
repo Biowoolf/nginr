@@ -16,6 +16,7 @@ pub(super) struct Door {
     pub(super) tls: Option<TlsSetup>,
     pub(super) sites: Vec<Site>,
     pub(super) http2: Http2,
+    pub(super) proxy_protocol: bool,
     pub(super) quic: Option<QuicDoor>,
     pub(super) alt_svc: Option<hyper::header::HeaderValue>,
 }
@@ -38,6 +39,7 @@ pub(super) async fn bind_door(
     sites: Vec<Site>,
     http2: Http2,
     http3: Http3,
+    proxy_protocol: bool,
 ) -> Result<Door, ServeError> {
     let listener = TcpListener::bind(addr)
         .await
@@ -73,6 +75,7 @@ pub(super) async fn bind_door(
         tls,
         sites,
         http2,
+        proxy_protocol,
         quic,
         alt_svc,
     })

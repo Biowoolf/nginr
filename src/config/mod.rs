@@ -61,6 +61,9 @@ pub struct Config {
     pub http_vars: Arc<crate::vars::HttpVars>,
     pub http2: Http2,
     pub http3: Http3,
+    /// `listen ... proxy_protocol` первого (основного) HTTP listener'а.
+    /// Для остальных слушающих флаг лежит в соответствующем `Endpoint`.
+    pub proxy_protocol: bool,
     pub serve_http: bool,
     pub stream: crate::stream::Runtime,
     pub mail: crate::mail::Runtime,

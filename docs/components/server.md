@@ -16,6 +16,8 @@
 - HTTP/2 включён на двери отдельно. На TLS выбор по ALPN. На открытом `listen http2` первые 24 байта — предикат `PRI * HTTP/2.0`, и эти байты снова читаются.
 - HTTP/3: UDP открывается только при `listen … quic`, `ssl` и явном `http3 on`. Без сертификата или без TLSv1.3 процесс не стартует. Рукопожатие, которое не уложилось в `quic_handshake_timeout`, закрывает эту UDP-сессию. TCP на том же адресе остаётся и отдаёт один `Alt-Svc`.
 
+EDGE-REALIP-01: new src/server/proxy_protocol.rs — v1 TCP4/TCP6/UNKNOWN, v2 binary signature/version2/LOCAL|PROXY/AF_INET|INET6|UNIX|UNSPEC ports/address/TLV structural; v1<=107 bytes, total v2<=16KiB; read deadline config.read_timeout/client_header_timeout; missing/malformed/truncated/oversize/timeout closes without HTTP response/no fallback; leftover bytes via Prefixed H1/H2c. Strict unknown family/transport/TLV reject; TLV contents not interpreted/no $proxy_protocol_tlv_*; AF_UNSPEC only transport UNSPEC. HTTP listen ... proxy_protocol plain HTTP+H2c; ssl|quic|http3+proxy_protocol reject; Unix listen unavailable; same address repeated listen differing proxy_protocol config error; each Endpoint independent; Config.proxy_protocol first listener. +15 parser/resolver/v1/v2/fragment/pipeline/H2c/access_log/proxy/fastcgi/trusted/untrusted/timeout/missing tests.
+
 ## Зависимости
 
 `config`, `http`, `tls`. Разбор кадров остаётся в hyper.

@@ -30,6 +30,9 @@ pub struct LogSnapshot {
     pub headers: HeaderMap,
     pub sent_headers: HeaderMap,
     pub http_vars: Arc<HttpVars>,
+    /// PROXY protocol данные соединения; переживают конец запроса, чтобы
+    /// access_log-формат мог раскрыть `$proxy_protocol_*`.
+    pub(crate) proxy: Option<crate::server::proxy_protocol::ProxyInfo>,
     pub secure: Option<SecureLink>,
     pub fastcgi: Option<FastcgiPolicy>,
     /// `$upstream_cache_status` прокси-запроса, иначе пустая строка.

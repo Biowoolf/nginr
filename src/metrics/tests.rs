@@ -91,6 +91,7 @@ fn snapshot_json_has_http_caches_and_grpc_pools_without_duplicates() {
         tls: None,
         http2: crate::config::Http2::default(),
         http3: crate::config::Http3::default(),
+        proxy_protocol: false,
     });
 
     let live = Live::new();
