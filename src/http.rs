@@ -6572,8 +6572,9 @@ mod tests {
         let linked = {
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(&secret, &leak).is_ok()
-                    && std::os::unix::fs::symlink(root.path().join("inside.txt"), &alias).is_ok()
+                std::os::unix::fs::symlink(secret.as_path(), leak.as_path()).is_ok()
+                    && std::os::unix::fs::symlink(root.path().join("inside.txt"), alias.as_path())
+                        .is_ok()
             }
             #[cfg(windows)]
             {
@@ -13919,9 +13920,9 @@ mod tests {
         let linked = {
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(root.join("real.txt"), &inside).is_ok()
-                    && std::os::unix::fs::symlink(&secret, &leak).is_ok()
-                    && std::os::unix::fs::symlink(root.join("dir"), &from).is_ok()
+                std::os::unix::fs::symlink(root.join("real.txt"), inside.as_path()).is_ok()
+                    && std::os::unix::fs::symlink(secret.as_path(), leak.as_path()).is_ok()
+                    && std::os::unix::fs::symlink(root.join("dir"), from.as_path()).is_ok()
             }
             #[cfg(windows)]
             {
@@ -14006,7 +14007,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("real.txt"), b"REAL").unwrap();
         let link = root.join("same.txt");
-        if std::os::unix::fs::symlink(root.join("real.txt"), &link).is_err() {
+        if std::os::unix::fs::symlink(root.join("real.txt"), link.as_path()).is_err() {
             return;
         }
         let root_text = slash_text(&root);

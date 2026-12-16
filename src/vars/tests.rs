@@ -524,7 +524,7 @@ fn stock_fastcgi_variables_are_aliases_and_server_metadata() {
     #[cfg(unix)]
     let link_root = {
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&real_root, &link).unwrap();
+        std::os::unix::fs::symlink(real_root.as_path(), link.as_path()).unwrap();
         link
     };
     #[cfg(not(unix))]
