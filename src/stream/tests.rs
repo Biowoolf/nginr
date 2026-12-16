@@ -12,6 +12,7 @@ struct Echo {
     addr: SocketAddr,
     hits: Arc<AtomicU32>,
     bytes: Arc<Mutex<Vec<u8>>>,
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -26,20 +27,26 @@ impl Echo {
     fn spawn(addr: SocketAddr, echo: bool, listener: TcpListener) -> Self {
         let hits = Arc::new(AtomicU32::new(0));
         let bytes = Arc::new(Mutex::new(Vec::new()));
+        let peers = Arc::new(Mutex::new(Vec::new()));
         let stop = CancellationToken::new();
         let stop_task = stop.clone();
         let hits_task = Arc::clone(&hits);
         let bytes_task = Arc::clone(&bytes);
+        let peers_task = Arc::clone(&peers);
         let task = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
                     () = stop_task.cancelled() => break,
                     result = listener.accept() => result,
                 };
-                let Ok((mut socket, _)) = accepted else {
+                let Ok((mut socket, peer)) = accepted else {
                     break;
                 };
                 hits_task.fetch_add(1, Ordering::SeqCst);
+                peers_task
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(peer);
                 if !echo {
                     continue;
                 }
@@ -67,6 +74,7 @@ impl Echo {
             addr,
             hits,
             bytes,
+            peers,
             stop,
             task,
         }
@@ -77,10 +85,12 @@ impl Echo {
         let addr = socket.local_addr().unwrap();
         let hits = Arc::new(AtomicU32::new(0));
         let bytes = Arc::new(Mutex::new(Vec::new()));
+        let peers = Arc::new(Mutex::new(Vec::new()));
         let stop = CancellationToken::new();
         let stop_task = stop.clone();
         let hits_task = Arc::clone(&hits);
         let bytes_task = Arc::clone(&bytes);
+        let peers_task = Arc::clone(&peers);
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             loop {
@@ -92,6 +102,10 @@ impl Echo {
                     break;
                 };
                 hits_task.fetch_add(1, Ordering::SeqCst);
+                peers_task
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(peer);
                 bytes_task
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
@@ -103,6 +117,7 @@ impl Echo {
             addr,
             hits,
             bytes,
+            peers,
             stop,
             task,
         }
@@ -110,6 +125,13 @@ impl Echo {
 
     fn captured(&self) -> Vec<u8> {
         self.bytes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn peers(&self) -> Vec<SocketAddr> {
+        self.peers
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone()
@@ -420,9 +442,9 @@ async fn unix_listen_and_proxy_pass_forward_bytes() {
 #[test]
 fn unready_directive_fails_load() {
     let err = load_err(&stream_conf(
-        "server { listen 127.0.0.1:9; proxy_download_rate 0; proxy_pass 127.0.0.1:9; }\n",
+        "server { listen 127.0.0.1:9; proxy_responses 1; proxy_pass 127.0.0.1:9; }\n",
     ));
-    assert!(err.contains("proxy_download_rate"), "{err}");
+    assert!(err.contains("proxy_responses"), "{err}");
     assert!(err.contains("ещё не принимается"), "{err}");
 }
 
@@ -543,7 +565,12 @@ async fn trace_splice_counts_bytes_without_payload_attrs() {
                 client,
                 Vec::new(),
                 upstream,
-                Duration::from_secs(2),
+                SpliceOptions {
+                    idle_timeout: Duration::from_secs(2),
+                    upload_rate: 0,
+                    download_rate: 0,
+                    half_close: false,
+                },
                 &stop,
                 true
             ),
@@ -1137,6 +1164,7 @@ struct TlsEcho {
     bytes: Arc<Mutex<Vec<u8>>>,
     sni: Arc<Mutex<Vec<Option<String>>>>,
     alpn: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1149,12 +1177,14 @@ impl TlsEcho {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sni = Arc::new(Mutex::new(Vec::new()));
         let alpn = Arc::new(Mutex::new(Vec::new()));
+        let peers = Arc::new(Mutex::new(Vec::new()));
         let stop = CancellationToken::new();
         let stop_task = stop.clone();
         let hits_task = Arc::clone(&hits);
         let bytes_task = Arc::clone(&bytes);
         let sni_task = Arc::clone(&sni);
         let alpn_task = Arc::clone(&alpn);
+        let peers_task = Arc::clone(&peers);
         let task = tokio::spawn(async move {
             let acceptor = TlsAcceptor::from(config);
             loop {
@@ -1162,10 +1192,14 @@ impl TlsEcho {
                     () = stop_task.cancelled() => break,
                     result = listener.accept() => result,
                 };
-                let Ok((socket, _)) = accepted else {
+                let Ok((socket, peer)) = accepted else {
                     break;
                 };
                 hits_task.fetch_add(1, Ordering::SeqCst);
+                peers_task
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(peer);
                 let acceptor = acceptor.clone();
                 let bytes_task = Arc::clone(&bytes_task);
                 let sni_task = Arc::clone(&sni_task);
@@ -1208,9 +1242,17 @@ impl TlsEcho {
             bytes,
             sni,
             alpn,
+            peers,
             stop,
             task,
         }
+    }
+
+    fn peers(&self) -> Vec<SocketAddr> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     fn captured(&self) -> Vec<u8> {
@@ -2275,4 +2317,802 @@ fn stream_map_geo_include_and_forward_variable_references_work() {
     let mut vars = StreamVars::new(&virt.var_catalog, &other);
     vars.bind("late", "LATE".to_string());
     assert_eq!(vars.get("inc_map"), "inc-miss:LATE");
+}
+
+fn stream_virt_on(config: &crate::config::Config, port: u16) -> &Virt {
+    config
+        .stream
+        .specs
+        .iter()
+        .find_map(|spec| match &spec.bind {
+            BindAddr::Inet { addr, .. } if addr.port() == port => {
+                spec.seats.first().map(|seat| &seat.virt)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("нет stream server на порту {port}"))
+}
+
+async fn roundtrip(addr: SocketAddr, payload: &[u8]) {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    timeout(Duration::from_secs(3), client.write_all(payload))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, payload);
+}
+
+#[test]
+fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
+    let text = stream_conf(
+        "proxy_bind 127.0.0.2;\n\
+         proxy_socket_keepalive on;\n\
+         proxy_connect_timeout 1500ms;\n\
+         proxy_timeout 90s;\n\
+         proxy_upload_rate 2k;\n\
+         proxy_download_rate 4m;\n\
+         proxy_half_close on;\n\
+         server { listen 127.0.0.1:19301; proxy_pass 127.0.0.1:9; }\n\
+         server { listen 127.0.0.1:19302; proxy_bind off; proxy_socket_keepalive off; \
+                  proxy_connect_timeout 0; proxy_timeout 0; proxy_upload_rate 0; \
+                  proxy_download_rate 0; proxy_half_close off; proxy_pass 127.0.0.1:9; }\n\
+         server { listen 127.0.0.1:19303; proxy_bind [::1]:2345; \
+                  proxy_connect_timeout 700s; proxy_timeout 2h; \
+                  proxy_download_rate 1g; proxy_pass 127.0.0.1:9; }\n",
+    );
+    let config = load_config(&text);
+    let inherited = stream_virt_on(&config, 19301);
+    assert_eq!(
+        inherited.bind,
+        Some(crate::proxy::ProxyBind {
+            ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            port: 0,
+        })
+    );
+    assert!(inherited.socket_keepalive);
+    assert_eq!(inherited.connect_timeout, Duration::from_millis(1500));
+    assert_eq!(inherited.session_timeout, Duration::from_secs(90));
+    assert_eq!(inherited.upload_rate, 2048);
+    assert_eq!(inherited.download_rate, 4 * 1024 * 1024);
+    assert!(inherited.half_close);
+
+    // Явный `off`/`0` на server перекрывает унаследованное значение.
+    let cleared = stream_virt_on(&config, 19302);
+    assert_eq!(cleared.bind, None);
+    assert!(!cleared.socket_keepalive);
+    assert!(cleared.connect_timeout.is_zero());
+    assert!(cleared.session_timeout.is_zero());
+    assert_eq!(cleared.upload_rate, 0);
+    assert_eq!(cleared.download_rate, 0);
+    assert!(!cleared.half_close);
+
+    // Остальные директивы наследуются независимо, 700s больше старого
+    // ограничения HTTP-таймаутов в 600s, суффиксы k/m/g и IPv6 с портом.
+    let partial = stream_virt_on(&config, 19303);
+    assert_eq!(
+        partial.bind,
+        Some(crate::proxy::ProxyBind {
+            ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port: 2345,
+        })
+    );
+    assert!(partial.socket_keepalive);
+    assert_eq!(partial.connect_timeout, Duration::from_secs(700));
+    assert_eq!(partial.session_timeout, Duration::from_secs(2 * 3600));
+    assert_eq!(partial.upload_rate, 2048);
+    assert_eq!(partial.download_rate, 1024 * 1024 * 1024);
+    assert!(partial.half_close);
+
+    let defaults = load_config(&stream_conf(
+        "server { listen 127.0.0.1:19304; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    let defaults = stream_virt_on(&defaults, 19304);
+    assert_eq!(defaults.bind, None);
+    assert!(!defaults.socket_keepalive);
+    assert_eq!(defaults.connect_timeout, Duration::from_secs(60));
+    assert_eq!(defaults.session_timeout, Duration::from_secs(600));
+    assert_eq!(defaults.upload_rate, 0);
+    assert_eq!(defaults.download_rate, 0);
+    assert!(!defaults.half_close);
+
+    let invalid: &[(&str, &str)] = &[
+        ("proxy_bind;", ""),
+        ("proxy_bind off transparent;", "proxy_bind"),
+        ("proxy_bind 127.0.0.1 transparent;", "proxy_bind"),
+        ("proxy_bind localhost;", "proxy_bind"),
+        ("proxy_bind $remote_addr;", "proxy_bind"),
+        ("proxy_bind 127.0.0.1:65536;", "proxy_bind"),
+        ("proxy_bind [::1;", "proxy_bind"),
+        ("proxy_socket_keepalive;", ""),
+        ("proxy_socket_keepalive on off;", ""),
+        ("proxy_socket_keepalive maybe;", "proxy_socket_keepalive"),
+        ("proxy_connect_timeout;", ""),
+        ("proxy_connect_timeout abc;", "proxy_connect_timeout"),
+        ("proxy_connect_timeout -1;", "proxy_connect_timeout"),
+        ("proxy_connect_timeout 1s 2s;", ""),
+        ("proxy_connect_timeout 400d;", "proxy_connect_timeout"),
+        ("proxy_timeout 1x;", "proxy_timeout"),
+        ("proxy_timeout 400d;", "proxy_timeout"),
+        ("proxy_upload_rate;", ""),
+        ("proxy_upload_rate -1;", "proxy_upload_rate"),
+        ("proxy_upload_rate 1x;", "proxy_upload_rate"),
+        ("proxy_upload_rate 1b;", "proxy_upload_rate"),
+        ("proxy_upload_rate 1.5k;", "proxy_upload_rate"),
+        ("proxy_upload_rate +1;", "proxy_upload_rate"),
+        ("proxy_upload_rate $rate;", "proxy_upload_rate"),
+        ("proxy_upload_rate 1k 2k;", ""),
+        ("proxy_download_rate -1;", "proxy_download_rate"),
+        ("proxy_download_rate 1x;", "proxy_download_rate"),
+        ("proxy_download_rate $rate;", "proxy_download_rate"),
+        (
+            "proxy_download_rate 999999999999999999999999g;",
+            "proxy_download_rate",
+        ),
+        ("proxy_half_close;", ""),
+        ("proxy_half_close maybe;", "proxy_half_close"),
+        ("proxy_half_close on off;", ""),
+    ];
+    for (directive, needle) in invalid {
+        let body =
+            format!("server {{ listen 127.0.0.1:19310; {directive} proxy_pass 127.0.0.1:9; }}");
+        let err = load_err(&stream_conf(&body));
+        assert!(
+            !err.is_empty() && (needle.is_empty() || err.contains(needle)),
+            "{directive} -> {err:?} (want {needle:?})"
+        );
+    }
+
+    for directive in [
+        "proxy_bind 127.0.0.1",
+        "proxy_socket_keepalive on",
+        "proxy_connect_timeout 1s",
+        "proxy_timeout 1s",
+        "proxy_upload_rate 1k",
+        "proxy_download_rate 1k",
+        "proxy_half_close on",
+    ] {
+        let name = directive.split_whitespace().next().unwrap();
+        for body in [
+            format!(
+                "{directive}; {directive}; server {{ listen 127.0.0.1:19311; proxy_pass 127.0.0.1:9; }}"
+            ),
+            format!(
+                "server {{ listen 127.0.0.1:19312; {directive}; {directive}; proxy_pass 127.0.0.1:9; }}"
+            ),
+        ] {
+            let err = load_err(&stream_conf(&body));
+            assert!(
+                err.contains(name)
+                    && (err.contains("повторяется") || err.contains("уже задана")),
+                "{body} -> {err}"
+            );
+        }
+    }
+
+    // stream-only директивы не принимаются в http (proxy_bind,
+    // proxy_socket_keepalive и proxy_connect_timeout там имеют свой смысл).
+    for directive in [
+        "proxy_timeout 1s;",
+        "proxy_upload_rate 1k;",
+        "proxy_download_rate 1k;",
+        "proxy_half_close on;",
+    ] {
+        let name = directive.split_whitespace().next().unwrap();
+        let err = load_err(&format!("events {{}}\nhttp {{ {directive} }}\n"));
+        assert!(
+            err.contains(name) && err.contains("не в этом блоке"),
+            "{directive} in http -> {err:?}"
+        );
+    }
+    for directive in [
+        "proxy_bind 127.0.0.1;",
+        "proxy_socket_keepalive on;",
+        "proxy_connect_timeout 1s;",
+        "proxy_upload_rate 1k;",
+        "proxy_download_rate 1k;",
+        "proxy_half_close on;",
+    ] {
+        let name = directive.split_whitespace().next().unwrap();
+        let err = load_err(&format!("events {{}}\nmail {{ {directive} }}\n"));
+        assert!(
+            err.contains(name) && err.contains("не в этом блоке"),
+            "{directive} in mail -> {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_proxy_bind_and_keepalive_apply_and_off_clears_inherited() {
+    let echo = Echo::tcp(true).await;
+    let bound = stream_conf(&format!(
+        "proxy_bind 127.0.0.2;\nproxy_socket_keepalive on;\n\
+         server {{ listen 127.0.0.1:0; proxy_pass {}; }}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&bound).await;
+    roundtrip(running.addr, b"bind-inherited").await;
+    assert_eq!(echo.peers().last().unwrap().ip().to_string(), "127.0.0.2");
+    running.stop().await;
+
+    let cleared = stream_conf(&format!(
+        "proxy_bind 127.0.0.2;\nproxy_socket_keepalive on;\n\
+         server {{ listen 127.0.0.1:0; proxy_bind off; proxy_socket_keepalive off; proxy_pass {}; }}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&cleared).await;
+    roundtrip(running.addr, b"bind-default").await;
+    assert_eq!(echo.peers().last().unwrap().ip().to_string(), "127.0.0.1");
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_open_upstream_applies_bind_keepalive_and_zero_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+            if held.len() >= 2 {
+                break;
+            }
+        }
+        held
+    });
+
+    // proxy_bind + proxy_socket_keepalive on; proxy_connect_timeout 0 не
+    // должен трактоваться как немедленный timeout.
+    let bound = crate::proxy::ProxyBind {
+        ip: "127.0.0.2".parse().unwrap(),
+        port: 0,
+    };
+    let upstream = open_upstream(
+        &Pass::Direct(addr),
+        Duration::ZERO,
+        false,
+        None,
+        Some(bound),
+        true,
+    )
+    .await
+    .unwrap();
+    let Upstream::Tcp(stream) = upstream else {
+        panic!("ожидался plain TCP upstream");
+    };
+    assert_eq!(stream.local_addr().unwrap().ip().to_string(), "127.0.0.2");
+    assert!(
+        socket2::SockRef::from(&stream).keepalive().unwrap(),
+        "SO_KEEPALIVE не выставлен при proxy_socket_keepalive on"
+    );
+    drop(stream);
+
+    let upstream = open_upstream(
+        &Pass::Direct(addr),
+        Duration::ZERO,
+        false,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let Upstream::Tcp(stream) = upstream else {
+        panic!("ожидался plain TCP upstream");
+    };
+    assert_eq!(stream.local_addr().unwrap().ip().to_string(), "127.0.0.1");
+    assert!(
+        !socket2::SockRef::from(&stream).keepalive().unwrap(),
+        "SO_KEEPALIVE включён при off/умолчании"
+    );
+    drop(stream);
+    accept.abort();
+    let _ = accept.await;
+}
+
+#[tokio::test]
+async fn stream_proxy_bind_applies_to_udp_upstream_socket() {
+    let echo = Echo::udp().await;
+    let bound = stream_conf(&format!(
+        "proxy_bind 127.0.0.2;\nserver {{ listen 127.0.0.1:0 udp; proxy_pass {}; }}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&bound).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(b"udp-bound", running.addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"udp-bound");
+    assert_eq!(echo.peers().last().unwrap().ip().to_string(), "127.0.0.2");
+    running.stop().await;
+
+    let cleared = stream_conf(&format!(
+        "proxy_bind 127.0.0.2;\nserver {{ listen 127.0.0.1:0 udp; proxy_bind off; proxy_pass {}; }}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&cleared).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(b"udp-default", running.addr).await.unwrap();
+    let (n, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"udp-default");
+    assert_eq!(echo.peers().last().unwrap().ip().to_string(), "127.0.0.1");
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_proxy_bind_is_used_before_tls_upstream_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "stream-bind-ca");
+    let backend = TlsEcho::start(backend_tls_config(
+        &ca,
+        dir.path(),
+        "backend",
+        None,
+        Vec::new(),
+    ))
+    .await;
+    let text = stream_conf(&format!(
+        "proxy_bind 127.0.0.2;\nproxy_socket_keepalive on;\nproxy_ssl on;\n\
+         proxy_ssl_trusted_certificate \"{}\";\nproxy_ssl_name backend.test;\n\
+         proxy_ssl_server_name on;\n\
+         server {{ listen 127.0.0.1:0; proxy_pass {}; }}\n",
+        tls_path(&ca.pem),
+        backend.addr
+    ));
+    let running = Running::boot(&text).await;
+    roundtrip(running.addr, b"tls-bound").await;
+    assert_eq!(
+        backend.peers().last().unwrap().ip().to_string(),
+        "127.0.0.2"
+    );
+    running.stop().await;
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_proxy_connect_timeout_closes_client_on_saturated_backend() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut fillers = Vec::new();
+    let mut saturated = false;
+    for _ in 0..32 {
+        match timeout(Duration::from_millis(250), TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => fillers.push(stream),
+            Ok(Err(error)) => panic!("заполнение backlog: {error}"),
+            Err(_) => {
+                saturated = true;
+                break;
+            }
+        }
+    }
+    assert!(saturated, "backlog не заполнился за 32 соединения");
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_connect_timeout 300ms; proxy_timeout 5s; proxy_pass {addr}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let started = Instant::now();
+    timeout(Duration::from_secs(3), client.write_all(b"x"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buf = [0u8; 32];
+    let read = timeout(Duration::from_secs(3), client.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "connect timeout не закрыл клиента: {read:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "connect timeout сработал слишком рано: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "connect timeout не сработал: {:?}",
+        started.elapsed()
+    );
+    running.stop().await;
+    drop(fillers);
+    drop(listener);
+}
+
+#[tokio::test]
+async fn stream_proxy_timeout_is_reset_by_successive_operations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 8];
+        let _ = socket.read(&mut request).await.unwrap();
+        for index in 0..6u8 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if socket.write_all(&[b'a' + index]).await.is_err() {
+                break;
+            }
+        }
+        let mut sink = [0u8; 8];
+        let _ = timeout(Duration::from_secs(2), socket.read(&mut sink)).await;
+    });
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 600ms; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    timeout(Duration::from_secs(3), client.write_all(b"go"))
+        .await
+        .unwrap()
+        .unwrap();
+    let started = Instant::now();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(4), client.read_to_end(&mut got))
+        .await
+        .expect("активная сессия не завершилась")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(got, b"abcdef");
+    assert!(
+        elapsed >= Duration::from_millis(1100),
+        "proxy_timeout сработал как общий deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "proxy_timeout не закрыл простаивающую сессию: {elapsed:?}"
+    );
+    running.stop().await;
+    timeout(Duration::from_secs(2), backend)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stream_proxy_zero_rates_and_timeout_disable_limits() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let payload = vec![b'z'; 8 * 1024];
+    let expected = payload.clone();
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut got = vec![0u8; expected.len()];
+        socket.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        socket.write_all(&got).await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 0; proxy_upload_rate 0; \
+         proxy_download_rate 0; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let started = Instant::now();
+    timeout(Duration::from_secs(3), client.write_all(&payload))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, payload);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "0-лимиты неожиданно замедлили передачу: {:?}",
+        started.elapsed()
+    );
+    running.stop().await;
+    timeout(Duration::from_secs(2), backend)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stream_proxy_upload_rate_throttles_client_to_upstream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let payload = vec![b'u'; 24 * 1024];
+    let expected = payload.clone();
+    let (elapsed_tx, elapsed_rx) = tokio::sync::oneshot::channel();
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let started = Instant::now();
+        let mut got = vec![0u8; expected.len()];
+        socket.read_exact(&mut got).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(got, expected);
+        let _ = elapsed_tx.send(elapsed);
+        let _ = socket.write_all(b"done").await;
+        let _ = socket.shutdown().await;
+    });
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 5s; proxy_upload_rate 16k; \
+         proxy_download_rate 0; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    timeout(Duration::from_secs(6), client.write_all(&payload))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reply = [0u8; 4];
+    timeout(Duration::from_secs(6), client.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"done");
+    let elapsed = timeout(Duration::from_secs(6), elapsed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        elapsed >= Duration::from_millis(1000),
+        "proxy_upload_rate не замедлил 24KiB при 16KiB/s: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "proxy_upload_rate слишком медленный: {elapsed:?}"
+    );
+    running.stop().await;
+    timeout(Duration::from_secs(2), backend)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stream_proxy_download_rate_throttles_upstream_to_client() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let payload = vec![b'd'; 24 * 1024];
+    let expected = payload.clone();
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = socket.write_all(&expected).await;
+        let _ = socket.shutdown().await;
+    });
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 5s; proxy_upload_rate 0; \
+         proxy_download_rate 16k; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let started = Instant::now();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(6), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(got, payload);
+    assert!(
+        elapsed >= Duration::from_millis(1000),
+        "proxy_download_rate не замедлил 24KiB при 16KiB/s: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "proxy_download_rate слишком медленный: {elapsed:?}"
+    );
+    running.stop().await;
+    timeout(Duration::from_secs(2), backend)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn udp_proxy_rates_delay_subsequent_datagrams() {
+    let echo = Echo::udp().await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_timeout 3s; \
+         proxy_upload_rate 3k; proxy_download_rate 3k; proxy_pass {}; }}",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let payload = vec![b'p'; 1500];
+    socket.send_to(&payload, running.addr).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], &payload[..]);
+    let started = Instant::now();
+    socket.send_to(&payload, running.addr).await.unwrap();
+    let (n, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(&buf[..n], &payload[..]);
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "UDP rate не задержал следующую датаграмму: {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+async fn half_close_backend() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut got = Vec::new();
+        let _ = socket.read_to_end(&mut got).await;
+        let _ = socket.write_all(b"reply-after-fin").await;
+        let _ = socket.shutdown().await;
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn stream_proxy_half_close_on_forwards_client_fin_and_reply() {
+    let (upstream, backend) = half_close_backend().await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 5s; proxy_half_close on; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    timeout(Duration::from_secs(3), client.write_all(b"request"))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(3), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .expect("half-close on не дождался ответа backend после FIN")
+        .unwrap();
+    assert_eq!(got, b"reply-after-fin");
+    running.stop().await;
+    timeout(Duration::from_secs(2), backend)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stream_proxy_half_close_off_is_default_and_closes_both_on_first_fin() {
+    let (upstream, backend) = half_close_backend().await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 5s; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    timeout(Duration::from_secs(3), client.write_all(b"request"))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(3), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut got = Vec::new();
+    let read = timeout(Duration::from_secs(3), client.read_to_end(&mut got)).await;
+    match read {
+        Ok(Ok(_)) => assert_ne!(
+            got, b"reply-after-fin",
+            "half-close off не должен передавать ответ после FIN клиента"
+        ),
+        Ok(Err(_)) => {}
+        Err(_) => panic!("half-close off по умолчанию не закрыл соединение после FIN"),
+    }
+    running.stop().await;
+    let _ = timeout(Duration::from_secs(2), backend).await;
+}
+
+#[tokio::test]
+async fn stream_proxy_half_close_on_forwards_upstream_fin_and_keeps_client_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let (got_tx, got_rx) = tokio::sync::oneshot::channel();
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"greeting").await.unwrap();
+        socket.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        socket.read_to_end(&mut got).await.unwrap();
+        let _ = got_tx.send(got);
+    });
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 5s; proxy_half_close on; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut greeting = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut greeting))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(greeting, b"greeting");
+    timeout(
+        Duration::from_secs(3),
+        client.write_all(b"after-upstream-fin"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(Duration::from_secs(3), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let got = timeout(Duration::from_secs(3), got_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"after-upstream-fin");
+    running.stop().await;
+    timeout(Duration::from_secs(2), backend)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stream_proxy_half_close_on_idle_timeout_closes_stalled_upstream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        let _ = socket.read_to_end(&mut got).await;
+        std::future::pending::<()>().await;
+    });
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_timeout 300ms; proxy_half_close on; proxy_pass {upstream}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    timeout(Duration::from_secs(3), client.write_all(b"x"))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(3), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let started = Instant::now();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .expect("half-close on завис после FIN при молчащем upstream")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(got.is_empty());
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "proxy_timeout закрыл полузакрытую сессию слишком рано: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "proxy_timeout не закрыл полузакрытую сессию: {elapsed:?}"
+    );
+    running.stop().await;
+    backend.abort();
+    let _ = backend.await;
 }

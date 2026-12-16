@@ -51,7 +51,29 @@ pub(super) async fn run_udp_worker(
     let mut bytes_tx = 0u64;
     let mut bytes_rx = 0u64;
     let mut datagrams = 0u64;
+    // nginx применяет оба rate-лимита и к UDP: датаграмма не дробится, но
+    // следующий приём из сокета задерживается на её размер / rate. Держим общий
+    // для направлений момент, раньше которого нельзя читать следующую
+    // датаграмму клиента.
+    let (upload_rate, download_rate) = meta
+        .seats
+        .iter()
+        .find(|seat| seat.default)
+        .or_else(|| meta.seats.first())
+        .map(|seat| (seat.virt.upload_rate, seat.virt.download_rate))
+        .unwrap_or((0, 0));
+    let mut upload_ready = tokio::time::Instant::now();
+    let mut download_ready = tokio::time::Instant::now();
     loop {
+        if upload_rate > 0 || download_rate > 0 {
+            let gate = upload_ready.max(download_ready);
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
+                }
+                () = tokio::time::sleep_until(gate) => {}
+            }
+        }
         let received = tokio::select! {
             () = shutdown.cancelled() => {
                 return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
@@ -86,6 +108,13 @@ pub(super) async fn run_udp_worker(
         };
         let _busy = Busy::enter(&active);
         let (tx, rx) = forward_udp(&socket, peer, &payload, &meta, &shutdown).await;
+        let now = tokio::time::Instant::now();
+        if upload_rate > 0 && tx > 0 {
+            upload_ready = upload_ready.max(now) + udp_delay(tx, upload_rate);
+        }
+        if download_rate > 0 && rx > 0 {
+            download_ready = download_ready.max(now) + udp_delay(rx, download_rate);
+        }
         bytes_tx = bytes_tx.saturating_add(tx);
         bytes_rx = bytes_rx.saturating_add(rx);
         datagrams = datagrams.saturating_add(1);
@@ -150,14 +179,22 @@ pub(super) async fn forward_udp(
         }
         pass => pass,
     };
-    let Some(upstream) = send_udp(pass, virt.next_upstream, payload).await else {
+    let Some(upstream) = send_udp(
+        pass,
+        virt.next_upstream,
+        payload,
+        virt.bind,
+        virt.connect_timeout,
+    )
+    .await
+    else {
         return (0, 0);
     };
     let bytes_tx = payload.len() as u64;
     let mut reply = vec![0u8; MAX_DATAGRAM];
     let n = tokio::select! {
         () = shutdown.cancelled() => return (bytes_tx, 0),
-        result = timeout(virt.session_timeout, upstream.recv(&mut reply)) => {
+        result = limited(virt.session_timeout, upstream.recv(&mut reply)) => {
             match result {
                 Ok(Ok(n)) if n < reply.len() => n,
                 _ => return (bytes_tx, 0),
@@ -172,6 +209,8 @@ pub(super) async fn send_udp(
     pass: &Pass,
     next_upstream: bool,
     payload: &[u8],
+    bind: Option<crate::proxy::ProxyBind>,
+    limit: Duration,
 ) -> Option<UdpSocket> {
     let addrs = match pass {
         Pass::Direct(addr) => vec![*addr],
@@ -183,15 +222,33 @@ pub(super) async fn send_udp(
     }
     let count = if next_upstream { addrs.len() } else { 1 };
     for addr in addrs.iter().take(count) {
-        let socket = UdpSocket::bind(unspecified(*addr)).await.ok()?;
-        if socket.connect(*addr).await.is_err() {
-            continue;
+        if let Some(local) = bind {
+            if local.ip.is_ipv4() != addr.is_ipv4() {
+                continue;
+            }
         }
-        if socket.send(payload).await.is_ok() {
+        let local = bind.map_or_else(
+            || unspecified(*addr),
+            |local| SocketAddr::new(local.ip, local.port),
+        );
+        let attempt = async {
+            let socket = UdpSocket::bind(local).await?;
+            socket.connect(*addr).await?;
+            socket.send(payload).await?;
+            Ok::<UdpSocket, std::io::Error>(socket)
+        };
+        if let Ok(Ok(socket)) = limited(limit, attempt).await {
             return Some(socket);
         }
     }
     None
+}
+
+fn udp_delay(bytes: u64, rate: u64) -> Duration {
+    let nanos = (u128::from(bytes) * 1_000_000_000u128)
+        .div_ceil(u128::from(rate.max(1)))
+        .min(u128::from(u64::MAX)) as u64;
+    Duration::from_nanos(nanos.max(1))
 }
 
 pub(super) fn unspecified(addr: SocketAddr) -> SocketAddr {

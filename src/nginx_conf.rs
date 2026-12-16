@@ -10217,6 +10217,21 @@ struct StreamDraft {
     next_here: bool,
     preread: Option<bool>,
     preread_here: bool,
+    /// `proxy_bind`: `None` — не задана (наследуется), `Some(None)` —
+    /// явный `off`, `Some(Some(bind))` — статический локальный адрес.
+    bind: Option<Option<crate::proxy::ProxyBind>>,
+    bind_here: bool,
+    /// `proxy_socket_keepalive` (по умолчанию off).
+    socket_keepalive: Option<bool>,
+    socket_keepalive_here: bool,
+    /// `proxy_upload_rate` / `proxy_download_rate` (байт/с, 0 — без лимита).
+    upload_rate: Option<u64>,
+    upload_rate_here: bool,
+    download_rate: Option<u64>,
+    download_rate_here: bool,
+    /// `proxy_half_close` (по умолчанию off).
+    half_close: Option<bool>,
+    half_close_here: bool,
     access: AccessDraft,
     /// Серверные `ssl_*` для `listen ... ssl`; локальные значения server
     /// перекрывают унаследованные из stream по каждой директиве отдельно.
@@ -10284,6 +10299,16 @@ fn fresh_stream() -> StreamDraft {
         next_here: false,
         preread: None,
         preread_here: false,
+        bind: None,
+        bind_here: false,
+        socket_keepalive: None,
+        socket_keepalive_here: false,
+        upload_rate: None,
+        upload_rate_here: false,
+        download_rate: None,
+        download_rate_here: false,
+        half_close: None,
+        half_close_here: false,
         access: fresh_access(),
         ssl: SslDraft::default(),
         ssl_explicit: false,
@@ -10302,6 +10327,11 @@ fn child_stream(parent: &StreamDraft) -> StreamDraft {
     child.protocol_here = false;
     child.next_here = false;
     child.preread_here = false;
+    child.bind_here = false;
+    child.socket_keepalive_here = false;
+    child.upload_rate_here = false;
+    child.download_rate_here = false;
+    child.half_close_here = false;
     child.access = child_access(&parent.access);
     child.ssl = SslDraft::default();
     child.ssl_explicit = false;
@@ -10321,6 +10351,11 @@ fn is_stream_directive(name: &str) -> bool {
             | "ssl_handshake_timeout"
             | "ssl_alpn"
             | "proxy_ssl_alpn"
+            | "proxy_bind"
+            | "proxy_socket_keepalive"
+            | "proxy_upload_rate"
+            | "proxy_download_rate"
+            | "proxy_half_close"
     ) || (is_ssl_directive(name) && name != "ssl_conf_command")
         || stream_unready(name)
 }
@@ -10361,13 +10396,8 @@ fn stream_unready(name: &str) -> bool {
         || (name.starts_with("proxy_ssl_") && !stream_proxy_tls_directive(name))
         || matches!(
             name,
-            "proxy_bind"
-                | "proxy_bind_dynamic"
-                | "proxy_download_rate"
-                | "proxy_upload_rate"
-                | "proxy_half_close"
+            "proxy_bind_dynamic"
                 | "proxy_protocol"
-                | "proxy_socket_keepalive"
                 | "proxy_session_drop"
                 | "proxy_responses"
                 | "proxy_requests"
@@ -10407,14 +10437,14 @@ fn apply_stream(
         "proxy_connect_timeout" => set_once(
             &mut draft.connect,
             &mut draft.connect_here,
-            proxy_time(name, args, placed)?,
+            stream_proxy_time(name, args, placed)?,
             placed,
             name,
         ),
         "proxy_timeout" => set_once(
             &mut draft.session,
             &mut draft.session_here,
-            proxy_time(name, args, placed)?,
+            stream_proxy_time(name, args, placed)?,
             placed,
             name,
         ),
@@ -10447,8 +10477,106 @@ fn apply_stream(
             draft.alpn = Some(parse_alpn(name, args, placed)?);
             Ok(())
         }
+        "proxy_bind" => {
+            if draft.bind_here {
+                return Err(placed.invalid("proxy_bind: директива уже задана"));
+            }
+            if args.is_empty() {
+                return Err(placed.invalid("proxy_bind: адрес или off"));
+            }
+            if args[0] == "off" {
+                if args.len() != 1 {
+                    return Err(placed.invalid("proxy_bind: off без параметров"));
+                }
+                draft.bind = Some(None);
+            } else {
+                if args.len() > 1 {
+                    return Err(placed.invalid(format!(
+                        "proxy_bind: параметр {} не поддерживается (transparent, notransparent, accept_filter, ipv6only, freebind не реализованы)",
+                        args[1]
+                    )));
+                }
+                draft.bind = Some(Some(parse_proxy_bind(&args[0], placed)?));
+            }
+            draft.bind_here = true;
+            Ok(())
+        }
+        "proxy_socket_keepalive" => set_once(
+            &mut draft.socket_keepalive,
+            &mut draft.socket_keepalive_here,
+            on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
+        "proxy_upload_rate" => set_once(
+            &mut draft.upload_rate,
+            &mut draft.upload_rate_here,
+            stream_rate(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_download_rate" => set_once(
+            &mut draft.download_rate,
+            &mut draft.download_rate_here,
+            stream_rate(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_half_close" => set_once(
+            &mut draft.half_close,
+            &mut draft.half_close_here,
+            on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
+}
+
+/// `proxy_connect_timeout` / `proxy_timeout` — msec-слоты nginx
+/// (`ngx_conf_set_msec_slot`): принимают `0` (таймер выключен), миллисекунды
+/// и обычные единицы `parse_time`. Верхний предел 365 дней — защита таймера
+/// от переполнения, а не ограничение nginx.
+fn stream_proxy_time(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<Duration, ConfigError> {
+    let text = one_string(args, placed)?;
+    let value =
+        parse_time(&text).map_err(|_| placed.invalid(format!("{name}: не время ({text})")))?;
+    if value > Duration::from_secs(365 * 24 * 3600) {
+        return Err(placed.invalid(format!("{name}: время больше 365 дней")));
+    }
+    Ok(value)
+}
+
+/// `proxy_upload_rate` / `proxy_download_rate` — статический размер
+/// (`ngx_parse_size`): целые байты с суффиксами k/K, m/M, g/G; ноль
+/// выключает лимит. Отрицательные значения, переменные и иные суффиксы
+/// отвергаются.
+fn stream_rate(name: &str, args: &[String], placed: &Placed) -> Result<u64, ConfigError> {
+    let text = one_string(args, placed)?;
+    if text.contains('$') {
+        return Err(placed.invalid(format!("{name}: переменные в rate не принимаются ({text})")));
+    }
+    parse_stream_rate(&text).ok_or_else(|| placed.invalid(format!("{name}: не размер ({text})")))
+}
+
+fn parse_stream_rate(text: &str) -> Option<u64> {
+    let (number, factor) = if let Some(number) = text.strip_suffix(['k', 'K']) {
+        (number, 1024u64)
+    } else if let Some(number) = text.strip_suffix(['m', 'M']) {
+        (number, 1024 * 1024)
+    } else if let Some(number) = text.strip_suffix(['g', 'G']) {
+        (number, 1024 * 1024 * 1024)
+    } else {
+        (text, 1)
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse::<u64>().ok()?.checked_mul(factor)
 }
 
 fn stream_handshake_timeout(
@@ -10611,6 +10739,11 @@ fn stream_setting(name: &str) -> bool {
             | "proxy_next_upstream"
             | "ssl_handshake_timeout"
             | "ssl_alpn"
+            | "proxy_bind"
+            | "proxy_socket_keepalive"
+            | "proxy_upload_rate"
+            | "proxy_download_rate"
+            | "proxy_half_close"
     ) || is_ssl_directive(name)
         || stream_proxy_tls_directive(name)
 }
@@ -10883,6 +11016,11 @@ fn parse_stream_server(
         session_timeout: draft.session.unwrap_or_else(|| Duration::from_secs(600)),
         protocol_timeout: draft.protocol.unwrap_or_else(|| Duration::from_secs(30)),
         next_upstream: draft.next.unwrap_or(true),
+        bind: draft.bind.flatten(),
+        socket_keepalive: draft.socket_keepalive.unwrap_or(false),
+        upload_rate: draft.upload_rate.unwrap_or(0),
+        download_rate: draft.download_rate.unwrap_or(0),
+        half_close: draft.half_close.unwrap_or(false),
         access: stream_gate(&draft.access, zones, server_at)?,
         proxy_tls,
         handshake_timeout: draft

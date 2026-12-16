@@ -77,6 +77,20 @@ pub struct Virt {
     pub session_timeout: Duration,
     pub protocol_timeout: Duration,
     pub next_upstream: bool,
+    /// Static local source address for upstream TCP/UDP sockets
+    /// (`proxy_bind`). `None` lets the OS choose the source address, exactly
+    /// like an absent directive or explicit `off`.
+    pub bind: Option<crate::proxy::ProxyBind>,
+    /// `proxy_socket_keepalive on` (default off): SO_KEEPALIVE on new TCP
+    /// upstream sockets.
+    pub socket_keepalive: bool,
+    /// `proxy_upload_rate` / `proxy_download_rate` in bytes/second; zero
+    /// disables the direction's limit.
+    pub upload_rate: u64,
+    pub download_rate: u64,
+    /// `proxy_half_close on` (default off): shut down only the write side
+    /// after EOF and keep forwarding the other direction until it also ends.
+    pub half_close: bool,
     pub access: Access,
     /// Клиентский TLS-профиль для `proxy_ssl on`. Строится один раз при
     /// загрузке конфига и делится между соединениями (включая resumption).

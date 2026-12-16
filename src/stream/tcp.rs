@@ -1,5 +1,6 @@
 use super::variables::{apply_sets, resolve_dynamic_pass};
 use super::*;
+use std::future::Future;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone, Copy)]
@@ -63,34 +64,162 @@ pub(super) fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// Счётчик байтов для двух направлений `copy_bidirectional`. Создаётся
-/// только при записываемом span; при выключенной трассировке путь старый.
-pub(super) struct Counted<T> {
-    inner: T,
-    read: Arc<AtomicU64>,
-    written: Arc<AtomicU64>,
+/// Размер буфера одного направления. Как и nginx-буфер stream proxy, он
+/// фиксирован: при лимите скорости чтение просто перестаёт опрашиваться,
+/// поэтому backpressure доходит до источника и память остаётся ограниченной.
+const COPY_BUFFER: usize = 16 * 1024;
+
+/// Читающая половина с токен-бакетом (`proxy_upload_rate` для client→upstream,
+/// `proxy_download_rate` для upstream→client). Ноль — без ограничения.
+/// Бакет стартует пустым, чтобы лимит нельзя было обойти стартовым burst'ом.
+/// Любое успешное чтение/запись отмечается в общем `activity`, по которому
+/// `IdleTimeout` перезаряжает таймер неактивности.
+struct PacedReader<R> {
+    inner: R,
+    rate: u64,
+    tokens: u64,
+    last: std::time::Instant,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    tmp: Vec<u8>,
+    activity: Arc<AtomicU64>,
 }
 
-impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
+impl<R: AsyncRead + Unpin> PacedReader<R> {
+    fn new(inner: R, rate: u64, activity: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            rate,
+            tokens: 0,
+            last: std::time::Instant::now(),
+            sleep: None,
+            tmp: if rate > 0 {
+                vec![0u8; COPY_BUFFER]
+            } else {
+                Vec::new()
+            },
+            activity,
+        }
+    }
+
+    fn refill(&mut self) {
+        let now = std::time::Instant::now();
+        let nanos = now.saturating_duration_since(self.last).as_nanos();
+        if nanos == 0 {
+            return;
+        }
+        let added = nanos.saturating_mul(u128::from(self.rate)) / 1_000_000_000u128;
+        if added == 0 {
+            // Сохраняем дробный остаток времени до следующего целого токена.
+            return;
+        }
+        self.last = now;
+        let add = added.min(u128::from(u64::MAX)) as u64;
+        self.tokens = self.tokens.saturating_add(add).min(self.rate);
+    }
+
+    /// Есть ли токен на чтение. Иначе регистрирует таймер до следующего
+    /// целого байта и возвращает false.
+    fn budget(&mut self, cx: &mut Context<'_>) -> bool {
+        loop {
+            self.refill();
+            if self.tokens > 0 {
+                self.sleep = None;
+                return true;
+            }
+            if let Some(timer) = self.sleep.as_mut() {
+                if timer.as_mut().poll(cx).is_ready() {
+                    self.sleep = None;
+                } else {
+                    return false;
+                }
+            }
+            self.refill();
+            if self.tokens > 0 {
+                self.sleep = None;
+                return true;
+            }
+            let rate = self.rate.max(1) as u128;
+            let nanos = 1_000_000_000u128.div_ceil(rate).min(u128::from(u64::MAX)) as u64;
+            let mut timer = Box::pin(tokio::time::sleep(Duration::from_nanos(nanos.max(1))));
+            match timer.as_mut().poll(cx) {
+                Poll::Ready(()) => self.sleep = None,
+                Poll::Pending => {
+                    self.sleep = Some(timer);
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PacedReader<R> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let before = buf.filled().len();
-        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &poll {
-            let added = buf.filled().len().saturating_sub(before);
-            if added > 0 {
-                this.read.fetch_add(added as u64, Ordering::Relaxed);
+        if this.rate == 0 {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+            if let Poll::Ready(Ok(())) = &poll {
+                if buf.filled().len() > before {
+                    this.activity.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return poll;
+        }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if !this.budget(cx) {
+            return Poll::Pending;
+        }
+        let allowed = usize::try_from(this.tokens)
+            .unwrap_or(usize::MAX)
+            .min(buf.remaining())
+            .min(this.tmp.len());
+        debug_assert!(allowed > 0);
+        let result = {
+            let mut tmp = ReadBuf::new(&mut this.tmp[..allowed]);
+            Pin::new(&mut this.inner)
+                .poll_read(cx, &mut tmp)
+                .map(|result| result.map(|()| tmp.filled().len()))
+        };
+        match result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(0)) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(n)) => {
+                buf.put_slice(&this.tmp[..n]);
+                this.tokens = this.tokens.saturating_sub(n as u64);
+                this.activity.fetch_add(1, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
             }
         }
-        poll
     }
 }
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
+/// Записывающая половина: считает реально переданные байты и отмечает
+/// активность для общего таймера простоя. Замирание записи (backpressure)
+/// не считается активностью.
+struct ActivityWriter<W> {
+    inner: W,
+    counter: Arc<AtomicU64>,
+    activity: Arc<AtomicU64>,
+}
+
+impl<W> ActivityWriter<W> {
+    fn new(inner: W, counter: Arc<AtomicU64>, activity: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            counter,
+            activity,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ActivityWriter<W> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -98,9 +227,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(added)) = &poll {
-            if *added > 0 {
-                this.written.fetch_add(*added as u64, Ordering::Relaxed);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                this.counter.fetch_add(*n as u64, Ordering::Relaxed);
+                this.activity.fetch_add(1, Ordering::Relaxed);
             }
         }
         poll
@@ -112,6 +242,154 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// `proxy_timeout`: таймер неактивности между последовательными операциями
+/// чтения/записи в любом направлении. Ноль выключает таймер. Внешний future
+/// перезаряжает `Sleep` при каждом изменении счётчика активности, поэтому
+/// длинная, но активная сессия не обрывается по общему deadline.
+struct IdleTimeout<F> {
+    inner: Pin<Box<F>>,
+    timeout: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    activity: Arc<AtomicU64>,
+    seen: u64,
+}
+
+impl<F: Future> IdleTimeout<F> {
+    fn new(inner: F, timeout: Duration, activity: Arc<AtomicU64>) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            timeout,
+            sleep: None,
+            activity,
+            seen: 0,
+        }
+    }
+
+    fn arm(&mut self) {
+        if self.timeout.is_zero() {
+            return;
+        }
+        let current = self.activity.load(Ordering::Relaxed);
+        if current == self.seen && self.sleep.is_some() {
+            return;
+        }
+        self.seen = current;
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        match self.sleep.as_mut() {
+            Some(timer) => timer.as_mut().reset(deadline),
+            None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }
+    }
+}
+
+impl<F: Future> Future for IdleTimeout<F> {
+    type Output = Result<F::Output, ()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.timeout.is_zero() {
+            return this.inner.as_mut().poll(cx).map(Ok);
+        }
+        this.arm();
+        match this.inner.as_mut().poll(cx) {
+            Poll::Ready(value) => return Poll::Ready(Ok(value)),
+            Poll::Pending => {}
+        }
+        // Внутренний future мог выполнить чтение/запись и вернуть Pending.
+        this.arm();
+        if let Some(timer) = this.sleep.as_mut() {
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(()));
+            }
+        }
+        Poll::Pending
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SpliceOptions {
+    pub(super) idle_timeout: Duration,
+    pub(super) upload_rate: u64,
+    pub(super) download_rate: u64,
+    pub(super) half_close: bool,
+}
+
+/// Таймаут операции; `0` в nginx-слотах означает отсутствие таймера.
+pub(super) async fn limited<F: Future>(
+    limit: Duration,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    if limit.is_zero() {
+        Ok(future.await)
+    } else {
+        timeout(limit, future).await
+    }
+}
+
+async fn copy_one<R, W>(mut reader: R, mut writer: W) -> (std::io::Result<u64>, W)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let result = tokio::io::copy(&mut reader, &mut writer).await;
+    (result, writer)
+}
+
+/// Двунаправленная перекачка с независимыми лимитами скоростей. При
+/// `proxy_half_close on` EOF одного направления вызывает `shutdown` только
+/// пишущей половины получателя, а второе направление продолжает работать до
+/// собственного EOF. При `off` (nginx default) первый EOF завершает сессию и
+/// закрывает обе стороны.
+async fn pump<C, U>(
+    client: C,
+    upstream: U,
+    options: SpliceOptions,
+    activity: Arc<AtomicU64>,
+    bytes_tx: Arc<AtomicU64>,
+    bytes_rx: Arc<AtomicU64>,
+) -> std::io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    U: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (client_read, client_write) = tokio::io::split(client);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
+    let client_read = PacedReader::new(client_read, options.upload_rate, Arc::clone(&activity));
+    let upstream_read =
+        PacedReader::new(upstream_read, options.download_rate, Arc::clone(&activity));
+    let upstream_write = ActivityWriter::new(upstream_write, bytes_tx, Arc::clone(&activity));
+    let client_write = ActivityWriter::new(client_write, bytes_rx, Arc::clone(&activity));
+    let mut up = Box::pin(copy_one(client_read, upstream_write));
+    let mut down = Box::pin(copy_one(upstream_read, client_write));
+    if options.half_close {
+        tokio::select! {
+            (result, mut upstream_write) = &mut up => {
+                result?;
+                upstream_write.shutdown().await?;
+                drop(up);
+                let (result, mut client_write) = down.await;
+                result?;
+                client_write.shutdown().await?;
+                Ok(())
+            }
+            (result, mut client_write) = &mut down => {
+                result?;
+                client_write.shutdown().await?;
+                drop(down);
+                let (result, mut upstream_write) = up.await;
+                result?;
+                upstream_write.shutdown().await?;
+                Ok(())
+            }
+        }
+    } else {
+        tokio::select! {
+            (result, _upstream_write) = &mut up => result.map(|_| ()),
+            (result, _client_write) = &mut down => result.map(|_| ()),
+        }
     }
 }
 
@@ -405,6 +683,8 @@ where
         virt.connect_timeout,
         virt.next_upstream,
         virt.proxy_tls.as_deref(),
+        virt.bind,
+        virt.socket_keepalive,
     )
     .await
     {
@@ -420,40 +700,22 @@ where
                 }
             }
             connect_span.finish_with("complete");
+            let options = SpliceOptions {
+                idle_timeout: virt.session_timeout,
+                upload_rate: virt.upload_rate,
+                download_rate: virt.download_rate,
+                half_close: virt.half_close,
+            };
             let mut report = match upstream {
                 Upstream::Tcp(stream) => {
-                    splice(
-                        client,
-                        prefix,
-                        stream,
-                        virt.session_timeout,
-                        &shutdown,
-                        recording,
-                    )
-                    .await
+                    splice(client, prefix, stream, options, &shutdown, recording).await
                 }
                 Upstream::Tls(stream) => {
-                    splice(
-                        client,
-                        prefix,
-                        *stream,
-                        virt.session_timeout,
-                        &shutdown,
-                        recording,
-                    )
-                    .await
+                    splice(client, prefix, *stream, options, &shutdown, recording).await
                 }
                 #[cfg(unix)]
                 Upstream::Unix(stream) => {
-                    splice(
-                        client,
-                        prefix,
-                        stream,
-                        virt.session_timeout,
-                        &shutdown,
-                        recording,
-                    )
-                    .await
+                    splice(client, prefix, stream, options, &shutdown, recording).await
                 }
             };
             report.upstream = name;
@@ -552,10 +814,24 @@ pub(super) async fn open_upstream(
     limit: Duration,
     next: bool,
     tls: Option<&crate::tls::TlsClientProfile>,
+    bind: Option<crate::proxy::ProxyBind>,
+    keepalive: bool,
 ) -> Result<Upstream, &'static str> {
     match pass {
-        Pass::Direct(addr) => open_peer(std::slice::from_ref(addr), limit, next, tls).await,
-        Pass::Group(group) => open_peer(&group.live_addrs(), limit, next, tls).await,
+        Pass::Direct(addr) => {
+            open_peer(
+                std::slice::from_ref(addr),
+                limit,
+                next,
+                tls,
+                bind,
+                keepalive,
+            )
+            .await
+        }
+        Pass::Group(group) => {
+            open_peer(&group.live_addrs(), limit, next, tls, bind, keepalive).await
+        }
         Pass::Unix(path) => open_unix_pass(path, limit).await,
         // Динамический proxy_pass разрешается в drive_io/forward_udp до
         // вызова open_upstream.
@@ -572,18 +848,22 @@ async fn open_peer(
     limit: Duration,
     next: bool,
     tls: Option<&crate::tls::TlsClientProfile>,
+    bind: Option<crate::proxy::ProxyBind>,
+    keepalive: bool,
 ) -> Result<Upstream, &'static str> {
     if addrs.is_empty() {
         return Err("no_upstream");
     }
     let Some(profile) = tls else {
-        return open_tcp(addrs, limit, next).await.map(Upstream::Tcp);
+        return open_tcp(addrs, limit, next, bind, keepalive)
+            .await
+            .map(Upstream::Tcp);
     };
     let count = if next { addrs.len() } else { 1 };
     let mut failure = "no_upstream";
     for addr in addrs.iter().take(count) {
-        match timeout(limit, async {
-            let stream = TcpStream::connect(*addr).await?;
+        match limited(limit, async {
+            let stream = crate::proxy::connect_upstream(*addr, bind, keepalive).await?;
             crate::http::disable_nagle(&stream);
             let connector = tokio_rustls::TlsConnector::from(Arc::clone(&profile.config));
             connector.connect(profile.name.clone(), stream).await
@@ -619,6 +899,8 @@ pub(super) async fn open_tcp(
     addrs: &[SocketAddr],
     limit: Duration,
     next: bool,
+    bind: Option<crate::proxy::ProxyBind>,
+    keepalive: bool,
 ) -> Result<TcpStream, &'static str> {
     if addrs.is_empty() {
         return Err("no_upstream");
@@ -626,9 +908,14 @@ pub(super) async fn open_tcp(
     let count = if next { addrs.len() } else { 1 };
     let mut failure = "no_upstream";
     for addr in addrs.iter().take(count) {
-        match timeout(limit, TcpStream::connect(*addr)).await {
+        match limited(limit, async {
+            let stream = crate::proxy::connect_upstream(*addr, bind, keepalive).await?;
+            crate::http::disable_nagle(&stream);
+            Ok::<_, std::io::Error>(stream)
+        })
+        .await
+        {
             Ok(Ok(stream)) => {
-                crate::http::disable_nagle(&stream);
                 return Ok(stream);
             }
             Ok(Err(_)) => failure = "connect",
@@ -643,7 +930,7 @@ pub(super) async fn open_unix(
     path: &std::path::Path,
     limit: Duration,
 ) -> Result<tokio::net::UnixStream, &'static str> {
-    match timeout(limit, tokio::net::UnixStream::connect(path)).await {
+    match limited(limit, tokio::net::UnixStream::connect(path)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(_)) => Err("connect"),
         Err(_) => Err("timeout"),
@@ -653,67 +940,45 @@ pub(super) async fn open_unix(
 pub(super) async fn splice<C, U>(
     client: C,
     prefix: Vec<u8>,
-    mut upstream: U,
-    session: Duration,
+    upstream: U,
+    options: SpliceOptions,
     shutdown: &CancellationToken,
-    recording: bool,
+    _recording: bool,
 ) -> SessionReport
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let mut client = Ahead {
+    let client = Ahead {
         prefix,
         pos: 0,
         inner: client,
     };
-    if recording {
-        let bytes_tx = Arc::new(AtomicU64::new(0));
-        let bytes_rx = Arc::new(AtomicU64::new(0));
-        let mut client = Counted {
-            inner: client,
-            read: Arc::clone(&bytes_tx),
-            written: Arc::clone(&bytes_rx),
-        };
-        let end = tokio::select! {
-            () = shutdown.cancelled() => End::aborted("cancel"),
-            result = timeout(session, tokio::io::copy_bidirectional(&mut client, &mut upstream)) => {
-                match result {
-                    Ok(Ok(_)) => End::complete(),
-                    Ok(Err(_)) => End::error("io"),
-                    Err(_) => End::error("timeout"),
-                }
+    let activity = Arc::new(AtomicU64::new(0));
+    let bytes_tx = Arc::new(AtomicU64::new(0));
+    let bytes_rx = Arc::new(AtomicU64::new(0));
+    let transfer = pump(
+        client,
+        upstream,
+        options,
+        Arc::clone(&activity),
+        Arc::clone(&bytes_tx),
+        Arc::clone(&bytes_rx),
+    );
+    let end = tokio::select! {
+        () = shutdown.cancelled() => End::aborted("cancel"),
+        result = IdleTimeout::new(transfer, options.idle_timeout, activity) => {
+            match result {
+                Ok(Ok(())) => End::complete(),
+                Ok(Err(_)) => End::error("io"),
+                Err(()) => End::error("timeout"),
             }
-        };
-        SessionReport {
-            end,
-            bytes_tx: bytes_tx.load(Ordering::Relaxed),
-            bytes_rx: bytes_rx.load(Ordering::Relaxed),
-            upstream: None,
         }
-    } else {
-        let end = tokio::select! {
-            () = shutdown.cancelled() => End::aborted("cancel"),
-            result = timeout(session, tokio::io::copy_bidirectional(&mut client, &mut upstream)) => {
-                match result {
-                    Ok(Ok((tx, rx))) => {
-                        return SessionReport {
-                            end: End::complete(),
-                            bytes_tx: tx,
-                            bytes_rx: rx,
-                            upstream: None,
-                        };
-                    }
-                    Ok(Err(_)) => End::error("io"),
-                    Err(_) => End::error("timeout"),
-                }
-            }
-        };
-        SessionReport {
-            end,
-            bytes_tx: 0,
-            bytes_rx: 0,
-            upstream: None,
-        }
+    };
+    SessionReport {
+        end,
+        bytes_tx: bytes_tx.load(Ordering::Relaxed),
+        bytes_rx: bytes_rx.load(Ordering::Relaxed),
+        upstream: None,
     }
 }
