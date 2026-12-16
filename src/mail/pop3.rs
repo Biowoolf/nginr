@@ -45,14 +45,6 @@ pub(super) fn pop3_auth_capability(mask: u8) -> String {
     text
 }
 
-/// Prelude для backend после успешного auth_http. До M7 backend-диалог
-/// nginx-style (USER/PASS с effective кредами) не реализован, поэтому это
-/// ровно клиентские значения: для PLAIN/LOGIN это корректные USER/PASS,
-/// для APOP/CRAM-MD5 digest как пароль (известное ограничение до M7).
-fn pop3_backend_prelude(user: &str, pass: &str) -> Vec<u8> {
-    format!("USER {user}\r\nPASS {pass}\r\n").into_bytes()
-}
-
 fn decode_b64_text(raw: &str) -> Option<String> {
     crate::access::base64_decode(raw).and_then(|bytes| utf8_clean(&bytes))
 }
@@ -114,7 +106,6 @@ where
                 return fail_line(io, state, session, "-ERR\r\n").await;
             }
             state.pop_user = Some(rest.to_string());
-            state.pop_line = Some(format!("{line}\r\n"));
             if send(io, "+OK\r\n", session.command_timeout).await {
                 Action::Continue
             } else {
@@ -125,14 +116,10 @@ where
             let Some(user) = state.pop_user.take() else {
                 return fail_line(io, state, session, "-ERR\r\n").await;
             };
-            let user_line = state.pop_line.take().unwrap_or_default();
             if clear_blocked(session, secure) {
                 return fail_line(io, state, session, "-ERR\r\n").await;
             }
-            let mut prelude = user_line.into_bytes();
-            prelude.extend(format!("{line}\r\n").into_bytes());
             let attempt = Attempt::plain(
-                prelude,
                 user,
                 rest.to_string(),
                 "pop3",
@@ -186,7 +173,6 @@ where
     };
     // Digest не пересчитываем и не нормализуем: ровно то, что прислал клиент.
     let attempt = Attempt {
-        prelude: pop3_backend_prelude(user, digest),
         method: AuthMethod::Apop,
         user: user.to_string(),
         pass: digest.to_string(),
@@ -196,6 +182,11 @@ where
         protocol: "pop3",
         client_cert_pem: state.client_cert_pem.clone(),
         local_addr: state.local_addr,
+        smtp_helo: None,
+        smtp_esmtp: false,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     login(io, session, peer, shutdown, attempt, "-ERR\r\n").await
 }
@@ -289,7 +280,6 @@ where
         return fail_line(io, state, session, INVALID).await;
     };
     let attempt = Attempt::plain(
-        pop3_backend_prelude(&user, &pass),
         user,
         pass,
         "pop3",
@@ -326,7 +316,6 @@ where
         return fail_line(io, state, session, INVALID).await;
     };
     let attempt = Attempt::plain(
-        pop3_backend_prelude(&user, &pass),
         user,
         pass,
         "pop3",
@@ -379,7 +368,6 @@ where
     };
     let digest = digest.to_string();
     let attempt = Attempt {
-        prelude: pop3_backend_prelude(&user, &digest),
         method: AuthMethod::CramMd5,
         user: user.clone(),
         pass: digest,
@@ -389,6 +377,11 @@ where
         protocol: "pop3",
         client_cert_pem: state.client_cert_pem.clone(),
         local_addr: state.local_addr,
+        smtp_helo: None,
+        smtp_esmtp: false,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     login(io, session, peer, shutdown, attempt, "-ERR\r\n").await
 }
@@ -422,7 +415,6 @@ where
     // EXTERNAL: authzid — это login, пароля клиента нет; для backend
     // effective passwd отсутствует до override ответом auth_http (M7).
     let attempt = Attempt {
-        prelude: pop3_backend_prelude(&login_name, ""),
         method: AuthMethod::External,
         user: login_name.clone(),
         pass: String::new(),
@@ -432,6 +424,11 @@ where
         protocol: "pop3",
         client_cert_pem: state.client_cert_pem.clone(),
         local_addr: state.local_addr,
+        smtp_helo: None,
+        smtp_esmtp: false,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     login(io, session, peer, shutdown, attempt, "-ERR\r\n").await
 }

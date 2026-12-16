@@ -31,6 +31,8 @@ mod tests_m4;
 mod tests_m5;
 #[cfg(test)]
 mod tests_m6;
+#[cfg(test)]
+mod tests_m7;
 mod tls;
 
 use self::auth::*;

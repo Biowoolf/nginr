@@ -102,8 +102,8 @@ pub(super) fn pop3_auth_names(mask: u8) -> Vec<&'static str> {
     names
 }
 
+#[derive(Clone)]
 pub(super) struct Attempt {
-    pub(super) prelude: Vec<u8>,
     pub(super) method: AuthMethod,
     pub(super) user: String,
     pub(super) pass: String,
@@ -121,11 +121,22 @@ pub(super) struct Attempt {
     /// Локальный адрес listener'а исходного клиентского соединения. Нужен
     /// для исходящей строки PROXY v1 в backend (`proxy_protocol on`).
     pub(super) local_addr: Option<SocketAddr>,
+    /// Аргумент последнего клиентского HELO/EHLO (SMTP). Пересылается backend
+    /// после XCLIENT; пустой — клиент не здоровался.
+    pub(super) smtp_helo: Option<String>,
+    /// Клиент использовал EHLO (ESMTP): от этого зависит HELO/EHLO при replay.
+    pub(super) smtp_esmtp: bool,
+    /// Полная клиентская команда `MAIL FROM:...` (без CRLF) для `smtp_auth none`.
+    pub(super) smtp_from: Option<String>,
+    /// Полная клиентская команда `RCPT TO:...` (без CRLF) для `smtp_auth none`.
+    pub(super) smtp_to: Option<String>,
+    /// Тег клиентской IMAP-команды (LOGIN / AUTHENTICATE): им же тегируется
+    /// `LOGIN`-reauth в backend.
+    pub(super) tag: Option<String>,
 }
 
 impl Attempt {
     pub(super) fn plain(
-        prelude: Vec<u8>,
         user: String,
         pass: String,
         protocol: &'static str,
@@ -135,7 +146,6 @@ impl Attempt {
         let login = user.clone();
         let passwd = Some(pass.clone());
         Self {
-            prelude,
             method: AuthMethod::Plain,
             user,
             pass,
@@ -145,7 +155,51 @@ impl Attempt {
             protocol,
             client_cert_pem,
             local_addr,
+            smtp_helo: None,
+            smtp_esmtp: false,
+            smtp_from: None,
+            smtp_to: None,
+            tag: None,
         }
+    }
+
+    /// `Auth-Method: none` (SMTP MAIL FROM/RCPT TO без AUTH): login/passwd
+    /// пусты, effective credentials — только из override-ответа auth_http.
+    pub(super) fn none(
+        protocol: &'static str,
+        client_cert_pem: Option<Vec<u8>>,
+        local_addr: Option<SocketAddr>,
+    ) -> Self {
+        Self {
+            method: AuthMethod::None,
+            user: String::new(),
+            pass: String::new(),
+            salt: None,
+            login: String::new(),
+            passwd: None,
+            protocol,
+            client_cert_pem,
+            local_addr,
+            smtp_helo: None,
+            smtp_esmtp: false,
+            smtp_from: None,
+            smtp_to: None,
+            tag: None,
+        }
+    }
+
+    pub(super) fn with_tag(mut self, tag: &str) -> Self {
+        self.tag = Some(tag.to_string());
+        self
+    }
+
+    /// Переносит SMTP-состояние клиента (HELO/EHLO, MAIL/RCPT) в attempt.
+    pub(super) fn with_smtp(mut self, state: &State) -> Self {
+        self.smtp_helo = state.smtp_helo.clone();
+        self.smtp_esmtp = state.smtp_esmtp;
+        self.smtp_from = state.smtp_from.clone();
+        self.smtp_to = state.smtp_to.clone();
+        self
     }
 }
 
@@ -348,6 +402,21 @@ pub(super) fn auth_request(
                 &mut out,
                 &format!("Proxy-Protocol-Server-Port: {}", destination.port()),
             );
+        }
+    }
+    // Auth-Method: none (SMTP MAIL FROM/RCPT TO без AUTH): уже разобранные
+    // строки без CR/LF. header_safe дополнительно отвергает C0/DEL (0x20..0x7e),
+    // поэтому сырой клиентский ввод не может разорвать HTTP-заголовок.
+    if attempt.method == AuthMethod::None {
+        for (name, value) in [
+            ("Auth-SMTP-Helo", attempt.smtp_helo.as_deref().unwrap_or("")),
+            ("Auth-SMTP-From", attempt.smtp_from.as_deref().unwrap_or("")),
+            ("Auth-SMTP-To", attempt.smtp_to.as_deref().unwrap_or("")),
+        ] {
+            if !header_safe(value) {
+                return None;
+            }
+            push_line(&mut out, &format!("{name}: {value}"));
         }
     }
     if session.auth_http_pass_client_cert && session.client_auth {

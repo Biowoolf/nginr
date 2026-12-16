@@ -49,8 +49,35 @@ impl Harness5 {
                 let Ok((mut socket, _)) = accepted else {
                     break;
                 };
-                // Мок backend сразу здоровается, чтобы тест видел успешный
-                // туннель после финального ответа клиента.
+                // M7: IMAP backend сначала здоровается, затем nginr шлёт
+                // `<tag> LOGIN {len}` литералами; фиксируем весь диалог и
+                // последующий туннель в seen.backend.
+                let _ = socket.write_all(b"* OK mock\r\n").await;
+                let mut received = String::new();
+                let Some(first) = m5_backend_line(&mut socket).await else {
+                    continue;
+                };
+                let tag = first.split(' ').next().unwrap_or("a1").to_string();
+                received.push_str(&first);
+                received.push_str("\r\n");
+                let _ = socket.write_all(b"+ \r\n").await;
+                let Some(second) = m5_backend_line(&mut socket).await else {
+                    continue;
+                };
+                received.push_str(&second);
+                received.push_str("\r\n");
+                let _ = socket.write_all(b"+ \r\n").await;
+                let Some(third) = m5_backend_line(&mut socket).await else {
+                    continue;
+                };
+                received.push_str(&third);
+                received.push_str("\r\n");
+                let _ = socket.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                seen_backend
+                    .backend
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .extend_from_slice(received.as_bytes());
                 let _ = socket.write_all(b"READY\r\n").await;
                 let mut buf = [0u8; 4096];
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
@@ -143,6 +170,26 @@ impl Harness5 {
         self.stop.cancel();
         for task in self.tasks {
             let _ = task.await;
+        }
+    }
+}
+
+async fn m5_backend_line(socket: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match timeout(Duration::from_secs(2), socket.read(&mut byte)).await {
+            Ok(Ok(1)) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n") {
+                    buf.truncate(buf.len() - 2);
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
+                }
+                if buf.len() > 4096 {
+                    return None;
+                }
+            }
+            _ => return None,
         }
     }
 }
@@ -449,7 +496,8 @@ async fn imap_auth_plain_initial_continuation_and_mask_independence() {
         .write_all(format!("a2 AUTHENTICATE PLAIN {initial}\r\n").as_bytes())
         .await
         .unwrap();
-    // Успех — туннель к mock backend (READY), без отдельного tagged OK.
+    // Финальный tagged OK backend буферизован и отправлен перед туннелем.
+    assert_eq!(read_line(&mut client).await, "a2 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     wait_for(|| h.requests().len() == 1).await;
     let first = h.requests()[0].clone();
@@ -471,6 +519,7 @@ async fn imap_auth_plain_initial_continuation_and_mask_independence() {
         .write_all(format!("{initial}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client2).await, "B1 OK");
     assert_eq!(read_line(&mut client2).await, "READY");
     wait_for(|| h.requests().len() == 2).await;
     let second = h.requests()[1].clone();
@@ -518,6 +567,7 @@ async fn imap_auth_login_prompts_initial_username_and_escaped_password() {
         .write_all(format!("{}\r\n", imap_b64_encode(b"pw with space")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "x1 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     wait_for(|| h.requests().len() == 1).await;
     let first = h.requests()[0].clone();
@@ -540,6 +590,7 @@ async fn imap_auth_login_prompts_initial_username_and_escaped_password() {
         .write_all(format!("{}\r\n", imap_b64_encode(b"s3cret-mail")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client2).await, "X2 OK");
     assert_eq!(read_line(&mut client2).await, "READY");
     wait_for(|| h.requests().len() == 2).await;
     let second = h.requests()[1].clone();
@@ -610,7 +661,9 @@ async fn imap_auth_cram_md5_challenge_hmac_digest_salt_and_retry() {
         .write_all(format!("{response}\r\n").as_bytes())
         .await
         .unwrap();
-    assert_eq!(read_line(&mut client).await, "READY");
+    // M7: для CRAM-MD5 без Auth-Pass в ответе auth_http backend-reauth
+    // невозможен — внутренняя ошибка, digest в backend не уходит.
+    assert_eq!(read_line(&mut client).await, "* BAD internal server error");
 
     wait_for(|| h.requests().len() == 1).await;
     let req = h.requests()[0].clone();
@@ -658,7 +711,7 @@ async fn imap_auth_external_prompt_and_mask_gate() {
         .write_all(format!("{}\r\n", imap_b64_encode(b"cert-user")).as_bytes())
         .await
         .unwrap();
-    assert_eq!(read_line(&mut client).await, "READY");
+    assert_eq!(read_line(&mut client).await, "* BAD internal server error");
     wait_for(|| h.requests().len() == 1).await;
     let first = h.requests()[0].clone();
     assert_eq!(header_of(&first, "Auth-Method"), Some("external"));
@@ -678,7 +731,7 @@ async fn imap_auth_external_prompt_and_mask_gate() {
         )
         .await
         .unwrap();
-    assert_eq!(read_line(&mut client2).await, "READY");
+    assert_eq!(read_line(&mut client2).await, "* BAD internal server error");
     wait_for(|| h.requests().len() == 2).await;
     let second = h.requests()[1].clone();
     assert_eq!(header_of(&second, "Auth-Method"), Some("external"));

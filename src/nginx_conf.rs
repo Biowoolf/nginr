@@ -11586,6 +11586,12 @@ struct MailDraft {
     smtp_greeting_delay_here: bool,
     proxy_protocol: Option<bool>,
     proxy_protocol_here: bool,
+    /// `xclient on|off` (mail proxy, SMTP): default on.
+    xclient: Option<bool>,
+    xclient_here: bool,
+    /// `proxy_smtp_auth on|off` (mail proxy, SMTP): default off.
+    proxy_smtp_auth: Option<bool>,
+    proxy_smtp_auth_here: bool,
     max_errors: Option<u32>,
     max_errors_here: bool,
     starttls: Option<StartTls>,
@@ -11663,6 +11669,10 @@ fn fresh_mail() -> MailDraft {
         smtp_greeting_delay_here: false,
         proxy_protocol: None,
         proxy_protocol_here: false,
+        xclient: None,
+        xclient_here: false,
+        proxy_smtp_auth: None,
+        proxy_smtp_auth_here: false,
         max_errors: None,
         max_errors_here: false,
         starttls: None,
@@ -11703,6 +11713,8 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.proxy_timeout_here = false;
     child.smtp_greeting_delay_here = false;
     child.proxy_protocol_here = false;
+    child.xclient_here = false;
+    child.proxy_smtp_auth_here = false;
     child.max_errors_here = false;
     child.starttls_here = false;
     child.server_name_here = false;
@@ -11783,10 +11795,7 @@ fn mail_proxy_tls_directive(name: &str) -> bool {
 }
 
 fn mail_unready(name: &str) -> bool {
-    matches!(
-        name,
-        "proxy_pass_error_message" | "proxy_smtp_auth" | "xclient"
-    )
+    matches!(name, "proxy_pass_error_message")
 }
 
 fn is_mail_ssl_directive(name: &str) -> bool {
@@ -11936,6 +11945,8 @@ fn mail_setting(name: &str) -> bool {
             | "proxy_timeout"
             | "smtp_greeting_delay"
             | "proxy_protocol"
+            | "xclient"
+            | "proxy_smtp_auth"
             | "smtp_auth"
             | "pop3_auth"
             | "imap_auth"
@@ -12012,6 +12023,20 @@ fn apply_mail(
         "proxy_protocol" => set_once(
             &mut draft.proxy_protocol,
             &mut draft.proxy_protocol_here,
+            on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
+        "xclient" => set_once(
+            &mut draft.xclient,
+            &mut draft.xclient_here,
+            on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
+        "proxy_smtp_auth" => set_once(
+            &mut draft.proxy_smtp_auth,
+            &mut draft.proxy_smtp_auth_here,
             on_off(args, placed, name)?,
             placed,
             name,
@@ -12641,6 +12666,8 @@ fn finish_mail_session(
         client_auth: verify_client != crate::tls::ClientVerify::Off,
         proxy_tls,
         proxy_protocol_out: draft.proxy_protocol.unwrap_or(false),
+        xclient: draft.xclient.unwrap_or(true),
+        proxy_smtp_auth: draft.proxy_smtp_auth.unwrap_or(false),
         server_name: draft.server_name.clone(),
         capabilities,
         smtp_auth: draft

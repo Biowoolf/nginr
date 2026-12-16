@@ -230,18 +230,23 @@ fn spawn_backend(
                 break;
             };
             hits.fetch_add(1, Ordering::SeqCst);
-            let mut buf = vec![0u8; 4096];
-            let first = tokio::select! {
-                () = stop.cancelled() => break,
-                result = timeout(Duration::from_secs(2), socket.read(&mut buf)) => result,
-            };
-            if let Ok(Ok(n)) = first {
-                if n > 0 {
-                    received
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .push(buf[..n].to_vec());
-                }
+            // M7: SMTP backend приветствует первым; nginr шлёт
+            // EHLO <server_name>, XCLIENT и replay клиентского EHLO.
+            let mut transcript: Vec<u8> = Vec::new();
+            let _ = socket.write_all(b"220 mock ESMTP\r\n").await;
+            for _ in 0..3 {
+                let Some(line) = m6_backend_line(&mut socket).await else {
+                    break;
+                };
+                transcript.extend_from_slice(line.as_bytes());
+                transcript.extend_from_slice(b"\r\n");
+                let _ = socket.write_all(b"250 mock\r\n").await;
+            }
+            if !transcript.is_empty() {
+                received
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(transcript);
             }
             let _ = socket.write_all(b"READY\r\n").await;
             let mut sink = [0u8; 256];
@@ -251,6 +256,26 @@ fn spawn_backend(
             }
         }
     })
+}
+
+async fn m6_backend_line(socket: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match timeout(Duration::from_secs(2), socket.read(&mut byte)).await {
+            Ok(Ok(1)) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n") {
+                    buf.truncate(buf.len() - 2);
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
+                }
+                if buf.len() > 4096 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
 }
 
 async fn read_line<S>(io: &mut S) -> String
@@ -439,6 +464,7 @@ async fn smtp_auth_cram_md5_challenge_digest_and_auth_http_contract() {
         .write_all(format!("{response}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
 
     assert!(mock.ok(), "auth_http не подтвердил HMAC-MD5 digest");
@@ -459,8 +485,14 @@ async fn smtp_auth_cram_md5_challenge_digest_and_auth_http_contract() {
     assert!(
         received
             .iter()
+            .any(|chunk| contains(chunk, b"XCLIENT ADDR=")),
+        "M7: backend должен получить EHLO/XCLIENT, а не клиентский AUTH: {received:?}"
+    );
+    assert!(
+        !received
+            .iter()
             .any(|chunk| contains(chunk, b"AUTH CRAM-MD5")),
-        "prelude backend: {received:?}"
+        "клиентский AUTH CRAM-MD5 не пересылается в backend: {received:?}"
     );
 
     drop(client);
@@ -602,6 +634,7 @@ async fn smtp_auth_external_initial_response_and_challenge() {
         .write_all(format!("AUTH EXTERNAL {}\r\n", b64("alice")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     drop(client);
 
@@ -613,6 +646,7 @@ async fn smtp_auth_external_initial_response_and_challenge() {
         .write_all(format!("{}\r\n", b64("alice@example.test")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
 
     let requests = mock.requests();
@@ -698,6 +732,7 @@ async fn smtp_auth_plain_and_login_are_accepted_regardless_of_mask_bits() {
         .write_all(format!("AUTH PLAIN {plain}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     drop(client);
 
@@ -714,6 +749,7 @@ async fn smtp_auth_plain_and_login_are_accepted_regardless_of_mask_bits() {
         .write_all(format!("{}\r\n", b64(PASS)).as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
 
     let requests = mock.requests();
@@ -832,6 +868,7 @@ async fn smtp_auth_cancel_keeps_session_and_never_reaches_auth_http() {
         .write_all(format!("AUTH EXTERNAL {}\r\n", b64("alice")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     assert_eq!(mock.hits(), 1);
     assert_eq!(mock.backend_hits(), 1);

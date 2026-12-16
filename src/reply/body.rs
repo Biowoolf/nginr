@@ -51,7 +51,7 @@ pub(super) async fn edit_body(
     max_body: u64,
 ) -> Response<RespBody> {
     let want_sub = !edit.sub_filters.is_empty();
-    let want_add = edit.before.is_some() || edit.after.is_some();
+    let want_add = addition_configured(edit);
     let want_charset = edit.charset_utf8;
     if !want_sub && !edit.ssi && !want_add && !want_charset {
         return response;
@@ -109,11 +109,25 @@ async fn edit_body_inner(
     let scan_sub = !head && sub_eligible && small;
     let scan_ssi = !head && edit.ssi && len != Some(0) && small && media_ok(&kind, &edit.ssi_types);
     // nginx `ngx_http_addition_header_filter`: вставки применяются только к
-    // ответу 200 основного запроса, если задан before/after и Content-Type
-    // подходит под addition_types (text/html входит всегда).
+    // ответу 200 основного запроса, если задан непустой before/after и
+    // Content-Type подходит под addition_types (text/html входит всегда).
     let add_eligible = response.status() == hyper::StatusCode::OK
-        && (edit.before.is_some() || edit.after.is_some())
+        && addition_configured(edit)
         && media_ok(&kind, &edit.addition_types);
+    if add_eligible {
+        // Как и в nginx, заголовки меняются в header filter до чтения вставок:
+        // фильтр включается и тогда, когда файл вставки не найден.
+        //
+        // `ngx_http_addition_header_filter` вызывает
+        // ngx_http_clear_content_length(), но финальный
+        // ngx_http_header_filter Content-Length не пересчитывает: у GET
+        // HTTP/1.1 длину забирает chunked filter (Transfer-Encoding: chunked),
+        // а HEAD этот filter пропускает. NGINR, как и для остальных фильтров
+        // тела, вместо этого пересчитывает точный Content-Length по фактически
+        // собранному телу (`bump_length`/`glue`/`set_len` ниже); прежний bump
+        // для HEAD сохраняется.
+        apply_addition_filter_headers(response.headers_mut());
+    }
     if span.is_recording() {
         span.set_bool("scan_sub", scan_sub);
         span.set_bool("scan_ssi", scan_ssi);
@@ -227,6 +241,12 @@ fn apply_sub_filter_headers(headers: &mut HeaderMap, keep_last_modified: bool) {
         headers.remove(header::ETAG);
         return;
     }
+    weaken_etags(headers);
+}
+
+/// `ngx_http_weak_etag`: strong ETag в кавычках получает префикс `W/`, уже
+/// weak остаётся как есть, ETag не в кавычках (или пустой) удаляется.
+fn weaken_etags(headers: &mut HeaderMap) {
     let values: Vec<HeaderValue> = headers.get_all(header::ETAG).iter().cloned().collect();
     if values.is_empty() {
         return;
@@ -250,6 +270,21 @@ fn apply_sub_filter_headers(headers: &mut HeaderMap, keep_last_modified: bool) {
             headers.append(header::ETAG, weak);
         }
     }
+}
+
+/// `ngx_http_addition_header_filter`: clear Accept-Ranges и weak ETag.
+/// Content-Length не удаляется: NGINR пересчитывает его ниже по фактически
+/// собранному телу (см. комментарий в `edit_body_inner`).
+fn apply_addition_filter_headers(headers: &mut HeaderMap) {
+    headers.remove(header::ACCEPT_RANGES);
+    weaken_etags(headers);
+}
+
+/// В nginx пустое значение `before_body`/`after_body` (`len == 0`) не включает
+/// addition filter; `Option::Some("")` в `BodyEdit` ведёт себя так же.
+fn addition_configured(edit: &BodyEdit) -> bool {
+    edit.before.as_deref().is_some_and(|uri| !uri.is_empty())
+        || edit.after.as_deref().is_some_and(|uri| !uri.is_empty())
 }
 
 fn bump_length(

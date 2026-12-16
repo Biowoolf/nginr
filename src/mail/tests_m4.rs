@@ -74,18 +74,26 @@ impl M4Lab {
                 let Ok((mut socket, _)) = accepted else {
                     break;
                 };
-                let mut buf = vec![0u8; 4096];
-                let n = match timeout(Duration::from_secs(2), socket.read(&mut buf)).await {
-                    Ok(Ok(n)) => n,
-                    _ => 0,
-                };
-                if n > 0 {
+                // M7: POP3 backend приветствует первым; nginr шлёт
+                // USER <effective login>, PASS <effective passwd>, +OK.
+                let _ = socket.write_all(b"+OK backend\r\n").await;
+                let mut received = String::new();
+                for _ in 0..2 {
+                    let Some(line) = m4_backend_line(&mut socket).await else {
+                        break;
+                    };
+                    received.push_str(&line);
+                    received.push_str("\r\n");
+                    let _ = socket.write_all(b"+OK\r\n").await;
+                }
+                if !received.is_empty() {
                     seen_backend
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
-                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        .push(received);
                 }
                 let _ = socket.write_all(b"READY\r\n").await;
+                let mut buf = vec![0u8; 4096];
                 let _ = timeout(Duration::from_secs(1), socket.read(&mut buf)).await;
             }
         });
@@ -144,6 +152,26 @@ impl M4Lab {
         self.stop.cancel();
         let _ = self.auth_task.await;
         let _ = self.backend_task.await;
+    }
+}
+
+async fn m4_backend_line(socket: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match timeout(Duration::from_secs(2), socket.read(&mut byte)).await {
+            Ok(Ok(1)) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n") {
+                    buf.truncate(buf.len() - 2);
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
+                }
+                if buf.len() > 4096 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -364,6 +392,7 @@ async fn pop3_auth_plain_prompted_and_initial_reaches_auth_http() {
         .write_all(format!("{}\r\n", m4_b64("\0alice\0s3cret-mail")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(m4_read_line(&mut client).await, "+OK");
     assert_eq!(m4_read_line(&mut client).await, "READY");
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("plain"));
@@ -380,6 +409,7 @@ async fn pop3_auth_plain_prompted_and_initial_reaches_auth_http() {
         .write_all(format!("AUTH PLAIN {}\r\n", m4_b64("\0alice\0s3cret-mail")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(m4_read_line(&mut client).await, "+OK");
     assert_eq!(m4_read_line(&mut client).await, "READY");
     let request = lab.seen.request(1);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("plain"));
@@ -411,6 +441,7 @@ async fn pop3_auth_login_prompted_and_initial_without_plain_bit() {
         .write_all(format!("{}\r\n", m4_b64("s3cret-mail")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(m4_read_line(&mut client).await, "+OK");
     assert_eq!(m4_read_line(&mut client).await, "READY");
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("plain"));
@@ -430,6 +461,7 @@ async fn pop3_auth_login_prompted_and_initial_without_plain_bit() {
         .write_all(format!("{}\r\n", m4_b64("s3cret-mail")).as_bytes())
         .await
         .unwrap();
+    assert_eq!(m4_read_line(&mut client).await, "+OK");
     assert_eq!(m4_read_line(&mut client).await, "READY");
     let request = lab.seen.request(1);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("plain"));
@@ -490,7 +522,13 @@ async fn pop3_auth_cram_md5_challenge_salt_and_auth_http() {
         .write_all(format!("{}\r\n", m4_b64(&format!("alice {CRAM_DIGEST}"))).as_bytes())
         .await
         .unwrap();
-    assert_eq!(m4_read_line(&mut client).await, "READY");
+    // M7: без Auth-Pass в ответе auth_http digest не уходит в backend —
+    // внутренняя ошибка, backend не открывается.
+    assert_eq!(
+        m4_read_line(&mut client).await,
+        "-ERR internal server error"
+    );
+    assert_eq!(lab.seen.backend(0), "");
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("cram-md5"));
     assert_eq!(m4_header(&request, "Auth-User"), Some("alice"));
@@ -587,14 +625,17 @@ async fn pop3_auth_external_prompted_and_initial_reaches_auth_http() {
         .write_all(format!("{}\r\n", m4_b64("alice")).as_bytes())
         .await
         .unwrap();
-    assert_eq!(m4_read_line(&mut client).await, "READY");
+    assert_eq!(
+        m4_read_line(&mut client).await,
+        "-ERR internal server error"
+    );
+    assert_eq!(lab.seen.backend(0), "");
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("external"));
     assert_eq!(m4_header(&request, "Auth-User"), Some("alice"));
     assert_eq!(m4_header(&request, "Auth-Pass"), Some(""));
     assert_eq!(m4_header(&request, "Auth-Protocol"), Some("pop3"));
     assert_eq!(m4_header(&request, "Auth-Salt"), None);
-    assert_eq!(lab.seen.backend(0), "USER alice\r\nPASS \r\n");
     drop(client);
 
     let (mut client, _) = connect(&running).await;
@@ -602,7 +643,10 @@ async fn pop3_auth_external_prompted_and_initial_reaches_auth_http() {
         .write_all(format!("AUTH EXTERNAL {}\r\n", m4_b64("alice")).as_bytes())
         .await
         .unwrap();
-    assert_eq!(m4_read_line(&mut client).await, "READY");
+    assert_eq!(
+        m4_read_line(&mut client).await,
+        "-ERR internal server error"
+    );
     let request = lab.seen.request(1);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("external"));
     assert_eq!(m4_header(&request, "Auth-User"), Some("alice"));
@@ -644,7 +688,11 @@ async fn pop3_apop_uses_greeting_salt_and_digest_as_is() {
         .write_all(format!("APOP alice {APOP_DIGEST}\r\n").as_bytes())
         .await
         .unwrap();
-    assert_eq!(m4_read_line(&mut client).await, "READY");
+    assert_eq!(
+        m4_read_line(&mut client).await,
+        "-ERR internal server error"
+    );
+    assert_eq!(lab.seen.backend(0), "");
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("apop"));
     assert_eq!(m4_header(&request, "Auth-User"), Some("alice"));
@@ -727,7 +775,10 @@ async fn pop3_one_salt_per_connection_across_cram_apop() {
         .write_all(format!("APOP alice {APOP_DIGEST}\r\n").as_bytes())
         .await
         .unwrap();
-    assert_eq!(m4_read_line(&mut client).await, "READY");
+    assert_eq!(
+        m4_read_line(&mut client).await,
+        "-ERR internal server error"
+    );
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("apop"));
     assert_eq!(m4_header(&request, "Auth-User"), Some("alice"));
@@ -751,6 +802,7 @@ async fn pop3_user_pass_still_available_with_apop_and_cram_md5() {
     client.write_all(b"USER alice\r\n").await.unwrap();
     assert_eq!(m4_read_line(&mut client).await, "+OK");
     client.write_all(b"PASS s3cret-mail\r\n").await.unwrap();
+    assert_eq!(m4_read_line(&mut client).await, "+OK");
     assert_eq!(m4_read_line(&mut client).await, "READY");
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("plain"));
@@ -853,7 +905,7 @@ async fn pop3_salt_survives_starttls_and_auth_works_after_upgrade() {
     tls.write_all(format!("{}\r\n", m4_b64(&format!("alice {CRAM_DIGEST}"))).as_bytes())
         .await
         .unwrap();
-    assert_eq!(m4_read_line(&mut tls).await, "READY");
+    assert_eq!(m4_read_line(&mut tls).await, "-ERR internal server error");
     let request = lab.seen.request(0);
     assert_eq!(m4_header(&request, "Auth-Method"), Some("cram-md5"));
     assert_eq!(m4_header(&request, "Auth-User"), Some("alice"));

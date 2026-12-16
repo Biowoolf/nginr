@@ -187,6 +187,11 @@ pub struct Session {
     /// `proxy_protocol on`: отправить PROXY v1 в backend до почтового prelude
     /// (после `proxy_ssl` handshake, если TLS включён).
     pub proxy_protocol_out: bool,
+    /// `xclient on` (default): SMTP backend-диалог шлёт EHLO/XCLIENT.
+    pub xclient: bool,
+    /// `proxy_smtp_auth on` (default off): заново логиниться в SMTP backend
+    /// через `AUTH PLAIN` эффективными login/passwd.
+    pub proxy_smtp_auth: bool,
     /// Имя из `server_name`. Без него SMTP остаётся `220 nginr`.
     pub server_name: Option<String>,
     /// Итоговый список `smtp_capabilities` / `pop3_capabilities` /
@@ -220,6 +225,8 @@ impl std::fmt::Debug for Session {
             .field("tls", &self.tls.is_some())
             .field("client_auth", &self.client_auth)
             .field("proxy_tls", &self.proxy_tls.is_some())
+            .field("xclient", &self.xclient)
+            .field("proxy_smtp_auth", &self.proxy_smtp_auth)
             .field("max_errors", &self.max_errors)
             .finish_non_exhaustive()
     }

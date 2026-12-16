@@ -5,8 +5,16 @@ pub(super) const MAX_COMMAND: usize = 8 * 1024;
 pub(super) struct State {
     pub(super) errors: u32,
     pub(super) hello: bool,
+    /// SMTP: клиент использовал EHLO (ESMTP). Нужен для replay HELO/EHLO в
+    /// backend после XCLIENT (`s->esmtp` в nginx).
+    pub(super) smtp_esmtp: bool,
+    /// SMTP: аргумент последнего HELO/EHLO клиента (не серверное имя).
+    pub(super) smtp_helo: Option<String>,
+    /// SMTP `smtp_auth none`: сохранённые полные команды MAIL FROM / RCPT TO
+    /// (без CRLF), уходят в auth_http как Auth-SMTP-From/To и в backend.
+    pub(super) smtp_from: Option<String>,
+    pub(super) smtp_to: Option<String>,
     pub(super) pop_user: Option<String>,
-    pub(super) pop_line: Option<String>,
     /// Salt POP3, сгенерированный для greeting этого соединения. Переживает
     /// STARTTLS: тот же challenge используется для APOP/AUTH CRAM-MD5.
     pub(super) pop3_salt: Option<String>,
@@ -117,8 +125,11 @@ where
     let mut state = State {
         errors: 0,
         hello: false,
+        smtp_esmtp: false,
+        smtp_helo: None,
+        smtp_from: None,
+        smtp_to: None,
         pop_user: None,
-        pop_line: None,
         pop3_salt: client.pop3_salt.clone(),
         client_cert_pem,
         local_addr: client.local_addr,

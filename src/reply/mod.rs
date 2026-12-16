@@ -13,6 +13,8 @@ mod util;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_addition;
 
 use http_body_util::BodyExt;
 use hyper::header::HeaderMap;

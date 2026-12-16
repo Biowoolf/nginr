@@ -13,6 +13,11 @@ const SMTP_AUTH_CANCELLED: &str = "501 5.7.0 Authentication cancelled\r\n";
 /// Фиксированный reject nginr после неуспешного auth_http (M3 не меняет).
 const SMTP_AUTH_REJECT: &str = "535 nginr\r\n";
 const SMTP_INTERNAL_ERROR: &str = "451 4.3.2 Internal server error\r\n";
+/// Ответы SMTP-клиенту для `smtp_auth none` (ngx_mail_smtp_handler.c:38-49).
+pub(super) const SMTP_OK: &str = "250 2.0.0 OK\r\n";
+pub(super) const SMTP_AUTH_OK: &str = "235 2.0.0 OK\r\n";
+pub(super) const SMTP_AUTH_REQUIRED: &str = "530 5.7.1 Authentication required\r\n";
+pub(super) const SMTP_BAD_SEQUENCE: &str = "503 5.5.1 Bad sequence of commands\r\n";
 
 pub(super) fn smtp_greeting(name: Option<&str>) -> String {
     match name {
@@ -36,7 +41,14 @@ where
     let (command, rest) = split_cmd(line);
     match command.to_ascii_uppercase().as_str() {
         "EHLO" => {
+            let Some(name) = smtp_hello_argument(rest) else {
+                return fail_line(io, state, session, SMTP_INVALID_ARGUMENT).await;
+            };
             state.hello = true;
+            state.smtp_esmtp = true;
+            state.smtp_helo = Some(name);
+            state.smtp_from = None;
+            state.smtp_to = None;
             let text = ehlo_text(session, secure);
             if send(io, &text, session.command_timeout).await {
                 Action::Continue
@@ -45,7 +57,13 @@ where
             }
         }
         "HELO" => {
+            let Some(name) = smtp_hello_argument(rest) else {
+                return fail_line(io, state, session, SMTP_INVALID_ARGUMENT).await;
+            };
             state.hello = true;
+            state.smtp_helo = Some(name);
+            state.smtp_from = None;
+            state.smtp_to = None;
             let text = helo_text(session);
             if send(io, &text, session.command_timeout).await {
                 Action::Continue
@@ -75,6 +93,8 @@ where
             }
             smtp_auth(io, rest, session, peer, shutdown, state).await
         }
+        "MAIL" if state.hello => smtp_mail(io, line, session, state).await,
+        "RCPT" if state.hello => smtp_rcpt(io, line, session, peer, shutdown, state).await,
         "NOOP" => {
             if send(io, "250 nginr\r\n", session.command_timeout).await {
                 Action::Continue
@@ -83,6 +103,8 @@ where
             }
         }
         "RSET" if state.hello => {
+            state.smtp_from = None;
+            state.smtp_to = None;
             if send(io, "250 nginr\r\n", session.command_timeout).await {
                 Action::Continue
             } else {
@@ -95,6 +117,80 @@ where
         }
         _ => fail_line(io, state, session, "500 nginr\r\n").await,
     }
+}
+
+/// Аргумент HELO/EHLO: ровно один печатный токен (nginx требует один arg).
+fn smtp_hello_argument(rest: &str) -> Option<String> {
+    let mut parts = rest.split_whitespace();
+    let name = parts.next()?;
+    if parts.next().is_some() || !header_safe(name) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Сохранённая клиентская команда MAIL/RCPT: полная строка без хвостовых
+/// пробелов и без C0/DEL (в т.ч. NUL); CR/LF уже отрезаны read_command.
+fn smtp_stored_command(line: &str) -> Option<String> {
+    let stored = line.trim_end_matches(' ');
+    if stored.is_empty() || !header_safe(stored) {
+        return None;
+    }
+    Some(stored.to_string())
+}
+
+/// `MAIL FROM:...` при `smtp_auth none` (ngx_mail_smtp_handler.c:739-786):
+/// без бита none — 530, повтор после уже принятого MAIL — 503, без аргумента —
+/// 501. Команда сохраняется целиком и позже уходит в backend.
+async fn smtp_mail<S>(io: &mut S, line: &str, session: &Session, state: &mut State) -> Action
+where
+    S: AsyncWrite + Unpin,
+{
+    if session.smtp_auth & MAIL_AUTH_NONE == 0 {
+        return fail_line(io, state, session, SMTP_AUTH_REQUIRED).await;
+    }
+    if state.smtp_from.is_some() {
+        return fail_line(io, state, session, SMTP_BAD_SEQUENCE).await;
+    }
+    let Some(stored) = smtp_stored_command(line).filter(|stored| stored.len() > "MAIL".len())
+    else {
+        return fail_line(io, state, session, SMTP_INVALID_ARGUMENT).await;
+    };
+    state.smtp_from = Some(stored);
+    state.smtp_to = None;
+    if send(io, SMTP_OK, session.command_timeout).await {
+        Action::Continue
+    } else {
+        Action::Stop(End::error("io"))
+    }
+}
+
+/// `RCPT TO:...` при `smtp_auth none` (ngx_mail_smtp_handler.c:789-825):
+/// только после MAIL FROM, иначе 503; без аргумента — 501. На RCPT TO
+/// инициируется auth_http с `Auth-Method: none`; ответ backend на RCPT
+/// (любой) затем пересылается клиенту из backend-диалога.
+async fn smtp_rcpt<S>(
+    io: &mut S,
+    line: &str,
+    session: &Session,
+    peer: SocketAddr,
+    shutdown: &CancellationToken,
+    state: &mut State,
+) -> Action
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if state.smtp_from.is_none() {
+        return fail_line(io, state, session, SMTP_BAD_SEQUENCE).await;
+    }
+    let Some(stored) = smtp_stored_command(line).filter(|stored| stored.len() > "RCPT".len())
+    else {
+        return fail_line(io, state, session, SMTP_INVALID_ARGUMENT).await;
+    };
+    state.smtp_to = Some(stored);
+    let attempt =
+        Attempt::none("smtp", state.client_cert_pem.clone(), state.local_addr).with_smtp(state);
+    login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
 }
 
 pub(super) async fn smtp_auth<S>(
@@ -189,13 +285,13 @@ where
         return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
     };
     let attempt = Attempt::plain(
-        format!("AUTH LOGIN\r\n{user_b64}\r\n{pass_b64}\r\n").into_bytes(),
         user,
         pass,
         "smtp",
         state.client_cert_pem.clone(),
         state.local_addr,
-    );
+    )
+    .with_smtp(state);
     login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
 }
 
@@ -226,13 +322,13 @@ where
         return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
     };
     let attempt = Attempt::plain(
-        format!("AUTH PLAIN {raw}\r\n").into_bytes(),
         user,
         pass,
         "smtp",
         state.client_cert_pem.clone(),
         state.local_addr,
-    );
+    )
+    .with_smtp(state);
     login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
 }
 
@@ -273,10 +369,7 @@ where
     let Some((user, digest)) = decode_cram_md5(&raw) else {
         return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
     };
-    // Prelude — реальный обмен клиента; до M7 backend получает CRAM-команду
-    // с чужим salt (известное ограничение, не parity для реального backend).
     let attempt = Attempt {
-        prelude: format!("AUTH CRAM-MD5\r\n{raw}\r\n").into_bytes(),
         method: AuthMethod::CramMd5,
         user: user.clone(),
         pass: digest,
@@ -286,6 +379,11 @@ where
         protocol: "smtp",
         client_cert_pem: state.client_cert_pem.clone(),
         local_addr: state.local_addr,
+        smtp_helo: state.smtp_helo.clone(),
+        smtp_esmtp: state.smtp_esmtp,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
 }
@@ -324,7 +422,6 @@ where
         return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
     };
     let attempt = Attempt {
-        prelude: format!("AUTH EXTERNAL\r\n{raw}\r\n").into_bytes(),
         method: AuthMethod::External,
         user: authzid.clone(),
         pass: String::new(),
@@ -334,6 +431,11 @@ where
         protocol: "smtp",
         client_cert_pem: state.client_cert_pem.clone(),
         local_addr: state.local_addr,
+        smtp_helo: state.smtp_helo.clone(),
+        smtp_esmtp: state.smtp_esmtp,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
 }

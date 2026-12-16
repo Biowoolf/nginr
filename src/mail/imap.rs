@@ -40,13 +40,13 @@ where
                 return fail_line(io, state, session, &format!("{tag} NO\r\n")).await;
             }
             let attempt = Attempt::plain(
-                format!("{line}\r\n").into_bytes(),
                 tokens[2].clone(),
                 tokens[3].clone(),
                 "imap",
                 state.client_cert_pem.clone(),
                 state.local_addr,
-            );
+            )
+            .with_tag(tag);
             login(
                 io,
                 session,
@@ -350,20 +350,6 @@ fn imap_cram_salt(state: &mut State, session: &Session) -> Option<String> {
     Some(salt)
 }
 
-/// Reauth-команда backend'у для PLAIN/LOGIN (уже декодированные login/passwd):
-/// `<tag> LOGIN {len}\r\n<user> {len}\r\n<pass>\r\n` — формат nginx из M5/M7.
-/// Для CRAM-MD5/EXTERNAL пароля для backend до M7 нет (нужен Auth-Pass
-/// override ответа auth_http), поэтому их prelude пустой; digest как пароль
-/// в backend не отправляется.
-fn imap_login_literal(tag: &str, user: &str, pass: &str) -> Vec<u8> {
-    format!(
-        "{tag} LOGIN {{{}}}\r\n{user} {{{}}}\r\n{pass}\r\n",
-        user.len(),
-        pass.len()
-    )
-    .into_bytes()
-}
-
 async fn imap_authenticate<S>(
     io: &mut S,
     tokens: &[String],
@@ -415,13 +401,13 @@ where
                 return fail_line(io, state, session, &bad).await;
             };
             let attempt = Attempt::plain(
-                imap_login_literal(tag, &user, &pass),
                 user,
                 pass,
                 "imap",
                 state.client_cert_pem.clone(),
                 state.local_addr,
-            );
+            )
+            .with_tag(tag);
             login(io, session, peer, shutdown, attempt, &no).await
         }
         "LOGIN" => {
@@ -463,13 +449,13 @@ where
                 return fail_line(io, state, session, &bad).await;
             };
             let attempt = Attempt::plain(
-                imap_login_literal(tag, &user, &pass),
                 user,
                 pass,
                 "imap",
                 state.client_cert_pem.clone(),
                 state.local_addr,
-            );
+            )
+            .with_tag(tag);
             login(io, session, peer, shutdown, attempt, &no).await
         }
         "CRAM-MD5" => {
@@ -500,8 +486,6 @@ where
                 return fail_line(io, state, session, &bad).await;
             };
             let attempt = Attempt {
-                // Backend-reauth для CRAM-MD5 — M7 (нужен effective Auth-Pass).
-                prelude: Vec::new(),
                 method: AuthMethod::CramMd5,
                 user: user.clone(),
                 pass: digest.clone(),
@@ -511,6 +495,11 @@ where
                 protocol: "imap",
                 client_cert_pem: state.client_cert_pem.clone(),
                 local_addr: state.local_addr,
+                smtp_helo: None,
+                smtp_esmtp: false,
+                smtp_from: None,
+                smtp_to: None,
+                tag: Some(tag.to_string()),
             };
             login(io, session, peer, shutdown, attempt, &no).await
         }
@@ -543,8 +532,6 @@ where
                 return fail_line(io, state, session, &bad).await;
             };
             let attempt = Attempt {
-                // Backend-reauth для EXTERNAL — M7 (пароль только из Auth-Pass).
-                prelude: Vec::new(),
                 method: AuthMethod::External,
                 user: authzid.clone(),
                 pass: String::new(),
@@ -554,6 +541,11 @@ where
                 protocol: "imap",
                 client_cert_pem: state.client_cert_pem.clone(),
                 local_addr: state.local_addr,
+                smtp_helo: None,
+                smtp_esmtp: false,
+                smtp_from: None,
+                smtp_to: None,
+                tag: Some(tag.to_string()),
             };
             login(io, session, peer, shutdown, attempt, &no).await
         }

@@ -63,6 +63,7 @@ impl Lab {
             Arc::clone(&seen.hits),
             Arc::clone(&seen.reached),
             stop.clone(),
+            Arc::clone(&seen.protocol),
         );
         let auth_task = spawn_auth(auth, backend_addr, status, seen.clone(), stop.clone());
         Self {
@@ -92,6 +93,7 @@ fn spawn_backend(
     hits: Arc<AtomicU32>,
     reached: Arc<AtomicBool>,
     stop: CancellationToken,
+    protocol: Arc<Mutex<String>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -103,23 +105,121 @@ fn spawn_backend(
                 break;
             };
             hits.fetch_add(1, Ordering::SeqCst);
-            let mut buf = vec![0u8; 1024];
-            let n = match timeout(Duration::from_secs(2), socket.read(&mut buf)).await {
-                Ok(Ok(n)) => n,
-                _ => 0,
-            };
-            if n > 0 {
-                reached.store(login_marker(&buf[..n]), Ordering::SeqCst);
-            }
+            let proto = protocol
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            mock_backend_session(&mut socket, &proto, &reached).await;
             let _ = socket.write_all(b"READY\r\n").await;
-            let _ = timeout(Duration::from_secs(3), socket.read(&mut buf)).await;
+            let mut buf = vec![0u8; 1024];
+            let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
         }
     })
 }
 
+async fn mock_read_line(socket: &mut TcpStream, limit: Duration) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match timeout(limit, socket.read(&mut byte)).await {
+            Ok(Ok(1)) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n") {
+                    buf.truncate(buf.len() - 2);
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
+                }
+                if buf.len() > 4096 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// M7-совместимый mock backend: сначала приветствие, затем nginx-style
+/// диалог nginr (EHLO/XCLIENT/replay/AUTH PLAIN, USER/PASS или IMAP-литералы),
+/// и только потом `READY` как полезная нагрузка туннеля. Протокол известен из
+/// Auth-Protocol, который auth_http получил до подключения к backend.
+async fn mock_backend_session(socket: &mut TcpStream, protocol: &str, reached: &AtomicBool) {
+    let mut seen: Vec<u8> = Vec::new();
+    let note = |seen: &mut Vec<u8>, line: &str| {
+        seen.extend_from_slice(line.as_bytes());
+        seen.extend_from_slice(b"\r\n");
+        if login_marker(seen) {
+            reached.store(true, Ordering::SeqCst);
+        }
+    };
+    let limit = Duration::from_secs(2);
+    match protocol {
+        "smtp" => {
+            let _ = socket.write_all(b"220 mock ESMTP\r\n").await;
+            let Some(first) = mock_read_line(socket, limit).await else {
+                return;
+            };
+            note(&mut seen, &first);
+            let _ = socket.write_all(b"250 mock\r\n").await;
+            let Some(second) = mock_read_line(socket, limit).await else {
+                return;
+            };
+            note(&mut seen, &second);
+            let upper = second.to_ascii_uppercase();
+            if upper.starts_with("XCLIENT") {
+                let _ = socket.write_all(b"250 mock\r\n").await;
+                let Some(third) = mock_read_line(socket, limit).await else {
+                    return;
+                };
+                note(&mut seen, &third);
+                let upper = third.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    let _ = socket.write_all(b"250 mock\r\n").await;
+                } else if upper.starts_with("AUTH PLAIN") {
+                    let _ = socket.write_all(b"235 2.0.0 OK\r\n").await;
+                }
+            } else if upper.starts_with("AUTH PLAIN") {
+                let _ = socket.write_all(b"235 2.0.0 OK\r\n").await;
+            }
+        }
+        "pop3" => {
+            let _ = socket.write_all(b"+OK mock\r\n").await;
+            for _ in 0..2 {
+                let Some(line) = mock_read_line(socket, limit).await else {
+                    return;
+                };
+                note(&mut seen, &line);
+                let _ = socket.write_all(b"+OK\r\n").await;
+            }
+        }
+        _ => {
+            let _ = socket.write_all(b"* OK mock\r\n").await;
+            let Some(line) = mock_read_line(socket, limit).await else {
+                return;
+            };
+            note(&mut seen, &line);
+            let tag = line.split(' ').next().unwrap_or("a1").to_string();
+            let _ = socket.write_all(b"+ \r\n").await;
+            let Some(line) = mock_read_line(socket, limit).await else {
+                return;
+            };
+            note(&mut seen, &line);
+            let _ = socket.write_all(b"+ \r\n").await;
+            let Some(line) = mock_read_line(socket, limit).await else {
+                return;
+            };
+            note(&mut seen, &line);
+            let _ = socket.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+        }
+    }
+}
+
 fn login_marker(buf: &[u8]) -> bool {
     let has = |needle: &[u8]| buf.windows(needle.len()).any(|window| window == needle);
-    has(b"LOGIN alice") || has(b"USER alice") || has(b"AUTH LOGIN") || has(b"AUTH PLAIN")
+    has(b"LOGIN alice")
+        || has(b"LOGIN=alice")
+        || has(b"USER alice")
+        || (has(b"LOGIN {5}") && has(b"alice"))
+        || has(b"AUTH LOGIN")
+        || has(b"AUTH PLAIN")
 }
 
 fn spawn_auth(
@@ -329,6 +429,7 @@ async fn imap_login_reaches_backend() {
         .write_all(format!("a1 LOGIN alice {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "a1 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst), "LOGIN не дошёл");
     assert_auth(&lab.seen, "plain", "imap");
@@ -347,12 +448,11 @@ struct M2Backend {
 }
 
 impl M2Backend {
-    async fn start(marker: Vec<u8>) -> Self {
+    async fn start(protocol: Protocol) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_loop = Arc::clone(&captured);
-        let marker = Arc::new(marker);
         let stop = CancellationToken::new();
         let stop_loop = stop.clone();
         let task = tokio::spawn(async move {
@@ -365,33 +465,69 @@ impl M2Backend {
                     break;
                 };
                 let captured = Arc::clone(&captured_loop);
-                let marker = Arc::clone(&marker);
                 tokio::spawn(async move {
-                    let mut raw = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    let mut matched = false;
-                    loop {
-                        match timeout(Duration::from_millis(750), socket.read(&mut buf)).await {
-                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                            Ok(Ok(n)) => {
-                                raw.extend_from_slice(&buf[..n]);
-                                *captured.lock().unwrap_or_else(|err| err.into_inner()) =
-                                    raw.clone();
-                                if raw.len() >= marker.len()
-                                    && raw
-                                        .windows(marker.len())
-                                        .any(|part| part == marker.as_slice())
-                                {
-                                    matched = true;
-                                    break;
-                                }
+                    // M7: backend приветствует первым, затем отвечает на
+                    // nginx-style диалог nginr (EHLO/XCLIENT/replay,
+                    // USER/PASS, IMAP-литералы). Все полученные байты
+                    // записываются в captured.
+                    match protocol {
+                        Protocol::Smtp => {
+                            let _ = socket.write_all(b"220 mock ESMTP\r\n").await;
+                            let Some(_) = m2_capture_non_proxy_line(&mut socket, &captured).await
+                            else {
+                                return;
+                            };
+                            let _ = socket.write_all(b"250 mock\r\n").await;
+                            let Some(second) =
+                                m2_capture_non_proxy_line(&mut socket, &captured).await
+                            else {
+                                return;
+                            };
+                            if second.to_ascii_uppercase().starts_with("XCLIENT") {
+                                let _ = socket.write_all(b"250 mock\r\n").await;
+                                let Some(_) =
+                                    m2_capture_non_proxy_line(&mut socket, &captured).await
+                                else {
+                                    return;
+                                };
+                                let _ = socket.write_all(b"250 mock\r\n").await;
                             }
                         }
+                        Protocol::Pop3 => {
+                            let _ = socket.write_all(b"+OK mock\r\n").await;
+                            for _ in 0..2 {
+                                let Some(_) =
+                                    m2_capture_non_proxy_line(&mut socket, &captured).await
+                                else {
+                                    return;
+                                };
+                                let _ = socket.write_all(b"+OK\r\n").await;
+                            }
+                        }
+                        Protocol::Imap => {
+                            let _ = socket.write_all(b"* OK mock\r\n").await;
+                            let Some(first) =
+                                m2_capture_non_proxy_line(&mut socket, &captured).await
+                            else {
+                                return;
+                            };
+                            let tag = first.split(' ').next().unwrap_or("a1").to_string();
+                            let _ = socket.write_all(b"+ \r\n").await;
+                            let Some(_) = m2_capture_non_proxy_line(&mut socket, &captured).await
+                            else {
+                                return;
+                            };
+                            let _ = socket.write_all(b"+ \r\n").await;
+                            let Some(_) = m2_capture_non_proxy_line(&mut socket, &captured).await
+                            else {
+                                return;
+                            };
+                            let _ = socket.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
                     }
-                    if matched {
-                        let _ = socket.write_all(b"READY\r\n").await;
-                        let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
-                    }
+                    let _ = socket.write_all(b"READY\r\n").await;
+                    let mut buf = [0u8; 1024];
+                    let _ = timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
                 });
             }
         });
@@ -413,6 +549,28 @@ impl M2Backend {
     async fn stop(self) {
         self.stop.cancel();
         let _ = self.task.await;
+    }
+}
+
+async fn m2_capture_line(socket: &mut TcpStream, captured: &Arc<Mutex<Vec<u8>>>) -> Option<String> {
+    let line = mock_read_line(socket, Duration::from_secs(2)).await?;
+    {
+        let mut raw = captured.lock().unwrap_or_else(|err| err.into_inner());
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\n");
+    }
+    Some(line)
+}
+
+async fn m2_capture_non_proxy_line(
+    socket: &mut TcpStream,
+    captured: &Arc<Mutex<Vec<u8>>>,
+) -> Option<String> {
+    loop {
+        let line = m2_capture_line(socket, captured).await?;
+        if !line.starts_with("PROXY ") {
+            return Some(line);
+        }
     }
 }
 
@@ -535,7 +693,7 @@ fn mail_proxy_v1_header_formats_families_and_unknown() {
 
 #[tokio::test]
 async fn mail_proxy_protocol_outgoing_ipv4_uses_effective_peer_and_listener() {
-    let backend = M2Backend::start(b"AUTH LOGIN\r\n".to_vec()).await;
+    let backend = M2Backend::start(Protocol::Smtp).await;
     let auth = AuthLab::open(backend.addr).await;
     let extra = "set_real_ip_from 127.0.0.1;\nproxy_protocol on;\n";
     let text = mail_conf_listen(
@@ -551,8 +709,10 @@ async fn mail_proxy_protocol_outgoing_ipv4_uses_effective_peer_and_listener() {
     client.write_all(incoming.as_bytes()).await.unwrap();
     login_via(&mut client, Protocol::Smtp).await;
     let raw = backend.captured();
-    let expected =
-        format!("PROXY TCP4 203.0.113.9 127.0.0.1 12345 {listener_port}\r\nAUTH LOGIN\r\n");
+    let expected = format!(
+        "PROXY TCP4 203.0.113.9 127.0.0.1 12345 {listener_port}\r\n\
+         EHLO nginr\r\nXCLIENT ADDR=203.0.113.9 LOGIN=alice NAME=[UNAVAILABLE]\r\nEHLO client\r\n"
+    );
     assert!(
         raw.starts_with(expected.as_bytes()),
         "backend получил {:?}, ожидалось начало {:?}",
@@ -566,14 +726,24 @@ async fn mail_proxy_protocol_outgoing_ipv4_uses_effective_peer_and_listener() {
 
 #[tokio::test]
 async fn mail_proxy_protocol_outgoing_off_sends_only_prelude() {
-    let prelude = format!("a1 LOGIN alice {}\r\n", pass_sample()).into_bytes();
-    let backend = M2Backend::start(prelude.clone()).await;
+    let pass = pass_sample();
+    // M7: IMAP backend получает LOGIN-литералы с эффективными кредами.
+    let expected = format!(
+        "a1 LOGIN {{{}}}\r\nalice {{{}}}\r\n{pass}\r\n",
+        5,
+        pass.len()
+    );
+    let backend = M2Backend::start(Protocol::Imap).await;
     let auth = AuthLab::open(backend.addr).await;
     let running = Running::boot(&mail_conf("imap", auth.auth_addr, "proxy_protocol off;\n")).await;
     let mut client = TcpStream::connect(running.addr).await.unwrap();
     login_via(&mut client, Protocol::Imap).await;
     let raw = backend.captured();
-    assert_eq!(raw, prelude, "off не должен добавлять PROXY в backend");
+    assert_eq!(
+        String::from_utf8_lossy(&raw),
+        expected,
+        "off не должен добавлять PROXY в backend"
+    );
     running.stop().await;
     auth.shutdown().await;
     backend.stop().await;
@@ -584,7 +754,7 @@ async fn mail_proxy_protocol_outgoing_ipv6_uses_client_and_listener_addresses() 
     if TcpListener::bind("[::1]:0").await.is_err() {
         return;
     }
-    let backend = M2Backend::start(b"AUTH LOGIN\r\n".to_vec()).await;
+    let backend = M2Backend::start(Protocol::Smtp).await;
     let auth = AuthLab::open(backend.addr).await;
     let running = Running::boot(&mail_conf_listen(
         "smtp",
@@ -599,7 +769,8 @@ async fn mail_proxy_protocol_outgoing_ipv6_uses_client_and_listener_addresses() 
     login_via(&mut client, Protocol::Smtp).await;
     let raw = backend.captured();
     let expected = format!(
-        "PROXY TCP6 ::1 ::1 {client_port} {}\r\nAUTH LOGIN\r\n",
+        "PROXY TCP6 ::1 ::1 {client_port} {}\r\n\
+         EHLO nginr\r\nXCLIENT ADDR=IPV6:::1 LOGIN=alice NAME=[UNAVAILABLE]\r\nEHLO client\r\n",
         running.addr.port()
     );
     assert!(
@@ -618,8 +789,8 @@ async fn mail_proxy_protocol_outgoing_unknown_on_family_mismatch() {
     if TcpListener::bind("[::1]:0").await.is_err() {
         return;
     }
-    let prelude = format!("a1 LOGIN alice {}\r\n", pass_sample()).into_bytes();
-    let backend = M2Backend::start(prelude.clone()).await;
+    let pass = pass_sample();
+    let backend = M2Backend::start(Protocol::Imap).await;
     let auth = AuthLab::open(backend.addr).await;
     let extra = "set_real_ip_from ::1;\nproxy_protocol on;\n";
     let running = Running::boot(&mail_conf_listen(
@@ -634,10 +805,14 @@ async fn mail_proxy_protocol_outgoing_unknown_on_family_mismatch() {
     client.write_all(incoming.as_bytes()).await.unwrap();
     login_via(&mut client, Protocol::Imap).await;
     let raw = backend.captured();
-    let mut expected = b"PROXY UNKNOWN\r\n".to_vec();
-    expected.extend_from_slice(&prelude);
+    let expected = format!(
+        "PROXY UNKNOWN\r\na1 LOGIN {{{}}}\r\nalice {{{}}}\r\n{pass}\r\n",
+        5,
+        pass.len()
+    );
     assert_eq!(
-        raw, expected,
+        String::from_utf8_lossy(&raw),
+        expected,
         "effective IPv4 + IPv6 listener должен дать PROXY UNKNOWN"
     );
     running.stop().await;
@@ -667,7 +842,15 @@ async fn mail_proxy_protocol_outgoing_is_inside_tls_before_prelude() {
         Some(expected.as_str()),
         "PROXY v1 должен идти первым внутри TLS"
     );
-    assert_eq!(seen[0].lines.get(1).map(String::as_str), Some("AUTH LOGIN"));
+    assert_eq!(seen[0].lines.get(1).map(String::as_str), Some("EHLO nginr"));
+    assert!(
+        seen[0]
+            .lines
+            .get(2)
+            .is_some_and(|line| line.starts_with("XCLIENT ADDR=")),
+        "после EHLO должен идти XCLIENT: {:?}",
+        seen[0].lines
+    );
     for wire in mock.wires() {
         let raw = wire.read_bytes();
         assert!(
@@ -701,6 +884,8 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         client_auth: false,
         proxy_tls: None,
         proxy_protocol_out: true,
+        xclient: true,
+        proxy_smtp_auth: false,
         server_name: None,
         capabilities: Vec::new(),
         smtp_auth: MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN,
@@ -711,7 +896,6 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         real_ip_from: Vec::new(),
     };
     let attempt = Attempt {
-        prelude: b"AUTH LOGIN\r\nsecret-prelude-must-not-be-written\r\n".to_vec(),
         method: AuthMethod::Plain,
         user: "alice".into(),
         pass: "secret".into(),
@@ -721,6 +905,11 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         protocol: "smtp",
         client_cert_pem: None,
         local_addr: Some("127.0.0.1:2525".parse().unwrap()),
+        smtp_helo: None,
+        smtp_esmtp: false,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let mut upstream = FailFirstWrite {
@@ -735,7 +924,6 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         "203.0.113.9:12345".parse().unwrap(),
         &session,
         &shutdown,
-        "535 nginr\r\n",
     )
     .await;
     match action {
@@ -759,7 +947,7 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         .await
         .expect("клиент не получил отказ после ошибки записи PROXY")
         .unwrap();
-    assert_eq!(&reply[..n], b"535 nginr\r\n");
+    assert_eq!(&reply[..n], b"451 4.3.2 Internal server error\r\n");
 }
 
 #[test]
@@ -867,6 +1055,7 @@ async fn smtp_greeting_delay_waits_then_allows_normal_auth() {
         .write_all(format!("AUTH PLAIN {raw}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst), "AUTH не дошёл");
     assert_auth(&lab.seen, "plain", "smtp");
@@ -1020,6 +1209,7 @@ async fn pop3_user_pass_reaches_backend() {
         .write_all(format!("PASS {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK");
     assert_eq!(read_line(&mut client).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst), "USER не дошёл");
     assert_auth(&lab.seen, "plain", "pop3");
@@ -1057,6 +1247,7 @@ async fn smtp_auth_login_reaches_backend() {
         .write_all(format!("{pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     assert!(
         lab.seen.reached.load(Ordering::SeqCst),
@@ -1125,6 +1316,7 @@ async fn starttls_only_rejects_login_until_handshake() {
     tls.write_all(format!("a3 LOGIN alice {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut tls).await, "a3 OK");
     assert_eq!(read_line(&mut tls).await, "READY");
     assert!(
         lab.seen.reached.load(Ordering::SeqCst),
@@ -1325,11 +1517,16 @@ fn plain_splits_user() {
 }
 
 #[test]
-fn xclient_is_not_accepted() {
-    let err = load_err(
-        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; xclient on; } }\n",
+fn xclient_and_proxy_smtp_auth_are_accepted_but_pass_error_message_is_not() {
+    let ok = load_ok(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; xclient off; proxy_smtp_auth on; } }\n",
     );
-    assert!(err.contains("xclient"), "{err}");
+    assert!(!ok.mail.doors[0].session.xclient);
+    assert!(ok.mail.doors[0].session.proxy_smtp_auth);
+    let err = load_err(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; proxy_pass_error_message on; } }\n",
+    );
+    assert!(err.contains("proxy_pass_error_message"), "{err}");
     assert!(err.contains("ещё не принимается"), "{err}");
 }
 
@@ -1394,6 +1591,8 @@ async fn trace_mail_session_children_are_safe() {
         client_auth: false,
         proxy_tls: None,
         proxy_protocol_out: false,
+        xclient: true,
+        proxy_smtp_auth: false,
         server_name: None,
         capabilities: Vec::new(),
         smtp_auth: MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN,
@@ -1413,6 +1612,7 @@ async fn trace_mail_session_children_are_safe() {
             .write_all(format!("a1 LOGIN alice {pass}\r\n").as_bytes())
             .await
             .unwrap();
+        assert_eq!(read_line(&mut socket).await, "a1 OK");
         assert_eq!(read_line(&mut socket).await, "READY");
     });
     let (socket, peer) = listener.accept().await.unwrap();
@@ -1696,6 +1896,7 @@ async fn mail_implicit_tls_smtp_greeting_capabilities_and_auth() {
     tls.write_all(format!("{pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut tls).await, "235 2.0.0 OK");
     assert_eq!(read_line(&mut tls).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst), "AUTH не дошёл");
     assert_auth(&lab.seen, "plain", "smtp");
@@ -1732,6 +1933,7 @@ async fn mail_implicit_tls_pop3_greeting_and_auth() {
     tls.write_all(format!("PASS {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut tls).await, "+OK");
     assert_eq!(read_line(&mut tls).await, "READY");
     assert!(
         lab.seen.reached.load(Ordering::SeqCst),
@@ -1769,6 +1971,7 @@ async fn mail_implicit_tls_imap_greeting_and_auth() {
     tls.write_all(format!("a2 LOGIN alice {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut tls).await, "a2 OK");
     assert_eq!(read_line(&mut tls).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst), "LOGIN не дошёл");
     assert_auth(&lab.seen, "plain", "imap");
@@ -2018,6 +2221,7 @@ async fn mail_implicit_tls_is_per_listener_and_keeps_starttls_flow() {
     tls.write_all(format!("a3 LOGIN alice {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut tls).await, "a3 OK");
     assert_eq!(read_line(&mut tls).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst));
     assert_auth(&lab.seen, "plain", "imap");
@@ -2355,6 +2559,7 @@ async fn pop3_capa_defaults_custom_and_user_state() {
         .write_all(format!("PASS {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK");
     assert_eq!(read_line(&mut client).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst));
     running.stop().await;
@@ -2580,6 +2785,7 @@ async fn imap_capability_defaults_custom_case_and_args() {
         .write_all(format!("a4 LOGIN alice {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut client).await, "a4 OK");
     assert_eq!(read_line(&mut client).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst));
     running.stop().await;
@@ -2961,11 +3167,6 @@ impl MailTlsMock {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
-        let prelude_lines = match protocol {
-            Protocol::Imap => 1usize,
-            Protocol::Pop3 => 2,
-            Protocol::Smtp => 3,
-        } + usize::from(expect_proxy_header);
         let seen: Arc<Mutex<Vec<MailTlsSeen>>> = Arc::new(Mutex::new(Vec::new()));
         let wires: Arc<Mutex<Vec<WireLog>>> = Arc::new(Mutex::new(Vec::new()));
         let attempts = Arc::new(AtomicU32::new(0));
@@ -3033,31 +3234,124 @@ impl MailTlsMock {
                         });
                         list.len() - 1
                     };
-                    for _ in 0..prelude_lines {
+                    let record = |line: &str| {
+                        seen.lock().unwrap_or_else(|err| err.into_inner())[idx]
+                            .lines
+                            .push(line.to_string());
+                    };
+                    // M7: backend сначала приветствует, затем nginr ведёт
+                    // nginx-style диалог; записываем все полученные строки.
+                    let mut pending: Vec<String> = Vec::new();
+                    if expect_proxy_header {
                         let line = read_line(&mut tls).await;
                         if line.is_empty() {
                             return;
                         }
-                        seen.lock().unwrap_or_else(|err| err.into_inner())[idx]
-                            .lines
-                            .push(line);
+                        record(&line);
+                    }
+                    match protocol {
+                        Protocol::Smtp => {
+                            if tls.write_all(b"220 mock ESMTP\r\n").await.is_err() {
+                                return;
+                            }
+                            let line = read_line(&mut tls).await;
+                            if line.is_empty() {
+                                return;
+                            }
+                            record(&line);
+                            if tls.write_all(b"250 mock\r\n").await.is_err() {
+                                return;
+                            }
+                            let line = read_line(&mut tls).await;
+                            if line.is_empty() {
+                                return;
+                            }
+                            record(&line);
+                            if line.to_ascii_uppercase().starts_with("XCLIENT") {
+                                if tls.write_all(b"250 mock\r\n").await.is_err() {
+                                    return;
+                                }
+                                let line = read_line(&mut tls).await;
+                                if line.is_empty() {
+                                    return;
+                                }
+                                record(&line);
+                                if tls.write_all(b"250 mock\r\n").await.is_err() {
+                                    return;
+                                }
+                            } else {
+                                pending.push(line);
+                            }
+                        }
+                        Protocol::Pop3 => {
+                            if tls.write_all(b"+OK mock\r\n").await.is_err() {
+                                return;
+                            }
+                            for _ in 0..2 {
+                                let line = read_line(&mut tls).await;
+                                if line.is_empty() {
+                                    return;
+                                }
+                                record(&line);
+                                if tls.write_all(b"+OK\r\n").await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Protocol::Imap => {
+                            if tls.write_all(b"* OK mock\r\n").await.is_err() {
+                                return;
+                            }
+                            let first = read_line(&mut tls).await;
+                            if first.is_empty() {
+                                return;
+                            }
+                            record(&first);
+                            let tag = first.split(' ').next().unwrap_or("a1").to_string();
+                            if tls.write_all(b"+ \r\n").await.is_err() {
+                                return;
+                            }
+                            let second = read_line(&mut tls).await;
+                            if second.is_empty() {
+                                return;
+                            }
+                            record(&second);
+                            if tls.write_all(b"+ \r\n").await.is_err() {
+                                return;
+                            }
+                            let third = read_line(&mut tls).await;
+                            if third.is_empty() {
+                                return;
+                            }
+                            record(&third);
+                            if tls
+                                .write_all(format!("{tag} OK\r\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                     }
                     if tls.write_all(b"READY\r\n").await.is_err() {
                         return;
                     }
                     loop {
-                        let line = read_line(&mut tls).await;
-                        if line.is_empty() {
-                            break;
-                        }
+                        let line = if pending.is_empty() {
+                            let fresh = read_line(&mut tls).await;
+                            if fresh.is_empty() {
+                                break;
+                            }
+                            record(&fresh);
+                            fresh
+                        } else {
+                            pending.remove(0)
+                        };
                         let reply = if line.contains("PING") {
                             "PONG\r\n".to_string()
                         } else {
                             format!("ACK {line}\r\n")
                         };
-                        seen.lock().unwrap_or_else(|err| err.into_inner())[idx]
-                            .lines
-                            .push(line);
                         if tls.write_all(reply.as_bytes()).await.is_err() {
                             break;
                         }
@@ -3144,6 +3438,8 @@ where
     io.write_all(format!("{pass}\r\n").as_bytes())
         .await
         .unwrap();
+    // M7: nginx синтезирует 235 сам после успешного backend-диалога.
+    assert_eq!(read_line(io).await, "235 2.0.0 OK");
     assert_eq!(read_line(io).await, "READY");
 }
 
@@ -3160,6 +3456,7 @@ where
             io.write_all(format!("a1 LOGIN alice {pass}\r\n").as_bytes())
                 .await
                 .unwrap();
+            assert_eq!(read_line(io).await, "a1 OK");
             assert_eq!(read_line(io).await, "READY");
         }
         Protocol::Pop3 => {
@@ -3169,6 +3466,7 @@ where
             io.write_all(format!("PASS {pass}\r\n").as_bytes())
                 .await
                 .unwrap();
+            assert_eq!(read_line(io).await, "+OK");
             assert_eq!(read_line(io).await, "READY");
         }
         Protocol::Smtp => {
@@ -3186,25 +3484,41 @@ where
 
 fn assert_prelude_secret(seen: &MailTlsSeen, protocol: Protocol) {
     let joined = seen.lines.join("\n");
-    assert!(
-        login_marker(joined.as_bytes()),
-        "backend не получил login поверх TLS: {joined}"
-    );
     match protocol {
         Protocol::Smtp => {
-            assert_eq!(seen.lines.first().map(String::as_str), Some("AUTH LOGIN"));
+            // M7: backend получает EHLO/XCLIENT (LOGIN=alice) и replay
+            // клиентского HELO/EHLO; пароль при proxy_smtp_auth off в backend
+            // не уходит, а 235 клиенту синтезируется.
+            assert_eq!(seen.lines.first().map(String::as_str), Some("EHLO nginr"));
             assert!(
-                seen.lines.iter().any(|line| {
-                    crate::access::base64_decode(line)
-                        .is_some_and(|bytes| bytes.as_slice() == pass_sample().as_bytes())
-                }),
-                "base64-пароль не дошёл до TLS backend: {joined}"
+                seen.lines
+                    .iter()
+                    .any(|line| line.starts_with("XCLIENT ADDR=")),
+                "backend не получил XCLIENT поверх TLS: {joined}"
+            );
+            assert!(
+                login_marker(joined.as_bytes()),
+                "backend не получил login поверх TLS: {joined}"
+            );
+            assert!(
+                !joined.contains(pass_sample())
+                    && !seen.lines.iter().any(|line| {
+                        crate::access::base64_decode(line)
+                            .is_some_and(|bytes| bytes.as_slice() == pass_sample().as_bytes())
+                    }),
+                "пароль не должен уходить в TLS backend при proxy_smtp_auth off: {joined}"
             );
         }
-        _ => assert!(
-            joined.contains(pass_sample()),
-            "пароль не дошёл до TLS backend: {joined}"
-        ),
+        _ => {
+            assert!(
+                login_marker(joined.as_bytes()),
+                "backend не получил login поверх TLS: {joined}"
+            );
+            assert!(
+                joined.contains(pass_sample()),
+                "пароль не дошёл до TLS backend: {joined}"
+            );
+        }
     }
 }
 
@@ -3252,7 +3566,7 @@ async fn assert_imap_rejected(mock: &MailTlsMock, running: &Running) {
         .unwrap();
     let reply = read_line(&mut client).await;
     assert!(
-        reply == "a1 NO" || reply.is_empty(),
+        reply == "a1 NO" || reply == "* BAD internal server error" || reply.is_empty(),
         "ошибка proxy_ssl должна завершаться отказом login или закрытием, а не успехом: {reply:?}"
     );
     wait_for(|| mock.failures() >= 1).await;
@@ -4341,6 +4655,7 @@ async fn mail_auth_http_pass_client_cert_works_after_starttls_handshake() {
     tls.write_all(format!("a2 LOGIN alice {pass}\r\n").as_bytes())
         .await
         .unwrap();
+    assert_eq!(read_line(&mut tls).await, "a2 OK");
     assert_eq!(read_line(&mut tls).await, "READY");
     let raw = lab.seen.text(&lab.seen.raw_request);
     let cert = header_of(&raw, "Auth-SSL-Cert").expect("после STARTTLS нет Auth-SSL-Cert");
@@ -4820,6 +5135,7 @@ async fn mail_auth_http_hostname_resolver_follows_ttl_and_switches_loopback_serv
         Arc::new(AtomicU32::new(0)),
         Arc::new(AtomicBool::new(false)),
         stop.clone(),
+        Arc::new(Mutex::new("imap".to_string())),
     );
     let first_hits = Arc::new(AtomicU32::new(0));
     let second_hits = Arc::new(AtomicU32::new(0));
@@ -4888,6 +5204,7 @@ async fn mail_auth_http_hostname_resolver_rotates_and_falls_back_across_addresse
         Arc::new(AtomicU32::new(0)),
         Arc::new(AtomicBool::new(false)),
         stop.clone(),
+        Arc::new(Mutex::new("imap".to_string())),
     );
     let first_hits = Arc::new(AtomicU32::new(0));
     let second_hits = Arc::new(AtomicU32::new(0));
@@ -4944,6 +5261,7 @@ async fn mail_auth_http_hostname_resolver_rotates_and_falls_back_across_addresse
         Arc::new(AtomicU32::new(0)),
         Arc::new(AtomicBool::new(false)),
         stop.clone(),
+        Arc::new(Mutex::new("imap".to_string())),
     );
     let live_hits = Arc::new(AtomicU32::new(0));
     let live_task = spawn_counted_auth(
@@ -5454,6 +5772,7 @@ async fn mail_proxy_protocol_v1_imap_tail_is_replayed_and_effective_peer_is_repo
     let wire = format!("{header}a1 LOGIN alice {pass}\r\n");
     client.write_all(wire.as_bytes()).await.unwrap();
     assert_eq!(read_line(&mut client).await, "* OK nginr");
+    assert_eq!(read_line(&mut client).await, "a1 OK");
     assert_eq!(read_line(&mut client).await, "READY");
 
     assert!(lab.seen.reached.load(Ordering::SeqCst), "LOGIN не дошёл");
@@ -5923,7 +6242,6 @@ fn mail_auth_method_names_and_request_escaping_match_nginx() {
     );
     let session = &config.mail.doors[0].session;
     let attempt = Attempt {
-        prelude: Vec::new(),
         method: AuthMethod::Plain,
         user: "a b%c".into(),
         pass: "p+a s%".into(),
@@ -5933,6 +6251,11 @@ fn mail_auth_method_names_and_request_escaping_match_nginx() {
         protocol: "imap",
         client_cert_pem: None,
         local_addr: None,
+        smtp_helo: None,
+        smtp_esmtp: false,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     let request = auth_request(session, "203.0.113.9:12345".parse().unwrap(), &attempt).unwrap();
     let text = String::from_utf8(request).unwrap();
@@ -5979,14 +6302,7 @@ async fn mail_auth_http_overrides_effective_credentials_and_sends_salt() {
     ));
     let session = &config.mail.doors[0].session;
     let shutdown = CancellationToken::new();
-    let plain = Attempt::plain(
-        b"PRELUDE1".to_vec(),
-        "client".into(),
-        "clientpass".into(),
-        "smtp",
-        None,
-        None,
-    );
+    let plain = Attempt::plain("client".into(), "clientpass".into(), "smtp", None, None);
     let first = auth_exchange(
         session,
         "127.0.0.1:12345".parse().unwrap(),
@@ -6000,7 +6316,6 @@ async fn mail_auth_http_overrides_effective_credentials_and_sends_salt() {
     assert_eq!(first.passwd.as_deref(), Some("backend-pass"));
 
     let cram = Attempt {
-        prelude: b"PRELUDE2".to_vec(),
         method: AuthMethod::CramMd5,
         user: "client".into(),
         pass: "clientpass".into(),
@@ -6010,6 +6325,11 @@ async fn mail_auth_http_overrides_effective_credentials_and_sends_salt() {
         protocol: "smtp",
         client_cert_pem: None,
         local_addr: None,
+        smtp_helo: None,
+        smtp_esmtp: false,
+        smtp_from: None,
+        smtp_to: None,
+        tag: None,
     };
     let second = auth_exchange(
         session,

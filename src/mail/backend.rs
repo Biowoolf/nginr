@@ -132,6 +132,25 @@ where
         return Action::Stop(End::error(kind));
     };
     auth_span.finish_with("complete");
+    // Effective credentials для backend: Auth-User/Auth-Pass ответа auth_http
+    // (последнее вхождение) перекрывают исходные. Для CRAM-MD5/APOP/EXTERNAL
+    // passwd остаётся None, пока auth_http не прислал Auth-Pass: digest/пустой
+    // пароль в backend не отправляется.
+    let mut effective = attempt.clone();
+    if let Some(login) = &auth.login {
+        effective.login = login.clone();
+    }
+    effective.passwd = auth.passwd.clone();
+    let needs_passwd = match session.protocol {
+        Protocol::Smtp => session.proxy_smtp_auth && effective.method != AuthMethod::None,
+        Protocol::Pop3 | Protocol::Imap => true,
+    };
+    if needs_passwd && effective.passwd.is_none() {
+        // Как nginx (`no password available` / `did not send password`):
+        // без эффективного пароля reauth невозможен. Backend не открываем.
+        let _ = send(io, mail_internal_error(session), session.command_timeout).await;
+        return Action::Stop(End::error("credentials"));
+    }
     let mut connect_span = trace::start_child("mail.backend_connect", SpanKind::Client);
     let connected = tokio::select! {
         () = shutdown.cancelled() => ConnectAttempt::Cancelled,
@@ -178,8 +197,7 @@ where
                 .await
             {
                 Ok(mut tls) => {
-                    authenticated_tunnel(io, &mut tls, &attempt, peer, session, shutdown, reject)
-                        .await
+                    authenticated_tunnel(io, &mut tls, &effective, peer, session, shutdown).await
                 }
                 Err(end) => {
                     let _ = send(io, reject, session.command_timeout).await;
@@ -187,15 +205,26 @@ where
                 }
             }
         }
-        None => {
-            authenticated_tunnel(io, &mut upstream, &attempt, peer, session, shutdown, reject).await
-        }
+        None => authenticated_tunnel(io, &mut upstream, &effective, peer, session, shutdown).await,
     }
 }
 
-/// После успешного auth_http (и TLS-рукопожатия, если включён proxy_ssl)
-/// отправляет protocol prelude и склеивает клиента с backend. На вход сюда
-/// попадает только уже защищённый или явно разрешённый открытый канал.
+/// Протокольно-корректный внутренний ответ почтового протокола
+/// (`protocol->internal_server_error` в ngx_mail_*_module.c). Текст чужого
+/// backend-ответа клиенту не передаётся (proxy_pass_error_message вне объёма).
+pub(super) fn mail_internal_error(session: &Session) -> &'static str {
+    match session.protocol {
+        Protocol::Smtp => "451 4.3.2 Internal server error\r\n",
+        Protocol::Pop3 => "-ERR internal server error\r\n",
+        Protocol::Imap => "* BAD internal server error\r\n",
+    }
+}
+
+/// После успешного auth_http, TCP connect и TLS-рукопожатия (proxy_ssl)
+/// ведёт nginx-style диалог с backend (greeting, EHLO/XCLIENT, AUTH PLAIN,
+/// MAIL/RCPT или POP3 USER/PASS / IMAP LOGIN-литералы), и только затем
+/// склеивает клиента с backend. На вход сюда попадает только уже защищённый
+/// или явно разрешённый открытый канал.
 pub(super) async fn authenticated_tunnel<S, U>(
     io: &mut S,
     upstream: &mut U,
@@ -203,7 +232,6 @@ pub(super) async fn authenticated_tunnel<S, U>(
     client_peer: SocketAddr,
     session: &Session,
     shutdown: &CancellationToken,
-    reject: &str,
 ) -> Action
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -218,23 +246,32 @@ where
             Ok(Err(_)) => Some("io"),
         };
         if let Some(kind) = failed {
-            let _ = send(io, reject, session.command_timeout).await;
+            let _ = send(io, mail_internal_error(session), session.command_timeout).await;
             return Action::Stop(End::error(kind));
         }
     }
-    let wrote = timeout(
-        session.command_timeout,
-        upstream.write_all(&attempt.prelude),
+    let timing = BackendTiming::new(session);
+    let buffered = match backend_dialogue(
+        io,
+        upstream,
+        attempt,
+        client_peer,
+        session,
+        shutdown,
+        &timing,
     )
-    .await;
-    let failed = match wrote {
-        Ok(Ok(())) => None,
-        Err(_) => Some("timeout"),
-        Ok(Err(_)) => Some("io"),
+    .await
+    {
+        Ok(buffered) => buffered,
+        Err(end) => {
+            let _ = send(io, mail_internal_error(session), session.command_timeout).await;
+            return Action::Stop(end);
+        }
     };
-    if let Some(kind) = failed {
-        let _ = send(io, reject, session.command_timeout).await;
-        return Action::Stop(End::error(kind));
+    // Для `smtp_auth none` ответ backend на RCPT TO (любой) уходит клиенту
+    // первым, до начала двунаправленного туннеля.
+    if !buffered.is_empty() && !write_client(io, &buffered, session.command_timeout).await {
+        return Action::Stop(End::error("io"));
     }
     let mut tunnel_span = trace::start_child("mail.tunnel", SpanKind::Client);
     let recording = trace::current().is_some_and(|context| context.is_recording());
@@ -246,6 +283,501 @@ where
     apply_end(&mut tunnel_span, report.end);
     tunnel_span.finish_with(report.end.outcome);
     Action::Stop(report.end)
+}
+
+const MAX_BACKEND_LINE: usize = 8 * 1024;
+const MAX_BACKEND_REPLY_LINES: usize = 64;
+
+/// Общий дедлайн backend-диалога (proxy_timeout, как таймер прокси-фазы в
+/// nginx) и потолок одной операции (command_timeout). После диалога таймер
+/// туннеля снова считается отдельно (`splice` с proxy_timeout).
+struct BackendTiming {
+    deadline: tokio::time::Instant,
+    command: Duration,
+}
+
+impl BackendTiming {
+    fn new(session: &Session) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + session.proxy_timeout,
+            command: session.command_timeout,
+        }
+    }
+
+    fn step(&self) -> Option<Duration> {
+        let left = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            None
+        } else {
+            Some(left.min(self.command))
+        }
+    }
+}
+
+/// Эффективные login/passwd: недоверенные значения из auth_http повторно
+/// проверяются перед вставкой в backend-команду; CR/LF/NUL и прочие C0/DEL
+/// отвергаются (печатный ASCII 0x20..0x7e).
+fn backend_safe(value: &str) -> bool {
+    value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
+}
+
+/// `LOGIN=` в XCLIENT — только безопасный токен без пробелов и управляющих.
+fn xclient_login_safe(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| (0x21..0x7f).contains(&byte))
+}
+
+async fn write_client<S>(io: &mut S, bytes: &[u8], limit: Duration) -> bool
+where
+    S: AsyncWrite + Unpin,
+{
+    matches!(
+        timeout(limit, async {
+            io.write_all(bytes).await?;
+            io.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn backend_write<U>(
+    upstream: &mut U,
+    bytes: &[u8],
+    timing: &BackendTiming,
+    shutdown: &CancellationToken,
+) -> Result<(), End>
+where
+    U: AsyncWrite + Unpin,
+{
+    let Some(step) = timing.step() else {
+        return Err(End::error("timeout"));
+    };
+    let write = tokio::select! {
+        () = shutdown.cancelled() => return Err(End::aborted("cancel")),
+        result = timeout(step, async {
+            upstream.write_all(bytes).await?;
+            upstream.flush().await
+        }) => result,
+    };
+    match write {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(End::error("io")),
+        Err(_) => Err(End::error("timeout")),
+    }
+}
+
+/// Одна строка backend-ответа до CRLF (CRLF отрезается). Длина ограничена
+/// MAX_BACKEND_LINE; не-UTF-8, EOF и oversize — ошибка backend-этапа.
+async fn backend_read_line<U>(
+    upstream: &mut U,
+    timing: &BackendTiming,
+    shutdown: &CancellationToken,
+) -> Result<String, End>
+where
+    U: AsyncRead + Unpin,
+{
+    let mut buf: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let Some(step) = timing.step() else {
+            return Err(End::error("timeout"));
+        };
+        let read = tokio::select! {
+            () = shutdown.cancelled() => return Err(End::aborted("cancel")),
+            result = timeout(step, upstream.read(&mut byte)) => result,
+        };
+        match read {
+            Err(_) => return Err(End::error("timeout")),
+            Ok(Ok(1)) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n") {
+                    buf.truncate(buf.len() - 2);
+                    return String::from_utf8(buf).map_err(|_| End::error("upstream"));
+                }
+                if buf.len() > MAX_BACKEND_LINE {
+                    return Err(End::error("upstream"));
+                }
+            }
+            Ok(Ok(_)) => return Err(End::error("upstream")),
+            Ok(Err(_)) => return Err(End::error("io")),
+        }
+    }
+}
+
+struct SmtpReply {
+    code: u16,
+    /// Сырые строки ответа вместе с CRLF (нужно для RCPT TO в `none`).
+    raw: Vec<u8>,
+}
+
+fn smtp_reply_code(line: &str) -> Option<u16> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    match bytes.get(3) {
+        None | Some(b' ') | Some(b'-') => {}
+        Some(_) => return None,
+    }
+    let mut code = 0u16;
+    for byte in &bytes[..3] {
+        code = code * 10 + u16::from(byte - b'0');
+    }
+    Some(code)
+}
+
+/// SMTP-ответ backend: первая строка задаёт код; многострочный ответ (`250-`)
+/// продолжается строками того же кода до строки с пробелом/концом.
+async fn smtp_reply<U>(
+    upstream: &mut U,
+    timing: &BackendTiming,
+    shutdown: &CancellationToken,
+) -> Result<SmtpReply, End>
+where
+    U: AsyncRead + Unpin,
+{
+    let mut raw = Vec::new();
+    let mut first: Option<u16> = None;
+    let mut lines = 0usize;
+    loop {
+        let line = backend_read_line(upstream, timing, shutdown).await?;
+        let code = smtp_reply_code(&line).ok_or(End::error("upstream"))?;
+        match first {
+            None => first = Some(code),
+            Some(expected) if expected != code => return Err(End::error("upstream")),
+            Some(_) => {}
+        }
+        let more = line.as_bytes().get(3) == Some(&b'-');
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\n");
+        lines += 1;
+        if more {
+            if lines >= MAX_BACKEND_REPLY_LINES
+                || raw.len() > MAX_BACKEND_LINE * MAX_BACKEND_REPLY_LINES
+            {
+                return Err(End::error("upstream"));
+            }
+            continue;
+        }
+        return Ok(SmtpReply { code, raw });
+    }
+}
+
+async fn backend_dialogue<S, U>(
+    io: &mut S,
+    upstream: &mut U,
+    attempt: &Attempt,
+    client_peer: SocketAddr,
+    session: &Session,
+    shutdown: &CancellationToken,
+    timing: &BackendTiming,
+) -> Result<Vec<u8>, End>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    match session.protocol {
+        Protocol::Smtp => {
+            smtp_backend_dialogue(
+                io,
+                upstream,
+                attempt,
+                client_peer,
+                session,
+                shutdown,
+                timing,
+            )
+            .await
+        }
+        Protocol::Pop3 => pop3_backend_dialogue(upstream, attempt, shutdown, timing).await,
+        Protocol::Imap => imap_backend_dialogue(upstream, attempt, shutdown, timing).await,
+    }
+}
+
+/// POP3 reauth (ngx_mail_proxy_module.c:277-345): greeting `+OK`,
+/// `USER <effective login>`, `PASS <effective passwd>`, каждый ответ `+OK`.
+async fn pop3_backend_dialogue<U>(
+    upstream: &mut U,
+    attempt: &Attempt,
+    shutdown: &CancellationToken,
+    timing: &BackendTiming,
+) -> Result<Vec<u8>, End>
+where
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    if !backend_read_line(upstream, timing, shutdown)
+        .await?
+        .starts_with("+OK")
+    {
+        return Err(End::error("upstream"));
+    }
+    if !backend_safe(&attempt.login) {
+        return Err(End::error("credentials"));
+    }
+    backend_write(
+        upstream,
+        format!("USER {}\r\n", attempt.login).as_bytes(),
+        timing,
+        shutdown,
+    )
+    .await?;
+    if !backend_read_line(upstream, timing, shutdown)
+        .await?
+        .starts_with("+OK")
+    {
+        return Err(End::error("upstream"));
+    }
+    let Some(passwd) = attempt
+        .passwd
+        .as_deref()
+        .filter(|value| backend_safe(value))
+    else {
+        return Err(End::error("credentials"));
+    };
+    backend_write(
+        upstream,
+        format!("PASS {passwd}\r\n").as_bytes(),
+        timing,
+        shutdown,
+    )
+    .await?;
+    let reply = backend_read_line(upstream, timing, shutdown).await?;
+    if !reply.starts_with("+OK") {
+        return Err(End::error("upstream"));
+    }
+    // Финальный +OK на PASS остаётся в буфере прокси и уходит клиенту перед
+    // началом туннеля (как nginx ngx_mail_proxy_module.c:317-338).
+    Ok(format!("{reply}\r\n").into_bytes())
+}
+
+/// IMAP reauth (ngx_mail_proxy_module.c:417-477):
+/// greeting `* OK`; `<tag> LOGIN {len}\r\n`, `+`; `<login> {len}\r\n`, `+`;
+/// `<passwd>\r\n`, `<tag> OK`. Тег — тег клиентской LOGIN/AUTHENTICATE команды.
+async fn imap_backend_dialogue<U>(
+    upstream: &mut U,
+    attempt: &Attempt,
+    shutdown: &CancellationToken,
+    timing: &BackendTiming,
+) -> Result<Vec<u8>, End>
+where
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    if !backend_read_line(upstream, timing, shutdown)
+        .await?
+        .starts_with("* OK")
+    {
+        return Err(End::error("upstream"));
+    }
+    let tag = attempt
+        .tag
+        .as_deref()
+        .filter(|tag| {
+            !tag.is_empty()
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'*')
+        })
+        .ok_or(End::error("credentials"))?;
+    if !backend_safe(&attempt.login) {
+        return Err(End::error("credentials"));
+    }
+    let Some(passwd) = attempt
+        .passwd
+        .as_deref()
+        .filter(|value| backend_safe(value))
+    else {
+        return Err(End::error("credentials"));
+    };
+    backend_write(
+        upstream,
+        format!("{tag} LOGIN {{{}}}\r\n", attempt.login.len()).as_bytes(),
+        timing,
+        shutdown,
+    )
+    .await?;
+    if !backend_read_line(upstream, timing, shutdown)
+        .await?
+        .starts_with('+')
+    {
+        return Err(End::error("upstream"));
+    }
+    backend_write(
+        upstream,
+        format!("{} {{{}}}\r\n", attempt.login, passwd.len()).as_bytes(),
+        timing,
+        shutdown,
+    )
+    .await?;
+    if !backend_read_line(upstream, timing, shutdown)
+        .await?
+        .starts_with('+')
+    {
+        return Err(End::error("upstream"));
+    }
+    backend_write(
+        upstream,
+        format!("{passwd}\r\n").as_bytes(),
+        timing,
+        shutdown,
+    )
+    .await?;
+    let reply = backend_read_line(upstream, timing, shutdown).await?;
+    let rest = reply
+        .strip_prefix(tag)
+        .ok_or(End::error("upstream"))?
+        .trim_start();
+    if !rest.starts_with("OK") {
+        return Err(End::error("upstream"));
+    }
+    // Финальный tagged OK остаётся в буфере прокси и уходит клиенту перед
+    // началом туннеля (ngx_mail_proxy_module.c:478-499).
+    Ok(format!("{reply}\r\n").into_bytes())
+}
+
+/// SMTP backend (ngx_mail_proxy_module.c:580-861, 1053-1088). После
+/// M2-заголовка: greeting `220`; `EHLO <server_name|nginr>` → `250`;
+/// при `xclient on` — `XCLIENT ADDR=[IPV6:]<effective ip> [LOGIN=<...>]
+/// NAME=[UNAVAILABLE]` (220|250), затем replay клиентского HELO/EHLO → 250;
+/// при `proxy_smtp_auth on` и клиентском методе не none — `AUTH PLAIN` → 235
+/// и синтезированный клиенту `235 2.0.0 OK`; для `none` — сохранённые
+/// `MAIL FROM`/`RCPT TO` (250 / любой ответ, который вернётся клиенту).
+async fn smtp_backend_dialogue<S, U>(
+    client: &mut S,
+    upstream: &mut U,
+    attempt: &Attempt,
+    client_peer: SocketAddr,
+    session: &Session,
+    shutdown: &CancellationToken,
+    timing: &BackendTiming,
+) -> Result<Vec<u8>, End>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    if smtp_reply(upstream, timing, shutdown).await?.code != 220 {
+        return Err(End::error("upstream"));
+    }
+    // nginx fallback — hostname машины; здесь — server_name, иначе `nginr`.
+    let server_name = session
+        .server_name
+        .as_deref()
+        .filter(|name| !name.is_empty() && header_safe(name))
+        .unwrap_or("nginr");
+    backend_write(
+        upstream,
+        format!("EHLO {server_name}\r\n").as_bytes(),
+        timing,
+        shutdown,
+    )
+    .await?;
+    if smtp_reply(upstream, timing, shutdown).await?.code != 250 {
+        return Err(End::error("upstream"));
+    }
+    if session.xclient {
+        let addr = match client_peer.ip() {
+            IpAddr::V6(ip) => format!("IPV6:{ip}"),
+            IpAddr::V4(ip) => ip.to_string(),
+        };
+        let mut line = format!("XCLIENT ADDR={addr}");
+        if attempt.method != AuthMethod::None
+            && !attempt.login.is_empty()
+            && !session.proxy_smtp_auth
+        {
+            if !xclient_login_safe(&attempt.login) {
+                return Err(End::error("credentials"));
+            }
+            line.push_str(" LOGIN=");
+            line.push_str(&attempt.login);
+        }
+        // PTR/FCrDNS-резолв клиентского hostname в объём M7 не входит:
+        // фиксированный `[UNAVAILABLE]`, а не аргумент HELO клиента.
+        line.push_str(" NAME=[UNAVAILABLE]\r\n");
+        if line.len() > MAX_BACKEND_LINE {
+            return Err(End::error("credentials"));
+        }
+        backend_write(upstream, line.as_bytes(), timing, shutdown).await?;
+        let code = smtp_reply(upstream, timing, shutdown).await?.code;
+        if code != 220 && code != 250 {
+            return Err(End::error("upstream"));
+        }
+        if let Some(helo) = &attempt.smtp_helo {
+            if helo.is_empty() || !header_safe(helo) {
+                return Err(End::error("credentials"));
+            }
+            let command = if attempt.smtp_esmtp { "EHLO" } else { "HELO" };
+            backend_write(
+                upstream,
+                format!("{command} {helo}\r\n").as_bytes(),
+                timing,
+                shutdown,
+            )
+            .await?;
+            if smtp_reply(upstream, timing, shutdown).await?.code != 250 {
+                return Err(End::error("upstream"));
+            }
+        }
+    }
+    if attempt.method == AuthMethod::None {
+        let Some(from) = attempt
+            .smtp_from
+            .as_deref()
+            .filter(|value| backend_safe(value))
+        else {
+            return Err(End::error("credentials"));
+        };
+        let Some(to) = attempt
+            .smtp_to
+            .as_deref()
+            .filter(|value| backend_safe(value))
+        else {
+            return Err(End::error("credentials"));
+        };
+        backend_write(upstream, format!("{from}\r\n").as_bytes(), timing, shutdown).await?;
+        if smtp_reply(upstream, timing, shutdown).await?.code != 250 {
+            return Err(End::error("upstream"));
+        }
+        backend_write(upstream, format!("{to}\r\n").as_bytes(), timing, shutdown).await?;
+        // Любой код ответа backend на RCPT TO принимается (nginx: case
+        // ngx_smtp_to: return NGX_OK) и пересылается клиенту.
+        let reply = smtp_reply(upstream, timing, shutdown).await?;
+        return Ok(reply.raw);
+    }
+    if session.proxy_smtp_auth {
+        let (Some(passwd), true) = (
+            attempt
+                .passwd
+                .as_deref()
+                .filter(|value| backend_safe(value)),
+            backend_safe(&attempt.login),
+        ) else {
+            return Err(End::error("credentials"));
+        };
+        // Ровно как nginx `%Z%V%Z%V`: NUL login NUL passwd (без authzid).
+        let mut payload = Vec::with_capacity(attempt.login.len() + passwd.len() + 2);
+        payload.push(0);
+        payload.extend_from_slice(attempt.login.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(passwd.as_bytes());
+        let encoded = imap_b64_encode(&payload);
+        backend_write(
+            upstream,
+            format!("AUTH PLAIN {encoded}\r\n").as_bytes(),
+            timing,
+            shutdown,
+        )
+        .await?;
+        if smtp_reply(upstream, timing, shutdown).await?.code != 235 {
+            return Err(End::error("upstream"));
+        }
+    }
+    // nginx синтезирует клиенту `235 2.0.0 OK` сам (smtp_auth_ok);
+    // клиентский AUTH-обмен в backend не пересылается.
+    if !write_client(client, SMTP_AUTH_OK.as_bytes(), session.command_timeout).await {
+        return Err(End::error("io"));
+    }
+    Ok(Vec::new())
 }
 
 pub(super) async fn splice<C, U>(
