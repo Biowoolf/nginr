@@ -2,19 +2,27 @@ use super::*;
 
 pub(super) const MAX_HEAD: usize = 8 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct AuthOutcome {
     pub(super) backend: Option<SocketAddr>,
     pub(super) status: Option<u16>,
     pub(super) error_kind: Option<&'static str>,
+    /// Effective backend login/passwd после необязательных override-заголовков
+    /// Auth-User/Auth-Pass ответа auth_http. Потребители backend-reauth — M7.
+    #[allow(dead_code)]
+    pub(super) login: Option<String>,
+    #[allow(dead_code)]
+    pub(super) passwd: Option<String>,
 }
 
 impl AuthOutcome {
-    fn success(backend: SocketAddr, status: u16) -> Self {
+    fn success(backend: SocketAddr, status: u16, login: String, passwd: Option<String>) -> Self {
         Self {
             backend: Some(backend),
             status: Some(status),
             error_kind: None,
+            login: Some(login),
+            passwd,
         }
     }
 
@@ -23,6 +31,8 @@ impl AuthOutcome {
             backend: None,
             status: None,
             error_kind: Some(kind),
+            login: None,
+            passwd: None,
         }
     }
 
@@ -97,6 +107,12 @@ pub(super) struct Attempt {
     pub(super) method: AuthMethod,
     pub(super) user: String,
     pub(super) pass: String,
+    /// Salt/challenge для Auth-Salt (серверный, без CRLF); для plain не шлётся.
+    pub(super) salt: Option<String>,
+    /// Effective backend login/passwd: инициализируются клиентскими значениями
+    /// (passwd только для plain), затем могут быть переопределены ответом.
+    pub(super) login: String,
+    pub(super) passwd: Option<String>,
     pub(super) protocol: &'static str,
     /// PEM листового сертификата клиента (TLS текущего соединения), если
     /// клиент его предъявил. Значение принадлежит одному соединению и не
@@ -105,6 +121,32 @@ pub(super) struct Attempt {
     /// Локальный адрес listener'а исходного клиентского соединения. Нужен
     /// для исходящей строки PROXY v1 в backend (`proxy_protocol on`).
     pub(super) local_addr: Option<SocketAddr>,
+}
+
+impl Attempt {
+    pub(super) fn plain(
+        prelude: Vec<u8>,
+        user: String,
+        pass: String,
+        protocol: &'static str,
+        client_cert_pem: Option<Vec<u8>>,
+        local_addr: Option<SocketAddr>,
+    ) -> Self {
+        let login = user.clone();
+        let passwd = Some(pass.clone());
+        Self {
+            prelude,
+            method: AuthMethod::Plain,
+            user,
+            pass,
+            salt: None,
+            login,
+            passwd,
+            protocol,
+            client_cert_pem,
+            local_addr,
+        }
+    }
 }
 
 enum LookupFailure {
@@ -233,7 +275,17 @@ pub(super) async fn auth_exchange(
     if port == 0 {
         return AuthOutcome::failure("protocol").with_status(status);
     }
-    AuthOutcome::success(SocketAddr::new(ip, port), status)
+    let login = match header_value_last(&headers, "Auth-User") {
+        Some(value) if header_safe(value) => value.to_string(),
+        Some(_) => return AuthOutcome::failure("protocol").with_status(status),
+        None => attempt.login.clone(),
+    };
+    let passwd = match header_value_last(&headers, "Auth-Pass") {
+        Some(value) if header_safe(value) => Some(value.to_string()),
+        Some(_) => return AuthOutcome::failure("protocol").with_status(status),
+        None => attempt.passwd.clone(),
+    };
+    AuthOutcome::success(SocketAddr::new(ip, port), status, login, passwd)
 }
 
 pub(super) fn auth_request(
@@ -263,6 +315,19 @@ pub(super) fn auth_request(
         &mut out,
         &format!("Auth-Pass: {}", escape_mail_auth(attempt.pass.as_bytes())),
     );
+    if attempt.method != AuthMethod::Plain {
+        if let Some(salt) = &attempt.salt {
+            if !salt.is_empty() {
+                // Auth-Salt — raw server-generated salt (nginx `<...@host>`
+                // или base64 challenge); пустой nginx не шлёт. CR/LF/control
+                // и не-ASCII отвергаются header_safe.
+                if !header_safe(salt) {
+                    return None;
+                }
+                push_line(&mut out, &format!("Auth-Salt: {salt}"));
+            }
+        }
+    }
     push_line(&mut out, &format!("Auth-Protocol: {}", attempt.protocol));
     push_line(&mut out, "Auth-Login-Attempt: 1");
     push_line(&mut out, &format!("Client-IP: {}", peer.ip()));
@@ -378,6 +443,19 @@ pub(super) fn parse_status(head: &[u8]) -> Option<(u16, Vec<(String, String)>)> 
 pub(super) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Для override-заголовков nginx перезаписывает значение каждым следующим
+/// Auth-User/Auth-Pass, поэтому действует последнее вхождение.
+pub(super) fn header_value_last<'a>(
+    headers: &'a [(String, String)],
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .iter()
+        .rev()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
 }

@@ -25,6 +25,12 @@ mod session;
 mod smtp;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_m4;
+#[cfg(test)]
+mod tests_m5;
+#[cfg(test)]
+mod tests_m6;
 mod tls;
 
 use self::auth::*;

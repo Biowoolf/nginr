@@ -1,4 +1,18 @@
 use super::*;
+#[cfg(test)]
+use md5::{Digest, Md5};
+
+/// Ответы AUTH-этапа. Коды и тексты — как в
+/// `target/nginx_ref/src/mail/ngx_mail_smtp_handler.c:38-49`.
+const SMTP_INVALID_COMMAND: &str = "500 5.5.1 Invalid command\r\n";
+const SMTP_INVALID_ARGUMENT: &str = "501 5.5.4 Invalid argument\r\n";
+/// RFC 4954 §4: отмена продолжения AUTH строкой `*` — 501.
+/// В nginx 1.27.0 такой отмены нет (там `*` не декодируется как base64 и
+/// даёт 500 Invalid command); это осознанное расширение SMTP-клиента.
+const SMTP_AUTH_CANCELLED: &str = "501 5.7.0 Authentication cancelled\r\n";
+/// Фиксированный reject nginr после неуспешного auth_http (M3 не меняет).
+const SMTP_AUTH_REJECT: &str = "535 nginr\r\n";
+const SMTP_INTERNAL_ERROR: &str = "451 4.3.2 Internal server error\r\n";
 
 pub(super) fn smtp_greeting(name: Option<&str>) -> String {
     match name {
@@ -96,16 +110,42 @@ where
 {
     let mut parts = rest.split_whitespace();
     let Some(mechanism) = parts.next() else {
-        return fail_line(io, state, session, "501 nginr\r\n").await;
+        return fail_line(io, state, session, SMTP_INVALID_ARGUMENT).await;
     };
     let initial = parts.next().map(str::to_string);
-    if parts.next().is_some() {
-        return fail_line(io, state, session, "501 nginr\r\n").await;
-    }
+    let extra = parts.next().is_some();
     match mechanism.to_ascii_uppercase().as_str() {
-        "LOGIN" => smtp_login(io, initial, session, peer, shutdown, state).await,
-        "PLAIN" => smtp_plain(io, initial, session, peer, shutdown, state).await,
-        _ => fail_line(io, state, session, "504 nginr\r\n").await,
+        // nginx (ngx_mail_parse.c:903-975, ngx_mail_smtp_handler.c:681-700):
+        // PLAIN и LOGIN принимаются независимо от битов маски; `smtp_auth`
+        // управляет только рекламой. Лишний аргумент — invalid command.
+        "LOGIN" if !extra => smtp_login(io, initial, session, peer, shutdown, state).await,
+        "PLAIN" if !extra => smtp_plain(io, initial, session, peer, shutdown, state).await,
+        // CRAM-MD5: ровно один аргумент, initial-response запрещён.
+        "CRAM-MD5" if initial.is_none() && !extra => {
+            smtp_cram_md5(io, session, peer, shutdown, state).await
+        }
+        "EXTERNAL" if !extra => smtp_external(io, initial, session, peer, shutdown, state).await,
+        _ => fail_line(io, state, session, SMTP_INVALID_COMMAND).await,
+    }
+}
+
+/// Строка-продолжение AUTH (LOGIN/PLAIN/CRAM-MD5/EXTERNAL). `*` — отмена по
+/// RFC 4954; закрытие клиента, `TooLong`, таймаут и shutdown возвращают
+/// готовый `Action::Stop`, как и у обычных команд.
+enum AuthLine {
+    Line(String),
+    Cancelled,
+    Stop(Action),
+}
+
+async fn read_auth_line<S>(io: &mut S, session: &Session, shutdown: &CancellationToken) -> AuthLine
+where
+    S: AsyncRead + Unpin,
+{
+    match read_command(io, session.command_timeout, shutdown).await {
+        Command::Line(line) if line == "*" => AuthLine::Cancelled,
+        Command::Line(line) => AuthLine::Line(line),
+        Command::TooLong(end) | Command::End(end) => AuthLine::Stop(Action::Stop(end)),
     }
 }
 
@@ -125,37 +165,38 @@ where
     } else if !send(io, "334 VXNlcm5hbWU6\r\n", session.command_timeout).await {
         return Action::Stop(End::error("io"));
     } else {
-        let line = match read_command(io, session.command_timeout, shutdown).await {
-            Command::Line(line) => line,
-            Command::TooLong(end) | Command::End(end) => return Action::Stop(end),
+        let line = match read_auth_line(io, session, shutdown).await {
+            AuthLine::Line(line) => line,
+            AuthLine::Cancelled => return fail_line(io, state, session, SMTP_AUTH_CANCELLED).await,
+            AuthLine::Stop(action) => return action,
         };
         line
     };
     let Some(user) = crate::access::base64_decode(&user_b64).and_then(|bytes| utf8_clean(&bytes))
     else {
-        return fail_line(io, state, session, "535 nginr\r\n").await;
+        return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
     };
     if !send(io, "334 UGFzc3dvcmQ6\r\n", session.command_timeout).await {
         return Action::Stop(End::error("io"));
     }
-    let pass_b64 = match read_command(io, session.command_timeout, shutdown).await {
-        Command::Line(line) => line,
-        Command::TooLong(end) | Command::End(end) => return Action::Stop(end),
+    let pass_b64 = match read_auth_line(io, session, shutdown).await {
+        AuthLine::Line(line) => line,
+        AuthLine::Cancelled => return fail_line(io, state, session, SMTP_AUTH_CANCELLED).await,
+        AuthLine::Stop(action) => return action,
     };
     let Some(pass) = crate::access::base64_decode(&pass_b64).and_then(|bytes| utf8_clean(&bytes))
     else {
-        return fail_line(io, state, session, "535 nginr\r\n").await;
+        return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
     };
-    let attempt = Attempt {
-        prelude: format!("AUTH LOGIN\r\n{user_b64}\r\n{pass_b64}\r\n").into_bytes(),
-        method: AuthMethod::Plain,
+    let attempt = Attempt::plain(
+        format!("AUTH LOGIN\r\n{user_b64}\r\n{pass_b64}\r\n").into_bytes(),
         user,
         pass,
-        protocol: "smtp",
-        client_cert_pem: state.client_cert_pem.clone(),
-        local_addr: state.local_addr,
-    };
-    login(io, session, peer, shutdown, attempt, "535 nginr\r\n").await
+        "smtp",
+        state.client_cert_pem.clone(),
+        state.local_addr,
+    );
+    login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
 }
 
 pub(super) async fn smtp_plain<S>(
@@ -174,25 +215,222 @@ where
     } else if !send(io, "334\r\n", session.command_timeout).await {
         return Action::Stop(End::error("io"));
     } else {
-        let line = match read_command(io, session.command_timeout, shutdown).await {
-            Command::Line(line) => line,
-            Command::TooLong(end) | Command::End(end) => return Action::Stop(end),
+        let line = match read_auth_line(io, session, shutdown).await {
+            AuthLine::Line(line) => line,
+            AuthLine::Cancelled => return fail_line(io, state, session, SMTP_AUTH_CANCELLED).await,
+            AuthLine::Stop(action) => return action,
         };
         line
     };
     let Some((user, pass)) = decode_plain(&raw) else {
-        return fail_line(io, state, session, "535 nginr\r\n").await;
+        return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
     };
-    let attempt = Attempt {
-        prelude: format!("AUTH PLAIN {raw}\r\n").into_bytes(),
-        method: AuthMethod::Plain,
+    let attempt = Attempt::plain(
+        format!("AUTH PLAIN {raw}\r\n").into_bytes(),
         user,
         pass,
+        "smtp",
+        state.client_cert_pem.clone(),
+        state.local_addr,
+    );
+    login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
+}
+
+/// `AUTH CRAM-MD5` (ngx_mail_smtp_handler.c:702-721):
+/// - только при бите `cram-md5`; иначе 500 Invalid command;
+/// - initial-response запрещён (ровно один аргумент);
+/// - challenge `334 <base64(salt)>`, salt без CRLF;
+/// - ответ `base64(login SP 32-hex)`, method `cram-md5`, Auth-Pass = digest,
+///   Auth-Salt = salt; effective backend passwd до override отсутствует.
+pub(super) async fn smtp_cram_md5<S>(
+    io: &mut S,
+    session: &Session,
+    peer: SocketAddr,
+    shutdown: &CancellationToken,
+    state: &mut State,
+) -> Action
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if session.smtp_auth & MAIL_AUTH_CRAM_MD5 == 0 {
+        return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
+    }
+    // Один salt на соединение (как nginx s->salt): повторный AUTH CRAM-MD5
+    // после невалидного ответа получает тот же challenge.
+    let Some(salt) = smtp_cram_salt(state, session) else {
+        let _ = send(io, SMTP_INTERNAL_ERROR, session.command_timeout).await;
+        return Action::Stop(End::error("random"));
+    };
+    let challenge = crate::access::base64_encode(salt.as_bytes());
+    if !send(io, &format!("334 {challenge}\r\n"), session.command_timeout).await {
+        return Action::Stop(End::error("io"));
+    }
+    let raw = match read_auth_line(io, session, shutdown).await {
+        AuthLine::Line(line) => line,
+        AuthLine::Cancelled => return fail_line(io, state, session, SMTP_AUTH_CANCELLED).await,
+        AuthLine::Stop(action) => return action,
+    };
+    let Some((user, digest)) = decode_cram_md5(&raw) else {
+        return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
+    };
+    // Prelude — реальный обмен клиента; до M7 backend получает CRAM-команду
+    // с чужим salt (известное ограничение, не parity для реального backend).
+    let attempt = Attempt {
+        prelude: format!("AUTH CRAM-MD5\r\n{raw}\r\n").into_bytes(),
+        method: AuthMethod::CramMd5,
+        user: user.clone(),
+        pass: digest,
+        salt: Some(salt),
+        login: user,
+        passwd: None,
         protocol: "smtp",
         client_cert_pem: state.client_cert_pem.clone(),
         local_addr: state.local_addr,
     };
-    login(io, session, peer, shutdown, attempt, "535 nginr\r\n").await
+    login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
+}
+
+/// `AUTH EXTERNAL [initial]` (ngx_mail_smtp_handler.c:723-733,
+/// ngx_mail_handler.c:722-753): только при бите `external`; без initial —
+/// `334 VXNlcm5hbWU6`, затем base64 authzid; method `external`, pass пустой,
+/// Auth-Pass пуст, Auth-Salt не шлётся.
+pub(super) async fn smtp_external<S>(
+    io: &mut S,
+    initial: Option<String>,
+    session: &Session,
+    peer: SocketAddr,
+    shutdown: &CancellationToken,
+    state: &mut State,
+) -> Action
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if session.smtp_auth & MAIL_AUTH_EXTERNAL == 0 {
+        return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
+    }
+    let raw = if let Some(initial) = initial {
+        initial
+    } else if !send(io, "334 VXNlcm5hbWU6\r\n", session.command_timeout).await {
+        return Action::Stop(End::error("io"));
+    } else {
+        match read_auth_line(io, session, shutdown).await {
+            AuthLine::Line(line) => line,
+            AuthLine::Cancelled => return fail_line(io, state, session, SMTP_AUTH_CANCELLED).await,
+            AuthLine::Stop(action) => return action,
+        }
+    };
+    let Some(authzid) = crate::access::base64_decode(&raw).and_then(|bytes| utf8_clean(&bytes))
+    else {
+        return fail_line(io, state, session, SMTP_INVALID_COMMAND).await;
+    };
+    let attempt = Attempt {
+        prelude: format!("AUTH EXTERNAL\r\n{raw}\r\n").into_bytes(),
+        method: AuthMethod::External,
+        user: authzid.clone(),
+        pass: String::new(),
+        salt: None,
+        login: authzid,
+        passwd: None,
+        protocol: "smtp",
+        client_cert_pem: state.client_cert_pem.clone(),
+        local_addr: state.local_addr,
+    };
+    login(io, session, peer, shutdown, attempt, SMTP_AUTH_REJECT).await
+}
+
+/// Разбор ответа CRAM-MD5: base64(`login SP 32-hex`). После декодирования
+/// требуем UTF-8/печатаемый ASCII (`utf8_clean`/`header_safe`), ровно один
+/// пробел-разделитель и digest строго из 32 ASCII hex (nginx проверяет только
+/// длину 32; проверка hex — требование §5 контракта).
+fn decode_cram_md5(raw: &str) -> Option<(String, String)> {
+    let bytes = crate::access::base64_decode(raw)?;
+    let text = utf8_clean(&bytes)?;
+    let (login, digest) = text.split_once(' ')?;
+    if digest.len() != 32 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((login.to_string(), digest.to_string()))
+}
+
+/// Salt/challenge CRAM-MD5 на CSPRNG: `<random.time@server_name>`, без CRLF
+/// (как `ngx_mail_salt`, ngx_mail_handler.c:480-497, но random — из
+/// `ring::rand::SystemRandom`, а не ngx_random). Ленивый, один на соединение.
+///
+/// `State.pop3_salt` — временный общий per-connection слот соли (его уже
+/// использует IMAP в imap.rs); SMTP-сессия не исполняет POP3-команд, поэтому
+/// пересечения нет. При появлении нейтрального `smtp_salt`/`auth_salt` в
+/// `State` (protocol.rs — зона lead'а) достаточно заменить обращения здесь.
+fn smtp_cram_salt(state: &mut State, session: &Session) -> Option<String> {
+    if let Some(salt) = &state.pop3_salt {
+        return Some(salt.clone());
+    }
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut random = [0u8; 16];
+    SystemRandom::new().fill(&mut random).ok()?;
+    let mut nonce = String::with_capacity(32);
+    for byte in random {
+        use std::fmt::Write as _;
+        write!(&mut nonce, "{byte:02x}").ok()?;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let name = smtp_server_name(session);
+    let name = if !name.is_empty() && header_safe(name) {
+        name
+    } else {
+        "nginr"
+    };
+    let salt = format!("<{nonce}.{now}@{name}>");
+    state.pop3_salt = Some(salt.clone());
+    Some(salt)
+}
+
+/// HMAC-MD5 (RFC 2104) на `md-5`: блок 64 байта, ключ длиннее блока сначала
+/// хешируется. Нужен для проверки CRAM-MD5 (в тестах и auth_http-стороне);
+/// сами credentials/digest нигде не логируются.
+#[cfg(test)]
+pub(super) fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
+    const BLOCK: usize = 64;
+    let mut block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        block[..16].copy_from_slice(&md5_bytes(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Md5::new();
+    inner.update(block.map(|byte| byte ^ 0x36));
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Md5::new();
+    outer.update(block.map(|byte| byte ^ 0x5c));
+    outer.update(inner_hash.as_slice());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(outer.finalize().as_slice());
+    out
+}
+
+#[cfg(test)]
+fn md5_bytes(data: &[u8]) -> [u8; 16] {
+    let mut hasher = Md5::new();
+    hasher.update(data);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(hasher.finalize().as_slice());
+    out
+}
+
+/// Ожидаемый CRAM-MD5 digest: HMAC-MD5(password, salt) в lowercase hex
+/// (32 символа) — ровно то, что клиент присылает в `login SP digest`.
+#[cfg(test)]
+pub(super) fn cram_md5_hex(password: &str, salt: &str) -> String {
+    let digest = hmac_md5(password.as_bytes(), salt.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn smtp_server_name(session: &Session) -> &str {

@@ -7,6 +7,9 @@ pub(super) struct State {
     pub(super) hello: bool,
     pub(super) pop_user: Option<String>,
     pub(super) pop_line: Option<String>,
+    /// Salt POP3, сгенерированный для greeting этого соединения. Переживает
+    /// STARTTLS: тот же challenge используется для APOP/AUTH CRAM-MD5.
+    pub(super) pop3_salt: Option<String>,
     /// PEM листового сертификата, предъявленного клиентом в TLS этого
     /// соединения (доступен только при `ssl_verify_client on|optional`).
     pub(super) client_cert_pem: Option<Vec<u8>>,
@@ -17,10 +20,11 @@ pub(super) struct State {
 /// Адреса клиентской стороны одного соединения. Effective `peer` уже
 /// учитывает доверенный входной PROXY protocol M1; `local_addr` — адрес
 /// listener'а, который M2 переносит в `Attempt` для исходящего PROXY v1.
-#[derive(Clone, Copy)]
 pub(super) struct MailClient {
     pub(super) peer: SocketAddr,
     pub(super) local_addr: Option<SocketAddr>,
+    /// Один POP3 challenge на всё соединение, включая продолжение после STARTTLS.
+    pub(super) pop3_salt: Option<String>,
 }
 
 pub(super) enum Command {
@@ -45,7 +49,7 @@ pub(super) async fn talk<S>(
     secure: bool,
     greet: bool,
     session: &Session,
-    client: MailClient,
+    client: &mut MailClient,
     shutdown: &CancellationToken,
     client_cert_pem: Option<Vec<u8>>,
 ) -> Talk
@@ -97,6 +101,7 @@ where
         let mut greeting = trace::start_child("mail.greeting", SpanKind::Internal);
         let greeting_text = match session.protocol {
             Protocol::Smtp => smtp_greeting(session.server_name.as_deref()),
+            Protocol::Pop3 => pop3_greeting(session, &mut client.pop3_salt),
             other => other.greeting().to_string(),
         };
         let sent = send(io, &greeting_text, session.command_timeout).await;
@@ -114,6 +119,7 @@ where
         hello: false,
         pop_user: None,
         pop_line: None,
+        pop3_salt: client.pop3_salt.clone(),
         client_cert_pem,
         local_addr: client.local_addr,
     };

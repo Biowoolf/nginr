@@ -715,6 +715,9 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         method: AuthMethod::Plain,
         user: "alice".into(),
         pass: "secret".into(),
+        salt: None,
+        login: "alice".into(),
+        passwd: Some("secret".into()),
         protocol: "smtp",
         client_cert_pem: None,
         local_addr: Some("127.0.0.1:2525".parse().unwrap()),
@@ -5822,7 +5825,15 @@ async fn pop3_auth_mask_controls_sasl_and_apop_is_not_sasl() {
     ] {
         let running = Running::boot(&mail_conf("pop3", lab.auth_addr, directive)).await;
         let mut client = TcpStream::connect(running.addr).await.unwrap();
-        assert_eq!(read_line(&mut client).await, "+OK nginr");
+        let greeting = read_line(&mut client).await;
+        if directive.contains("apop") || directive.contains("cram-md5") {
+            assert!(
+                greeting.starts_with("+OK nginr <") && greeting.ends_with(">"),
+                "{directive}: greeting без salt: {greeting}"
+            );
+        } else {
+            assert_eq!(greeting, "+OK nginr", "{directive}");
+        }
         client.write_all(b"CAPA\r\n").await.unwrap();
         let reply = read_dot_reply(&mut client).await;
         assert_eq!(
@@ -5916,6 +5927,9 @@ fn mail_auth_method_names_and_request_escaping_match_nginx() {
         method: AuthMethod::Plain,
         user: "a b%c".into(),
         pass: "p+a s%".into(),
+        salt: None,
+        login: "a b%c".into(),
+        passwd: Some("p+a s%".into()),
         protocol: "imap",
         client_cert_pem: None,
         local_addr: None,
@@ -5928,5 +5942,115 @@ fn mail_auth_method_names_and_request_escaping_match_nginx() {
     assert!(
         !text.contains("a b%c") && !text.contains("p+a s%"),
         "{text}"
+    );
+}
+
+#[tokio::test]
+async fn mail_auth_http_overrides_effective_credentials_and_sends_salt() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_loop = Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+                match timeout(Duration::from_secs(2), socket.read(&mut byte)).await {
+                    Ok(Ok(1)) => buf.push(byte[0]),
+                    _ => break,
+                }
+            }
+            requests_loop
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            let response = if index == 0 {
+                "HTTP/1.1 200 OK\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 2525\r\nAuth-User: ignored-user\r\nAuth-User: backend-user\r\nAuth-Pass: ignored-pass\r\nAuth-Pass: backend-pass\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 2525\r\nConnection: close\r\n\r\n"
+            };
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let config = load_ok(&format!(
+        "events {{ worker_connections 8; }} mail {{ auth_http http://{auth_addr}/auth; server {{ listen 127.0.0.1:9; protocol smtp; }} }}\n"
+    ));
+    let session = &config.mail.doors[0].session;
+    let shutdown = CancellationToken::new();
+    let plain = Attempt::plain(
+        b"PRELUDE1".to_vec(),
+        "client".into(),
+        "clientpass".into(),
+        "smtp",
+        None,
+        None,
+    );
+    let first = auth_exchange(
+        session,
+        "127.0.0.1:12345".parse().unwrap(),
+        &plain,
+        &shutdown,
+    )
+    .await;
+    assert_eq!(first.error_kind, None);
+    assert_eq!(first.backend, Some("127.0.0.1:2525".parse().unwrap()));
+    assert_eq!(first.login.as_deref(), Some("backend-user"));
+    assert_eq!(first.passwd.as_deref(), Some("backend-pass"));
+
+    let cram = Attempt {
+        prelude: b"PRELUDE2".to_vec(),
+        method: AuthMethod::CramMd5,
+        user: "client".into(),
+        pass: "clientpass".into(),
+        salt: Some("c2FsdA==".into()),
+        login: "client".into(),
+        passwd: None,
+        protocol: "smtp",
+        client_cert_pem: None,
+        local_addr: None,
+    };
+    let second = auth_exchange(
+        session,
+        "127.0.0.1:12345".parse().unwrap(),
+        &cram,
+        &shutdown,
+    )
+    .await;
+    assert_eq!(second.error_kind, None);
+    assert_eq!(second.backend, Some("127.0.0.1:2525".parse().unwrap()));
+    assert_eq!(
+        second.login.as_deref(),
+        Some("client"),
+        "без Auth-User остаётся исходный effective login"
+    );
+    assert_eq!(
+        second.passwd, None,
+        "без Auth-Pass неplain-метод не получает digest/пароль как effective passwd"
+    );
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let captured = requests
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[0].contains("\r\nAuth-Method: plain\r\n")
+            && !captured[0].contains("Auth-Salt:")
+            && captured[0].contains("\r\nAuth-User: client\r\n")
+            && captured[0].contains("\r\nAuth-Pass: clientpass\r\n"),
+        "{}",
+        captured[0]
+    );
+    assert!(
+        captured[1].contains("\r\nAuth-Method: cram-md5\r\n")
+            && captured[1].contains("\r\nAuth-Salt: c2FsdA==\r\n")
+            && captured[1].contains("\r\nAuth-User: client\r\n"),
+        "{}",
+        captured[1]
     );
 }
