@@ -246,6 +246,7 @@ pub(super) fn client_config(spec: &Spec, verify: bool) -> Result<ClientConfig, S
         ciphers: spec.ciphers.clone(),
         crl: spec.crl.clone(),
         http2: true,
+        alpn: None,
         owner: crate::tls::TlsClientOwner::Grpc,
     })
 }

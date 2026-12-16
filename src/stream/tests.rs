@@ -420,9 +420,9 @@ async fn unix_listen_and_proxy_pass_forward_bytes() {
 #[test]
 fn unready_directive_fails_load() {
     let err = load_err(&stream_conf(
-        "server { listen 127.0.0.1:9; proxy_ssl on; proxy_pass 127.0.0.1:9; }\n",
+        "server { listen 127.0.0.1:9; proxy_download_rate 0; proxy_pass 127.0.0.1:9; }\n",
     ));
-    assert!(err.contains("proxy_ssl"), "{err}");
+    assert!(err.contains("proxy_download_rate"), "{err}");
     assert!(err.contains("ещё не принимается"), "{err}");
 }
 
@@ -471,6 +471,8 @@ async fn trace_stream_session_children_are_safe() {
         proxy_protocol: spec.proxy_protocol,
         preread: spec.preread,
         seats: Arc::new(spec.seats),
+        tls: None,
+        handshake_timeout: Duration::from_secs(60),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -903,4 +905,1015 @@ async fn udp_return_expands_variables_without_upstream() {
         "access denied must not answer a datagram"
     );
     denied.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// P2-04a: stream TLS termination (`listen ... ssl`) and `proxy_ssl` upstream.
+
+use std::path::{Path, PathBuf};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::RootCertStore;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+fn tls_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+struct Ca {
+    params: rcgen::CertificateParams,
+    key: rcgen::KeyPair,
+    pem: PathBuf,
+    der: CertificateDer<'static>,
+}
+
+fn make_ca(dir: &Path, stem: &str) -> Ca {
+    let mut params = rcgen::CertificateParams::new(vec![format!("{stem}.test")]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let pem = dir.join(format!("{stem}.ca.pem"));
+    std::fs::write(&pem, cert.pem()).unwrap();
+    Ca {
+        der: CertificateDer::from(cert.der().to_vec()),
+        params,
+        key,
+        pem,
+    }
+}
+
+fn issue_server(
+    ca: &Ca,
+    dir: &Path,
+    stem: &str,
+    names: &[&str],
+) -> (PathBuf, PathBuf, CertificateDer<'static>) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let issuer = rcgen::Issuer::from_params(&ca.params, &ca.key);
+    let cert = params.signed_by(&key, &issuer).unwrap();
+    let cert_path = dir.join(format!("{stem}.cert.pem"));
+    let key_path = dir.join(format!("{stem}.key.pem"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    (
+        cert_path,
+        key_path,
+        CertificateDer::from(cert.der().to_vec()),
+    )
+}
+
+fn self_signed_server(
+    dir: &Path,
+    stem: &str,
+    names: &[&str],
+) -> (PathBuf, PathBuf, CertificateDer<'static>) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let cert_path = dir.join(format!("{stem}.cert.pem"));
+    let key_path = dir.join(format!("{stem}.key.pem"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    (
+        cert_path,
+        key_path,
+        CertificateDer::from(cert.der().to_vec()),
+    )
+}
+
+struct ClientIdentity {
+    der: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+}
+
+fn issue_client_identity(ca: &Ca, dir: &Path, stem: &str, serial: Option<u64>) -> ClientIdentity {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![format!("{stem}.client")]).unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    params.serial_number = serial.map(rcgen::SerialNumber::from);
+    let issuer = rcgen::Issuer::from_params(&ca.params, &ca.key);
+    let cert = params.signed_by(&key, &issuer).unwrap();
+    let cert_path = dir.join(format!("{stem}.client.cert.pem"));
+    let key_path = dir.join(format!("{stem}.client.key.pem"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    ClientIdentity {
+        der: CertificateDer::from(cert.der().to_vec()),
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        cert_path,
+        key_path,
+    }
+}
+
+fn make_crl(ca: &Ca, dir: &Path, revoked: Option<u64>) -> PathBuf {
+    let issuer = rcgen::Issuer::from_params(&ca.params, &ca.key);
+    let revoked_certs = revoked
+        .map(|serial| rcgen::RevokedCertParams {
+            serial_number: rcgen::SerialNumber::from(serial),
+            revocation_time: rcgen::date_time_ymd(2025, 1, 1),
+            reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+            invalidity_date: None,
+        })
+        .into_iter()
+        .collect();
+    let params = rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2025, 1, 1),
+        next_update: rcgen::date_time_ymd(2035, 1, 1),
+        crl_number: rcgen::SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs,
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    };
+    let crl = params.signed_by(&issuer).unwrap();
+    let path = dir.join("ca.crl.pem");
+    std::fs::write(&path, crl.pem().unwrap()).unwrap();
+    path
+}
+
+fn roots_of(ders: &[&CertificateDer<'static>]) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    for der in ders {
+        roots.add((*der).clone()).unwrap();
+    }
+    roots
+}
+
+fn tls_client_config(
+    roots: RootCertStore,
+    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    alpn: &[&[u8]],
+) -> Arc<rustls::ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut config = match identity {
+        Some((certs, key)) => builder.with_client_auth_cert(certs, key).unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = alpn.iter().map(|item| item.to_vec()).collect();
+    Arc::new(config)
+}
+
+async fn tls_dial(
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    name: &str,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(addr).await?;
+    let connector = TlsConnector::from(config);
+    let name = ServerName::try_from(name.to_string())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "server name"))?;
+    match timeout(Duration::from_secs(3), connector.connect(name, tcp)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tls handshake timeout",
+        )),
+    }
+}
+
+async fn echo_over_tls(
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    name: &str,
+    payload: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut stream = tls_dial(addr, config, name).await?;
+    stream.write_all(payload).await?;
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), stream.read_exact(&mut got))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "echo timeout"))??;
+    Ok(got)
+}
+
+/// Проверка отказа TLS до приложения. В TLS 1.3 клиент может завершить свою
+/// половину рукопожатия раньше, чем получит alert сервера (например,
+/// `ssl_verify_client on` без сертификата), поэтому после dial пробуем
+/// прочитать данные: отказ = ошибка/EOF, а не успешный обмен.
+async fn tls_rejected(addr: SocketAddr, config: Arc<rustls::ClientConfig>, name: &str) -> bool {
+    match tls_dial(addr, config, name).await {
+        Err(_) => true,
+        Ok(mut stream) => {
+            let _ = stream.write_all(b"probe").await;
+            let mut buf = [0u8; 32];
+            matches!(
+                timeout(Duration::from_secs(2), stream.read(&mut buf)).await,
+                Ok(Ok(0)) | Ok(Err(_))
+            )
+        }
+    }
+}
+
+/// Простой TLS-эхо backend: запоминает SNI/ALPN и принятые байты для
+/// проверки `proxy_ssl_*` (никогда не отдаёт их вне своего теста).
+struct TlsEcho {
+    addr: SocketAddr,
+    hits: Arc<AtomicU32>,
+    bytes: Arc<Mutex<Vec<u8>>>,
+    sni: Arc<Mutex<Vec<Option<String>>>>,
+    alpn: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TlsEcho {
+    async fn start(config: Arc<rustls::ServerConfig>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let sni = Arc::new(Mutex::new(Vec::new()));
+        let alpn = Arc::new(Mutex::new(Vec::new()));
+        let stop = CancellationToken::new();
+        let stop_task = stop.clone();
+        let hits_task = Arc::clone(&hits);
+        let bytes_task = Arc::clone(&bytes);
+        let sni_task = Arc::clone(&sni);
+        let alpn_task = Arc::clone(&alpn);
+        let task = tokio::spawn(async move {
+            let acceptor = TlsAcceptor::from(config);
+            loop {
+                let accepted = tokio::select! {
+                    () = stop_task.cancelled() => break,
+                    result = listener.accept() => result,
+                };
+                let Ok((socket, _)) = accepted else {
+                    break;
+                };
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let bytes_task = Arc::clone(&bytes_task);
+                let sni_task = Arc::clone(&sni_task);
+                let alpn_task = Arc::clone(&alpn_task);
+                tokio::spawn(async move {
+                    let Ok(Ok(mut tls)) =
+                        timeout(Duration::from_secs(3), acceptor.accept(socket)).await
+                    else {
+                        return;
+                    };
+                    sni_task
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(tls.get_ref().1.server_name().map(str::to_string));
+                    alpn_task
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(tls.get_ref().1.alpn_protocol().map(|item| item.to_vec()));
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match timeout(Duration::from_secs(2), tls.read(&mut buf)).await {
+                            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                            Ok(Ok(n)) => {
+                                bytes_task
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner())
+                                    .extend_from_slice(&buf[..n]);
+                                if tls.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            hits,
+            bytes,
+            sni,
+            alpn,
+            stop,
+            task,
+        }
+    }
+
+    fn captured(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    async fn shutdown(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+    }
+}
+
+fn backend_tls_config(
+    ca: &Ca,
+    dir: &Path,
+    stem: &str,
+    client_ca: Option<&Ca>,
+    alpn: Vec<Vec<u8>>,
+) -> Arc<rustls::ServerConfig> {
+    let (cert, key, _) = issue_server(ca, dir, stem, &["backend.test"]);
+    let setup = crate::tls::build(crate::tls::TlsRequest {
+        identities: vec![crate::tls::Identity {
+            names: vec!["backend.test".to_string()],
+            default: true,
+            cert,
+            key,
+        }],
+        tls12: true,
+        tls13: true,
+        client_ca: client_ca.map(|ca| ca.pem.clone()),
+        trusted_ca: None,
+        verify_client: if client_ca.is_some() {
+            crate::tls::ClientVerify::On
+        } else {
+            crate::tls::ClientVerify::Off
+        },
+        crl: None,
+        http2: false,
+        alpn: Some(alpn),
+        ciphers: None,
+        prefer_server_ciphers: false,
+        curves: crate::tls::CurveChoice::Auto,
+        sessions: crate::tls::SessionSettings::default(),
+    })
+    .unwrap();
+    setup.config
+}
+
+fn load_config(text: &str) -> crate::config::Config {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    crate::config::load(&path).unwrap()
+}
+
+#[tokio::test]
+async fn stream_tls_terminates_and_proxies_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "server-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "front", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nproxy_pass {};\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let config = tls_client_config(roots_of(&[&ca.der]), None, &[]);
+    let got = echo_over_tls(running.addr, config, "localhost", b"stream-tls-roundtrip")
+        .await
+        .unwrap();
+    assert_eq!(got, b"stream-tls-roundtrip");
+    assert!(echo.hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(echo.captured(), b"stream-tls-roundtrip");
+
+    // Открытый текст на TLS-порт не должен дойти до backend.
+    let hits_before = echo.hits.load(Ordering::SeqCst);
+    let mut plain = TcpStream::connect(running.addr).await.unwrap();
+    plain.write_all(b"plaintext-not-tls").await.unwrap();
+    let mut buf = [0u8; 256];
+    let read = timeout(Duration::from_secs(2), plain.read(&mut buf)).await;
+    let n = match read {
+        Ok(Ok(n)) => n,
+        Ok(Err(_)) => 0,
+        Err(_) => panic!("plaintext session on ssl port was not closed"),
+    };
+    assert!(!buf[..n].windows(8).any(|window| window == b"plaintext"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(echo.hits.load(Ordering::SeqCst), hits_before);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_tls_return_sends_string_after_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "return-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "return", &["localhost"]);
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nreturn \"tls-return-$server_name\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key)
+    ));
+    let running = Running::boot(&text).await;
+    let mut stream = tls_dial(
+        running.addr,
+        tls_client_config(roots_of(&[&ca.der]), None, &[]),
+        "localhost",
+    )
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), stream.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"tls-return-localhost");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn stream_tls_sni_selects_certificate_and_server() {
+    let dir = tempfile::tempdir().unwrap();
+    // У alpha есть SAN unknown.example: так проверяется fallback на
+    // default_server при неизвестном SNI (клиент всё ещё сверяет имя).
+    let (alpha_cert, alpha_key, alpha_der) =
+        self_signed_server(dir.path(), "alpha", &["alpha.example", "unknown.example"]);
+    let (beta_cert, beta_key, beta_der) = self_signed_server(dir.path(), "beta", &["beta.example"]);
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl default_server;\nserver_name alpha.example;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nreturn \"alpha\";\n}}\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name beta.example;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nreturn \"beta\";\n}}\n",
+        tls_path(&alpha_cert),
+        tls_path(&alpha_key),
+        tls_path(&beta_cert),
+        tls_path(&beta_key)
+    ));
+    let running = Running::boot(&text).await;
+    let roots = roots_of(&[&alpha_der, &beta_der]);
+    for (sni, expected_cert, expected_body) in [
+        ("alpha.example", &alpha_der, "alpha"),
+        ("beta.example", &beta_der, "beta"),
+        ("unknown.example", &alpha_der, "alpha"),
+    ] {
+        let mut stream = tls_dial(
+            running.addr,
+            tls_client_config(roots.clone(), None, &[]),
+            sni,
+        )
+        .await
+        .unwrap();
+        let leaves = stream.get_ref().1.peer_certificates().unwrap();
+        assert_eq!(leaves[0].as_ref(), expected_cert.as_ref(), "SNI {sni}");
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(3), stream.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, expected_body.as_bytes(), "seat for SNI {sni}");
+    }
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn stream_tls_verify_client_on_optional_and_crl() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "mtls-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "mtls", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let good = issue_client_identity(&ca, dir.path(), "good", Some(4002));
+    let revoked = issue_client_identity(&ca, dir.path(), "revoked", Some(4001));
+    let crl = make_crl(&ca, dir.path(), Some(4001));
+    let base = format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_trusted_certificate \"{}\";\nproxy_pass {};\n",
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&ca.pem),
+        echo.addr
+    );
+
+    // on: без сертификата и с чужим сертификатом рукопожатие падает до backend.
+    let text = stream_conf(&format!("{base}ssl_verify_client on;\n}}\n"));
+    let running = Running::boot(&text).await;
+    let roots = roots_of(&[&ca.der]);
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(roots.clone(), None, &[]),
+            "localhost",
+        )
+        .await,
+        "verify_client on accepted anonymous"
+    );
+    let stranger = {
+        let other = make_ca(dir.path(), "other-ca");
+        issue_client_identity(&other, dir.path(), "stranger", None)
+    };
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(
+                roots.clone(),
+                Some((vec![stranger.der.clone()], stranger.key.clone_key())),
+                &[],
+            ),
+            "localhost",
+        )
+        .await,
+        "verify_client on accepted a foreign CA"
+    );
+    assert_eq!(echo.hits.load(Ordering::SeqCst), 0);
+    // Валидный mTLS-клиент проходит и данные идут в обе стороны.
+    let got = echo_over_tls(
+        running.addr,
+        tls_client_config(
+            roots.clone(),
+            Some((vec![good.der.clone()], good.key.clone_key())),
+            &[],
+        ),
+        "localhost",
+        b"mtls-required",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, b"mtls-required");
+    running.stop().await;
+
+    // optional: анонимный клиент допускается, но невалидный сертификат — нет.
+    let text = stream_conf(&format!("{base}ssl_verify_client optional;\n}}\n"));
+    let running = Running::boot(&text).await;
+    let got = echo_over_tls(
+        running.addr,
+        tls_client_config(roots.clone(), None, &[]),
+        "localhost",
+        b"mtls-optional",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, b"mtls-optional");
+    assert_eq!(echo.captured(), b"mtls-requiredmtls-optional");
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(
+                roots.clone(),
+                Some((vec![stranger.der.clone()], stranger.key.clone_key())),
+                &[],
+            ),
+            "localhost",
+        )
+        .await,
+        "optional accepted a foreign CA"
+    );
+    running.stop().await;
+
+    // CRL: отозванный валидный-по-цепочке клиент отвергается.
+    let text = stream_conf(&format!(
+        "{base}ssl_verify_client on;\nssl_crl \"{}\";\n}}\n",
+        tls_path(&crl)
+    ));
+    let running = Running::boot(&text).await;
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(
+                roots,
+                Some((vec![revoked.der.clone()], revoked.key.clone_key())),
+                &[],
+            ),
+            "localhost",
+        )
+        .await,
+        "revoked client was accepted"
+    );
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_tls_handshake_timeout_closes_without_backend_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "timeout-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "timeout", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_handshake_timeout 200ms;\nproxy_pass {};\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let started = Instant::now();
+    let mut buf = [0u8; 64];
+    let read = timeout(Duration::from_secs(2), client.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "stalled handshake was not closed: {read:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(echo.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_proxy_ssl_verifies_upstream_and_sends_sni() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "backend-ca");
+    let backend = TlsEcho::start(backend_tls_config(
+        &ca,
+        dir.path(),
+        "backend",
+        None,
+        Vec::new(),
+    ))
+    .await;
+    let text = stream_conf(&format!(
+        "proxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\nproxy_ssl_name backend.test;\nproxy_ssl_server_name on;\nserver {{\nlisten 127.0.0.1:0;\nproxy_pass {};\n}}\n",
+        tls_path(&ca.pem),
+        backend.addr
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let payload = b"encrypted-upstream";
+    client.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(backend.captured(), payload);
+    assert_eq!(
+        backend.sni.lock().unwrap_or_else(|err| err.into_inner())[0].as_deref(),
+        Some("backend.test")
+    );
+    // Без proxy_ssl_alpn клиент stream не предлагает HTTP ALPN.
+    assert!(backend.alpn.lock().unwrap_or_else(|err| err.into_inner())[0].is_none());
+    running.stop().await;
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_proxy_ssl_rejects_wrong_name_and_untrusted_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "reject-ca");
+    let other = make_ca(dir.path(), "wrong-ca");
+    let backend = TlsEcho::start(backend_tls_config(
+        &ca,
+        dir.path(),
+        "backend",
+        None,
+        Vec::new(),
+    ))
+    .await;
+    let roots_for_client =
+        |ca: &Ca| format!("proxy_ssl_trusted_certificate \"{}\";\n", tls_path(&ca.pem));
+    let cases = [
+        // Чужой trusted CA: цепочка не проходит проверку.
+        format!(
+            "proxy_ssl on;\n{}proxy_ssl_name backend.test;\nproxy_ssl_server_name on;\nserver {{ listen 127.0.0.1:0; proxy_pass {}; }}\n",
+            roots_for_client(&other),
+            backend.addr
+        ),
+        // Верный CA, но имя не совпадает с сертификатом backend.
+        format!(
+            "proxy_ssl on;\n{}proxy_ssl_name wrong.test;\nproxy_ssl_server_name on;\nserver {{ listen 127.0.0.1:0; proxy_pass {}; }}\n",
+            roots_for_client(&ca),
+            backend.addr
+        ),
+    ];
+    for body in cases {
+        let running = Running::boot(&stream_conf(&body)).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        client.write_all(b"must-not-leak").await.unwrap();
+        let mut buf = [0u8; 64];
+        let read = timeout(Duration::from_secs(2), client.read(&mut buf)).await;
+        let n = match read {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => 0,
+            Err(_) => panic!("failed proxy_ssl handshake did not close client"),
+        };
+        assert_eq!(n, 0, "data leaked to failed TLS upstream: {:?}", &buf[..n]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(backend.captured().is_empty(), "backend received payload");
+        running.stop().await;
+    }
+
+    // verify off (небезопасно, с предупреждением) принимает тот же backend
+    // даже при несовпадающем имени и без trusted CA.
+    let running = Running::boot(&stream_conf(&format!(
+        "proxy_ssl on;\nproxy_ssl_verify off;\nproxy_ssl_name wrong.test;\nserver {{ listen 127.0.0.1:0; proxy_pass {}; }}\n",
+        backend.addr
+    )))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    client.write_all(b"verify-off").await.unwrap();
+    let mut got = vec![0u8; 10];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"verify-off");
+    assert!(backend.hits.load(Ordering::SeqCst) >= 1);
+    running.stop().await;
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_proxy_ssl_mtls_and_alpn() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "proxy-mtls-ca");
+    let backend = TlsEcho::start(backend_tls_config(
+        &ca,
+        dir.path(),
+        "backend",
+        Some(&ca),
+        vec![b"backend-proto".to_vec()],
+    ))
+    .await;
+    let identity = issue_client_identity(&ca, dir.path(), "front", None);
+    let with_cert = format!(
+        "proxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\nproxy_ssl_name backend.test;\nproxy_ssl_server_name on;\nproxy_ssl_certificate \"{}\";\nproxy_ssl_certificate_key \"{}\";\nproxy_ssl_alpn backend-proto;\nserver {{ listen 127.0.0.1:0; proxy_pass {}; }}\n",
+        tls_path(&ca.pem),
+        tls_path(&identity.cert_path),
+        tls_path(&identity.key_path),
+        backend.addr
+    );
+    let running = Running::boot(&stream_conf(&with_cert)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    client.write_all(b"proxy-mtls-alpn").await.unwrap();
+    let mut got = vec![0u8; 15];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"proxy-mtls-alpn");
+    assert_eq!(
+        backend.alpn.lock().unwrap_or_else(|err| err.into_inner())[0].as_deref(),
+        Some(b"backend-proto".as_slice())
+    );
+    running.stop().await;
+
+    // Без клиентского сертификата backend с mTLS отвергает рукопожатие.
+    let without_cert = format!(
+        "proxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\nproxy_ssl_name backend.test;\nproxy_ssl_server_name on;\nserver {{ listen 127.0.0.1:0; proxy_pass {}; }}\n",
+        tls_path(&ca.pem),
+        backend.addr
+    );
+    let running = Running::boot(&stream_conf(&without_cert)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    client.write_all(b"no-cert").await.unwrap();
+    let mut buf = [0u8; 32];
+    let read = timeout(Duration::from_secs(2), client.read(&mut buf)).await;
+    let n = match read {
+        Ok(Ok(n)) => n,
+        Ok(Err(_)) => 0,
+        Err(_) => panic!("mTLS-less proxy_ssl did not close"),
+    };
+    assert_eq!(n, 0);
+    running.stop().await;
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_tls_alpn_is_negotiated_only_when_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "alpn-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "alpn", &["localhost"]);
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_alpn stream-proto;\nreturn \"alpn\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key)
+    ));
+    let running = Running::boot(&text).await;
+    let roots = roots_of(&[&ca.der]);
+    let mut stream = tls_dial(
+        running.addr,
+        tls_client_config(roots.clone(), None, &[b"stream-proto"]),
+        "localhost",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stream.get_ref().1.alpn_protocol(),
+        Some(b"stream-proto".as_slice())
+    );
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), stream.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"alpn");
+    running.stop().await;
+
+    // По умолчанию ssl_alpn не задан: сервер не согласовывает никакой ALPN.
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nreturn \"no-alpn\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key)
+    ));
+    let running = Running::boot(&text).await;
+    let stream = tls_dial(
+        running.addr,
+        tls_client_config(roots, None, &[b"stream-proto"]),
+        "localhost",
+    )
+    .await
+    .unwrap();
+    assert_eq!(stream.get_ref().1.alpn_protocol(), None);
+    running.stop().await;
+}
+
+#[test]
+fn stream_tls_parser_defaults_inheritance_and_proxy_ssl() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "parser-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "parser", &["localhost"]);
+    let client = issue_client_identity(&ca, dir.path(), "parser", None);
+    let text = stream_conf(&format!(
+        "ssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_protocols TLSv1.2;\nssl_handshake_timeout 5s;\nssl_session_cache builtin:16;\nssl_session_timeout 30s;\nssl_session_tickets off;\nproxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\nproxy_ssl_name backend.test;\nproxy_ssl_server_name on;\nproxy_ssl_verify on;\nproxy_ssl_protocols TLSv1.2 TLSv1.3;\nproxy_ssl_session_reuse off;\nproxy_ssl_certificate \"{}\";\nproxy_ssl_certificate_key \"{}\";\nproxy_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;\nproxy_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256;\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name inherited.test;\nproxy_pass 127.0.0.1:9;\n}}\nserver {{\nlisten 127.0.0.1:1 ssl;\nserver_name override.test;\nssl_protocols TLSv1.2 TLSv1.3;\nssl_handshake_timeout 2s;\nreturn \"ok\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&ca.pem),
+        tls_path(&client.cert_path),
+        tls_path(&client.key_path)
+    ));
+    // proxy_ssl_ciphers повторно на одном уровне — ошибка duplicate.
+    let err = load_err(&text);
+    assert!(err.contains("proxy_ssl_ciphers повторяется"), "{err}");
+    let ok = text.replace(
+        "proxy_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;\nproxy_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256;\n",
+        "proxy_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;\n",
+    );
+    let config = load_config(&ok);
+    assert_eq!(config.stream.specs.len(), 2);
+    assert!(config.stream.specs.iter().all(|spec| spec.tls.is_some()));
+    assert_eq!(
+        config.stream.specs[0].handshake_timeout,
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        config.stream.specs[1].handshake_timeout,
+        Duration::from_secs(2)
+    );
+    assert!(config.stream.specs[0]
+        .tls
+        .as_ref()
+        .unwrap()
+        .config
+        .alpn_protocols
+        .is_empty());
+    assert!(config.stream.specs[0].seats[0].virt.proxy_tls.is_some());
+
+    // Значения по умолчанию: 60s на рукопожатие, proxy_ssl off, ALPN нет.
+    let defaults = load_config(&stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 ssl; ssl_certificate \"{}\"; ssl_certificate_key \"{}\"; return \"ok\"; }}",
+        tls_path(&cert),
+        tls_path(&key)
+    )));
+    assert_eq!(
+        defaults.stream.specs[0].handshake_timeout,
+        Duration::from_secs(60)
+    );
+    assert!(defaults.stream.specs[0].seats[0].virt.proxy_tls.is_none());
+    assert!(defaults.stream.specs[0]
+        .tls
+        .as_ref()
+        .unwrap()
+        .config
+        .alpn_protocols
+        .is_empty());
+}
+
+#[test]
+fn stream_tls_config_errors_are_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "errors-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "errors", &["localhost"]);
+    let c = tls_path(&cert);
+    let k = tls_path(&key);
+    let ca_path = tls_path(&ca.pem);
+    let base = format!(
+        "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; "
+    );
+    let cases: Vec<(String, &str)> = vec![
+        (
+            "server { listen 127.0.0.1:9 udp ssl; proxy_pass 127.0.0.1:9; }".to_string(),
+            "udp",
+        ),
+        (
+            format!("{base}ssl_preread on; proxy_pass 127.0.0.1:9; }}"),
+            "ssl_preread",
+        ),
+        (
+            format!("{base}ssl_verify_client on; proxy_pass 127.0.0.1:9; }}"),
+            "ssl_verify_client on|optional",
+        ),
+        (
+            format!("{base}ssl_verify_client on; ssl_trusted_certificate \"{ca_path}\"; ssl_crl \"{ca_path}\"; proxy_pass 127.0.0.1:9; }}"),
+            "",
+        ),
+        (
+            format!("server {{ listen 127.0.0.1:9; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; proxy_pass 127.0.0.1:9; }}"),
+            "ssl-директива без listen ssl",
+        ),
+        (
+            format!("{base}ssl_password_file \"{ca_path}\"; proxy_pass 127.0.0.1:9; }}"),
+            "не поддерживается",
+        ),
+        (
+            format!("{base}ssl_certificate \"$cert\"; proxy_pass 127.0.0.1:9; }}"),
+            "ssl_certificate",
+        ),
+        (
+            format!("{base}ssl_handshake_timeout 0; proxy_pass 127.0.0.1:9; }}"),
+            "больше 0",
+        ),
+        (
+            format!("{base}ssl_protocols TLSv1.2; ssl_protocols TLSv1.3; proxy_pass 127.0.0.1:9; }}"),
+            "повторяется",
+        ),
+        (
+            "server { listen 127.0.0.1:9 udp; proxy_ssl on; proxy_pass 127.0.0.1:9; }".to_string(),
+            "udp",
+        ),
+        (
+            format!("server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_protocols TLSv1.2; proxy_pass 127.0.0.1:9; }}\nserver {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_protocols TLSv1.3; proxy_pass 127.0.0.1:9; }}"),
+            "ssl_protocols различается",
+        ),
+        (
+            format!("server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; proxy_ssl_verify_depth 2; proxy_pass 127.0.0.1:9; }}"),
+            "proxy_ssl_verify_depth",
+        ),
+        (
+            format!("server {{ listen 127.0.0.1:9; proxy_ssl on; proxy_ssl_certificate \"{c}\"; proxy_pass 127.0.0.1:9; }}"),
+            "задаются только вместе",
+        ),
+        (
+            "server { listen 127.0.0.1:9; proxy_ssl on; proxy_pass unix:/tmp/nginr-stream-tls.sock; }"
+                .to_string(),
+            "unix:",
+        ),
+        (
+            "server { listen 127.0.0.1:9; proxy_ssl on; proxy_ssl_name \"$host\"; proxy_pass 127.0.0.1:9; }"
+                .to_string(),
+            "proxy_ssl_name",
+        ),
+    ];
+    for (body, needle) in cases {
+        if needle.is_empty() {
+            // CRL с PEM CA вместо CRL — ошибка загрузки TLS, не принятия.
+            let err = load_err(&stream_conf(&body));
+            assert!(!err.is_empty(), "accepted invalid crl: {body}");
+            continue;
+        }
+        let err = load_err(&stream_conf(&body));
+        assert!(
+            !err.is_empty() && err.contains(needle),
+            "case {body} -> {err:?} (want {needle:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_proxy_ssl_group_retries_next_peer_after_handshake_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "group-ca");
+    let plain = Echo::tcp(true).await;
+    let backend = TlsEcho::start(backend_tls_config(
+        &ca,
+        dir.path(),
+        "backend",
+        None,
+        Vec::new(),
+    ))
+    .await;
+    let text = stream_conf(&format!(
+        "upstream backend {{ server {}; server {}; }}\nproxy_ssl on;\nproxy_ssl_trusted_certificate \"{}\";\nproxy_ssl_name backend.test;\nproxy_ssl_server_name on;\nserver {{ listen 127.0.0.1:0; proxy_pass backend; }}\n",
+        plain.addr,
+        backend.addr,
+        tls_path(&ca.pem)
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let payload = b"next-tls-peer";
+    client.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(backend.captured(), payload);
+    // Первый peer (plain TCP) получил только ClientHello и не увидел payload:
+    // рукопожатие завершилось ошибкой до передачи данных приложения.
+    assert!(plain.hits.load(Ordering::SeqCst) >= 1);
+    assert!(!plain
+        .captured()
+        .windows(payload.len())
+        .any(|window| window == payload));
+    running.stop().await;
+    plain.shutdown().await;
+    backend.shutdown().await;
 }

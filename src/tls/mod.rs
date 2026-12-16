@@ -136,6 +136,9 @@ pub(crate) struct TlsRequest {
     /// PEM-список или одиночный DER CRL.
     pub crl: Option<std::path::PathBuf>,
     pub http2: bool,
+    /// Явный список ALPN (stream `ssl_alpn`). `None` — прежний HTTP-выбор
+    /// по флагу `http2`.
+    pub alpn: Option<Vec<Vec<u8>>>,
     pub ciphers: Option<CipherPolicy>,
     pub prefer_server_ciphers: bool,
     pub curves: CurveChoice,
@@ -161,6 +164,7 @@ impl TlsRequest {
             verify_client,
             crl: None,
             http2,
+            alpn: None,
             ciphers: None,
             prefer_server_ciphers: false,
             curves: CurveChoice::Auto,

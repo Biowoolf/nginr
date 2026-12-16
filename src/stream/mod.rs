@@ -71,6 +71,11 @@ pub struct Virt {
     pub protocol_timeout: Duration,
     pub next_upstream: bool,
     pub access: Access,
+    /// Клиентский TLS-профиль для `proxy_ssl on`. Строится один раз при
+    /// загрузке конфига и делится между соединениями (включая resumption).
+    pub(crate) proxy_tls: Option<Arc<crate::tls::TlsClientProfile>>,
+    /// `ssl_handshake_timeout`, действующий на этом server.
+    pub handshake_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +90,9 @@ pub struct Spec {
     pub proxy_protocol: bool,
     pub preread: bool,
     pub seats: Vec<Seat>,
+    /// Серверный TLS-профиль (`listen ... ssl`).
+    pub tls: Option<crate::tls::TlsSetup>,
+    pub handshake_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -97,6 +105,8 @@ pub struct Meta {
     pub proxy_protocol: bool,
     pub preread: bool,
     pub seats: Arc<Vec<Seat>>,
+    pub tls: Option<crate::tls::TlsSetup>,
+    pub handshake_timeout: Duration,
 }
 
 enum Listener {
@@ -176,6 +186,8 @@ async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
         proxy_protocol: spec.proxy_protocol,
         preread: spec.preread,
         seats: Arc::new(spec.seats.clone()),
+        tls: spec.tls.clone(),
+        handshake_timeout: spec.handshake_timeout,
     };
     let listener = match &spec.bind {
         BindAddr::Inet { addr, udp: false } => {

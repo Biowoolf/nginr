@@ -49,10 +49,10 @@ pub(super) fn finish(slots: Arc<CertSlots>, request: TlsRequest) -> Result<TlsSe
     let mut config = builder.with_cert_resolver(Arc::new(NamedCerts {
         slots: Arc::clone(&slots),
     }));
-    config.alpn_protocols = if request.http2 {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
+    config.alpn_protocols = match &request.alpn {
+        Some(protocols) => protocols.clone(),
+        None if request.http2 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        None => vec![b"http/1.1".to_vec()],
     };
     config.ignore_client_order = request.prefer_server_ciphers;
     let mut warnings = Vec::new();

@@ -8,6 +8,7 @@ use super::*;
 pub(crate) enum TlsClientOwner {
     Proxy,
     Grpc,
+    Stream,
 }
 
 impl TlsClientOwner {
@@ -15,6 +16,7 @@ impl TlsClientOwner {
         match self {
             Self::Proxy => "proxy_ssl",
             Self::Grpc => "grpc_ssl",
+            Self::Stream => "proxy_ssl",
         }
     }
 }
@@ -42,6 +44,9 @@ pub(crate) struct ClientTlsRequest {
     pub crl: Option<PathBuf>,
     /// ALPN `h2` для gRPC, иначе `http/1.1` для обычного прокси.
     pub http2: bool,
+    /// Явный список ALPN (stream `proxy_ssl_alpn`). `None` — прежний выбор
+    /// по флагу `http2`.
+    pub alpn: Option<Vec<Vec<u8>>>,
     pub owner: TlsClientOwner,
 }
 
@@ -203,10 +208,10 @@ pub(crate) fn build_client_config(request: &ClientTlsRequest) -> Result<ClientCo
         }
         _ => builder.with_no_client_auth(),
     };
-    config.alpn_protocols = if request.http2 {
-        vec![b"h2".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
+    config.alpn_protocols = match &request.alpn {
+        Some(protocols) => protocols.clone(),
+        None if request.http2 => vec![b"h2".to_vec()],
+        None => vec![b"http/1.1".to_vec()],
     };
     config.enable_sni = request.server_name;
     if !request.session_reuse {

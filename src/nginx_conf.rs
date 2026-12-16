@@ -679,7 +679,7 @@ struct Inherit {
 
 /// Серверные TLS-директивы в http/server. Локальные значения перекрывают
 /// унаследованные из http по каждой директиве отдельно.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SslDraft {
     certificate: Option<PathBuf>,
     key: Option<PathBuf>,
@@ -816,7 +816,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         return Err(ConfigError::Invalid("нет блока http".into()));
     }
     let stream = if let Some(body) = &stream_body {
-        parse_stream(body, base)?
+        parse_stream(body, base, &mut limits)?
     } else {
         Runtime::default()
     };
@@ -2046,6 +2046,7 @@ fn finish_group(
             verify_client: verify_client.unwrap_or(crate::tls::ClientVerify::Off),
             crl,
             http2: http2.on,
+            alpn: None,
             ciphers,
             prefer_server_ciphers: prefer_server_ciphers.unwrap_or(false),
             curves: curves.unwrap_or_default(),
@@ -2438,6 +2439,13 @@ fn check_ssl(server: &BuiltServer) -> Result<(), ConfigError> {
     if has_files && (ssl.certificate.is_none() || ssl.key.is_none()) {
         return Err(ConfigError::Invalid("ssl без сертификата или ключа".into()));
     }
+    validate_ssl_policy(ssl)?;
+    Ok(())
+}
+
+/// Общая проверка серверной TLS-политики для HTTP и stream: mTLS требует
+/// доверенных CA, а конфликтующие параметры сессий отвергаются одинаково.
+fn validate_ssl_policy(ssl: &SslDraft) -> Result<(), ConfigError> {
     let verify = ssl.verify_client.unwrap_or(crate::tls::ClientVerify::Off);
     let needs_clients = verify != crate::tls::ClientVerify::Off;
     let has_roots = ssl.client_ca.is_some() || ssl.trusted_ca.is_some();
@@ -6578,6 +6586,7 @@ fn build_proxy(
             ciphers: None,
             crl: None,
             http2: false,
+            alpn: None,
             owner: crate::tls::TlsClientOwner::Proxy,
         })
         .map_err(ConfigError::Invalid)?;
@@ -10052,17 +10061,58 @@ struct StreamDraft {
     preread: Option<bool>,
     preread_here: bool,
     access: AccessDraft,
+    /// Серверные `ssl_*` для `listen ... ssl`; локальные значения server
+    /// перекрывают унаследованные из stream по каждой директиве отдельно.
+    ssl: SslDraft,
+    /// В этом server явно стояла хотя бы одна серверная ssl-директива.
+    ssl_explicit: bool,
+    /// `ssl_alpn` (stream/server); None — ALPN не предлагается.
+    alpn: Option<Vec<Vec<u8>>>,
+    alpn_here: bool,
+    handshake_timeout: Option<Duration>,
+    handshake_timeout_here: bool,
+    /// Клиентский TLS для `proxy_ssl on` (stream/server).
+    proxy_tls: StreamClientTlsDraft,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StreamClientTlsDraft {
+    on: Option<bool>,
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
+    crl: Option<PathBuf>,
+    name: Option<String>,
+    protocols: Option<(bool, bool)>,
+    server_name: Option<bool>,
+    session_reuse: Option<bool>,
+    trusted_ca: Option<PathBuf>,
+    verify: Option<bool>,
+    ciphers: Option<crate::tls::CipherPolicy>,
+    alpn: Option<Vec<Vec<u8>>>,
+    /// `proxy_ssl_*`, уже заданные на этом уровне (duplicate error).
+    seen: Vec<String>,
 }
 
 struct StreamListen {
     bind: BindAddr,
     proxy_protocol: bool,
     default_server: bool,
+    ssl: bool,
 }
 
 struct StreamBuilt {
     listens: Vec<StreamListen>,
     virt: Virt,
+    ssl: SslDraft,
+    alpn: Option<Vec<Vec<u8>>>,
+}
+
+/// Один server на адресе с `listen ... ssl`: кандидат в сертификаты
+/// SNI-resolver'а и его TLS-политика.
+struct StreamTlsServer {
+    names: Vec<String>,
+    ssl: SslDraft,
+    alpn: Option<Vec<Vec<u8>>>,
 }
 
 fn fresh_stream() -> StreamDraft {
@@ -10078,6 +10128,13 @@ fn fresh_stream() -> StreamDraft {
         preread: None,
         preread_here: false,
         access: fresh_access(),
+        ssl: SslDraft::default(),
+        ssl_explicit: false,
+        alpn: None,
+        alpn_here: false,
+        handshake_timeout: None,
+        handshake_timeout_here: false,
+        proxy_tls: StreamClientTlsDraft::default(),
     }
 }
 
@@ -10089,21 +10146,62 @@ fn child_stream(parent: &StreamDraft) -> StreamDraft {
     child.next_here = false;
     child.preread_here = false;
     child.access = child_access(&parent.access);
+    child.ssl = SslDraft::default();
+    child.ssl_explicit = false;
+    child.alpn_here = false;
+    child.handshake_timeout_here = false;
+    child.proxy_tls.seen.clear();
     child
 }
 
 fn is_stream_directive(name: &str) -> bool {
     matches!(
         name,
-        "stream" | "ssl_preread" | "proxy_timeout" | "proxy_protocol_timeout"
-    ) || stream_unready(name)
+        "stream"
+            | "ssl_preread"
+            | "proxy_timeout"
+            | "proxy_protocol_timeout"
+            | "ssl_handshake_timeout"
+            | "ssl_alpn"
+            | "proxy_ssl_alpn"
+    ) || (is_ssl_directive(name) && name != "ssl_conf_command")
+        || stream_unready(name)
+}
+
+/// Клиентские TLS-директивы stream-прокси. Часть из них сознательно
+/// отвергается в `apply_stream_proxy_tls` (verify_depth, password_file, ...),
+/// но должна попадать туда, а не в общий «неизвестно/не принимается».
+fn stream_proxy_tls_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "proxy_ssl"
+            | "proxy_ssl_certificate"
+            | "proxy_ssl_certificate_key"
+            | "proxy_ssl_crl"
+            | "proxy_ssl_name"
+            | "proxy_ssl_protocols"
+            | "proxy_ssl_server_name"
+            | "proxy_ssl_session_reuse"
+            | "proxy_ssl_trusted_certificate"
+            | "proxy_ssl_verify"
+            | "proxy_ssl_ciphers"
+            | "proxy_ssl_alpn"
+            | "proxy_ssl_verify_depth"
+            | "proxy_ssl_password_file"
+            | "proxy_ssl_conf_command"
+            | "proxy_ssl_certificate_cache"
+            | "proxy_ssl_key_log"
+    )
 }
 
 fn stream_unready(name: &str) -> bool {
     name == "ssl"
-        || name == "proxy_ssl"
-        || name.starts_with("proxy_ssl_")
-        || (name.starts_with("ssl_") && name != "ssl_preread" && name != "ssl_conf_command")
+        || (name.starts_with("ssl_")
+            && name != "ssl_preread"
+            && name != "ssl_alpn"
+            && name != "ssl_handshake_timeout"
+            && !is_ssl_directive(name))
+        || (name.starts_with("proxy_ssl_") && !stream_proxy_tls_directive(name))
         || matches!(
             name,
             "proxy_bind"
@@ -10130,10 +10228,18 @@ fn apply_stream(
     name: &str,
     args: &[String],
     placed: &Placed,
+    base: &Path,
+    limits: &mut Limits,
     draft: &mut StreamDraft,
 ) -> Result<(), ConfigError> {
     if stream_unready(name) {
         return Err(placed.invalid(format!("{name}: ещё не принимается")));
+    }
+    if is_ssl_directive(name) {
+        return apply_ssl(name, args, placed, base, &mut draft.ssl);
+    }
+    if stream_proxy_tls_directive(name) {
+        return apply_stream_proxy_tls(name, args, placed, base, limits, draft);
     }
     match name {
         "ssl_preread" => set_once(
@@ -10171,8 +10277,158 @@ fn apply_stream(
             placed,
             name,
         ),
+        "ssl_handshake_timeout" => set_once(
+            &mut draft.handshake_timeout,
+            &mut draft.handshake_timeout_here,
+            stream_handshake_timeout(name, args, placed)?,
+            placed,
+            name,
+        ),
+        "ssl_alpn" => {
+            if draft.alpn_here {
+                return Err(placed.invalid("ssl_alpn повторяется"));
+            }
+            draft.alpn_here = true;
+            draft.alpn = Some(parse_alpn(name, args, placed)?);
+            Ok(())
+        }
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
+}
+
+fn stream_handshake_timeout(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<Duration, ConfigError> {
+    let text = one_string(args, placed)?;
+    let value =
+        parse_time(&text).map_err(|_| placed.invalid(format!("{name}: не время ({text})")))?;
+    if value.is_zero() {
+        return Err(placed.invalid(format!("{name}: время должно быть больше 0")));
+    }
+    if value > Duration::from_secs(365 * 24 * 3600) {
+        return Err(placed.invalid(format!("{name}: время больше 365 дней")));
+    }
+    Ok(value)
+}
+
+fn parse_alpn(name: &str, args: &[String], placed: &Placed) -> Result<Vec<Vec<u8>>, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name}: нужен хотя бы один protocol")));
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        if arg.is_empty()
+            || arg.len() > 255
+            || arg
+                .bytes()
+                .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
+        {
+            return Err(placed.invalid(format!(
+                "{name}: protocol должен быть 1..255 байт без управляющих символов"
+            )));
+        }
+        out.push(arg.as_bytes().to_vec());
+    }
+    Ok(out)
+}
+
+fn apply_stream_proxy_tls(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+    limits: &mut Limits,
+    draft: &mut StreamDraft,
+) -> Result<(), ConfigError> {
+    let tls = &mut draft.proxy_tls;
+    match name {
+        "proxy_ssl" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.on = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_certificate" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.certificate = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_certificate_key" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.key = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_crl" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.crl = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_name" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let value = one_string(args, placed)?;
+            if !crate::tls::valid_client_name(&value) {
+                return Err(placed.invalid(
+                    "proxy_ssl_name: только литеральное DNS-имя или IP без порта, схемы, пути и $",
+                ));
+            }
+            tls.name = Some(value);
+        }
+        "proxy_ssl_protocols" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.protocols = Some(parse_proxy_protocols(args, placed)?);
+        }
+        "proxy_ssl_server_name" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.server_name = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_session_reuse" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.session_reuse = Some(on_off(args, placed, name)?);
+        }
+        "proxy_ssl_trusted_certificate" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            tls.trusted_ca = Some(config_file(base, &text, placed, name)?);
+        }
+        "proxy_ssl_verify" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let value = on_off(args, placed, name)?;
+            tls.verify = Some(value);
+            if !value {
+                limits.warnings.insert(
+                    "proxy_ssl_verify off: проверка TLS-сертификата upstream отключена (небезопасно)"
+                        .to_string(),
+                );
+            }
+        }
+        "proxy_ssl_ciphers" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            let policy = parse_tls12_ciphers("proxy_ssl_ciphers", args, placed)?;
+            for skipped in &policy.skipped_dhe {
+                limits.warnings.insert(format!(
+                    "proxy_ssl_ciphers: {skipped} не поддерживается (DHE отсутствует в ring) и пропущен"
+                ));
+            }
+            tls.ciphers = Some(policy);
+        }
+        "proxy_ssl_alpn" => {
+            seen_once(&mut tls.seen, name, placed)?;
+            tls.alpn = Some(parse_alpn(name, args, placed)?);
+        }
+        "proxy_ssl_verify_depth"
+        | "proxy_ssl_password_file"
+        | "proxy_ssl_conf_command"
+        | "proxy_ssl_certificate_cache"
+        | "proxy_ssl_key_log" => {
+            return Err(placed.invalid(format!("{name} не поддерживается")));
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
 }
 
 fn set_once<T>(
@@ -10198,7 +10454,10 @@ fn stream_setting(name: &str) -> bool {
             | "proxy_timeout"
             | "proxy_protocol_timeout"
             | "proxy_next_upstream"
-    )
+            | "ssl_handshake_timeout"
+            | "ssl_alpn"
+    ) || is_ssl_directive(name)
+        || stream_proxy_tls_directive(name)
 }
 
 fn stream_access(name: &str) -> bool {
@@ -10216,7 +10475,7 @@ fn unready_stmt(stmt: &Stmt) -> Option<ConfigError> {
     }
 }
 
-fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
+fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runtime, ConfigError> {
     let mut draft = fresh_stream();
     let mut zones = Zones::default();
     let mut upstreams = BTreeMap::new();
@@ -10236,7 +10495,7 @@ fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
                 zones.insert_conn(zone, key, size);
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) => {
-                apply_stream(name, args, &placed, &mut draft)?;
+                apply_stream(name, args, &placed, base, limits, &mut draft)?;
             }
             Stmt::Dir { name, args, .. } if stream_access(name) => {
                 // В stream доступны только allow/deny/limit_conn/...;
@@ -10265,6 +10524,7 @@ fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
         }
     }
     let mut specs = Vec::new();
+    let mut tls_drafts: Vec<Vec<StreamTlsServer>> = Vec::new();
     for stmt in body {
         if let Stmt::Block {
             name, args, body, ..
@@ -10275,8 +10535,9 @@ fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
                 if !args.is_empty() {
                     return Err(placed.invalid("у server нет аргументов"));
                 }
-                let built = parse_stream_server(body, &draft, &zones, &upstreams, base, &placed)?;
-                push_stream_server(&mut specs, built, &placed)?;
+                let built =
+                    parse_stream_server(body, &draft, &zones, &upstreams, base, limits, &placed)?;
+                push_stream_server(&mut specs, &mut tls_drafts, built, &placed)?;
             }
         }
     }
@@ -10284,6 +10545,7 @@ fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
         return Err(ConfigError::Invalid("нет listen".into()));
     }
     finish_stream_specs(&mut specs);
+    build_stream_tls(&mut specs, &tls_drafts, limits)?;
     Ok(Runtime { specs })
 }
 
@@ -10293,12 +10555,14 @@ fn parse_stream_server(
     zones: &Zones,
     upstreams: &BTreeMap<String, Arc<Group>>,
     base: &Path,
+    limits: &mut Limits,
     server_at: &Placed,
 ) -> Result<StreamBuilt, ConfigError> {
     let mut draft = child_stream(parent);
     let mut listens = Vec::new();
     let mut names = Vec::new();
     let mut pass = None;
+    let mut proxy_host: Option<String> = None;
     let mut reply: Option<crate::stream::ReturnText> = None;
     for stmt in body {
         let placed = place_of(stmt);
@@ -10316,7 +10580,9 @@ fn parse_stream_server(
                 if pass.is_some() {
                     return Err(placed.invalid("proxy_pass повторяется"));
                 }
-                pass = Some(parse_stream_pass(args, &placed, upstreams)?);
+                let (value, host) = parse_stream_pass(args, &placed, upstreams)?;
+                pass = Some(value);
+                proxy_host = Some(host);
             }
             Stmt::Dir { name, args, .. } if name == "return" => {
                 if reply.is_some() {
@@ -10330,7 +10596,10 @@ fn parse_stream_server(
                 reply = Some(text);
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) || stream_unready(name) => {
-                apply_stream(name, args, &placed, &mut draft)?;
+                apply_stream(name, args, &placed, base, limits, &mut draft)?;
+                if is_ssl_directive(name) || name == "ssl_alpn" || name == "ssl_handshake_timeout" {
+                    draft.ssl_explicit = true;
+                }
             }
             Stmt::Dir { name, args, .. } if stream_access(name) => {
                 apply_access(
@@ -10357,6 +10626,47 @@ fn parse_stream_server(
         (Some(pass), None) => (Some(pass), None),
         (None, Some(reply)) => (None, Some(reply)),
     };
+    draft.ssl = draft.ssl.over(&parent.ssl);
+    let has_ssl = listens.iter().any(|listen| listen.ssl);
+    check_stream_ssl(&draft.ssl, has_ssl, draft.ssl_explicit, server_at)?;
+    if draft.proxy_tls.certificate.is_some() != draft.proxy_tls.key.is_some() {
+        return Err(server_at
+            .invalid("proxy_ssl_certificate и proxy_ssl_certificate_key задаются только вместе"));
+    }
+    let proxy_tls = match (&pass, draft.proxy_tls.on.unwrap_or(false)) {
+        (None, _) | (_, false) => None,
+        (Some(Pass::Unix(_)), true) => {
+            return Err(server_at.invalid("proxy_ssl не поддерживается с proxy_pass unix:"));
+        }
+        (Some(_), true) => {
+            let tls = &draft.proxy_tls;
+            let name = tls
+                .name
+                .clone()
+                .unwrap_or_else(|| proxy_host.clone().unwrap_or_default());
+            let (tls12, tls13) = tls.protocols.unwrap_or((true, true));
+            let profile = crate::tls::build_client_profile(crate::tls::ClientTlsRequest {
+                name,
+                server_name: tls.server_name.unwrap_or(false),
+                verify: tls.verify.unwrap_or(true),
+                trusted: tls.trusted_ca.clone(),
+                tls12,
+                tls13,
+                client_cert: tls.certificate.clone(),
+                client_key: tls.key.clone(),
+                session_reuse: tls.session_reuse.unwrap_or(true),
+                ciphers: tls.ciphers.clone(),
+                crl: tls.crl.clone(),
+                http2: false,
+                // В stream без явного `proxy_ssl_alpn` ALPN не предлагается
+                // (в отличие от HTTP-прокси, где default — http/1.1).
+                alpn: Some(tls.alpn.clone().unwrap_or_default()),
+                owner: crate::tls::TlsClientOwner::Stream,
+            })
+            .map_err(|message| server_at.invalid(message))?;
+            Some(Arc::new(profile))
+        }
+    };
     let virt = Virt {
         names,
         preread: draft.preread.unwrap_or(false),
@@ -10367,8 +10677,36 @@ fn parse_stream_server(
         protocol_timeout: draft.protocol.unwrap_or_else(|| Duration::from_secs(30)),
         next_upstream: draft.next.unwrap_or(true),
         access: stream_gate(&draft.access, zones, server_at)?,
+        proxy_tls,
+        handshake_timeout: draft
+            .handshake_timeout
+            .unwrap_or_else(|| Duration::from_secs(60)),
     };
-    Ok(StreamBuilt { listens, virt })
+    Ok(StreamBuilt {
+        listens,
+        virt,
+        ssl: draft.ssl,
+        alpn: draft.alpn,
+    })
+}
+
+fn check_stream_ssl(
+    ssl: &SslDraft,
+    has_ssl: bool,
+    explicit: bool,
+    server_at: &Placed,
+) -> Result<(), ConfigError> {
+    if !has_ssl {
+        if explicit {
+            return Err(server_at.invalid("ssl-директива без listen ssl"));
+        }
+        return Ok(());
+    }
+    if ssl.certificate.is_none() || ssl.key.is_none() {
+        return Err(server_at.invalid("ssl: нужны ssl_certificate и ssl_certificate_key"));
+    }
+    validate_ssl_policy(ssl).map_err(|err| server_at.invalid(err.to_string()))?;
+    Ok(())
 }
 
 fn parse_stream_listen(args: &[String], placed: &Placed) -> Result<StreamListen, ConfigError> {
@@ -10378,21 +10716,31 @@ fn parse_stream_listen(args: &[String], placed: &Placed) -> Result<StreamListen,
     let mut udp = false;
     let mut proxy_protocol = false;
     let mut default_server = false;
+    let mut ssl = false;
     for flag in &args[1..] {
         match flag.as_str() {
             "udp" => udp = true,
             "proxy_protocol" => proxy_protocol = true,
             "default_server" => default_server = true,
-            "ssl" => return Err(placed.invalid("ssl: ещё не принимается")),
+            "ssl" => ssl = true,
             other => return Err(placed.invalid(format!("listen: параметр {other} не принимается"))),
         }
     }
     if udp && proxy_protocol {
         return Err(placed.invalid("proxy_protocol: ещё не принимается"));
     }
+    if udp && ssl {
+        return Err(placed.invalid("listen: ssl несовместим с udp"));
+    }
+    if ssl && proxy_protocol {
+        return Err(placed.invalid("listen: ssl несовместим с proxy_protocol"));
+    }
     let bind = if let Some(path) = spec.strip_prefix("unix:") {
         if udp {
             return Err(placed.invalid("listen: параметр udp не принимается"));
+        }
+        if ssl {
+            return Err(placed.invalid("listen: ssl поддерживается только для TCP"));
         }
         BindAddr::Unix(stream_unix_path(path, placed)?)
     } else {
@@ -10405,6 +10753,7 @@ fn parse_stream_listen(args: &[String], placed: &Placed) -> Result<StreamListen,
         bind,
         proxy_protocol,
         default_server,
+        ssl,
     })
 }
 
@@ -10412,23 +10761,30 @@ fn parse_stream_pass(
     args: &[String],
     placed: &Placed,
     upstreams: &BTreeMap<String, Arc<Group>>,
-) -> Result<Pass, ConfigError> {
+) -> Result<(Pass, String), ConfigError> {
     let raw = one_string(args, placed)?;
     if raw.contains('$') {
         return Err(placed.invalid("переменные в proxy_pass ещё не принимается"));
     }
     if let Some(path) = raw.strip_prefix("unix:") {
-        return Ok(Pass::Unix(stream_unix_path(path, placed)?));
+        return Ok((Pass::Unix(stream_unix_path(path, placed)?), String::new()));
     }
     if let Some(addr) = stream_socket(&raw) {
-        return Ok(Pass::Direct(addr));
+        // nginx `$proxy_host` для литерального адреса — его хост, а не
+        // выбранный SocketAddr (важно для IPv6 и `localhost`).
+        let host = if raw.parse::<SocketAddr>().is_ok() {
+            addr.ip().to_string()
+        } else {
+            "localhost".to_string()
+        };
+        return Ok((Pass::Direct(addr), host));
     }
     if upstream_name(&raw) {
         let group = upstreams
             .get(&raw)
             .cloned()
             .ok_or_else(|| placed.invalid(format!("нет upstream {raw}")))?;
-        return Ok(Pass::Group(group));
+        return Ok((Pass::Group(group), raw));
     }
     Err(placed.invalid("proxy_pass: адрес или upstream"))
 }
@@ -10477,35 +10833,80 @@ fn stream_gate(draft: &AccessDraft, zones: &Zones, placed: &Placed) -> Result<Ac
 
 fn push_stream_server(
     specs: &mut Vec<Spec>,
+    tls_drafts: &mut Vec<Vec<StreamTlsServer>>,
     built: StreamBuilt,
     placed: &Placed,
 ) -> Result<(), ConfigError> {
+    let StreamBuilt {
+        listens,
+        virt,
+        ssl,
+        alpn,
+    } = built;
     let mut seen = Vec::new();
-    for listen in built.listens {
-        if seen.iter().any(|item| item == &listen.bind) {
+    for listen in listens {
+        let StreamListen {
+            bind,
+            proxy_protocol,
+            default_server,
+            ssl: listen_ssl,
+        } = listen;
+        if seen.iter().any(|item| item == &bind) {
             return Err(placed.invalid("listen повторяется"));
         }
-        seen.push(listen.bind.clone());
-        if let Some(spec) = specs.iter_mut().find(|spec| spec.bind == listen.bind) {
-            if spec.proxy_protocol != listen.proxy_protocol {
+        seen.push(bind.clone());
+        if listen_ssl && virt.preread {
+            return Err(placed.invalid("listen ssl несовместим с ssl_preread"));
+        }
+        if matches!(bind, BindAddr::Inet { udp: true, .. }) && virt.proxy_tls.is_some() {
+            return Err(placed.invalid("proxy_ssl несовместим с listen udp"));
+        }
+        if let Some(index) = specs.iter().position(|spec| spec.bind == bind) {
+            let existing_ssl = !tls_drafts[index].is_empty();
+            if existing_ssl != listen_ssl {
+                return Err(placed.invalid("listen ssl различается на одном адресе"));
+            }
+            let spec = &mut specs[index];
+            if spec.proxy_protocol != proxy_protocol {
                 return Err(placed.invalid("listen proxy_protocol не совпадает"));
             }
-            if listen.default_server && spec.seats.iter().any(|seat| seat.default) {
+            if listen_ssl && spec.handshake_timeout != virt.handshake_timeout {
+                return Err(placed.invalid("ssl_handshake_timeout различается на одном адресе"));
+            }
+            if default_server && spec.seats.iter().any(|seat| seat.default) {
                 return Err(placed.invalid("default_server повторяется"));
             }
             spec.seats.push(Seat {
-                virt: built.virt.clone(),
-                default: listen.default_server,
+                virt: virt.clone(),
+                default: default_server,
             });
+            if listen_ssl {
+                tls_drafts[index].push(StreamTlsServer {
+                    names: virt.names.clone(),
+                    ssl: ssl.clone(),
+                    alpn: alpn.clone(),
+                });
+            }
         } else {
             specs.push(Spec {
-                bind: listen.bind,
-                proxy_protocol: listen.proxy_protocol,
+                bind,
+                proxy_protocol,
                 preread: false,
                 seats: vec![Seat {
-                    virt: built.virt.clone(),
-                    default: listen.default_server,
+                    virt: virt.clone(),
+                    default: default_server,
                 }],
+                tls: None,
+                handshake_timeout: virt.handshake_timeout,
+            });
+            tls_drafts.push(if listen_ssl {
+                vec![StreamTlsServer {
+                    names: virt.names.clone(),
+                    ssl: ssl.clone(),
+                    alpn: alpn.clone(),
+                }]
+            } else {
+                Vec::new()
             });
         }
     }
@@ -10521,6 +10922,120 @@ fn finish_stream_specs(specs: &mut [Spec]) {
         }
         spec.preread = spec.seats.iter().any(|seat| seat.virt.preread);
     }
+}
+
+/// Собрать один `TlsSetup` на адрес `listen ... ssl`: SNI-resolver получает
+/// сертификаты всех server'ов этого адреса, а общая TLS-политика должна
+/// совпадать (как в HTTP). Fallback-сертификат — у `default_server`.
+fn build_stream_tls(
+    specs: &mut [Spec],
+    drafts: &[Vec<StreamTlsServer>],
+    limits: &mut Limits,
+) -> Result<(), ConfigError> {
+    for (index, spec) in specs.iter_mut().enumerate() {
+        let servers = &drafts[index];
+        if servers.is_empty() {
+            continue;
+        }
+        let protocols = same_value(
+            servers.iter().map(|server| server.ssl.protocols),
+            "ssl_protocols различается на одном адресе",
+        )?;
+        let verify_client = same_value(
+            servers.iter().map(|server| server.ssl.verify_client),
+            "ssl_verify_client различается на одном адресе",
+        )?;
+        let client_ca = same_value(
+            servers.iter().map(|server| server.ssl.client_ca.clone()),
+            "ssl_client_certificate различается на одном адресе",
+        )?;
+        let trusted_ca = same_value(
+            servers.iter().map(|server| server.ssl.trusted_ca.clone()),
+            "ssl_trusted_certificate различается на одном адресе",
+        )?;
+        let crl = same_value(
+            servers.iter().map(|server| server.ssl.crl.clone()),
+            "ssl_crl различается на одном адресе",
+        )?;
+        let ciphers = same_value(
+            servers.iter().map(|server| server.ssl.ciphers.clone()),
+            "ssl_ciphers различается на одном адресе",
+        )?;
+        let prefer_server_ciphers = same_value(
+            servers
+                .iter()
+                .map(|server| server.ssl.prefer_server_ciphers),
+            "ssl_prefer_server_ciphers различается на одном адресе",
+        )?;
+        let curves = same_value(
+            servers.iter().map(|server| server.ssl.curves.clone()),
+            "ssl_ecdh_curve различается на одном адресе",
+        )?;
+        let session_cache = same_value(
+            servers
+                .iter()
+                .map(|server| server.ssl.sessions.cache.clone()),
+            "ssl_session_cache различается на одном адресе",
+        )?;
+        let session_timeout = same_value(
+            servers.iter().map(|server| server.ssl.sessions.timeout),
+            "ssl_session_timeout различается на одном адресе",
+        )?;
+        let session_tickets = same_value(
+            servers.iter().map(|server| server.ssl.sessions.tickets),
+            "ssl_session_tickets различается на одном адресе",
+        )?;
+        let alpn = same_value(
+            servers.iter().map(|server| server.alpn.clone()),
+            "ssl_alpn различается на одном адресе",
+        )?;
+        let mut identities = Vec::with_capacity(servers.len());
+        for (seat_index, server) in servers.iter().enumerate() {
+            let cert = server
+                .ssl
+                .certificate
+                .clone()
+                .ok_or_else(|| ConfigError::Invalid("ssl: нет ssl_certificate".into()))?;
+            let key = server
+                .ssl
+                .key
+                .clone()
+                .ok_or_else(|| ConfigError::Invalid("ssl: нет ssl_certificate_key".into()))?;
+            let default = spec.seats.get(seat_index).is_some_and(|seat| seat.default);
+            identities.push(crate::tls::Identity {
+                names: server.names.clone(),
+                default,
+                cert,
+                key,
+            });
+        }
+        let (tls12, tls13) = protocols.unwrap_or((true, true));
+        let setup = crate::tls::build(crate::tls::TlsRequest {
+            identities,
+            tls12,
+            tls13,
+            client_ca,
+            trusted_ca,
+            verify_client: verify_client.unwrap_or(crate::tls::ClientVerify::Off),
+            crl,
+            http2: false,
+            alpn: Some(alpn.unwrap_or_default()),
+            ciphers,
+            prefer_server_ciphers: prefer_server_ciphers.unwrap_or(false),
+            curves: curves.unwrap_or_default(),
+            sessions: crate::tls::SessionSettings {
+                cache: session_cache,
+                timeout: session_timeout,
+                tickets: session_tickets,
+            },
+        })
+        .map_err(ConfigError::Invalid)?;
+        for warning in &setup.warnings {
+            limits.warnings.insert(warning.clone());
+        }
+        spec.tls = Some(setup);
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

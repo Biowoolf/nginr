@@ -216,6 +216,16 @@ pub(super) fn policy_fingerprint(request: &TlsRequest) -> Result<String, String>
         )
         .as_bytes(),
     );
+    match &request.alpn {
+        Some(protocols) => {
+            hash_field(&mut ctx, &[1]);
+            hash_field(&mut ctx, &(protocols.len() as u64).to_le_bytes());
+            for protocol in protocols {
+                hash_field(&mut ctx, protocol);
+            }
+        }
+        None => hash_field(&mut ctx, &[0]),
+    }
     for (name, path) in [
         ("ssl_client_certificate", &request.client_ca),
         ("ssl_trusted_certificate", &request.trusted_ca),

@@ -116,6 +116,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
 
 pub(super) enum Upstream {
     Tcp(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
 }
@@ -181,11 +182,71 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
     match incoming {
         Incoming::Tcp { socket, peer, meta } => {
             let local = socket.local_addr().ok();
-            drive_session(socket, peer, local, meta, shutdown, "tcp").await
+            let Some(setup) = meta.tls.clone() else {
+                drive_session(socket, peer, local, meta, shutdown, "tcp", None).await;
+                return;
+            };
+            // Терминация TLS выполняется до выбора server/virtual host и до
+            // подключения к апстриму: ошибка/таймаут рукопожатия закрывает
+            // соединение и не открывает backend.
+            if let Some((stream, sni)) =
+                accept_stream_tls(socket, &setup, meta.handshake_timeout, peer).await
+            {
+                drive_session(stream, peer, local, meta, shutdown, "tcp", sni).await;
+            }
         }
         #[cfg(unix)]
         Incoming::Unix { socket, peer, meta } => {
-            drive_session(socket, peer, None, meta, shutdown, "unix").await
+            drive_session(socket, peer, None, meta, shutdown, "unix", None).await
+        }
+    }
+}
+
+async fn accept_stream_tls(
+    socket: TcpStream,
+    setup: &crate::tls::TlsSetup,
+    wait: Duration,
+    peer: SocketAddr,
+) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, Option<String>)> {
+    let mut handshake = trace::start_root("tls.handshake", 0);
+    if handshake.is_recording() {
+        handshake.set_str("network", "tcp");
+        handshake.set_bool("mtls", setup.client_auth);
+    }
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&setup.config));
+    match timeout(wait, acceptor.accept(socket)).await {
+        Ok(Ok(stream)) => {
+            if handshake.is_recording() {
+                let connection = stream.get_ref().1;
+                handshake.set_str(
+                    "version",
+                    crate::tls::version_name(connection.protocol_version()),
+                );
+                handshake.set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
+            }
+            handshake.finish_with("complete");
+            let sni = stream
+                .get_ref()
+                .1
+                .server_name()
+                .map(|name| name.to_string());
+            Some((stream, sni))
+        }
+        Ok(Err(err)) => {
+            if handshake.is_recording() {
+                handshake.record_error("tls");
+            }
+            handshake.finish_with("error");
+            tracing::debug!(%peer, %err, "stream tls");
+            None
+        }
+        Err(_) => {
+            if handshake.is_recording() {
+                handshake.record_error("timeout");
+            }
+            handshake.finish_with("error");
+            tracing::debug!(%peer, "stream tls timeout");
+            None
         }
     }
 }
@@ -197,6 +258,7 @@ pub(super) async fn drive_session<C>(
     meta: Meta,
     shutdown: CancellationToken,
     network: &'static str,
+    tls_sni: Option<String>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -212,7 +274,7 @@ pub(super) async fn drive_session<C>(
     let recording = span.is_recording();
     let result = trace::in_context(
         context,
-        drive_io(client, peer, local, meta, shutdown, recording),
+        drive_io(client, peer, local, meta, shutdown, recording, tls_sni),
     )
     .await;
     if span.is_recording() {
@@ -233,6 +295,7 @@ pub(super) async fn drive_io<C>(
     meta: Meta,
     shutdown: CancellationToken,
     recording: bool,
+    tls_sni: Option<String>,
 ) -> SessionReport
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -270,7 +333,7 @@ where
             }
         }
     } else {
-        (Vec::new(), None)
+        (Vec::new(), tls_sni)
     };
     let virt = select_seat(&meta.seats, sni.as_deref()).virt.clone();
     if meta.proxy_protocol && !peer_trusted(&virt.access, peer.ip()) {
@@ -301,7 +364,14 @@ where
         return report(End::error("no_upstream"));
     };
     let mut connect_span = trace::start_child("stream.connect", SpanKind::Client);
-    match open_upstream(pass, virt.connect_timeout, virt.next_upstream).await {
+    match open_upstream(
+        pass,
+        virt.connect_timeout,
+        virt.next_upstream,
+        virt.proxy_tls.as_deref(),
+    )
+    .await
+    {
         Ok(upstream) => {
             let name = if connect_span.is_recording() {
                 Some(upstream_label(&upstream))
@@ -320,6 +390,17 @@ where
                         client,
                         prefix,
                         stream,
+                        virt.session_timeout,
+                        &shutdown,
+                        recording,
+                    )
+                    .await
+                }
+                Upstream::Tls(stream) => {
+                    splice(
+                        client,
+                        prefix,
+                        *stream,
                         virt.session_timeout,
                         &shutdown,
                         recording,
@@ -419,6 +500,12 @@ pub(super) fn upstream_label(upstream: &Upstream) -> String {
             .peer_addr()
             .map(|addr| addr.to_string())
             .unwrap_or_else(|_| "tcp".to_string()),
+        Upstream::Tls(stream) => stream
+            .get_ref()
+            .0
+            .peer_addr()
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|_| "tls".to_string()),
         #[cfg(unix)]
         Upstream::Unix(_) => "unix".to_string(),
     }
@@ -428,16 +515,48 @@ pub(super) async fn open_upstream(
     pass: &Pass,
     limit: Duration,
     next: bool,
+    tls: Option<&crate::tls::TlsClientProfile>,
 ) -> Result<Upstream, &'static str> {
     match pass {
-        Pass::Direct(addr) => open_tcp(std::slice::from_ref(addr), limit, next)
-            .await
-            .map(Upstream::Tcp),
-        Pass::Group(group) => open_tcp(&group.live_addrs(), limit, next)
-            .await
-            .map(Upstream::Tcp),
+        Pass::Direct(addr) => open_peer(std::slice::from_ref(addr), limit, next, tls).await,
+        Pass::Group(group) => open_peer(&group.live_addrs(), limit, next, tls).await,
         Pass::Unix(path) => open_unix_pass(path, limit).await,
     }
+}
+
+/// Открыть TCP-соединение к одному из кандидатов и, если задан профиль,
+/// выполнить TLS-клиентское рукопожатие до передачи данных приложения.
+/// Ошибка рукопожатия у одного peer не отдаёт ему ни байта payload и при
+/// `proxy_next_upstream on` даёт шанс следующему адресу.
+async fn open_peer(
+    addrs: &[SocketAddr],
+    limit: Duration,
+    next: bool,
+    tls: Option<&crate::tls::TlsClientProfile>,
+) -> Result<Upstream, &'static str> {
+    if addrs.is_empty() {
+        return Err("no_upstream");
+    }
+    let Some(profile) = tls else {
+        return open_tcp(addrs, limit, next).await.map(Upstream::Tcp);
+    };
+    let count = if next { addrs.len() } else { 1 };
+    let mut failure = "no_upstream";
+    for addr in addrs.iter().take(count) {
+        match timeout(limit, async {
+            let stream = TcpStream::connect(*addr).await?;
+            crate::http::disable_nagle(&stream);
+            let connector = tokio_rustls::TlsConnector::from(Arc::clone(&profile.config));
+            connector.connect(profile.name.clone(), stream).await
+        })
+        .await
+        {
+            Ok(Ok(stream)) => return Ok(Upstream::Tls(Box::new(stream))),
+            Ok(Err(_)) => failure = "tls",
+            Err(_) => failure = "timeout",
+        }
+    }
+    Err(failure)
 }
 
 #[cfg(unix)]
