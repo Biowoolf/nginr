@@ -677,6 +677,7 @@ async fn trace_mail_session_children_are_safe() {
         tls: None,
         client_auth: false,
         server_name: None,
+        capabilities: Vec::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1298,5 +1299,622 @@ async fn mail_implicit_tls_is_per_listener_and_keeps_starttls_flow() {
     assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
 
     running.stop().await;
+    lab.shutdown().await;
+}
+
+fn capability_list(config: &crate::config::Config, index: usize) -> Vec<&str> {
+    config.mail.doors[index]
+        .session
+        .capabilities
+        .iter()
+        .map(String::as_str)
+        .collect()
+}
+
+#[test]
+fn mail_capabilities_defaults_follow_protocol() {
+    let text = "events { worker_connections 8; }\n\
+         mail {\n\
+           auth_http http://127.0.0.1:9/auth;\n\
+           server { listen 127.0.0.1:9; protocol smtp; }\n\
+           server { listen 127.0.0.1:10; protocol pop3; }\n\
+           server { listen 127.0.0.1:11; protocol imap; }\n\
+         }\n";
+    let config = load_ok(text);
+    assert_eq!(capability_list(&config, 0), Vec::<&str>::new());
+    assert_eq!(capability_list(&config, 1), vec!["TOP", "USER", "UIDL"]);
+    assert_eq!(
+        capability_list(&config, 2),
+        vec!["IMAP4", "IMAP4rev1", "UIDPLUS"]
+    );
+}
+
+#[test]
+fn mail_capabilities_inherit_override_and_repeat() {
+    let text = "events { worker_connections 8; }\n\
+         mail {\n\
+           auth_http http://127.0.0.1:9/auth;\n\
+           smtp_capabilities \"SIZE 10485760\" 8BITMIME;\n\
+           smtp_capabilities DSN auto;\n\
+           pop3_capabilities LAST;\n\
+           pop3_capabilities \"EXPIRE NEVER\";\n\
+           imap_capabilities IDLE;\n\
+           server { listen 127.0.0.1:9; protocol smtp; }\n\
+           server { listen 127.0.0.1:10; protocol smtp; smtp_capabilities PIPELINING; }\n\
+           server { listen 127.0.0.1:11; protocol smtp;\n\
+             smtp_capabilities ENHANCEDSTATUSCODES;\n\
+             smtp_capabilities \"SIZE 1\"; }\n\
+           server { listen 127.0.0.1:12; protocol pop3; }\n\
+           server { listen 127.0.0.1:13; protocol imap;\n\
+             imap_capabilities \"LITERAL+\" QUOTA;\n\
+             imap_capabilities IDLE; }\n\
+         }\n";
+    let config = load_ok(text);
+    assert_eq!(
+        capability_list(&config, 0),
+        vec!["SIZE 10485760", "8BITMIME", "DSN", "auto"]
+    );
+    assert_eq!(capability_list(&config, 1), vec!["PIPELINING"]);
+    assert_eq!(
+        capability_list(&config, 2),
+        vec!["ENHANCEDSTATUSCODES", "SIZE 1"]
+    );
+    assert_eq!(capability_list(&config, 3), vec!["LAST", "EXPIRE NEVER"]);
+    assert_eq!(
+        capability_list(&config, 4),
+        vec!["LITERAL+", "QUOTA", "IDLE"]
+    );
+}
+
+#[test]
+fn mail_capabilities_reject_empty_and_injected_values() {
+    let base = "events { worker_connections 8; }\n\
+         mail { auth_http http://127.0.0.1:9/a;\n\
+           server { listen 127.0.0.1:9; protocol smtp; ";
+    let cases = [
+        ("smtp_capabilities;", "нужен аргумент"),
+        ("smtp_capabilities \"\";", "недопустимый аргумент"),
+        ("smtp_capabilities \"   \";", "недопустимый аргумент"),
+        (
+            "smtp_capabilities \"SIZE 10\\r\\n250 INJECT\";",
+            "недопустимый аргумент",
+        ),
+        ("pop3_capabilities TOP \"a\\nb\";", "недопустимый аргумент"),
+        ("imap_capabilities IDLE \"\\tX\";", "недопустимый аргумент"),
+    ];
+    for (directive, expected) in cases {
+        let text = format!("{base}{directive} }} }}\n");
+        let err = load_err(&text);
+        assert!(err.contains(expected), "{directive} -> {err}");
+        assert!(err.contains("_capabilities"), "{directive} -> {err}");
+    }
+}
+
+#[test]
+fn mail_capabilities_are_rejected_outside_mail() {
+    for text in [
+        "events { worker_connections 8; }\n\
+         http { server { listen 127.0.0.1:9; smtp_capabilities PIPELINING; } }\n",
+        "events { worker_connections 8; }\n\
+         stream { server { listen 127.0.0.1:9; pop3_capabilities TOP; } }\n",
+    ] {
+        let err = load_err(text);
+        assert!(err.contains("_capabilities"), "{err}");
+        assert!(!err.contains("ещё не принимается"), "{err}");
+    }
+}
+
+async fn read_smtp_reply<S>(io: &mut S) -> Vec<String>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut lines = Vec::new();
+    for _ in 0..64 {
+        let line = read_line(io).await;
+        let done = line.as_bytes().get(3) == Some(&b' ');
+        lines.push(line);
+        if done {
+            break;
+        }
+    }
+    lines
+}
+
+async fn read_dot_reply<S>(io: &mut S) -> Vec<String>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut lines = Vec::new();
+    for _ in 0..128 {
+        let line = read_line(io).await;
+        let done = line == "." || line.starts_with("-ERR") || line.is_empty();
+        lines.push(line);
+        if done {
+            break;
+        }
+    }
+    lines
+}
+
+#[tokio::test]
+async fn smtp_ehlo_custom_capabilities_on_starttls() {
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!(
+        "server_name mail.example.test;\n\
+         smtp_capabilities \"SIZE 10485760\" 8BITMIME DSN;\n\
+         starttls on;\n{}",
+        tls_directives(&cert, &key)
+    );
+    let running = Running::boot(&mail_conf("smtp", lab.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(
+        read_line(&mut client).await,
+        "220 mail.example.test ESMTP ready"
+    );
+    client.write_all(b"EHLO client\r\n").await.unwrap();
+    assert_eq!(
+        read_smtp_reply(&mut client).await,
+        vec![
+            "250-mail.example.test",
+            "250-SIZE 10485760",
+            "250-8BITMIME",
+            "250-DSN",
+            "250-AUTH LOGIN PLAIN",
+            "250 STARTTLS",
+        ]
+    );
+    client.write_all(b"HELO client\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "250 mail.example.test");
+
+    client.write_all(b"STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    let connector = mail_connector(issued.der.clone());
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("SMTP STARTTLS handshake завис")
+    .expect("SMTP STARTTLS handshake не прошёл");
+    tls.write_all(b"EHLO client\r\n").await.unwrap();
+    assert_eq!(
+        read_smtp_reply(&mut tls).await,
+        vec![
+            "250-mail.example.test",
+            "250-SIZE 10485760",
+            "250-8BITMIME",
+            "250-DSN",
+            "250 AUTH LOGIN PLAIN",
+        ],
+        "после TLS STARTTLS больше не рекламируется"
+    );
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "221 nginr");
+
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn smtp_ehlo_starttls_only_hides_auth_until_tls() {
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!(
+        "server_name mail.example.test;\n\
+         smtp_capabilities DSN;\n\
+         starttls only;\n{}",
+        tls_directives(&cert, &key)
+    );
+    let running = Running::boot(&mail_conf("smtp", lab.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(
+        read_line(&mut client).await,
+        "220 mail.example.test ESMTP ready"
+    );
+    client.write_all(b"EHLO client\r\n").await.unwrap();
+    assert_eq!(
+        read_smtp_reply(&mut client).await,
+        vec!["250-mail.example.test", "250-DSN", "250 STARTTLS",],
+        "в starttls only до TLS не должно быть AUTH"
+    );
+    client.write_all(b"STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    let connector = mail_connector(issued.der.clone());
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("SMTP STARTTLS-only handshake завис")
+    .expect("SMTP STARTTLS-only handshake не прошёл");
+    tls.write_all(b"EHLO client\r\n").await.unwrap();
+    assert_eq!(
+        read_smtp_reply(&mut tls).await,
+        vec!["250-mail.example.test", "250-DSN", "250 AUTH LOGIN PLAIN",],
+        "после TLS AUTH возвращается, STARTTLS исчезает"
+    );
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "221 nginr");
+
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn smtp_ehlo_default_and_custom_implicit_tls() {
+    let lab = Lab::open("OK").await;
+    let running = Running::boot(&mail_conf("smtp", lab.auth_addr, "")).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    client.write_all(b"EHLO client\r\n").await.unwrap();
+    assert_eq!(
+        read_smtp_reply(&mut client).await,
+        vec!["250-nginr", "250 AUTH LOGIN PLAIN"]
+    );
+    client.write_all(b"HELO client\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "250 nginr");
+    client.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "221 nginr");
+    running.stop().await;
+
+    let server = boot_implicit("smtp", lab.auth_addr, "smtp_capabilities PIPELINING;\n").await;
+    let connector = mail_connector(server.der.clone());
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("SMTP implicit TLS handshake завис")
+    .expect("SMTP implicit TLS handshake не прошёл");
+    assert_eq!(read_line(&mut tls).await, "220 nginr");
+    tls.write_all(b"EHLO client\r\n").await.unwrap();
+    assert_eq!(
+        read_smtp_reply(&mut tls).await,
+        vec!["250-nginr", "250-PIPELINING", "250 AUTH LOGIN PLAIN"],
+        "implicit TLS не рекламирует STARTTLS, но показывает custom caps"
+    );
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "221 nginr");
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn pop3_capa_defaults_custom_and_user_state() {
+    let lab = Lab::open("OK").await;
+    let running = Running::boot(&mail_conf("pop3", lab.auth_addr, "")).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK nginr");
+    client.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut client).await,
+        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."]
+    );
+    client.write_all(b"CAPA extra\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "-ERR");
+    client.write_all(b"USER alice\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK");
+    client.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut client).await,
+        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."]
+    );
+    let pass = pass_sample();
+    client
+        .write_all(format!("PASS {pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut client).await, "READY");
+    assert!(lab.seen.reached.load(Ordering::SeqCst));
+    running.stop().await;
+
+    let running = Running::boot(&mail_conf(
+        "pop3",
+        lab.auth_addr,
+        "pop3_capabilities LAST \"EXPIRE NEVER\";\n",
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK nginr");
+    client.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut client).await,
+        vec!["+OK Capability list follows", "LAST", "EXPIRE NEVER", "."],
+        "custom pop3_capabilities заменяет дефолты"
+    );
+    client.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK");
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn pop3_capa_starttls_on_advertises_stls_before_user_only() {
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!("starttls on;\n{}", tls_directives(&cert, &key));
+    let running = Running::boot(&mail_conf("pop3", lab.auth_addr, &extra)).await;
+
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK nginr");
+    client.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut client).await,
+        vec![
+            "+OK Capability list follows",
+            "TOP",
+            "USER",
+            "UIDL",
+            "STLS",
+            "."
+        ]
+    );
+    client.write_all(b"USER alice\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK");
+    client.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut client).await,
+        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."],
+        "после USER nginx больше не рекламирует STLS"
+    );
+    drop(client);
+
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK nginr");
+    client.write_all(b"STLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK");
+    let connector = mail_connector(issued.der.clone());
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("POP3 STLS handshake завис")
+    .expect("POP3 STLS handshake не прошёл");
+    tls.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut tls).await,
+        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."],
+        "после TLS STLS не рекламируется"
+    );
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "+OK");
+
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn pop3_capa_starttls_only_hides_user_and_stls_after_tls() {
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!("starttls only;\n{}", tls_directives(&cert, &key));
+    let running = Running::boot(&mail_conf("pop3", lab.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK nginr");
+    client.write_all(b"USER alice\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "-ERR");
+    client.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut client).await,
+        vec!["+OK Capability list follows", "TOP", "UIDL", "STLS", "."],
+        "в starttls only USER скрыт до TLS"
+    );
+    client.write_all(b"STLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "+OK");
+    let connector = mail_connector(issued.der.clone());
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("POP3 starttls-only handshake завис")
+    .expect("POP3 starttls-only handshake не прошёл");
+    tls.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut tls).await,
+        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."],
+        "после TLS USER возвращается, STLS исчезает"
+    );
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "+OK");
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn pop3_capa_implicit_tls_has_custom_caps_without_stls() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit(
+        "pop3",
+        lab.auth_addr,
+        "pop3_capabilities LAST \"EXPIRE NEVER\";\n",
+    )
+    .await;
+    let connector = mail_connector(server.der.clone());
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("POP3 implicit TLS handshake завис")
+    .expect("POP3 implicit TLS handshake не прошёл");
+    assert_eq!(read_line(&mut tls).await, "+OK nginr");
+    tls.write_all(b"CAPA\r\n").await.unwrap();
+    assert_eq!(
+        read_dot_reply(&mut tls).await,
+        vec!["+OK Capability list follows", "LAST", "EXPIRE NEVER", "."],
+        "implicit TLS CAPA не рекламирует STLS"
+    );
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "+OK");
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn imap_capability_defaults_custom_case_and_args() {
+    let lab = Lab::open("OK").await;
+    let running = Running::boot(&mail_conf("imap", lab.auth_addr, "")).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client.write_all(b"a1 CAPABILITY\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut client).await,
+        "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS"
+    );
+    assert_eq!(read_line(&mut client).await, "a1 OK");
+    client.write_all(b"a2 capability\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut client).await,
+        "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS"
+    );
+    assert_eq!(read_line(&mut client).await, "a2 OK");
+    client.write_all(b"a3 CAPABILITY extra\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "a3 BAD");
+    let pass = pass_sample();
+    client
+        .write_all(format!("a4 LOGIN alice {pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut client).await, "READY");
+    assert!(lab.seen.reached.load(Ordering::SeqCst));
+    running.stop().await;
+
+    let running = Running::boot(&mail_conf(
+        "imap",
+        lab.auth_addr,
+        "imap_capabilities IDLE \"LITERAL+\" QUOTA;\n",
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client.write_all(b"b1 CAPABILITY\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut client).await,
+        "* CAPABILITY IDLE LITERAL+ QUOTA"
+    );
+    assert_eq!(read_line(&mut client).await, "b1 OK");
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn imap_capability_starttls_variants() {
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let tls = tls_directives(&cert, &key);
+    let connector = mail_connector(issued.der.clone());
+
+    let extra = format!("imap_capabilities IDLE QUOTA;\nstarttls on;\n{tls}");
+    let running = Running::boot(&mail_conf("imap", lab.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client.write_all(b"a1 CAPABILITY\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut client).await,
+        "* CAPABILITY IDLE QUOTA STARTTLS"
+    );
+    assert_eq!(read_line(&mut client).await, "a1 OK");
+    client.write_all(b"a2 STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "a2 OK");
+    let mut tls_stream = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("IMAP STARTTLS handshake завис")
+    .expect("IMAP STARTTLS handshake не прошёл");
+    tls_stream.write_all(b"a3 CAPABILITY\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls_stream).await, "* CAPABILITY IDLE QUOTA");
+    assert_eq!(read_line(&mut tls_stream).await, "a3 OK");
+    tls_stream.write_all(b"a4 LOGOUT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls_stream).await, "a4 OK");
+    running.stop().await;
+
+    let extra = format!("imap_capabilities IDLE QUOTA;\nstarttls only;\n{tls}");
+    let running = Running::boot(&mail_conf("imap", lab.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client.write_all(b"b1 CAPABILITY\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut client).await,
+        "* CAPABILITY IDLE QUOTA STARTTLS LOGINDISABLED"
+    );
+    assert_eq!(read_line(&mut client).await, "b1 OK");
+    client.write_all(b"b2 STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "b2 OK");
+    let mut tls_stream = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("IMAP starttls-only handshake завис")
+    .expect("IMAP starttls-only handshake не прошёл");
+    tls_stream.write_all(b"b3 CAPABILITY\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut tls_stream).await,
+        "* CAPABILITY IDLE QUOTA",
+        "после TLS ни STARTTLS, ни LOGINDISABLED не рекламируются"
+    );
+    assert_eq!(read_line(&mut tls_stream).await, "b3 OK");
+    tls_stream.write_all(b"b4 LOGOUT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls_stream).await, "b4 OK");
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn imap_capability_implicit_tls_has_custom_caps_without_starttls() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit("imap", lab.auth_addr, "imap_capabilities IDLE QUOTA;\n").await;
+    let connector = mail_connector(server.der.clone());
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("IMAP implicit TLS handshake завис")
+    .expect("IMAP implicit TLS handshake не прошёл");
+    assert_eq!(read_line(&mut tls).await, "* OK nginr");
+    tls.write_all(b"c1 CAPABILITY\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut tls).await,
+        "* CAPABILITY IDLE QUOTA",
+        "implicit TLS не рекламирует STARTTLS"
+    );
+    assert_eq!(read_line(&mut tls).await, "c1 OK");
+    tls.write_all(b"c2 LOGOUT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "c2 OK");
+    server.running.stop().await;
     lab.shutdown().await;
 }

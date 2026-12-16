@@ -11435,6 +11435,12 @@ struct MailDraft {
     ssl: SslDraft,
     server_name: Option<String>,
     server_name_here: bool,
+    smtp_capabilities: Option<Vec<String>>,
+    smtp_capabilities_here: bool,
+    pop3_capabilities: Option<Vec<String>>,
+    pop3_capabilities_here: bool,
+    imap_capabilities: Option<Vec<String>>,
+    imap_capabilities_here: bool,
 }
 
 struct MailBuilt {
@@ -11459,6 +11465,12 @@ fn fresh_mail() -> MailDraft {
         ssl: SslDraft::default(),
         server_name: None,
         server_name_here: false,
+        smtp_capabilities: None,
+        smtp_capabilities_here: false,
+        pop3_capabilities: None,
+        pop3_capabilities_here: false,
+        imap_capabilities: None,
+        imap_capabilities_here: false,
     }
 }
 
@@ -11471,6 +11483,9 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.max_errors_here = false;
     child.starttls_here = false;
     child.server_name_here = false;
+    child.smtp_capabilities_here = false;
+    child.pop3_capabilities_here = false;
+    child.imap_capabilities_here = false;
     child
 }
 
@@ -11495,11 +11510,8 @@ fn mail_unready(name: &str) -> bool {
         "auth_http_header"
             | "auth_http_pass_client_cert"
             | "imap_auth"
-            | "imap_capabilities"
             | "pop3_auth"
-            | "pop3_capabilities"
             | "smtp_auth"
-            | "smtp_capabilities"
             | "smtp_greeting_delay"
             | "proxy_pass_error_message"
             | "proxy_protocol"
@@ -11552,7 +11564,15 @@ fn apply_mail_ssl(
 fn mail_setting(name: &str) -> bool {
     matches!(
         name,
-        "auth_http" | "auth_http_timeout" | "timeout" | "proxy_timeout" | "max_errors" | "starttls"
+        "auth_http"
+            | "auth_http_timeout"
+            | "timeout"
+            | "proxy_timeout"
+            | "max_errors"
+            | "starttls"
+            | "smtp_capabilities"
+            | "pop3_capabilities"
+            | "imap_capabilities"
     )
 }
 
@@ -11615,8 +11635,70 @@ fn apply_mail(
             placed,
             name,
         ),
+        "smtp_capabilities" => apply_mail_capabilities(
+            &mut draft.smtp_capabilities,
+            &mut draft.smtp_capabilities_here,
+            args,
+            placed,
+            name,
+        ),
+        "pop3_capabilities" => apply_mail_capabilities(
+            &mut draft.pop3_capabilities,
+            &mut draft.pop3_capabilities_here,
+            args,
+            placed,
+            name,
+        ),
+        "imap_capabilities" => apply_mail_capabilities(
+            &mut draft.imap_capabilities,
+            &mut draft.imap_capabilities_here,
+            args,
+            placed,
+            name,
+        ),
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
+}
+
+/// Добавляет capabilities текущего уровня. Первая директива на уровне
+/// перекрывает унаследованный список (как пустой массив в nginx до merge),
+/// последующие директивы того же уровня дописывают значения.
+fn apply_mail_capabilities(
+    slot: &mut Option<Vec<String>>,
+    here: &mut bool,
+    args: &[String],
+    placed: &Placed,
+    name: &str,
+) -> Result<(), ConfigError> {
+    let values = parse_mail_capabilities(name, args, placed)?;
+    if !*here {
+        *slot = Some(Vec::new());
+        *here = true;
+    }
+    if let Some(list) = slot.as_mut() {
+        list.extend(values);
+    }
+    Ok(())
+}
+
+/// Строка capability не должна ломать формат ответа: перевод строки или
+/// нулевой байт дали бы инъекцию собственной строки протокола.
+fn parse_mail_capabilities(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<Vec<String>, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name}: нужен аргумент")));
+    }
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.trim().is_empty() || arg.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return Err(placed.invalid(format!("{name}: недопустимый аргумент")));
+        }
+        values.push(arg.clone());
+    }
+    Ok(values)
 }
 
 fn parse_starttls(args: &[String], placed: &Placed) -> Result<StartTls, ConfigError> {
@@ -11864,6 +11946,18 @@ fn finish_mail_session(
         return Err(placed.invalid("нет auth_http"));
     };
     let starttls = draft.starttls.unwrap_or(StartTls::Off);
+    let configured_capabilities = match protocol {
+        MailProtocol::Smtp => draft.smtp_capabilities.clone(),
+        MailProtocol::Pop3 => draft.pop3_capabilities.clone(),
+        MailProtocol::Imap => draft.imap_capabilities.clone(),
+    };
+    let capabilities = configured_capabilities.unwrap_or_else(|| {
+        protocol
+            .default_capabilities()
+            .iter()
+            .map(|capability| (*capability).to_string())
+            .collect()
+    });
     let verify_client = draft
         .ssl
         .verify_client
@@ -11927,6 +12021,7 @@ fn finish_mail_session(
         tls,
         client_auth: verify_client != crate::tls::ClientVerify::Off,
         server_name: draft.server_name.clone(),
+        capabilities,
     })
 }
 

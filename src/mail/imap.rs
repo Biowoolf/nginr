@@ -21,6 +21,16 @@ where
     let tag = imap_tag(tag);
     let command = tokens.get(1).map(|word| word.to_ascii_uppercase());
     match command.as_deref() {
+        Some("CAPABILITY") if tokens.len() == 2 => {
+            let mut text = imap_capability_text(session, secure);
+            text.push_str(tag);
+            text.push_str(" OK\r\n");
+            if send(io, &text, session.command_timeout).await {
+                Action::Continue
+            } else {
+                Action::Stop(End::error("io"))
+            }
+        }
         Some("STARTTLS") if tokens.len() == 2 => {
             starttls_imap(io, secure, session, state, tag).await
         }
@@ -58,6 +68,25 @@ where
         }
         _ => fail_line(io, state, session, &format!("{tag} BAD\r\n")).await,
     }
+}
+
+/// Строка `* CAPABILITY ...` как в ngx_mail_imap_module.c: STARTTLS
+/// добавляется до TLS, а в режиме `starttls only` вместе с LOGINDISABLED.
+/// AUTH= не рекламируется: AUTHENTICATE в nginr пока не реализован.
+pub(super) fn imap_capability_text(session: &Session, secure: bool) -> String {
+    let mut text = String::from("* CAPABILITY");
+    for capability in &session.capabilities {
+        text.push(' ');
+        text.push_str(capability);
+    }
+    if tls_offer(session, secure) {
+        text.push_str(" STARTTLS");
+        if clear_blocked(session, secure) {
+            text.push_str(" LOGINDISABLED");
+        }
+    }
+    text.push_str("\r\n");
+    text
 }
 
 pub(super) async fn starttls_imap<S>(

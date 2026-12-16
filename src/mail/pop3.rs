@@ -14,6 +14,16 @@ where
 {
     let (command, rest) = split_cmd(line);
     match command.to_ascii_uppercase().as_str() {
+        "CAPA" if rest.is_empty() => {
+            // nginx передаёт stls=1 только в состоянии до USER; после USER
+            // CAPA уже не рекламирует STLS.
+            let text = pop3_capa_text(session, secure, state.pop_user.is_none());
+            if send(io, &text, session.command_timeout).await {
+                Action::Continue
+            } else {
+                Action::Stop(End::error("io"))
+            }
+        }
         "STLS" if rest.is_empty() => {
             if !tls_offer(session, secure) {
                 return fail_line(io, state, session, "-ERR\r\n").await;
@@ -68,4 +78,25 @@ where
         }
         _ => fail_line(io, state, session, "-ERR\r\n").await,
     }
+}
+
+/// Многострочный ответ CAPA. Как в ngx_mail_pop3_module.c: `STLS`
+/// добавляется только до установления TLS (и только в состоянии до USER),
+/// а в режиме `starttls only` также скрывается `USER`.
+pub(super) fn pop3_capa_text(session: &Session, secure: bool, stls: bool) -> String {
+    let offer_stls = stls && tls_offer(session, secure);
+    let stls_only = offer_stls && session.starttls == StartTls::Only;
+    let mut text = String::from("+OK Capability list follows\r\n");
+    for capability in &session.capabilities {
+        if stls_only && capability.eq_ignore_ascii_case("USER") {
+            continue;
+        }
+        text.push_str(capability);
+        text.push_str("\r\n");
+    }
+    if offer_stls {
+        text.push_str("STLS\r\n");
+    }
+    text.push_str(".\r\n");
+    text
 }

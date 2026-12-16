@@ -21,9 +21,18 @@ where
 {
     let (command, rest) = split_cmd(line);
     match command.to_ascii_uppercase().as_str() {
-        "EHLO" | "HELO" => {
+        "EHLO" => {
             state.hello = true;
             let text = ehlo_text(session, secure);
+            if send(io, &text, session.command_timeout).await {
+                Action::Continue
+            } else {
+                Action::Stop(End::error("io"))
+            }
+        }
+        "HELO" => {
+            state.hello = true;
+            let text = helo_text(session);
             if send(io, &text, session.command_timeout).await {
                 Action::Continue
             } else {
@@ -182,11 +191,33 @@ where
     login(io, session, peer, shutdown, attempt, "535 nginr\r\n").await
 }
 
+fn smtp_server_name(session: &Session) -> &str {
+    session.server_name.as_deref().unwrap_or("nginr")
+}
+
+pub(super) fn helo_text(session: &Session) -> String {
+    format!("250 {}\r\n", smtp_server_name(session))
+}
+
+/// Ответ на EHLO. Порядок как у nginx: имя сервера, настроенные расширения,
+/// AUTH (какие механизмы реально поддерживаются), STARTTLS последней строкой.
+/// В режиме `starttls only` до рукопожатия AUTH не рекламируется.
 pub(super) fn ehlo_text(session: &Session, secure: bool) -> String {
-    let mut text = String::from("250-nginr\r\n");
-    if tls_offer(session, secure) {
-        text.push_str("250-STARTTLS\r\n");
+    let mut lines: Vec<String> = Vec::with_capacity(session.capabilities.len() + 3);
+    lines.push(smtp_server_name(session).to_string());
+    lines.extend(session.capabilities.iter().cloned());
+    if !clear_blocked(session, secure) {
+        lines.push("AUTH LOGIN PLAIN".to_string());
     }
-    text.push_str("250 AUTH LOGIN PLAIN\r\n");
+    if tls_offer(session, secure) {
+        lines.push("STARTTLS".to_string());
+    }
+    let last = lines.len() - 1;
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        text.push_str(if index == last { "250 " } else { "250-" });
+        text.push_str(line);
+        text.push_str("\r\n");
+    }
     text
 }

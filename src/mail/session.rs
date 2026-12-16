@@ -68,6 +68,16 @@ impl Protocol {
             Self::Smtp => "220 nginr\r\n",
         }
     }
+
+    /// Список возможностей, который nginx показывает при пустом массиве
+    /// `*_capabilities` (см. merge_srv_conf в ngx_mail_*_module.c).
+    pub fn default_capabilities(self) -> &'static [&'static str] {
+        match self {
+            Self::Smtp => &[],
+            Self::Pop3 => &["TOP", "USER", "UIDL"],
+            Self::Imap => &["IMAP4", "IMAP4rev1", "UIDPLUS"],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +102,10 @@ pub struct Session {
     pub client_auth: bool,
     /// Имя из `server_name`. Без него SMTP остаётся `220 nginr`.
     pub server_name: Option<String>,
+    /// Итоговый список `smtp_capabilities` / `pop3_capabilities` /
+    /// `imap_capabilities` для протокола этого сервера. Значения по умолчанию
+    /// уже подставлены при сборке конфигурации.
+    pub capabilities: Vec<String>,
 }
 
 impl std::fmt::Debug for Session {
