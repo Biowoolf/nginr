@@ -25,6 +25,68 @@ impl MailProxyTls {
     }
 }
 
+/// base64 (с паддингом) для DER, без переводов строк.
+fn base64_der(der: &[u8]) -> Vec<u8> {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(der.len().div_ceil(3) * 4);
+    let (chunks, remainder) = der.as_chunks::<3>();
+    for chunk in chunks {
+        let packed = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        for shift in [18, 12, 6, 0] {
+            out.push(ALPHA[((packed >> shift) & 0x3f) as usize]);
+        }
+    }
+    match remainder {
+        [first, second] => {
+            let packed = (u32::from(*first) << 16) | (u32::from(*second) << 8);
+            for shift in [18, 12, 6] {
+                out.push(ALPHA[((packed >> shift) & 0x3f) as usize]);
+            }
+            out.push(b'=');
+        }
+        [first] => {
+            let packed = u32::from(*first) << 16;
+            out.push(ALPHA[((packed >> 18) & 0x3f) as usize]);
+            out.push(ALPHA[((packed >> 12) & 0x3f) as usize]);
+            out.extend_from_slice(b"==");
+        }
+        _ => {}
+    }
+    out
+}
+
+/// PEM одного сертификата в формате OpenSSL `PEM_write_bio_X509`: строки
+/// base64 по 64 символа, переводы строк LF и завершающий LF. Именно эти
+/// байты nginx (`ngx_ssl_get_raw_certificate`) отдаёт в `Auth-SSL-Cert`.
+pub(super) fn certificate_pem(der: &[u8]) -> Vec<u8> {
+    let encoded = base64_der(der);
+    let mut out = Vec::with_capacity(encoded.len() + encoded.len() / 64 + 64);
+    out.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+    for line in encoded.chunks(64) {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    out
+}
+
+/// Листовой сертификат клиента текущего TLS-соединения в PEM. Захватывается
+/// только когда `auth_http_pass_client_cert on` и проверка клиента вообще
+/// включена (`ssl_verify_client on|optional`), как `c->ssl && sslcf->verify`
+/// в nginx; иначе сертификат не удерживается вовсе.
+fn client_certificate_pem(
+    tls: &tokio_rustls::server::TlsStream<TcpStream>,
+    session: &Session,
+) -> Option<Vec<u8>> {
+    if !session.auth_http_pass_client_cert || !session.client_auth {
+        return None;
+    }
+    let certificates = tls.get_ref().1.peer_certificates()?;
+    certificates
+        .first()
+        .map(|certificate| certificate_pem(certificate.as_ref()))
+}
+
 async fn accept_tls(
     socket: TcpStream,
     config: Option<Arc<ServerConfig>>,
@@ -171,7 +233,18 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
             {
                 Ok(mut tls) => {
                     tls_used = true;
-                    match talk(&mut tls, true, true, &session, peer, &shutdown).await {
+                    let client_cert_pem = client_certificate_pem(&tls, &session);
+                    match talk(
+                        &mut tls,
+                        true,
+                        true,
+                        &session,
+                        peer,
+                        &shutdown,
+                        client_cert_pem,
+                    )
+                    .await
+                    {
                         Talk::Stop(end) => end,
                         Talk::Upgrade => End::aborted("protocol"),
                     }
@@ -179,7 +252,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
                 Err(end) => end,
             }
         } else {
-            match talk(&mut socket, false, true, &session, peer, &shutdown).await {
+            match talk(&mut socket, false, true, &session, peer, &shutdown, None).await {
                 Talk::Upgrade => {
                     let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
                     if handshake.is_recording() {
@@ -197,7 +270,18 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
                         Ok(mut tls) => {
                             starttls = true;
                             tls_used = true;
-                            match talk(&mut tls, true, false, &session, peer, &shutdown).await {
+                            let client_cert_pem = client_certificate_pem(&tls, &session);
+                            match talk(
+                                &mut tls,
+                                true,
+                                false,
+                                &session,
+                                peer,
+                                &shutdown,
+                                client_cert_pem,
+                            )
+                            .await
+                            {
                                 Talk::Stop(end) => end,
                                 Talk::Upgrade => End::aborted("protocol"),
                             }

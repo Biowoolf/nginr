@@ -22,7 +22,8 @@ use crate::extra::{
     XsltParam,
 };
 use crate::mail::{
-    Door as MailDoor, Protocol as MailProtocol, Runtime as MailRuntime, Session, StartTls,
+    AuthHttpHeader, Door as MailDoor, Protocol as MailProtocol, Runtime as MailRuntime, Session,
+    StartTls,
 };
 use crate::proxy::{
     Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, HostTarget, MirrorTo, Peer, Proxy,
@@ -11422,6 +11423,10 @@ struct MailAuth {
 struct MailDraft {
     auth: Option<MailAuth>,
     auth_here: bool,
+    auth_headers: Vec<AuthHttpHeader>,
+    auth_headers_here: bool,
+    auth_pass_client_cert: Option<bool>,
+    auth_pass_client_cert_here: bool,
     auth_timeout: Option<Duration>,
     auth_timeout_here: bool,
     command_timeout: Option<Duration>,
@@ -11471,6 +11476,10 @@ fn fresh_mail() -> MailDraft {
     MailDraft {
         auth: None,
         auth_here: false,
+        auth_headers: Vec::new(),
+        auth_headers_here: false,
+        auth_pass_client_cert: None,
+        auth_pass_client_cert_here: false,
         auth_timeout: None,
         auth_timeout_here: false,
         command_timeout: None,
@@ -11497,6 +11506,8 @@ fn fresh_mail() -> MailDraft {
 fn child_mail(parent: &MailDraft) -> MailDraft {
     let mut child = parent.clone();
     child.auth_here = false;
+    child.auth_headers_here = false;
+    child.auth_pass_client_cert_here = false;
     child.auth_timeout_here = false;
     child.command_timeout_here = false;
     child.proxy_timeout_here = false;
@@ -11555,9 +11566,7 @@ fn mail_proxy_tls_directive(name: &str) -> bool {
 fn mail_unready(name: &str) -> bool {
     matches!(
         name,
-        "auth_http_header"
-            | "auth_http_pass_client_cert"
-            | "imap_auth"
+        "imap_auth"
             | "pop3_auth"
             | "smtp_auth"
             | "smtp_greeting_delay"
@@ -11711,6 +11720,8 @@ fn mail_setting(name: &str) -> bool {
     matches!(
         name,
         "auth_http"
+            | "auth_http_header"
+            | "auth_http_pass_client_cert"
             | "auth_http_timeout"
             | "timeout"
             | "proxy_timeout"
@@ -11737,6 +11748,19 @@ fn apply_mail(
             &mut draft.auth,
             &mut draft.auth_here,
             parse_auth_http(args, placed)?,
+            placed,
+            name,
+        ),
+        "auth_http_header" => apply_mail_auth_header(
+            &mut draft.auth_headers,
+            &mut draft.auth_headers_here,
+            args,
+            placed,
+        ),
+        "auth_http_pass_client_cert" => set_once(
+            &mut draft.auth_pass_client_cert,
+            &mut draft.auth_pass_client_cert_here,
+            on_off(args, placed, name)?,
             placed,
             name,
         ),
@@ -11804,6 +11828,38 @@ fn apply_mail(
         ),
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
+}
+
+/// `auth_http_header name value` — значение литеральное (nginx не раскрывает
+/// в нём переменные). Первая директива на уровне заменяет унаследованный
+/// список, последующие дописывают; повторы имён разрешены. Имя — HTTP-token,
+/// в значении запрещены управляющие байты (`\r`, `\n`, NUL и остальные
+/// C0/DEL), иначе запрос к auth_http можно было бы расщепить.
+fn apply_mail_auth_header(
+    headers: &mut Vec<AuthHttpHeader>,
+    here: &mut bool,
+    args: &[String],
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if args.len() != 2 {
+        return Err(placed.invalid("auth_http_header: имя и значение"));
+    }
+    let (name, value) = (&args[0], &args[1]);
+    if !header_token(name) {
+        return Err(placed.invalid("auth_http_header: имя"));
+    }
+    if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err(placed.invalid("auth_http_header: управляющий символ в значении"));
+    }
+    if !*here {
+        headers.clear();
+        *here = true;
+    }
+    headers.push(AuthHttpHeader {
+        name: name.clone(),
+        value: value.clone(),
+    });
+    Ok(())
 }
 
 /// Добавляет capabilities текущего уровня. Первая директива на уровне
@@ -12212,6 +12268,8 @@ fn finish_mail_session(
         proxy_tls,
         server_name: draft.server_name.clone(),
         capabilities,
+        auth_http_headers: draft.auth_headers.clone(),
+        auth_http_pass_client_cert: draft.auth_pass_client_cert.unwrap_or(false),
     })
 }
 

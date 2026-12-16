@@ -7,6 +7,9 @@ pub(super) struct State {
     pub(super) hello: bool,
     pub(super) pop_user: Option<String>,
     pub(super) pop_line: Option<String>,
+    /// PEM листового сертификата, предъявленного клиентом в TLS этого
+    /// соединения (доступен только при `ssl_verify_client on|optional`).
+    pub(super) client_cert_pem: Option<Vec<u8>>,
 }
 
 pub(super) enum Command {
@@ -33,6 +36,7 @@ pub(super) async fn talk<S>(
     session: &Session,
     peer: SocketAddr,
     shutdown: &CancellationToken,
+    client_cert_pem: Option<Vec<u8>>,
 ) -> Talk
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -58,6 +62,7 @@ where
         hello: false,
         pop_user: None,
         pop_line: None,
+        client_cert_pem,
     };
     loop {
         if shutdown.is_cancelled() {

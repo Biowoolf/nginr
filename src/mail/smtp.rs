@@ -152,6 +152,7 @@ where
         user,
         pass,
         protocol: "smtp",
+        client_cert_pem: state.client_cert_pem.clone(),
     };
     login(io, session, peer, shutdown, attempt, "535 nginr\r\n").await
 }
@@ -187,6 +188,7 @@ where
         user,
         pass,
         protocol: "smtp",
+        client_cert_pem: state.client_cert_pem.clone(),
     };
     login(io, session, peer, shutdown, attempt, "535 nginr\r\n").await
 }

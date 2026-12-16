@@ -25,6 +25,7 @@ struct Seen {
     protocol: Arc<Mutex<String>>,
     attempt: Arc<Mutex<String>>,
     client_ip: Arc<Mutex<String>>,
+    raw_request: Arc<Mutex<String>>,
 }
 
 struct Lab {
@@ -45,6 +46,7 @@ fn fresh_seen() -> Seen {
         protocol: Arc::new(Mutex::new(String::new())),
         attempt: Arc::new(Mutex::new(String::new())),
         client_ip: Arc::new(Mutex::new(String::new())),
+        raw_request: Arc::new(Mutex::new(String::new())),
     }
 }
 
@@ -164,6 +166,7 @@ fn spawn_auth(
 }
 
 fn note_auth(text: &str, seen: &Seen) {
+    store(&seen.raw_request, text);
     let pass = header_of(text, "Auth-Pass");
     seen.pass_ok
         .store(pass == Some(pass_sample()), Ordering::SeqCst);
@@ -194,6 +197,35 @@ fn header_of<'a>(text: &'a str, name: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// Все значения заголовка (повторы сохраняются в порядке отправки).
+fn header_values<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    text.split("\r\n")
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+        .collect()
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| (byte as char).to_digit(16);
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
 }
 
 struct Running {
@@ -549,6 +581,7 @@ struct MtlsMaterial {
     key_path: PathBuf,
     server_der: CertificateDer<'static>,
     client_cert: CertificateDer<'static>,
+    client_cert_pem: String,
     client_key: PrivateKeyDer<'static>,
 }
 
@@ -579,6 +612,7 @@ fn mtls_material() -> MtlsMaterial {
     client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
     client_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+    let client_cert_pem = client_cert.pem();
 
     let dir = tempfile::tempdir().unwrap();
     let ca_path = dir.path().join("ca.pem");
@@ -594,6 +628,7 @@ fn mtls_material() -> MtlsMaterial {
         key_path,
         server_der: CertificateDer::from(server_cert.der().to_vec()),
         client_cert: CertificateDer::from(client_cert.der().to_vec()),
+        client_cert_pem,
         client_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der())),
     }
 }
@@ -686,6 +721,8 @@ async fn trace_mail_session_children_are_safe() {
         proxy_tls: None,
         server_name: None,
         capabilities: Vec::new(),
+        auth_http_headers: Vec::new(),
+        auth_http_pass_client_cert: false,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3107,4 +3144,462 @@ async fn mail_starttls_client_with_proxy_ssl_backend() {
     running.stop().await;
     auth.shutdown().await;
     mock.stop().await;
+}
+
+// ---------- auth_http_header / auth_http_pass_client_cert ----------
+
+fn protocol_from_name(name: &str) -> Protocol {
+    match name {
+        "imap" => Protocol::Imap,
+        "pop3" => Protocol::Pop3,
+        "smtp" => Protocol::Smtp,
+        other => panic!("неизвестный протокол {other}"),
+    }
+}
+
+fn auth_header_pairs(session: &Session) -> Vec<(&str, &str)> {
+    session
+        .auth_http_headers
+        .iter()
+        .map(|header| (header.name.as_str(), header.value.as_str()))
+        .collect()
+}
+
+#[test]
+fn mail_auth_http_header_defaults_inherit_replace_and_append() {
+    let default = load_ok(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; } }\n",
+    );
+    let session = &default.mail.doors[0].session;
+    assert!(session.auth_http_headers.is_empty());
+    assert!(
+        !session.auth_http_pass_client_cert,
+        "auth_http_pass_client_cert по умолчанию off"
+    );
+
+    let text = "events { worker_connections 32; }\n\
+        mail {\n\
+          auth_http http://127.0.0.1:9/auth;\n\
+          auth_http_header X-Inherited one;\n\
+          auth_http_header X-Multi first;\n\
+          auth_http_header X-Empty \"\";\n\
+          auth_http_header X-Literal $remote_addr;\n\
+          auth_http_pass_client_cert on;\n\
+          server { listen 127.0.0.1:10; protocol imap; }\n\
+          server { listen 127.0.0.1:11; protocol imap;\n\
+            auth_http_header X-Local two;\n\
+            auth_http_header X-Multi second;\n\
+            auth_http_header X-Spaces \"value with spaces\";\n\
+            auth_http_pass_client_cert off;\n\
+          }\n\
+          server { listen 127.0.0.1:12; protocol imap;\n\
+            auth_http_header X-Server only;\n\
+          }\n\
+        }\n";
+    let config = load_ok(text);
+
+    let inherited = &config.mail.doors[0].session;
+    assert_eq!(
+        auth_header_pairs(inherited),
+        vec![
+            ("X-Inherited", "one"),
+            ("X-Multi", "first"),
+            ("X-Empty", ""),
+            ("X-Literal", "$remote_addr"),
+        ]
+    );
+    assert!(inherited.auth_http_pass_client_cert);
+
+    let replaced = &config.mail.doors[1].session;
+    assert_eq!(
+        auth_header_pairs(replaced),
+        vec![
+            ("X-Local", "two"),
+            ("X-Multi", "second"),
+            ("X-Spaces", "value with spaces"),
+        ],
+        "первый auth_http_header в server заменяет унаследованный список"
+    );
+    assert!(!replaced.auth_http_pass_client_cert);
+
+    let server_only = &config.mail.doors[2].session;
+    assert_eq!(auth_header_pairs(server_only), vec![("X-Server", "only")]);
+    assert!(
+        server_only.auth_http_pass_client_cert,
+        "флаг наследуется из mail"
+    );
+}
+
+#[test]
+fn mail_auth_http_header_and_pass_cert_reject_invalid_duplicates_and_contexts() {
+    let prefix = "events { worker_connections 8; } mail { auth_http http://127.0.0.1:9/a; server { listen 127.0.0.1:9; protocol imap; ";
+    let invalid = [
+        ("auth_http_header;", "auth_http_header"),
+        ("auth_http_header X-Only;", "auth_http_header"),
+        ("auth_http_header X-Test one two;", "auth_http_header"),
+        ("auth_http_header \"X Test\" one;", "auth_http_header: имя"),
+        ("auth_http_header \"X:Bad\" one;", "auth_http_header: имя"),
+        ("auth_http_header \"\" one;", "auth_http_header: имя"),
+        (
+            "auth_http_header X-Test \"a\\r\\nX-Evil: 1\";",
+            "auth_http_header: управляющий символ",
+        ),
+        (
+            "auth_http_header X-Test \"a\\rb\";",
+            "auth_http_header: управляющий символ",
+        ),
+        (
+            "auth_http_header X-Test \"a\\nb\";",
+            "auth_http_header: управляющий символ",
+        ),
+        (
+            "auth_http_header X-Test \"a\\tb\";",
+            "auth_http_header: управляющий символ",
+        ),
+        ("auth_http_pass_client_cert;", "нужен один аргумент"),
+        (
+            "auth_http_pass_client_cert maybe;",
+            "auth_http_pass_client_cert",
+        ),
+        (
+            "auth_http_pass_client_cert on; auth_http_pass_client_cert off;",
+            "auth_http_pass_client_cert повторяется",
+        ),
+    ];
+    for (body, expected) in invalid {
+        let error = load_err(&format!("{prefix}{body} }} }}\n"));
+        assert!(error.contains(expected), "{body} -> {error}");
+        assert!(!error.contains("ещё не принимается"), "{body} -> {error}");
+    }
+
+    for text in [
+        "events { worker_connections 8; auth_http_header X-A b; }",
+        "events { worker_connections 8; } http { auth_http_header X-A b; }",
+        "events { worker_connections 8; } stream { auth_http_header X-A b; }",
+        "events { worker_connections 8; } http { auth_http_pass_client_cert on; }",
+    ] {
+        let error = load_err(&format!("{text}\n"));
+        assert!(error.contains("auth_http"), "{text} -> {error}");
+        assert!(!error.contains("ещё не принимается"), "{text} -> {error}");
+    }
+}
+
+#[test]
+fn mail_auth_http_escape_matches_nginx_mail_auth_bitmap() {
+    let pem = b"-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n";
+    assert_eq!(
+        super::auth::escape_mail_auth(pem),
+        "-----BEGIN%20CERTIFICATE-----%0AAQ==%0A-----END%20CERTIFICATE-----%0A"
+    );
+    // Как NGX_ESCAPE_MAIL_AUTH (= memcached): '%' -> %25, '+' и '/' остаются,
+    // байты >= 0x80 кодируются, DEL таблицей не кодируется.
+    assert_eq!(
+        super::auth::escape_mail_auth(b"%+/ \r\n\x7f\x80"),
+        "%25+/%20%0D%0A\x7f%80"
+    );
+    assert_eq!(
+        String::from_utf8(super::tls::certificate_pem(b"abc")).unwrap(),
+        "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+    );
+    // OpenSSL PEM_write_bio_X509 заворачивает base64 по 64 символа.
+    let long = vec![0u8; 48];
+    let pem = String::from_utf8(super::tls::certificate_pem(&long)).unwrap();
+    let body: Vec<&str> = pem
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with("-----END"))
+        .collect();
+    assert_eq!(body.len(), 1, "48 байт DER -> одна строка base64");
+    assert_eq!(body[0].len(), 64);
+    let medium = String::from_utf8(super::tls::certificate_pem(&[0u8; 100])).unwrap();
+    let lengths: Vec<usize> = medium
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with("-----END"))
+        .map(str::len)
+        .collect();
+    assert_eq!(lengths, vec![64, 64, 8]);
+}
+
+#[tokio::test]
+async fn mail_auth_http_custom_headers_are_appended_literally_for_all_protocols() {
+    for protocol in ["imap", "pop3", "smtp"] {
+        let lab = Lab::open("OK").await;
+        let extra = "auth_http_header X-Auth-Key \"secret_string\";\n\
+                     auth_http_header X-Multi first;\n\
+                     auth_http_header X-Multi second;\n\
+                     auth_http_header X-Literal \"$remote_addr $host\";\n\
+                     auth_http_header Auth-User impostor;\n";
+        let running = Running::boot(&mail_conf(protocol, lab.auth_addr, extra)).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, protocol_from_name(protocol)).await;
+
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        assert_eq!(
+            header_of(&raw, "X-Auth-Key"),
+            Some("secret_string"),
+            "{protocol}: {raw}"
+        );
+        assert_eq!(
+            header_values(&raw, "X-Multi"),
+            vec!["first", "second"],
+            "{protocol}: повторы должны идти в порядке объявления"
+        );
+        assert_eq!(
+            header_values(&raw, "X-Literal"),
+            vec!["$remote_addr $host"],
+            "{protocol}: в mail auth_http_header переменные не раскрываются"
+        );
+        assert!(header_values(&raw, "Auth-SSL-Cert").is_empty());
+
+        // Существующие встроенные заголовки не изменились.
+        assert!(raw.starts_with("GET /auth HTTP/1.1\r\n"), "{raw}");
+        let method = if protocol == "smtp" { "login" } else { "plain" };
+        assert_eq!(header_of(&raw, "Auth-Method"), Some(method));
+        assert_eq!(header_of(&raw, "Auth-User"), Some("alice"));
+        assert_eq!(
+            header_values(&raw, "Auth-User"),
+            vec!["alice", "impostor"],
+            "{protocol}: встроенный Auth-User остаётся первым, свой — только дописан"
+        );
+        assert_eq!(header_of(&raw, "Auth-Pass"), Some(pass_sample()));
+        assert_eq!(header_of(&raw, "Auth-Protocol"), Some(protocol));
+        assert_eq!(header_of(&raw, "Auth-Login-Attempt"), Some("1"));
+        assert_eq!(header_of(&raw, "Client-IP"), Some("127.0.0.1"));
+        assert_eq!(header_of(&raw, "Connection"), Some("close"));
+
+        // Пользовательские заголовки дописаны после встроенных, последним.
+        let custom_at = raw.find("X-Auth-Key: secret_string\r\n").unwrap();
+        assert!(
+            custom_at > raw.find("Connection: close\r\n").unwrap(),
+            "{protocol}: пользовательский заголовок не в конце: {raw}"
+        );
+        assert_eq!(raw.matches("\r\n\r\n").count(), 1, "{protocol}: {raw}");
+        assert!(raw.ends_with("\r\n\r\n"), "{protocol}: {raw}");
+        assert_eq!(
+            raw.lines()
+                .filter(|line| line.starts_with("X-Multi:"))
+                .count(),
+            2,
+            "{protocol}: инъекции/дублей строк быть не должно"
+        );
+        running.stop().await;
+        lab.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mail_auth_http_pass_client_cert_sends_escaped_leaf_pem_for_all_protocols() {
+    for protocol in ["imap", "pop3", "smtp"] {
+        let lab = Lab::open("OK").await;
+        let material = mtls_material();
+        // rcgen (`pem` crate) отдаёт CRLF, а OpenSSL/PEM_write_bio_X509 — LF.
+        let expected_pem = material.client_cert_pem.replace("\r\n", "\n");
+        let expected = super::tls::certificate_pem(material.client_cert.as_ref());
+        assert_eq!(
+            String::from_utf8(expected.clone()).unwrap(),
+            expected_pem,
+            "PEM должен совпадать с OpenSSL (LF, 64 символа)"
+        );
+        assert!(!expected_pem.contains('\r'));
+        let extra = format!(
+            "{}\nssl_client_certificate \"{}\";\nssl_verify_client on;\nauth_http_pass_client_cert on;\nauth_http_header X-Auth-Key \"secret\";\n",
+            tls_directives(&material.cert_path, &material.key_path),
+            slash(&material.ca_path)
+        );
+        let running = Running::boot(&mail_conf_listen(
+            protocol,
+            lab.auth_addr,
+            "listen 127.0.0.1:0 ssl;",
+            &extra,
+        ))
+        .await;
+        let connector = mail_connector_with(
+            material.server_der.clone(),
+            Some((vec![material.client_cert.clone()], material.client_key)),
+            &[&TLS12, &TLS13],
+        );
+        let tcp = TcpStream::connect(running.addr).await.unwrap();
+        let mut tls = timeout(
+            Duration::from_secs(4),
+            connector.connect(server_name(), tcp),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{protocol}: mTLS handshake завис"))
+        .unwrap_or_else(|_| panic!("{protocol}: mTLS handshake не прошёл"));
+        // login_via проверяет только штатные ответы клиенту (READY): ни
+        // Auth-SSL-Cert, ни PEM в них не попадают.
+        login_via(&mut tls, protocol_from_name(protocol)).await;
+
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        let certs = header_values(&raw, "Auth-SSL-Cert");
+        assert_eq!(certs.len(), 1, "{protocol}: {raw}");
+        let expected_escaped = super::auth::escape_mail_auth(&expected);
+        assert_eq!(
+            certs[0], expected_escaped,
+            "{protocol}: Auth-SSL-Cert не равен nginx-экранированию PEM"
+        );
+        let decoded = percent_decode(certs[0]);
+        assert_eq!(
+            decoded, expected,
+            "{protocol}: Auth-SSL-Cert не декодируется в PEM листа"
+        );
+        assert_eq!(String::from_utf8(decoded).unwrap(), expected_pem);
+        assert!(certs[0].contains("%0A"), "{protocol}: {raw}");
+        assert!(!certs[0].contains('\r'), "{protocol}: сырой CR в значении");
+        assert!(!certs[0].contains('\n'), "{protocol}: сырой LF в значении");
+
+        assert_eq!(header_of(&raw, "Auth-User"), Some("alice"));
+        assert_eq!(header_of(&raw, "Auth-Pass"), Some(pass_sample()));
+        assert_eq!(header_of(&raw, "Auth-Protocol"), Some(protocol));
+        let cert_at = raw.find("Auth-SSL-Cert: ").unwrap();
+        let connection_at = raw.find("Connection: close\r\n").unwrap();
+        let custom_at = raw.find("X-Auth-Key: secret\r\n").unwrap();
+        assert!(
+            cert_at < custom_at && connection_at < custom_at,
+            "{protocol}: Auth-SSL-Cert и пользовательские заголовки в конце: {raw}"
+        );
+        assert_eq!(header_of(&raw, "X-Auth-Key"), Some("secret"));
+        assert!(raw.ends_with("\r\n\r\n"));
+        running.stop().await;
+        lab.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mail_auth_http_pass_client_cert_omits_header_when_off_or_absent() {
+    // off (default): доверенный клиентский сертификат проверен, но не передан.
+    {
+        let lab = Lab::open("OK").await;
+        let material = mtls_material();
+        let extra = format!(
+            "{}\nssl_client_certificate \"{}\";\nssl_verify_client on;\n",
+            tls_directives(&material.cert_path, &material.key_path),
+            slash(&material.ca_path)
+        );
+        let running = Running::boot(&mail_conf_listen(
+            "imap",
+            lab.auth_addr,
+            "listen 127.0.0.1:0 ssl;",
+            &extra,
+        ))
+        .await;
+        let connector = mail_connector_with(
+            material.server_der.clone(),
+            Some((vec![material.client_cert.clone()], material.client_key)),
+            &[&TLS12, &TLS13],
+        );
+        let tcp = TcpStream::connect(running.addr).await.unwrap();
+        let mut tls = timeout(
+            Duration::from_secs(4),
+            connector.connect(server_name(), tcp),
+        )
+        .await
+        .expect("mTLS handshake завис")
+        .expect("mTLS handshake не прошёл");
+        login_via(&mut tls, Protocol::Imap).await;
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        assert!(
+            header_values(&raw, "Auth-SSL-Cert").is_empty(),
+            "off не должен передавать сертификат: {raw}"
+        );
+        assert!(!raw.contains("CERTIFICATE"), "{raw}");
+        running.stop().await;
+        lab.shutdown().await;
+    }
+
+    // on + optional без клиентского сертификата: заголовка нет.
+    for protocol in ["imap", "pop3", "smtp"] {
+        let lab = Lab::open("OK").await;
+        let material = mtls_material();
+        let extra = format!(
+            "{}\nssl_client_certificate \"{}\";\nssl_verify_client optional;\nauth_http_pass_client_cert on;\nauth_http_header X-Auth-Key \"secret\";\n",
+            tls_directives(&material.cert_path, &material.key_path),
+            slash(&material.ca_path)
+        );
+        let running = Running::boot(&mail_conf_listen(
+            protocol,
+            lab.auth_addr,
+            "listen 127.0.0.1:0 ssl;",
+            &extra,
+        ))
+        .await;
+        let connector = mail_connector(material.server_der.clone());
+        let tcp = TcpStream::connect(running.addr).await.unwrap();
+        let mut tls = timeout(
+            Duration::from_secs(4),
+            connector.connect(server_name(), tcp),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{protocol}: optional handshake завис"))
+        .unwrap_or_else(|_| panic!("{protocol}: optional handshake не прошёл"));
+        login_via(&mut tls, protocol_from_name(protocol)).await;
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        assert!(
+            header_values(&raw, "Auth-SSL-Cert").is_empty(),
+            "{protocol}: без сертификата заголовка быть не должно: {raw}"
+        );
+        assert_eq!(header_of(&raw, "X-Auth-Key"), Some("secret"), "{protocol}");
+        running.stop().await;
+        lab.shutdown().await;
+    }
+
+    // on на plaintext-соединении: TLS не было — сертификата нет.
+    {
+        let lab = Lab::open("OK").await;
+        let running = Running::boot(&mail_conf(
+            "imap",
+            lab.auth_addr,
+            "auth_http_pass_client_cert on;\n",
+        ))
+        .await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        assert!(header_values(&raw, "Auth-SSL-Cert").is_empty(), "{raw}");
+        running.stop().await;
+        lab.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mail_auth_http_pass_client_cert_works_after_starttls_handshake() {
+    let lab = Lab::open("OK").await;
+    let material = mtls_material();
+    let expected_pem = material.client_cert_pem.replace("\r\n", "\n");
+    let extra = format!(
+        "starttls on;\n{}\nssl_client_certificate \"{}\";\nssl_verify_client on;\nauth_http_pass_client_cert on;\n",
+        tls_directives(&material.cert_path, &material.key_path),
+        slash(&material.ca_path)
+    );
+    let running = Running::boot(&mail_conf("imap", lab.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client.write_all(b"a1 STARTTLS\r\n").await.unwrap();
+    assert!(
+        read_line(&mut client).await.starts_with("a1 OK"),
+        "STARTTLS не принят"
+    );
+    let connector = mail_connector_with(
+        material.server_der.clone(),
+        Some((vec![material.client_cert.clone()], material.client_key)),
+        &[&TLS12, &TLS13],
+    );
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), client),
+    )
+    .await
+    .expect("STARTTLS handshake завис")
+    .expect("STARTTLS handshake не прошёл");
+    let pass = pass_sample();
+    tls.write_all(format!("a2 LOGIN alice {pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut tls).await, "READY");
+    let raw = lab.seen.text(&lab.seen.raw_request);
+    let cert = header_of(&raw, "Auth-SSL-Cert").expect("после STARTTLS нет Auth-SSL-Cert");
+    assert_eq!(percent_decode(cert), expected_pem.into_bytes());
+    running.stop().await;
+    lab.shutdown().await;
 }

@@ -87,6 +87,14 @@ pub enum StartTls {
     Only,
 }
 
+/// Дополнительный заголовок `auth_http_header` (mail/server). В nginx
+/// значения не раскрываются как переменные: строка отправляется буквально.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthHttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
 pub struct Session {
     pub protocol: Protocol,
     pub auth_addr: SocketAddr,
@@ -109,6 +117,11 @@ pub struct Session {
     /// `imap_capabilities` для протокола этого сервера. Значения по умолчанию
     /// уже подставлены при сборке конфигурации.
     pub capabilities: Vec<String>,
+    /// `auth_http_header` в порядке объявления на действующем уровне.
+    pub auth_http_headers: Vec<AuthHttpHeader>,
+    /// `auth_http_pass_client_cert on`: передавать листовой сертификат
+    /// клиента в `Auth-SSL-Cert` (только поверх TLS с проверкой клиента).
+    pub auth_http_pass_client_cert: bool,
 }
 
 impl std::fmt::Debug for Session {

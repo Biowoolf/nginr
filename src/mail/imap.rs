@@ -44,6 +44,7 @@ where
                 user: tokens[2].clone(),
                 pass: tokens[3].clone(),
                 protocol: "imap",
+                client_cert_pem: state.client_cert_pem.clone(),
             };
             login(
                 io,

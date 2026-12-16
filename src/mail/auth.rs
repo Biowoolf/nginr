@@ -38,6 +38,10 @@ pub(super) struct Attempt {
     pub(super) user: String,
     pub(super) pass: String,
     pub(super) protocol: &'static str,
+    /// PEM листового сертификата клиента (TLS текущего соединения), если
+    /// клиент его предъявил. Значение принадлежит одному соединению и не
+    /// хранится в общем `Session`.
+    pub(super) client_cert_pem: Option<Vec<u8>>,
 }
 
 pub(super) async fn auth_exchange(
@@ -123,9 +127,41 @@ pub(super) fn auth_request(
     push_line(&mut out, &format!("Auth-Protocol: {}", attempt.protocol));
     push_line(&mut out, "Auth-Login-Attempt: 1");
     push_line(&mut out, &format!("Client-IP: {}", peer.ip()));
+    if session.auth_http_pass_client_cert && session.client_auth {
+        if let Some(cert) = &attempt.client_cert_pem {
+            push_line(
+                &mut out,
+                &format!("Auth-SSL-Cert: {}", escape_mail_auth(cert)),
+            );
+        }
+    }
     push_line(&mut out, "Connection: close");
+    // В nginx дополнительные заголовки дописываются в конец запроса после
+    // всех встроенных: повторы и совпадение имён со встроенными допустимы.
+    for header in &session.auth_http_headers {
+        push_line(&mut out, &format!("{}: {}", header.name, header.value));
+    }
     out.extend(b"\r\n");
     Some(out)
+}
+
+/// Экранирование как `ngx_escape_uri(..., NGX_ESCAPE_MAIL_AUTH)` в nginx:
+/// кодируются `%00-%1F`, пробел, `%` и байты `>= 0x80` (таблица совпадает
+/// с memcached); hex — заглавные. Для PEM это переводы строк `%0A` и
+/// пробелы `%20`.
+pub(super) fn escape_mail_auth(value: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &byte in value {
+        if byte <= 0x20 || byte == b'%' || byte >= 0x80 {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
 }
 
 pub(super) fn push_line(out: &mut Vec<u8>, line: &str) {
