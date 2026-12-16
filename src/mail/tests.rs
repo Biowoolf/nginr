@@ -726,6 +726,7 @@ async fn trace_mail_session_children_are_safe() {
         capabilities: Vec::new(),
         auth_http_headers: Vec::new(),
         auth_http_pass_client_cert: false,
+        real_ip_from: Vec::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -745,6 +746,7 @@ async fn trace_mail_session_children_are_safe() {
         peer,
         session,
         implicit_tls: false,
+        proxy_protocol: false,
     };
     let shutdown = CancellationToken::new();
     let active = Arc::new(AtomicUsize::new(0));
@@ -898,8 +900,8 @@ fn mail_listen_ssl_option_errors_are_explicit() {
             "unix: ещё не принимается",
         ),
         (
-            "listen 127.0.0.1:9 ssl proxy_protocol;",
-            "proxy_protocol не принимается",
+            "listen 127.0.0.1:9 proxy_protocol proxy_protocol;",
+            "proxy_protocol повторяется",
         ),
     ];
     for (listen, expected) in cases {
@@ -4440,4 +4442,509 @@ async fn mail_auth_http_hostname_resolver_works_for_smtp_pop3_and_imap() {
         lab.shutdown().await;
         dns.stop().await;
     }
+}
+
+fn proxy_v1_header(kind: &str, src: &str, dst: &str, sport: u16, dport: u16) -> String {
+    format!("PROXY {kind} {src} {dst} {sport} {dport}\r\n")
+}
+
+fn proxy_v2_header(src: IpAddr, dst: IpAddr, sport: u16, dport: u16) -> Vec<u8> {
+    let (family, payload) = match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            let mut payload = Vec::with_capacity(12);
+            payload.extend_from_slice(&src.octets());
+            payload.extend_from_slice(&dst.octets());
+            payload.extend_from_slice(&sport.to_be_bytes());
+            payload.extend_from_slice(&dport.to_be_bytes());
+            (0x11, payload)
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            let mut payload = Vec::with_capacity(36);
+            payload.extend_from_slice(&src.octets());
+            payload.extend_from_slice(&dst.octets());
+            payload.extend_from_slice(&sport.to_be_bytes());
+            payload.extend_from_slice(&dport.to_be_bytes());
+            (0x21, payload)
+        }
+        _ => panic!("PROXY v2 source/destination family mismatch"),
+    };
+    let mut out = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    out.push(0x21); // version 2, command PROXY
+    out.push(family);
+    out.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn proxy_v2_local() -> Vec<u8> {
+    let mut out = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    out.push(0x20); // version 2, command LOCAL
+    out.push(0x00);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out
+}
+
+fn mail_proxy_conf(protocol: &str, auth: SocketAddr, trusted: &str, timeout_value: &str) -> String {
+    format!(
+        "events {{ worker_connections 32; }}\nmail {{\nauth_http http://{auth}/auth;\nserver {{\nlisten 127.0.0.1:0 proxy_protocol;\nprotocol {protocol};\ntimeout {timeout_value};\nproxy_timeout 5s;\nauth_http_timeout 5s;\n{trusted}\n}}\n}}\n"
+    )
+}
+
+async fn probe_raw(addr: SocketAddr, data: &[u8], half_close: bool) -> Vec<u8> {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    if !data.is_empty() {
+        client.write_all(data).await.unwrap();
+    }
+    if half_close {
+        client.shutdown().await.unwrap();
+    }
+    let mut buf = vec![0u8; 256];
+    let n = timeout(Duration::from_secs(3), client.read(&mut buf))
+        .await
+        .expect("сервер не закрыл соединение с непринятым PROXY-заголовком")
+        .unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+/// Тестовый клиент: первый TLS-write уходит в TCP одним вызовом вместе с
+/// PROXY-заголовком, поэтому ClientHello гарантированно попадает в «хвост»
+/// после заголовка (а не отдельной последующей записью).
+struct ProxyFirst<IO> {
+    prefix: Vec<u8>,
+    inner: IO,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for ProxyFirst<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for ProxyFirst<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.prefix.is_empty() {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+        let prefix_len = this.prefix.len();
+        let mut joined = Vec::with_capacity(prefix_len + buf.len());
+        joined.extend_from_slice(&this.prefix);
+        joined.extend_from_slice(buf);
+        match Pin::new(&mut this.inner).poll_write(cx, &joined) {
+            Poll::Ready(Ok(n)) if n >= prefix_len => {
+                this.prefix.clear();
+                Poll::Ready(Ok((n - prefix_len).min(buf.len())))
+            }
+            Poll::Ready(Ok(n)) => {
+                this.prefix.drain(..n);
+                Poll::Ready(Ok(0))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[test]
+fn mail_listen_accepts_ssl_and_proxy_protocol_in_any_order() {
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let tls = tls_directives(&cert, &key);
+    let text = format!(
+        "events {{ worker_connections 8; }}\nmail {{\n auth_http http://127.0.0.1:9/a;\n {tls}\n server {{\n listen 127.0.0.1:9 ssl proxy_protocol;\n listen 127.0.0.1:10 proxy_protocol ssl;\n listen 127.0.0.1:11 proxy_protocol;\n protocol imap;\n }}\n}}\n"
+    );
+    let config = load_ok(&text);
+    let doors = &config.mail.doors;
+    assert_eq!(doors.len(), 3);
+    assert!(doors[0].implicit_tls && doors[0].proxy_protocol);
+    assert!(doors[1].implicit_tls && doors[1].proxy_protocol);
+    assert!(!doors[2].implicit_tls && doors[2].proxy_protocol);
+}
+
+#[test]
+fn mail_proxy_protocol_listen_flag_rejects_duplicates_and_duplicate_addresses() {
+    for (listen, expected) in [
+        (
+            "listen 127.0.0.1:9 proxy_protocol proxy_protocol;",
+            "proxy_protocol повторяется",
+        ),
+        (
+            "listen 127.0.0.1:9 proxy_protocol ssl ssl;",
+            "ssl повторяется",
+        ),
+        (
+            "listen 127.0.0.1:9 ssl proxy_protocol proxy_protocol;",
+            "proxy_protocol повторяется",
+        ),
+        (
+            "listen 127.0.0.1:9 proxy_protocol unix:;",
+            "параметр unix: не принимается",
+        ),
+    ] {
+        let text = format!(
+            "events {{ worker_connections 8; }} mail {{ server {{ {listen} protocol imap; auth_http http://127.0.0.1:9/a; }} }}\n"
+        );
+        let err = load_err(&text);
+        assert!(err.contains(expected), "{listen} -> {err}");
+    }
+    let same_server = "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; listen 127.0.0.1:9 proxy_protocol; protocol imap; auth_http http://127.0.0.1:9/a; } }\n";
+    let err = load_err(same_server);
+    assert!(err.contains("listen повторяется"), "{err}");
+}
+
+#[test]
+fn mail_set_real_ip_from_defaults_inherits_replaces_and_appends() {
+    let config_text = |top: &str, server: &str| {
+        format!(
+            "events {{ worker_connections 8; }} mail {{ {top} server {{ listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; {server} }} }}\n"
+        )
+    };
+    let empty = load_ok(&config_text("", ""));
+    assert!(empty.mail.doors[0].session.real_ip_from.is_empty());
+
+    let inherited = load_ok(&config_text(
+        "set_real_ip_from 10.0.0.0/8; set_real_ip_from 2001:db8::1;",
+        "",
+    ));
+    assert_eq!(
+        inherited.mail.doors[0].session.real_ip_from,
+        vec![
+            crate::access::parse_net("10.0.0.0/8").unwrap(),
+            crate::access::parse_net("2001:db8::1").unwrap(),
+        ]
+    );
+
+    let replaced = load_ok(&config_text(
+        "set_real_ip_from 10.0.0.0/8; set_real_ip_from 10.1.0.0/16;",
+        "set_real_ip_from 192.0.2.10; set_real_ip_from 198.51.100.0/24;",
+    ));
+    assert_eq!(
+        replaced.mail.doors[0].session.real_ip_from,
+        vec![
+            crate::access::parse_net("192.0.2.10").unwrap(),
+            crate::access::parse_net("198.51.100.0/24").unwrap(),
+        ]
+    );
+
+    let two_servers = "events { worker_connections 8; } mail { set_real_ip_from 10.0.0.0/8; server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; } server { listen 127.0.0.1:10; protocol pop3; auth_http http://127.0.0.1:9/a; set_real_ip_from 192.0.2.1; } }\n";
+    let config = load_ok(two_servers);
+    assert_eq!(
+        config.mail.doors[0].session.real_ip_from,
+        vec![crate::access::parse_net("10.0.0.0/8").unwrap()]
+    );
+    assert_eq!(
+        config.mail.doors[1].session.real_ip_from,
+        vec![crate::access::parse_net("192.0.2.1").unwrap()]
+    );
+}
+
+#[test]
+fn mail_set_real_ip_from_rejects_bad_arguments_and_header_directives() {
+    let text_for = |directive: &str| {
+        format!(
+            "events {{ worker_connections 8; }} mail {{ server {{ listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; {directive} }} }}\n"
+        )
+    };
+    for directive in [
+        "set_real_ip_from;",
+        "set_real_ip_from 10.0.0.0/8 10.1.0.0/16;",
+        "set_real_ip_from example.com;",
+        "set_real_ip_from unix:/tmp/trusted.sock;",
+        "set_real_ip_from 10.0.0.0/33;",
+        "set_real_ip_from $remote_addr;",
+    ] {
+        let err = load_err(&text_for(directive));
+        assert!(
+            err.contains("нужен один аргумент") || err.contains("set_real_ip_from"),
+            "{directive} -> {err}"
+        );
+    }
+    for directive in [
+        "real_ip_header proxy_protocol;",
+        "real_ip_header X-Real-IP;",
+        "real_ip_header X-Forwarded-For;",
+        "real_ip_recursive on;",
+        "real_ip_recursive off;",
+    ] {
+        let err = load_err(&text_for(directive));
+        assert!(!err.is_empty(), "{directive} accepted in mail");
+        assert!(err.contains("real_ip_"), "{directive} -> {err}");
+    }
+    let top = "events { worker_connections 8; } mail { set_real_ip_from 10.0.0.0/33; server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; } }\n";
+    let err = load_err(top);
+    assert!(err.contains("set_real_ip_from"), "{err}");
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_v1_imap_tail_is_replayed_and_effective_peer_is_reported() {
+    let lab = Lab::open("OK").await;
+    let running = Running::boot(&mail_proxy_conf(
+        "imap",
+        lab.auth_addr,
+        "set_real_ip_from 127.0.0.1;",
+        "5s",
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let header = proxy_v1_header("TCP4", "203.0.113.9", "198.51.100.5", 12345, 143);
+    let pass = pass_sample();
+    // Заголовок и первая команда в одной записи: хвост после PROXY не должен
+    // потеряться до приветствия/разбора команды.
+    let wire = format!("{header}a1 LOGIN alice {pass}\r\n");
+    client.write_all(wire.as_bytes()).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    assert_eq!(read_line(&mut client).await, "READY");
+
+    assert!(lab.seen.reached.load(Ordering::SeqCst), "LOGIN не дошёл");
+    assert!(lab.seen.pass_ok.load(Ordering::SeqCst));
+    assert_eq!(lab.seen.text(&lab.seen.method), "plain");
+    assert_eq!(lab.seen.text(&lab.seen.user), "alice");
+    assert_eq!(lab.seen.text(&lab.seen.protocol), "imap");
+    assert_eq!(lab.seen.text(&lab.seen.client_ip), "203.0.113.9");
+    let raw = lab.seen.text(&lab.seen.raw_request);
+    let expected = "Client-IP: 203.0.113.9\r\nProxy-Protocol-Addr: 203.0.113.9\r\nProxy-Protocol-Port: 12345\r\nProxy-Protocol-Server-Addr: 198.51.100.5\r\nProxy-Protocol-Server-Port: 143\r\n";
+    assert!(raw.contains(expected), "{raw}");
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_v1_tcp6_and_v2_ipv4_ipv6_set_effective_peer() {
+    struct Case {
+        protocol: &'static str,
+        header: Vec<u8>,
+        src: &'static str,
+        sport: &'static str,
+        dst: &'static str,
+        dport: &'static str,
+    }
+    let cases = [
+        Case {
+            protocol: "pop3",
+            header: proxy_v1_header("TCP6", "2001:db8::9", "2001:db8::1", 23456, 110).into_bytes(),
+            src: "2001:db8::9",
+            sport: "23456",
+            dst: "2001:db8::1",
+            dport: "110",
+        },
+        Case {
+            protocol: "smtp",
+            header: proxy_v2_header(
+                "198.51.100.7".parse().unwrap(),
+                "192.0.2.33".parse().unwrap(),
+                4444,
+                25,
+            ),
+            src: "198.51.100.7",
+            sport: "4444",
+            dst: "192.0.2.33",
+            dport: "25",
+        },
+        Case {
+            protocol: "imap",
+            header: proxy_v2_header(
+                "2001:db8::7".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                2222,
+                993,
+            ),
+            src: "2001:db8::7",
+            sport: "2222",
+            dst: "2001:db8::1",
+            dport: "993",
+        },
+    ];
+    for case in cases {
+        let lab = Lab::open("OK").await;
+        let running = Running::boot(&mail_proxy_conf(
+            case.protocol,
+            lab.auth_addr,
+            "set_real_ip_from 127.0.0.1;",
+            "5s",
+        ))
+        .await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        client.write_all(&case.header).await.unwrap();
+        login_via(&mut client, protocol_from_name(case.protocol)).await;
+        assert!(
+            lab.seen.reached.load(Ordering::SeqCst),
+            "{}: login did not reach backend",
+            case.protocol
+        );
+        assert_eq!(
+            lab.seen.text(&lab.seen.client_ip),
+            case.src,
+            "{}: effective Client-IP",
+            case.protocol
+        );
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        for (name, value) in [
+            ("Proxy-Protocol-Addr", case.src),
+            ("Proxy-Protocol-Port", case.sport),
+            ("Proxy-Protocol-Server-Addr", case.dst),
+            ("Proxy-Protocol-Server-Port", case.dport),
+        ] {
+            assert_eq!(
+                header_of(&raw, name),
+                Some(value),
+                "{}: {name}",
+                case.protocol
+            );
+        }
+        running.stop().await;
+        lab.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_untrusted_peer_keeps_socket_address_and_unknown_has_no_fields() {
+    let lab = Lab::open("OK").await;
+    let untrusted = Running::boot(&mail_proxy_conf(
+        "imap",
+        lab.auth_addr,
+        "set_real_ip_from 10.0.0.0/8;",
+        "5s",
+    ))
+    .await;
+    let mut client = TcpStream::connect(untrusted.addr).await.unwrap();
+    client
+        .write_all(proxy_v1_header("TCP4", "203.0.113.9", "198.51.100.5", 12345, 143).as_bytes())
+        .await
+        .unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    assert_eq!(lab.seen.text(&lab.seen.client_ip), "127.0.0.1");
+    let raw = lab.seen.text(&lab.seen.raw_request);
+    assert_eq!(header_of(&raw, "Client-IP"), Some("127.0.0.1"));
+    assert_eq!(header_of(&raw, "Proxy-Protocol-Addr"), Some("203.0.113.9"));
+    assert_eq!(header_of(&raw, "Proxy-Protocol-Port"), Some("12345"));
+    assert_eq!(
+        header_of(&raw, "Proxy-Protocol-Server-Addr"),
+        Some("198.51.100.5")
+    );
+    assert_eq!(header_of(&raw, "Proxy-Protocol-Server-Port"), Some("143"));
+    untrusted.stop().await;
+
+    let trusted = Running::boot(&mail_proxy_conf(
+        "imap",
+        lab.auth_addr,
+        "set_real_ip_from 127.0.0.1;",
+        "5s",
+    ))
+    .await;
+    for header in [b"PROXY UNKNOWN\r\n".to_vec(), proxy_v2_local()] {
+        let mut client = TcpStream::connect(trusted.addr).await.unwrap();
+        client.write_all(&header).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+        assert_eq!(lab.seen.text(&lab.seen.client_ip), "127.0.0.1");
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        assert!(
+            !raw.contains("Proxy-Protocol-"),
+            "missing address block must not emit Proxy-Protocol-*: {raw}"
+        );
+    }
+    trusted.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_bad_missing_truncated_oversize_timeout_close_without_greeting() {
+    let lab = Lab::open("OK").await;
+    let running = Running::boot(&mail_proxy_conf("smtp", lab.auth_addr, "", "1s")).await;
+    let mut oversize = b"PROXY ".to_vec();
+    oversize.extend_from_slice(&[b'A'; 200]);
+    let cases: [(&[u8], bool); 5] = [
+        (b"EHLO client\r\n", false),
+        (b"PROXY TCP4 999.1.1.1 192.0.2.1 1 2\r\n", false),
+        (b"PROXY TCP4 203.0.113.9 192.0.2.1 1234", true),
+        (&oversize, false),
+        (b"\r\n\r\n\0\r\nQUITX", false),
+    ];
+    for (data, half_close) in cases {
+        let got = probe_raw(running.addr, data, half_close).await;
+        assert!(
+            got.is_empty(),
+            "bad PROXY input got bytes instead of silent close: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+    }
+    let timed_out = probe_raw(running.addr, b"", false).await;
+    assert!(timed_out.is_empty(), "timeout sent a greeting");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0, "backend contacted");
+    assert_eq!(
+        lab.seen.text(&lab.seen.raw_request),
+        "",
+        "auth_http contacted"
+    );
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_proxy_protocol_ssl_is_read_before_coalesced_client_hello() {
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!(
+        "{}set_real_ip_from 127.0.0.0/8;\n",
+        tls_directives(&cert, &key)
+    );
+    let text = mail_conf_listen(
+        "imap",
+        lab.auth_addr,
+        "listen 127.0.0.1:0 ssl proxy_protocol;",
+        &extra,
+    );
+    let running = Running::boot(&text).await;
+    let connector = mail_connector(issued.der.clone());
+    let stream = TcpStream::connect(running.addr).await.unwrap();
+    let header = proxy_v1_header("TCP4", "203.0.113.9", "192.0.2.1", 12345, 993);
+    let mut tls = connector
+        .connect(
+            server_name(),
+            ProxyFirst {
+                prefix: header.into_bytes(),
+                inner: stream,
+            },
+        )
+        .await
+        .expect("TLS handshake after PROXY protocol failed");
+    login_via(&mut tls, Protocol::Imap).await;
+    assert!(lab.seen.reached.load(Ordering::SeqCst), "LOGIN не дошёл");
+    assert_eq!(lab.seen.text(&lab.seen.client_ip), "203.0.113.9");
+    let raw = lab.seen.text(&lab.seen.raw_request);
+    assert_eq!(header_of(&raw, "Proxy-Protocol-Addr"), Some("203.0.113.9"));
+    assert_eq!(header_of(&raw, "Proxy-Protocol-Port"), Some("12345"));
+    assert_eq!(
+        header_of(&raw, "Proxy-Protocol-Server-Addr"),
+        Some("192.0.2.1")
+    );
+    assert_eq!(header_of(&raw, "Proxy-Protocol-Server-Port"), Some("993"));
+    running.stop().await;
+    lab.shutdown().await;
 }

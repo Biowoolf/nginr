@@ -194,6 +194,25 @@ pub(super) fn auth_request(
     push_line(&mut out, &format!("Auth-Protocol: {}", attempt.protocol));
     push_line(&mut out, "Auth-Login-Attempt: 1");
     push_line(&mut out, &format!("Client-IP: {}", peer.ip()));
+    // Заголовок PROXY protocol этого соединения (если был разобран): четыре
+    // поля отправляются независимо от доверия set_real_ip_from, поскольку
+    // описывают сам факт заголовка. Для UNKNOWN/LOCAL/UNIX/UNSPEC полей нет.
+    if let Some(info) = crate::server::proxy_protocol::current() {
+        if let Some(source) = info.source {
+            push_line(&mut out, &format!("Proxy-Protocol-Addr: {}", source.ip()));
+            push_line(&mut out, &format!("Proxy-Protocol-Port: {}", source.port()));
+        }
+        if let Some(destination) = info.destination {
+            push_line(
+                &mut out,
+                &format!("Proxy-Protocol-Server-Addr: {}", destination.ip()),
+            );
+            push_line(
+                &mut out,
+                &format!("Proxy-Protocol-Server-Port: {}", destination.port()),
+            );
+        }
+    }
     if session.auth_http_pass_client_cert && session.client_auth {
         if let Some(cert) = &attempt.client_cert_pem {
             push_line(

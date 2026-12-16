@@ -11606,6 +11606,10 @@ struct MailDraft {
     resolver_here: bool,
     resolver_timeout_here: bool,
     resolver: Option<Arc<crate::dns::Resolver>>,
+    /// `set_real_ip_from` в mail/server: сети доверенных socket peer'ов для
+    /// effective адреса из входного PROXY protocol.
+    real_ip_from: Vec<crate::access::Net>,
+    real_ip_from_here: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -11626,7 +11630,8 @@ struct MailClientTlsDraft {
 }
 
 struct MailBuilt {
-    listens: Vec<(SocketAddr, bool)>,
+    /// `listen` адрес, неявный TLS и обязательный входной PROXY protocol.
+    listens: Vec<(SocketAddr, bool, bool)>,
     session: Arc<Session>,
 }
 
@@ -11663,6 +11668,8 @@ fn fresh_mail() -> MailDraft {
         resolver_here: false,
         resolver_timeout_here: false,
         resolver: None,
+        real_ip_from: Vec::new(),
+        real_ip_from_here: false,
     }
 }
 
@@ -11682,6 +11689,7 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.imap_capabilities_here = false;
     child.resolver_here = false;
     child.resolver_timeout_here = false;
+    child.real_ip_from_here = false;
     child.proxy_tls.seen.clear();
     child
 }
@@ -11760,7 +11768,6 @@ fn mail_unready(name: &str) -> bool {
             | "proxy_protocol"
             | "proxy_smtp_auth"
             | "xclient"
-            | "set_real_ip_from"
     )
 }
 
@@ -11916,6 +11923,7 @@ fn mail_setting(name: &str) -> bool {
             | "imap_capabilities"
             | "resolver"
             | "resolver_timeout"
+            | "set_real_ip_from"
     )
 }
 
@@ -12030,6 +12038,17 @@ fn apply_mail(
             }
             draft.resolver_timeout = parse_resolver_timeout(args, placed)?;
             draft.resolver_timeout_here = true;
+            Ok(())
+        }
+        "set_real_ip_from" => {
+            let text = one_string(args, placed)?;
+            let net = crate::access::parse_net(&text)
+                .map_err(|_| placed.invalid("set_real_ip_from: адрес"))?;
+            if !draft.real_ip_from_here {
+                draft.real_ip_from.clear();
+                draft.real_ip_from_here = true;
+            }
+            draft.real_ip_from.push(net);
             Ok(())
         }
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
@@ -12258,7 +12277,7 @@ fn parse_mail(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<MailRun
                     return Err(placed.invalid("у server нет аргументов"));
                 }
                 let built = parse_mail_server(body, &draft, base, &placed, limits)?;
-                for (listen, implicit_tls) in built.listens {
+                for (listen, implicit_tls, proxy_protocol) in built.listens {
                     if doors.iter().any(|door: &MailDoor| door.listen == listen) {
                         return Err(placed.invalid("listen повторяется"));
                     }
@@ -12266,6 +12285,7 @@ fn parse_mail(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<MailRun
                         listen,
                         session: Arc::clone(&built.session),
                         implicit_tls,
+                        proxy_protocol,
                     });
                 }
             }
@@ -12295,11 +12315,11 @@ fn parse_mail_server(
                 return Err(placed.invalid(format!("{name}: ещё не принимается")));
             }
             Stmt::Dir { name, args, .. } if name == "listen" => {
-                let (addr, implicit_tls) = parse_mail_listen(args, &placed)?;
-                if listens.iter().any(|(seen, _)| *seen == addr) {
+                let (addr, implicit_tls, proxy_protocol) = parse_mail_listen(args, &placed)?;
+                if listens.iter().any(|(seen, _, _)| *seen == addr) {
                     return Err(placed.invalid("listen повторяется"));
                 }
-                listens.push((addr, implicit_tls));
+                listens.push((addr, implicit_tls, proxy_protocol));
             }
             Stmt::Dir { name, args, .. } if name == "protocol" => {
                 if protocol.is_some() {
@@ -12337,7 +12357,7 @@ fn parse_mail_server(
         return Err(server_at.invalid("нет protocol"));
     };
     draft.ssl = local_ssl.over(&parent.ssl);
-    let implicit_tls = listens.iter().any(|(_, ssl)| *ssl);
+    let implicit_tls = listens.iter().any(|(_, ssl, _)| *ssl);
     let session = finish_mail_session(&draft, protocol, server_at, implicit_tls, limits)?;
     Ok(MailBuilt {
         listens,
@@ -12354,7 +12374,10 @@ fn parse_mail_protocol(args: &[String], placed: &Placed) -> Result<MailProtocol,
     }
 }
 
-fn parse_mail_listen(args: &[String], placed: &Placed) -> Result<(SocketAddr, bool), ConfigError> {
+fn parse_mail_listen(
+    args: &[String],
+    placed: &Placed,
+) -> Result<(SocketAddr, bool, bool), ConfigError> {
     let Some(spec) = args.first() else {
         return Err(placed.invalid("listen без адреса"));
     };
@@ -12362,6 +12385,7 @@ fn parse_mail_listen(args: &[String], placed: &Placed) -> Result<(SocketAddr, bo
         return Err(placed.invalid("unix: ещё не принимается"));
     }
     let mut ssl = false;
+    let mut proxy_protocol = false;
     for flag in &args[1..] {
         match flag.as_str() {
             "ssl" => {
@@ -12370,12 +12394,22 @@ fn parse_mail_listen(args: &[String], placed: &Placed) -> Result<(SocketAddr, bo
                 }
                 ssl = true;
             }
+            "proxy_protocol" => {
+                if proxy_protocol {
+                    return Err(placed.invalid("listen: параметр proxy_protocol повторяется"));
+                }
+                proxy_protocol = true;
+            }
             other => {
                 return Err(placed.invalid(format!("listen: параметр {other} не принимается")));
             }
         }
     }
-    Ok((parse_socket(spec).map_err(|err| placed.wrap(err))?, ssl))
+    Ok((
+        parse_socket(spec).map_err(|err| placed.wrap(err))?,
+        ssl,
+        proxy_protocol,
+    ))
 }
 
 fn finish_mail_session(
@@ -12505,6 +12539,7 @@ fn finish_mail_session(
         capabilities,
         auth_http_headers: draft.auth_headers.clone(),
         auth_http_pass_client_cert: draft.auth_pass_client_cert.unwrap_or(false),
+        real_ip_from: draft.real_ip_from.clone(),
     })
 }
 

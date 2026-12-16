@@ -33,6 +33,8 @@
 23. [PHP-FPM: фактическая проверка совместимости](php-fpm-status.md) — реальный PHP 8.3.37, **ROUTE-03 исправлен; P1-блокеры (stock `fastcgi_params`, include, Unix, direct hostname) исправлены — SMOKE OK 71 PASS**; типовой PHP работает TCP+Unix, остаются только P2/особые ограничения; [harness tests/php_fpm/README.md](../tests/php_fpm/README.md)
 24. [TRACE-PERF-01: методология и phase1-отчёт](trace-perf-report.md) — prior clean numbers iter25, план 5×30s A/B, heap/soak, acceptance; smoke iter41 mechanics valid=false (host_not_quiet), числа не доказательство; [harness](trace-perf-report.md) — фаза 1, задача остаётся open
 25. [P2-04: оставшиеся mail-контракты — M1–M8](p2-04-remaining-contracts.md) — декомпозиция realip/XCLIENT/auth methods/backend-диалога; mail resolver P2-04i уже реализован отдельно, документ — планирование оставшегося объёма
+26. [P2-06: остаточный контракт OTel (`ngx_otel_module`)](p2-06-otel-contract.md) — план OT-1…OT-4: семь директив, `$otel_*`, head sampling, OTLP/gRPC; `P2-06` остаётся `[ ]`
+27. [P2/CACHE-04: контракт cache manager и loader](p2-cache04-manager-contract.md) — план 7 параметров `proxy_cache_path`, фоновые manager/loader и `min_free`; `CACHE-04` остаётся `[ ]`
 
 ## Компоненты
 

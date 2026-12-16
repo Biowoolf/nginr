@@ -185,6 +185,9 @@ pub struct Session {
     /// `auth_http_pass_client_cert on`: передавать листовой сертификат
     /// клиента в `Auth-SSL-Cert` (только поверх TLS с проверкой клиента).
     pub auth_http_pass_client_cert: bool,
+    /// `set_real_ip_from`: сети, чьим socket peer'ам разрешено брать
+    /// effective remote адрес из входного PROXY protocol.
+    pub real_ip_from: Vec<crate::access::Net>,
 }
 
 impl std::fmt::Debug for Session {
@@ -210,6 +213,8 @@ pub struct Door {
     pub session: Arc<Session>,
     /// Рукопожатие TLS выполняется до приветствия протокола.
     pub implicit_tls: bool,
+    /// На этом listener'е перед TLS/приветствием обязателен PROXY protocol.
+    pub proxy_protocol: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -221,6 +226,7 @@ pub struct Bound {
     listener: TcpListener,
     session: Arc<Session>,
     implicit_tls: bool,
+    proxy_protocol: bool,
 }
 
 pub enum BindFail {
@@ -235,6 +241,7 @@ pub struct Incoming {
     pub(super) peer: SocketAddr,
     pub(super) session: Arc<Session>,
     pub(super) implicit_tls: bool,
+    pub(super) proxy_protocol: bool,
 }
 
 pub(super) struct Busy(Arc<AtomicUsize>);
@@ -265,6 +272,7 @@ pub async fn bind_doors(runtime: &Runtime) -> Result<Vec<Bound>, BindFail> {
             listener,
             session: Arc::clone(&door.session),
             implicit_tls: door.implicit_tls,
+            proxy_protocol: door.proxy_protocol,
         });
     }
     Ok(doors)
@@ -289,6 +297,7 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
                     peer,
                     session,
                     implicit_tls: door.implicit_tls,
+                    proxy_protocol: door.proxy_protocol,
                 })
             }
             .boxed(),
@@ -302,4 +311,55 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
     }
     let (result, _, _) = futures_util::future::select_all(waits).await;
     result
+}
+
+/// Поток с уже прочитанными байтами впереди. PROXY protocol читается до TLS
+/// и до приветствия; его «хвост» (начало ClientHello или почтовой команды)
+/// обязан вернуться в поток без потерь.
+pub(super) struct Prefixed<IO> {
+    pub(super) prefix: Vec<u8>,
+    pub(super) pos: usize,
+    pub(super) inner: IO,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for Prefixed<IO> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let rest = &this.prefix[this.pos..];
+            let n = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..n]);
+            this.pos += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for Prefixed<IO> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }

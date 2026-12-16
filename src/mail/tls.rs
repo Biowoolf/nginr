@@ -74,10 +74,13 @@ pub(super) fn certificate_pem(der: &[u8]) -> Vec<u8> {
 /// только когда `auth_http_pass_client_cert on` и проверка клиента вообще
 /// включена (`ssl_verify_client on|optional`), как `c->ssl && sslcf->verify`
 /// в nginx; иначе сертификат не удерживается вовсе.
-fn client_certificate_pem(
-    tls: &tokio_rustls::server::TlsStream<TcpStream>,
+fn client_certificate_pem<S>(
+    tls: &tokio_rustls::server::TlsStream<S>,
     session: &Session,
-) -> Option<Vec<u8>> {
+) -> Option<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if !session.auth_http_pass_client_cert || !session.client_auth {
         return None;
     }
@@ -87,13 +90,16 @@ fn client_certificate_pem(
         .map(|certificate| certificate_pem(certificate.as_ref()))
 }
 
-async fn accept_tls(
-    socket: TcpStream,
+async fn accept_tls<S>(
+    socket: S,
     config: Option<Arc<ServerConfig>>,
     limit: Duration,
     shutdown: &CancellationToken,
     mut handshake: trace::Span,
-) -> Result<tokio_rustls::server::TlsStream<TcpStream>, End> {
+) -> Result<tokio_rustls::server::TlsStream<S>, End>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let Some(config) = config else {
         if handshake.is_recording() {
             handshake.record_error("tls");
@@ -202,10 +208,42 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
     let _busy = Busy::enter(&active);
     let Incoming {
         mut socket,
-        peer,
+        peer: socket_peer,
         session,
         implicit_tls,
+        proxy_protocol,
     } = incoming;
+    let mut peer = socket_peer;
+    let mut proxy = None;
+    let mut prefix = Vec::new();
+    if proxy_protocol {
+        // nginx читает входной PROXY protocol до TLS/приветствия. Таймаут —
+        // mail `timeout` (session.command_timeout), не proxy_timeout.
+        match crate::server::proxy_protocol::read_header(&mut socket, session.command_timeout).await
+        {
+            Ok((info, rest)) => {
+                if let Some(source) = info.source {
+                    // Доверие проверяется по исходному socket peer, а не по
+                    // адресу из заголовка.
+                    if session
+                        .real_ip_from
+                        .iter()
+                        .any(|net| net.contains(socket_peer.ip()))
+                    {
+                        peer = source;
+                    }
+                }
+                proxy = Some(info);
+                prefix = rest;
+            }
+            Err(()) => {
+                // Нет/битый/зависший заголовок: закрываем без приветствия и
+                // без обращения к auth_http/backend.
+                tracing::debug!(%socket_peer, "почта: PROXY заголовок не принят");
+                return;
+            }
+        }
+    }
     let mut span = trace::start_root("mail.session", 0);
     if span.is_recording() {
         span.set_bool("background", true);
@@ -213,88 +251,103 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
         span.set_str("client.addr", peer.to_string());
     }
     let context = span.context();
-    let (end, starttls, tls_used) = trace::in_context(context, async {
-        tracing::debug!(%peer, protocol = session.protocol.as_str(), "почта");
-        let mut starttls = false;
-        let mut tls_used = false;
-        let end = if implicit_tls {
-            let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
-            if handshake.is_recording() {
-                handshake.set_bool("mtls", session.client_auth);
-            }
-            match accept_tls(
-                socket,
-                session.tls.clone(),
-                session.command_timeout,
-                &shutdown,
-                handshake,
-            )
-            .await
-            {
-                Ok(mut tls) => {
-                    tls_used = true;
-                    let client_cert_pem = client_certificate_pem(&tls, &session);
-                    match talk(
-                        &mut tls,
-                        true,
-                        true,
-                        &session,
-                        peer,
-                        &shutdown,
-                        client_cert_pem,
-                    )
-                    .await
-                    {
-                        Talk::Stop(end) => end,
-                        Talk::Upgrade => End::aborted("protocol"),
-                    }
-                }
-                Err(end) => end,
-            }
-        } else {
-            match talk(&mut socket, false, true, &session, peer, &shutdown, None).await {
-                Talk::Upgrade => {
-                    let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
-                    if handshake.is_recording() {
-                        handshake.set_bool("mtls", session.client_auth);
-                    }
-                    match accept_tls(
-                        socket,
-                        session.tls.clone(),
-                        session.command_timeout,
-                        &shutdown,
-                        handshake,
-                    )
-                    .await
-                    {
-                        Ok(mut tls) => {
-                            starttls = true;
-                            tls_used = true;
-                            let client_cert_pem = client_certificate_pem(&tls, &session);
-                            match talk(
-                                &mut tls,
-                                true,
-                                false,
-                                &session,
-                                peer,
-                                &shutdown,
-                                client_cert_pem,
-                            )
-                            .await
-                            {
-                                Talk::Stop(end) => end,
-                                Talk::Upgrade => End::aborted("protocol"),
-                            }
-                        }
-                        Err(end) => end,
-                    }
-                }
-                Talk::Stop(end) => end,
-            }
+    let run = async move {
+        // Хвост после PROXY-заголовка (начало ClientHello или команды)
+        // возвращается потоку через Prefixed без потерь.
+        let mut socket = Prefixed {
+            prefix,
+            pos: 0,
+            inner: socket,
         };
-        (end, starttls, tls_used)
-    })
-    .await;
+        trace::in_context(context, async {
+            tracing::debug!(%peer, protocol = session.protocol.as_str(), "почта");
+            let mut starttls = false;
+            let mut tls_used = false;
+            let end = if implicit_tls {
+                let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
+                if handshake.is_recording() {
+                    handshake.set_bool("mtls", session.client_auth);
+                }
+                match accept_tls(
+                    socket,
+                    session.tls.clone(),
+                    session.command_timeout,
+                    &shutdown,
+                    handshake,
+                )
+                .await
+                {
+                    Ok(mut tls) => {
+                        tls_used = true;
+                        let client_cert_pem = client_certificate_pem(&tls, &session);
+                        match talk(
+                            &mut tls,
+                            true,
+                            true,
+                            &session,
+                            peer,
+                            &shutdown,
+                            client_cert_pem,
+                        )
+                        .await
+                        {
+                            Talk::Stop(end) => end,
+                            Talk::Upgrade => End::aborted("protocol"),
+                        }
+                    }
+                    Err(end) => end,
+                }
+            } else {
+                match talk(&mut socket, false, true, &session, peer, &shutdown, None).await {
+                    Talk::Upgrade => {
+                        let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
+                        if handshake.is_recording() {
+                            handshake.set_bool("mtls", session.client_auth);
+                        }
+                        match accept_tls(
+                            socket,
+                            session.tls.clone(),
+                            session.command_timeout,
+                            &shutdown,
+                            handshake,
+                        )
+                        .await
+                        {
+                            Ok(mut tls) => {
+                                starttls = true;
+                                tls_used = true;
+                                let client_cert_pem = client_certificate_pem(&tls, &session);
+                                match talk(
+                                    &mut tls,
+                                    true,
+                                    false,
+                                    &session,
+                                    peer,
+                                    &shutdown,
+                                    client_cert_pem,
+                                )
+                                .await
+                                {
+                                    Talk::Stop(end) => end,
+                                    Talk::Upgrade => End::aborted("protocol"),
+                                }
+                            }
+                            Err(end) => end,
+                        }
+                    }
+                    Talk::Stop(end) => end,
+                }
+            };
+            (end, starttls, tls_used)
+        })
+        .await
+    };
+    // Данные PROXY-заголовка живут в task-local на всё соединение: из них
+    // auth_http добавляет Proxy-Protocol-* независимо от доверия realip.
+    let (end, starttls, tls_used) = match proxy {
+        Some(info) => crate::server::proxy_protocol::scope(info, run).await,
+        None => run.await,
+    };
     if span.is_recording() {
         span.set_bool("starttls", starttls);
         span.set_bool("tls", tls_used);
