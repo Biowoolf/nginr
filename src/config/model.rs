@@ -357,6 +357,12 @@ pub struct BodyEdit {
     /// (nginx `ngx_http_weak_etag`) вместо удаления обоих заголовков.
     pub sub_last_modified: bool,
     pub sub_types: Vec<String>,
+    /// `ssi_types`: MIME-типы, для которых включается SSI-фильтр (плюс text/html).
+    pub ssi_types: Vec<String>,
+    /// `ssi_value_length`: максимальная длина значения параметра SSI-команды.
+    pub ssi_value_length: usize,
+    /// `addition_types`: MIME-типы, для которых применяются add_before/add_after.
+    pub addition_types: Vec<String>,
     pub before: Option<String>,
     pub after: Option<String>,
     pub charset_utf8: bool,
@@ -380,6 +386,9 @@ impl Default for BodyEdit {
             sub_once: true,
             sub_last_modified: false,
             sub_types: vec!["text/html".to_string()],
+            ssi_types: vec!["text/html".to_string()],
+            ssi_value_length: DEFAULT_SSI_VALUE_LENGTH,
+            addition_types: vec!["text/html".to_string()],
             before: None,
             after: None,
             charset_utf8: false,
@@ -389,6 +398,13 @@ impl Default for BodyEdit {
         }
     }
 }
+
+/// В nginx `ngx_http_ssi_merge_loc_conf` по умолчанию передаёт в
+/// `ngx_conf_merge_size_value` значение 255 (документация модуля указывает 256:
+/// это размер буфера вместе с завершающим NUL). Парсер сравнивает `len` со
+/// `value_len` до записи байта, поэтому значение длиной 255 принимается, а 256 —
+/// уже нет.
+pub const DEFAULT_SSI_VALUE_LENGTH: usize = 255;
 
 #[derive(Debug, Clone)]
 pub struct Gzip {

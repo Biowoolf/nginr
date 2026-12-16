@@ -460,7 +460,6 @@ fn charset_koi8r_and_other_body_directives_do_not_start() {
         ("charset koi8-r;", "charset"),
         ("source_charset utf-8;", "source_charset"),
         ("charset_map koi8-r utf-8;", "charset_map"),
-        ("ssi_types text/html;", "ssi_types"),
         ("sub_filter a $nope;", "$nope"),
         ("add_before_body http://127.0.0.1/a;", "локальный URI"),
         ("add_before_body $uri;", "ещё не принимается"),
@@ -559,6 +558,157 @@ async fn body_filters_on_a_live_server() {
     assert!(!marker.exists());
     assert_eq!(part(&var_page), "/var/page.html foo");
     assert!(once.contains("charset=utf-8"), "{once}");
+}
+
+#[tokio::test]
+async fn ssi_and_addition_types_filter_real_responses_by_mime() {
+    let dir = tempfile::tempdir().unwrap();
+    let www = dir.path().join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("piece.html"), b"PIECE").unwrap();
+    std::fs::write(www.join("head.txt"), b"HEAD").unwrap();
+    std::fs::write(www.join("tail.txt"), b"TAIL").unwrap();
+    let ssi_page = b"A<!--# include virtual=\"/piece.html\" -->B";
+    let add_page = b"PAGE";
+    let scenarios = [
+        "ssi-default",
+        "ssi-plain",
+        "ssi-star",
+        "add-default",
+        "add-plain",
+        "add-star",
+    ];
+    for scenario in scenarios {
+        let scenario_dir = www.join(scenario);
+        std::fs::create_dir_all(&scenario_dir).unwrap();
+        for ext in ["html", "txt", "json", "bin"] {
+            let bytes: &[u8] = if scenario.starts_with("ssi-") {
+                ssi_page
+            } else {
+                add_page
+            };
+            std::fs::write(scenario_dir.join(format!("page.{ext}")), bytes).unwrap();
+        }
+    }
+    let root = slash(&www);
+    let conf = format!(
+        "events {{ worker_connections 64; }}\nhttp {{\n\
+server {{\nlisten 127.0.0.1:0;\nroot \"{root}\";\n\
+location /ssi-default/ {{ ssi on; }}\n\
+location /ssi-plain/ {{ ssi on; ssi_types text/plain application/json; }}\n\
+location /ssi-star/ {{ ssi on; ssi_types *; }}\n\
+location /add-default/ {{ add_before_body /head.txt; add_after_body /tail.txt; }}\n\
+location /add-plain/ {{ add_before_body /head.txt; add_after_body /tail.txt; addition_types text/plain application/json; }}\n\
+location /add-star/ {{ add_before_body /head.txt; add_after_body /tail.txt; addition_types *; }}\n\
+}}\n}}\n"
+    );
+    let conf_path = dir.path().join("nginx.conf");
+    std::fs::write(&conf_path, conf).unwrap();
+    let config = crate::config::load(&conf_path).unwrap();
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    let stop = Stop(shutdown);
+    let ssi_raw = "A<!--# include virtual=\"/piece.html\" -->B";
+    let processed = "APIECEB";
+    let ssi_cases: [(&str, &[&str], &[&str]); 3] = [
+        ("ssi-default", &["html"], &["txt", "json", "bin"]),
+        ("ssi-plain", &["html", "txt", "json"], &["bin"]),
+        ("ssi-star", &["html", "txt", "json", "bin"], &[]),
+    ];
+    for (scenario, filtered, untouched) in ssi_cases {
+        for ext in filtered {
+            let response = ask(addr, &format!("/{scenario}/page.{ext}")).await;
+            assert_eq!(part(&response), processed, "{scenario} {ext}: {response}");
+        }
+        for ext in untouched {
+            let response = ask(addr, &format!("/{scenario}/page.{ext}")).await;
+            assert_eq!(part(&response), ssi_raw, "{scenario} {ext}: {response}");
+        }
+    }
+    let added = "HEADPAGETAIL";
+    let add_cases: [(&str, &[&str], &[&str]); 3] = [
+        ("add-default", &["html"], &["txt", "json", "bin"]),
+        ("add-plain", &["html", "txt", "json"], &["bin"]),
+        ("add-star", &["html", "txt", "json", "bin"], &[]),
+    ];
+    for (scenario, filtered, untouched) in add_cases {
+        for ext in filtered {
+            let response = ask(addr, &format!("/{scenario}/page.{ext}")).await;
+            assert_eq!(part(&response), added, "{scenario} {ext}: {response}");
+        }
+        for ext in untouched {
+            let response = ask(addr, &format!("/{scenario}/page.{ext}")).await;
+            assert_eq!(part(&response), "PAGE", "{scenario} {ext}: {response}");
+        }
+    }
+    stop.0.cancel();
+    task.await.unwrap();
+}
+
+fn padded_ssi_virtual(total: usize) -> String {
+    // "/piece.html" — 11 байт; лишние "/" и "./" не меняют итоговый путь
+    // (join_inside пропускает пустые и "." компоненты), но увеличивают длину
+    // значения параметра ровно до total.
+    assert!(total >= 11);
+    let extra_slash = (total - 11) % 2;
+    let dot_segments = (total - 11 - extra_slash) / 2;
+    format!(
+        "/{}{}piece.html",
+        "/".repeat(extra_slash),
+        "./".repeat(dot_segments)
+    )
+}
+
+#[tokio::test]
+async fn ssi_value_length_limits_parameter_values_without_truncating() {
+    let dir = tempfile::tempdir().unwrap();
+    let www = dir.path().join("www");
+    for name in ["len", "def"] {
+        std::fs::create_dir_all(www.join(name)).unwrap();
+    }
+    std::fs::write(www.join("piece.html"), b"PIECE").unwrap();
+    let page = |accepted: usize, rejected: usize| {
+        format!(
+            "[<!--# include virtual=\"{}\" -->|<!--# include virtual=\"{}\" -->]",
+            padded_ssi_virtual(accepted),
+            padded_ssi_virtual(rejected)
+        )
+    };
+    // Явный лимит 20: значение ровно 20 байт исполняется, 21 — ошибка разбора
+    // всей команды (include не вставляется; обрезки значения нет).
+    std::fs::write(www.join("len/index.html"), page(20, 21)).unwrap();
+    // По умолчанию действует 255 из ngx_http_ssi_merge_loc_conf (docs: 256).
+    std::fs::write(www.join("def/index.html"), page(255, 256)).unwrap();
+    let root = slash(&www);
+    let conf = format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nserver {{\nlisten 127.0.0.1:0;\nroot \"{root}\";\n\
+location /len/ {{ ssi on; ssi_value_length 20; }}\n\
+location /def/ {{ ssi on; }}\n\
+}}\n}}\n"
+    );
+    let conf_path = dir.path().join("nginx.conf");
+    std::fs::write(&conf_path, conf).unwrap();
+    let config = crate::config::load(&conf_path).unwrap();
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    let stop = Stop(shutdown);
+    let explicit = ask(addr, "/len/index.html").await;
+    assert_eq!(part(&explicit), "[PIECE|]", "{explicit}");
+    assert!(!part(&explicit).contains("<!--#"), "{explicit}");
+    let default = ask(addr, "/def/index.html").await;
+    assert_eq!(part(&default), "[PIECE|]", "{default}");
+    stop.0.cancel();
+    task.await.unwrap();
 }
 
 struct Stop(tokio_util::sync::CancellationToken);

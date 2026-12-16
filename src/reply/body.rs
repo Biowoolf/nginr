@@ -107,14 +107,30 @@ async fn edit_body_inner(
         apply_sub_filter_headers(response.headers_mut(), edit.sub_last_modified);
     }
     let scan_sub = !head && sub_eligible && small;
-    let scan_ssi = !head && edit.ssi && small && media_is_html(&kind);
+    let scan_ssi = !head && edit.ssi && len != Some(0) && small && media_ok(&kind, &edit.ssi_types);
+    // nginx `ngx_http_addition_header_filter`: вставки применяются только к
+    // ответу 200 основного запроса, если задан before/after и Content-Type
+    // подходит под addition_types (text/html входит всегда).
+    let add_eligible = response.status() == hyper::StatusCode::OK
+        && (edit.before.is_some() || edit.after.is_some())
+        && media_ok(&kind, &edit.addition_types);
     if span.is_recording() {
         span.set_bool("scan_sub", scan_sub);
         span.set_bool("scan_ssi", scan_ssi);
         span.set_bool("head", head);
     }
-    let prefix = insert_side(edit.before.as_deref(), "prefix", edit, max_body, span).await;
-    let suffix = insert_side(edit.after.as_deref(), "suffix", edit, max_body, span).await;
+    let before_uri = if add_eligible {
+        edit.before.as_deref()
+    } else {
+        None
+    };
+    let after_uri = if add_eligible {
+        edit.after.as_deref()
+    } else {
+        None
+    };
+    let prefix = insert_side(before_uri, "prefix", edit, max_body, span).await;
+    let suffix = insert_side(after_uri, "suffix", edit, max_body, span).await;
     if head {
         span.set_bool("buffered", false);
         let response = bump_length(response, prefix.len(), suffix.len());
@@ -200,15 +216,6 @@ fn media_ok(header_value: &str, types: &[String]) -> bool {
     base.eq_ignore_ascii_case("text/html")
         || types.iter().any(|item| item == "*")
         || types.iter().any(|item| item.eq_ignore_ascii_case(base))
-}
-
-fn media_is_html(header_value: &str) -> bool {
-    header_value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .eq_ignore_ascii_case("text/html")
 }
 
 /// `sub_filter` header filter: off/default удаляет Last-Modified и ETag,

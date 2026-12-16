@@ -7983,6 +7983,12 @@ struct BodyDraft {
     last_modified_local: bool,
     types: Option<Vec<String>>,
     types_local: bool,
+    ssi_types: Option<Vec<String>>,
+    ssi_types_local: bool,
+    ssi_value_length: Option<usize>,
+    ssi_value_length_local: bool,
+    addition_types: Option<Vec<String>>,
+    addition_types_local: bool,
     before: Option<String>,
     before_local: bool,
     after: Option<String>,
@@ -8001,6 +8007,12 @@ fn fresh_body() -> BodyDraft {
         last_modified_local: false,
         types: None,
         types_local: false,
+        ssi_types: None,
+        ssi_types_local: false,
+        ssi_value_length: None,
+        ssi_value_length_local: false,
+        addition_types: None,
+        addition_types_local: false,
         before: None,
         before_local: false,
         after: None,
@@ -8016,27 +8028,26 @@ fn child_body(parent: &BodyDraft) -> BodyDraft {
     child.once_local = false;
     child.last_modified_local = false;
     child.types_local = false;
+    child.ssi_types_local = false;
+    child.ssi_value_length_local = false;
+    child.addition_types_local = false;
     child.before_local = false;
     child.after_local = false;
     child
 }
 
 fn finish_body(draft: &BodyDraft) -> BodyEdit {
-    let mut types = draft
-        .types
-        .clone()
-        .unwrap_or_else(|| vec!["text/html".to_string()]);
-    if !types
-        .iter()
-        .any(|item| item.eq_ignore_ascii_case("text/html"))
-    {
-        types.push("text/html".to_string());
-    }
+    let types = with_html(draft.types.clone());
     BodyEdit {
         sub_filters: draft.filters.clone(),
         sub_once: draft.once.unwrap_or(true),
         sub_last_modified: draft.last_modified.unwrap_or(false),
         sub_types: types,
+        ssi_types: with_html(draft.ssi_types.clone()),
+        ssi_value_length: draft
+            .ssi_value_length
+            .unwrap_or(super::model::DEFAULT_SSI_VALUE_LENGTH),
+        addition_types: with_html(draft.addition_types.clone()),
         before: draft.before.clone(),
         after: draft.after.clone(),
         charset_utf8: draft.charset_utf8.unwrap_or(false),
@@ -8046,6 +8057,20 @@ fn finish_body(draft: &BodyDraft) -> BodyEdit {
     }
 }
 
+/// nginx `ngx_http_types_slot` всегда добавляет к локальному списку
+/// `text/html` (и наследует его по умолчанию), поэтому фильтр срабатывает
+/// для HTML независимо от перечисленных MIME-типов.
+fn with_html(types: Option<Vec<String>>) -> Vec<String> {
+    let mut types = types.unwrap_or_else(|| vec!["text/html".to_string()]);
+    if !types
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case("text/html"))
+    {
+        types.push("text/html".to_string());
+    }
+    types
+}
+
 fn is_body_directive(name: &str) -> bool {
     matches!(
         name,
@@ -8053,6 +8078,7 @@ fn is_body_directive(name: &str) -> bool {
             | "sub_filter_once"
             | "sub_filter_types"
             | "sub_filter_last_modified"
+            | "addition_types"
             | "add_before_body"
             | "add_after_body"
             | "charset"
@@ -8105,26 +8131,30 @@ fn apply_body(
             draft.once_local = true;
         }
         "sub_filter_types" => {
-            let mut types = body_types(args, placed)?;
-            if draft.types_local {
-                if let Some(existing) = draft.types.as_mut() {
-                    if existing.len() == 1 && existing[0] == "*" {
-                        // nginx после `*` игнорирует остальные аргументы и
-                        // последующие sub_filter_types на том же уровне.
-                    } else if types.len() == 1 && types[0] == "*" {
-                        *existing = types;
-                    } else {
-                        for item in types.drain(..) {
-                            if !existing.iter().any(|known| known == &item) {
-                                existing.push(item);
-                            }
-                        }
-                    }
-                }
-            } else {
-                draft.types = Some(types);
-                draft.types_local = true;
+            let types = body_types(args, placed, "sub_filter_types")?;
+            merge_body_types(&mut draft.types, &mut draft.types_local, types);
+        }
+        "ssi_types" => {
+            let types = body_types(args, placed, "ssi_types")?;
+            merge_body_types(&mut draft.ssi_types, &mut draft.ssi_types_local, types);
+        }
+        "addition_types" => {
+            let types = body_types(args, placed, "addition_types")?;
+            merge_body_types(
+                &mut draft.addition_types,
+                &mut draft.addition_types_local,
+                types,
+            );
+        }
+        "ssi_value_length" => {
+            if draft.ssi_value_length_local {
+                return Err(placed.invalid("ssi_value_length повторяется"));
             }
+            let text = one_string(args, placed)?;
+            let value = parse_ssi_value_length(&text)
+                .map_err(|_| placed.invalid(format!("ssi_value_length: не размер ({text})")))?;
+            draft.ssi_value_length = Some(value);
+            draft.ssi_value_length_local = true;
         }
         "sub_filter_last_modified" => {
             if draft.last_modified_local {
@@ -8163,6 +8193,50 @@ fn apply_body(
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
     Ok(())
+}
+
+/// `ngx_http_types_slot`: первый локальный `*_types` заменяет унаследованный
+/// список, следующие на том же уровне дописывают уникальные типы. `*`
+/// поглощает весь список и игнорирует всё, что задано после него на уровне.
+fn merge_body_types(slot: &mut Option<Vec<String>>, local: &mut bool, types: Vec<String>) {
+    if !*local {
+        *slot = Some(types);
+        *local = true;
+        return;
+    }
+    let Some(existing) = slot.as_mut() else {
+        return;
+    };
+    if existing.len() == 1 && existing[0] == "*" {
+        // nginx после `*` игнорирует остальные аргументы и последующие
+        // одноимённые директивы на том же уровне.
+    } else if types.len() == 1 && types[0] == "*" {
+        *existing = types;
+    } else {
+        for item in types {
+            if !existing.iter().any(|known| known == &item) {
+                existing.push(item);
+            }
+        }
+    }
+}
+
+/// `ssi_value_length` в nginx использует `ngx_conf_set_size_slot` и
+/// `ngx_parse_size`: только десятичные цифры и необязательный суффикс k/K или
+/// m/M (суффикс g/G для size-слота не поддерживается).
+fn parse_ssi_value_length(text: &str) -> Result<usize, ()> {
+    let (number, factor) = if let Some(number) = text.strip_suffix(['k', 'K']) {
+        (number, 1024usize)
+    } else if let Some(number) = text.strip_suffix(['m', 'M']) {
+        (number, 1024 * 1024)
+    } else {
+        (text, 1)
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    let number: usize = number.parse().map_err(|_| ())?;
+    number.checked_mul(factor).ok_or(())
 }
 
 fn set_body_uri(
@@ -8233,9 +8307,9 @@ fn hex_digit(byte: u8) -> Result<u8, ()> {
     }
 }
 
-fn body_types(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
+fn body_types(args: &[String], placed: &Placed, name: &str) -> Result<Vec<String>, ConfigError> {
     if args.is_empty() {
-        return Err(placed.invalid("sub_filter_types пуст"));
+        return Err(placed.invalid(format!("{name} пуст")));
     }
     let mut out = Vec::new();
     for arg in args {
@@ -8253,7 +8327,7 @@ fn body_types(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigErr
                 byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+')
             })
         {
-            return Err(placed.invalid("sub_filter_types"));
+            return Err(placed.invalid(format!("{name}: недопустимый MIME-тип ({arg})")));
         }
         if !out.iter().any(|item| item == &base) {
             out.push(base);
@@ -13664,6 +13738,176 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("255"), "{error}");
+    }
+
+    #[test]
+    fn ssi_addition_types_and_value_length_inherit_override_accumulate_and_default() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                ssi_types text/plain application/json;
+                addition_types text/plain;
+                ssi_value_length 1k;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    location /inherit/ {}
+                    location /own/ {
+                        ssi_types text/css;
+                        addition_types application/json text/css;
+                        ssi_value_length 17;
+                    }
+                    location /accum/ {
+                        ssi_types text/xml;
+                        ssi_types application/json text/xml;
+                        addition_types text/xml;
+                        addition_types application/rss text/xml;
+                    }
+                    location /wild/ {
+                        ssi_types text/css;
+                        ssi_types *;
+                        ssi_types text/xml;
+                        addition_types *;
+                        addition_types application/json;
+                    }
+                    location /mixed/ {
+                        ssi_types text/css * text/xml;
+                        addition_types text/plain *;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let body = |name: &str| {
+            config.sites[0]
+                .locations
+                .iter()
+                .find(|location| {
+                    matches!(&location.kind, super::super::LocationKind::Prefix { path, .. } if path == name)
+                })
+                .unwrap()
+                .reply
+                .body
+                .clone()
+        };
+        let inherited = body("/inherit/");
+        assert_eq!(
+            inherited.ssi_types,
+            vec!["text/plain", "application/json", "text/html"]
+        );
+        assert_eq!(inherited.addition_types, vec!["text/plain", "text/html"]);
+        assert_eq!(inherited.ssi_value_length, 1024);
+
+        let own = body("/own/");
+        assert_eq!(own.ssi_types, vec!["text/css", "text/html"]);
+        assert_eq!(
+            own.addition_types,
+            vec!["application/json", "text/css", "text/html"]
+        );
+        assert_eq!(own.ssi_value_length, 17);
+
+        let accum = body("/accum/");
+        assert_eq!(
+            accum.ssi_types,
+            vec!["text/xml", "application/json", "text/html"]
+        );
+        assert_eq!(
+            accum.addition_types,
+            vec!["text/xml", "application/rss", "text/html"]
+        );
+        assert_eq!(accum.ssi_value_length, 1024);
+
+        let wild = body("/wild/");
+        assert_eq!(wild.ssi_types, vec!["*", "text/html"]);
+        assert_eq!(wild.addition_types, vec!["*", "text/html"]);
+
+        let mixed = body("/mixed/");
+        assert_eq!(mixed.ssi_types, vec!["*", "text/html"]);
+        assert_eq!(mixed.addition_types, vec!["*", "text/html"]);
+
+        let defaults =
+            text_config("http { server { listen 127.0.0.1:9; root t; location / {} } }").unwrap();
+        let plain = &defaults.sites[0].locations[0].reply.body;
+        assert_eq!(plain.ssi_types, vec!["text/html"]);
+        assert_eq!(plain.addition_types, vec!["text/html"]);
+        assert_eq!(
+            plain.ssi_value_length,
+            super::super::model::DEFAULT_SSI_VALUE_LENGTH
+        );
+        // Документация модуля печатает 256, но ngx_http_ssi_merge_loc_conf
+        // передаёт 255; парсер принимает значение длиной ровно value_len.
+        assert_eq!(plain.ssi_value_length, 255);
+    }
+
+    #[test]
+    fn ssi_addition_parser_rejects_bad_types_lengths_duplicates_and_contexts() {
+        let base = "http { server { listen 127.0.0.1:9; root t; location / {";
+        for (directive, needle) in [
+            ("ssi_types;", "ssi_types"),
+            ("addition_types;", "addition_types"),
+            ("ssi_types \"bad type\";", "ssi_types"),
+            ("addition_types text/plain,text/html;", "addition_types"),
+            ("ssi_value_length;", "один аргумент"),
+            ("ssi_value_length 1 2;", "один аргумент"),
+            ("ssi_value_length nope;", "не размер"),
+            ("ssi_value_length -1;", "не размер"),
+            ("ssi_value_length 1g;", "не размер"),
+            ("ssi_value_length 1.5k;", "не размер"),
+            (
+                "ssi_value_length 10; ssi_value_length 20;",
+                "ssi_value_length повторяется",
+            ),
+            (
+                "ssi_value_length 10; ssi_value_length 10;",
+                "ssi_value_length повторяется",
+            ),
+        ] {
+            let error = text_config(&format!("{base} {directive} }} }} }}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(needle), "{directive} -> {error}");
+        }
+        for directive in [
+            "ssi_types text/plain;",
+            "addition_types text/plain;",
+            "ssi_value_length 10;",
+        ] {
+            assert!(
+                text_config(&format!("events {{ {directive} }}")).is_err(),
+                "{directive} must be rejected in events"
+            );
+            assert!(
+                text_config(&format!(
+                    "http {{ server {{ listen 127.0.0.1:9; root t; location / {{ if ($uri) {{ {directive} }} }} }} }}"
+                ))
+                .is_err(),
+                "{directive} must be rejected in if"
+            );
+        }
+        for (text, expected) in [
+            ("0", 0usize),
+            ("7", 7),
+            ("2k", 2048),
+            ("3M", 3 * 1024 * 1024),
+            ("16K", 16 * 1024),
+        ] {
+            let config = text_config(&format!(
+                "http {{ ssi_value_length {text}; server {{ listen 127.0.0.1:9; root t; location / {{}} }} }}"
+            ))
+            .unwrap();
+            assert_eq!(
+                config.sites[0].locations[0].reply.body.ssi_value_length, expected,
+                "{text}"
+            );
+        }
+        // Скаляр наследуется и переопределяется на дочерних уровнях.
+        let config = text_config(
+            "http { ssi_value_length 10; server { listen 127.0.0.1:9; root t; ssi_value_length 20; location / { ssi_value_length 30; } } }",
+        )
+        .unwrap();
+        assert_eq!(config.sites[0].locations[0].reply.body.ssi_value_length, 30);
     }
 
     #[tokio::test]
