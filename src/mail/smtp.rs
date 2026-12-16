@@ -148,7 +148,7 @@ where
     };
     let attempt = Attempt {
         prelude: format!("AUTH LOGIN\r\n{user_b64}\r\n{pass_b64}\r\n").into_bytes(),
-        method: "login",
+        method: AuthMethod::Plain,
         user,
         pass,
         protocol: "smtp",
@@ -185,7 +185,7 @@ where
     };
     let attempt = Attempt {
         prelude: format!("AUTH PLAIN {raw}\r\n").into_bytes(),
-        method: "plain",
+        method: AuthMethod::Plain,
         user,
         pass,
         protocol: "smtp",
@@ -204,14 +204,15 @@ pub(super) fn helo_text(session: &Session) -> String {
 }
 
 /// Ответ на EHLO. Порядок как у nginx: имя сервера, настроенные расширения,
-/// AUTH (какие механизмы реально поддерживаются), STARTTLS последней строкой.
+/// AUTH (механизмы, включённые конфигом `smtp_auth`), STARTTLS последней строкой.
 /// В режиме `starttls only` до рукопожатия AUTH не рекламируется.
 pub(super) fn ehlo_text(session: &Session, secure: bool) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(session.capabilities.len() + 3);
     lines.push(smtp_server_name(session).to_string());
     lines.extend(session.capabilities.iter().cloned());
-    if !clear_blocked(session, secure) {
-        lines.push("AUTH LOGIN PLAIN".to_string());
+    let auth = mail_auth_names(session.smtp_auth);
+    if !clear_blocked(session, secure) && !auth.is_empty() {
+        lines.push(format!("AUTH {}", auth.join(" ")));
     }
     if tls_offer(session, secure) {
         lines.push("STARTTLS".to_string());

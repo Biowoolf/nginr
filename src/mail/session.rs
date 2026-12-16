@@ -52,6 +52,13 @@ pub enum Protocol {
     Smtp,
 }
 
+pub const MAIL_AUTH_PLAIN: u8 = 1;
+pub const MAIL_AUTH_LOGIN: u8 = 2;
+pub const MAIL_AUTH_CRAM_MD5: u8 = 4;
+pub const MAIL_AUTH_APOP: u8 = 8;
+pub const MAIL_AUTH_EXTERNAL: u8 = 16;
+pub const MAIL_AUTH_NONE: u8 = 32;
+
 impl Protocol {
     pub(super) fn as_str(self) -> &'static str {
         match self {
@@ -186,6 +193,11 @@ pub struct Session {
     /// `imap_capabilities` для протокола этого сервера. Значения по умолчанию
     /// уже подставлены при сборке конфигурации.
     pub capabilities: Vec<String>,
+    /// Битмаски `smtp_auth` / `pop3_auth` / `imap_auth`; каждая содержит
+    /// эффективные механизмы для своего протокола.
+    pub smtp_auth: u8,
+    pub pop3_auth: u8,
+    pub imap_auth: u8,
     /// `auth_http_header` в порядке объявления на действующем уровне.
     pub auth_http_headers: Vec<AuthHttpHeader>,
     /// `auth_http_pass_client_cert on`: передавать листовой сертификат

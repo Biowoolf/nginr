@@ -12,15 +12,15 @@
 | Путь | Назначение |
 |---|---|
 | [`main.rs`](main.rs) | Интеграционный тест `cargo test --test compat` (9 тестов). |
-| [`inventory.tsv`](inventory.tsv) | Авторитетный список: `fixture<TAB>directive`, по строке на каждую ожидаемую директиву принятой фикстуры (блоки и `include` считаются). Сейчас 183 строки, 102 уникальных имени. |
-| [`fixtures/accepted/`](fixtures/accepted) | 6 принятых шаблонов; вход — `nginx.conf` в каталоге фикстуры. |
-| [`fixtures/rejected/`](fixtures/rejected) | 11 отвергаемых шаблонов; [`cases.tsv`](fixtures/rejected/cases.tsv) задаёт `case<TAB>expected_error_contains`. |
+| [`inventory.tsv`](inventory.tsv) | Авторитетный список: `fixture<TAB>directive`, по строке на каждую ожидаемую директиву принятой фикстуры (блоки и `include` считаются). Сейчас 193 строки, 106 уникальных имён. |
+| [`fixtures/accepted/`](fixtures/accepted) | 7 принятых шаблонов; вход — `nginx.conf` в каталоге фикстуры. |
+| [`fixtures/rejected/`](fixtures/rejected) | 9 отвергаемых шаблонов; [`cases.tsv`](fixtures/rejected/cases.tsv) задаёт `case<TAB>expected_error_contains`. |
 | [`fixtures/pki/`](fixtures/pki) | Тестовый self-signed CA + серверный сертификат/ключ (`example.test`, `localhost`). Сгенерированы `rcgen` только для этих тестов; **не секрет и не для повторного использования**. |
 | [`scripts/compat/`](../../scripts/compat) | Обёртки `run.ps1` / `run.sh` вокруг `cargo test --offline --locked --test compat`. |
 
 ### Принятые шаблоны
 
-Всего 6 фикстур / 102 уникальные директивы / 183 строки инвентаря.
+Всего 7 фикстур / 106 уникальных директив / 193 строки инвентаря.
 
 | Фикстура | Что покрывает |
 |---|---|
@@ -30,6 +30,7 @@
 | `fastcgi-php` | PHP-FPM-подобный `location ~ \.php$`: `fastcgi_pass` на upstream с `keepalive`, `fastcgi_index`, `fastcgi_split_path_info`, параметры через относительный `include fastcgi_params.conf` (подмножество stock-файла), `fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name` и `$request_filename` (ROUTE-01), `fastcgi_connect/read/send_timeout`, `fastcgi_next_upstream`, `fastcgi_hide_header`, `deny all` для dotfiles. |
 | `stream-tcp` | Блок `stream`: `upstream` с `least_conn`/weight/backup, TCP-listen, `proxy_pass`, `allow`/`deny`, таймауты/`proxy_next_upstream`, отдельный listener с `ssl_preread on` (passthrough без терминации TLS). |
 | `mail-submission` | Блок `mail`: `auth_http`, `auth_http_timeout`, `timeout`, `proxy_timeout`, `max_errors`, `starttls on`, `ssl_certificate*`, `ssl_protocols`; SMTP/IMAP/POP3 listeners. |
+| `mail-auth-masks` | P2-04 M3a: `smtp_auth`, `pop3_auth`, `imap_auth` в mail server; конфиг принимает все три директивы, команды аутентификации этих механизмов реализуются отдельными M4–M7. |
 
 ### Отвергаемые шаблоны
 
@@ -43,7 +44,6 @@ stderr `nginr --test`; CLI обязан вернуть код 1 и ничего 
 | `hint-invalid-value` | Compatibility hint `sendfile` с неверным значением: no-op всё равно валидируется строго. | `sendfile` |
 | `http2-push` | `http2_push on` намеренно не поддержан (принимается только `off`). | `http2_push` |
 | `included-unknown` | Неподдерживаемая директива лежит во включаемом файле: include не обходит gate, ошибка указывает на включённый файл. | `client_body_in_file_only` |
-| `mail-smtp-auth` | `smtp_auth` относится к открытому P2-04. | `smtp_auth` |
 | `proxy-buffering` | Stock-директива не входит в P0-04 hint allowlist. | `proxy_buffering` |
 | `stream-ssl` | `listen ... ssl` в stream — открытый P2-04. | `ssl:` |
 | `tls-missing-certificate` | Загрузчик читает cert при `load`; отсутствующий файл — ошибка с именем директивы. | `ssl_certificate` |
@@ -120,7 +120,7 @@ NGINR_COMPAT_BINARY=/path/to/nginr sh scripts/compat/run.sh
   `fixtures/rejected/<case>/` в `fixtures/accepted/<новое-имя>/` (или замените
   фикстуру на положительную), удалите строку из `cases.tsv`, добавьте имена
   директив в `inventory.tsv` и обновите README. Для `fastcgi-cache`,
-  `tls-stapling`, `mail-smtp-auth`, `stream-ssl` сначала проверьте, что пакет
+  `tls-stapling`, `stream-ssl` сначала проверьте, что пакет
   действительно закрыт, а не просто «скрыт» из фикстур.
 * **Новый rejected case.** Создайте `fixtures/rejected/<case>/nginx.conf` с
   минимальным валидным окружением вокруг одной неподдерживаемой директивы и

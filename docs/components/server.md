@@ -30,6 +30,8 @@ M8 `smtp_greeting_delay`: `mail/protocol.rs::talk` при `greet && Protocol::Sm
 
 M2 исходящий `proxy_protocol on|off`: при `proxy_protocol on` `mail/backend.rs::authenticated_tunnel` после TCP-connect и после `proxy_ssl` handshake (если включён), до prelude, пишет в backend одну строку `mail_proxy_v1_header(peer, local)`: `PROXY TCP4/TCP6` по effective peer и local listener'у клиентского соединения, либо `PROXY UNKNOWN\r\n` при несовпадении семейств/отсутствии local; v2 не пишется. `local_addr` сохраняется в `mail/tls.rs::drive` из `socket.local_addr().ok()` и идёт через `talk`/`State`/`Attempt`. Ошибка или таймаут записи заголовка → protocol reject клиенту, `End::error("io"/"timeout")`, prelude не отправляется; заголовок не входит в `bytes_tx`. Не путать с входящим `listen ... proxy_protocol` (M1).
 
+M3a mail auth-маски: слой приёма соединений не менялся; `mail/auth.rs` формирует `Auth-Method` из enum plain/apop/cram-md5/external/none и экранирует `Auth-User`/`Auth-Pass` через `escape_mail_auth`; SMTP `ehlo_text`, POP3 `pop3_capa_text` и IMAP `imap_capability_text` рекламируют только включённые маски (детали — в mail.md). Это частичный M3: механизмы M4–M6 и response overrides/Salt не реализованы.
+
 ## Зависимости
 
 `config`, `http`, `tls`. Разбор кадров остаётся в hyper.

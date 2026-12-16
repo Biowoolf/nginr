@@ -58,7 +58,7 @@ where
             prelude.extend(format!("{line}\r\n").into_bytes());
             let attempt = Attempt {
                 prelude,
-                method: "plain",
+                method: AuthMethod::Plain,
                 user,
                 pass: rest.to_string(),
                 protocol: "pop3",
@@ -96,6 +96,12 @@ pub(super) fn pop3_capa_text(session: &Session, secure: bool, stls: bool) -> Str
         text.push_str(capability);
         text.push_str("\r\n");
     }
+    text.push_str("SASL");
+    for name in pop3_auth_names(session.pop3_auth) {
+        text.push(' ');
+        text.push_str(name);
+    }
+    text.push_str("\r\n");
     if offer_stls {
         text.push_str("STLS\r\n");
     }

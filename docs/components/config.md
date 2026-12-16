@@ -87,6 +87,8 @@ M8 `smtp_greeting_delay time;`: mail/server, ровно один аргумен�
 
 M2 исходящий `proxy_protocol on|off`: mail/server, только `on|off`, default off, наследуется (первая своя директива уровня заменяет inherited), повтор на уровне — ошибка. Это отдельная директива, не listen-флаг `listen ... proxy_protocol` (M1); оба независимы. `MailDraft.proxy_protocol`/`_here` → `Session.proxy_protocol_out`, директива удалена из `mail_unready`.
 
+M3a auth-механизмы: `smtp_auth` (`plain|login|cram-md5|external|none`, default `plain login`), `pop3_auth` (`plain|apop|cram-md5|external`, default `plain`), `imap_auth` (`plain|login|cram-md5|external`, default `plain`) в mail/server — 1+ аргументов, токены case-insensitive, повторы допустимы (OR), первая директива уровня заменяет inherited, `_here` сбрасывается в child; zero args/unknown/wrong-protocol tokens reject. `MailDraft.smtp_auth/pop3_auth/imap_auth` → `Session.smtp_auth/pop3_auth/imap_auth`; директивы удалены из `mail_unready`. Это только конфиг/реклама; механизмы M4–M6 и разбор ответных override/Salt не реализованы.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

@@ -40,7 +40,7 @@ where
             }
             let attempt = Attempt {
                 prelude: format!("{line}\r\n").into_bytes(),
-                method: "plain",
+                method: AuthMethod::Plain,
                 user: tokens[2].clone(),
                 pass: tokens[3].clone(),
                 protocol: "imap",
@@ -74,12 +74,17 @@ where
 
 /// Строка `* CAPABILITY ...` как в ngx_mail_imap_module.c: STARTTLS
 /// добавляется до TLS, а в режиме `starttls only` вместе с LOGINDISABLED.
-/// AUTH= не рекламируется: AUTHENTICATE в nginr пока не реализован.
+/// AUTH= идёт по маске `imap_auth` после пользовательских возможностей;
+/// сами команды AUTHENTICATE появятся в следующих slices M4–M6.
 pub(super) fn imap_capability_text(session: &Session, secure: bool) -> String {
     let mut text = String::from("* CAPABILITY");
     for capability in &session.capabilities {
         text.push(' ');
         text.push_str(capability);
+    }
+    for name in mail_auth_names(session.imap_auth) {
+        text.push_str(" AUTH=");
+        text.push_str(name);
     }
     if tls_offer(session, secure) {
         text.push_str(" STARTTLS");

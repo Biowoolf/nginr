@@ -184,3 +184,13 @@ tls-https	ssl_verify_client
 tls-https	tcp_nopush
 tls-https	try_files
 tls-https	worker_connections
+mail-auth-masks	auth_http
+mail-auth-masks	events
+mail-auth-masks	imap_auth
+mail-auth-masks	listen
+mail-auth-masks	mail
+mail-auth-masks	pop3_auth
+mail-auth-masks	protocol
+mail-auth-masks	server
+mail-auth-masks	smtp_auth
+mail-auth-masks	worker_connections

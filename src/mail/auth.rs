@@ -32,9 +32,69 @@ impl AuthOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Варианты для будущих mechanisms M4–M6: таблица Auth-Method уже сейчас
+// должна быть полной, даже пока клиентские команды создают только Plain.
+#[allow(dead_code)]
+pub(super) enum AuthMethod {
+    Plain,
+    Apop,
+    CramMd5,
+    External,
+    None,
+}
+
+impl AuthMethod {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Apop => "apop",
+            Self::CramMd5 => "cram-md5",
+            Self::External => "external",
+            Self::None => "none",
+        }
+    }
+}
+
+/// SASL-имена включённых механизмов в фиксированном порядке nginx:
+/// PLAIN, LOGIN, CRAM-MD5, EXTERNAL. APOP и NONE в SASL/AUTH не входят.
+pub(super) fn mail_auth_names(mask: u8) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if mask & MAIL_AUTH_PLAIN != 0 {
+        names.push("PLAIN");
+    }
+    if mask & MAIL_AUTH_LOGIN != 0 {
+        names.push("LOGIN");
+    }
+    if mask & MAIL_AUTH_CRAM_MD5 != 0 {
+        names.push("CRAM-MD5");
+    }
+    if mask & MAIL_AUTH_EXTERNAL != 0 {
+        names.push("EXTERNAL");
+    }
+    names
+}
+
+/// SASL-имена POP3: при включённом PLAIN nginx дополнительно добавляет
+/// SASL-имя LOGIN (не отдельный допустимый токен `pop3_auth`). APOP не входит.
+pub(super) fn pop3_auth_names(mask: u8) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if mask & MAIL_AUTH_PLAIN != 0 {
+        names.push("PLAIN");
+        names.push("LOGIN");
+    }
+    if mask & MAIL_AUTH_CRAM_MD5 != 0 {
+        names.push("CRAM-MD5");
+    }
+    if mask & MAIL_AUTH_EXTERNAL != 0 {
+        names.push("EXTERNAL");
+    }
+    names
+}
+
 pub(super) struct Attempt {
     pub(super) prelude: Vec<u8>,
-    pub(super) method: &'static str,
+    pub(super) method: AuthMethod,
     pub(super) user: String,
     pub(super) pass: String,
     pub(super) protocol: &'static str,
@@ -191,9 +251,18 @@ pub(super) fn auth_request(
     let mut out = Vec::new();
     push_line(&mut out, &format!("GET {} HTTP/1.1", session.auth_path));
     push_line(&mut out, &format!("Host: {}", session.auth.host));
-    push_line(&mut out, &format!("Auth-Method: {}", attempt.method));
-    push_line(&mut out, &format!("Auth-User: {}", attempt.user));
-    push_line(&mut out, &format!("Auth-Pass: {}", attempt.pass));
+    push_line(
+        &mut out,
+        &format!("Auth-Method: {}", attempt.method.as_str()),
+    );
+    push_line(
+        &mut out,
+        &format!("Auth-User: {}", escape_mail_auth(attempt.user.as_bytes())),
+    );
+    push_line(
+        &mut out,
+        &format!("Auth-Pass: {}", escape_mail_auth(attempt.pass.as_bytes())),
+    );
     push_line(&mut out, &format!("Auth-Protocol: {}", attempt.protocol));
     push_line(&mut out, "Auth-Login-Attempt: 1");
     push_line(&mut out, &format!("Client-IP: {}", peer.ip()));

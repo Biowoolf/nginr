@@ -703,13 +703,16 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         proxy_protocol_out: true,
         server_name: None,
         capabilities: Vec::new(),
+        smtp_auth: MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN,
+        pop3_auth: MAIL_AUTH_PLAIN,
+        imap_auth: MAIL_AUTH_PLAIN,
         auth_http_headers: Vec::new(),
         auth_http_pass_client_cert: false,
         real_ip_from: Vec::new(),
     };
     let attempt = Attempt {
         prelude: b"AUTH LOGIN\r\nsecret-prelude-must-not-be-written\r\n".to_vec(),
-        method: "login",
+        method: AuthMethod::Plain,
         user: "alice".into(),
         pass: "secret".into(),
         protocol: "smtp",
@@ -850,7 +853,7 @@ async fn smtp_greeting_delay_waits_then_allows_normal_auth() {
     client.write_all(b"EHLO client\r\n").await.unwrap();
     assert_eq!(
         read_smtp_reply(&mut client).await,
-        vec!["250-nginr", "250 AUTH LOGIN PLAIN"]
+        vec!["250-nginr", "250 AUTH PLAIN LOGIN"]
     );
     let mut plain = vec![0];
     plain.extend_from_slice(b"alice");
@@ -1056,7 +1059,7 @@ async fn smtp_auth_login_reaches_backend() {
         lab.seen.reached.load(Ordering::SeqCst),
         "AUTH LOGIN не дошёл"
     );
-    assert_auth(&lab.seen, "login", "smtp");
+    assert_auth(&lab.seen, "plain", "smtp");
     running.stop().await;
     lab.shutdown().await;
 }
@@ -1390,6 +1393,9 @@ async fn trace_mail_session_children_are_safe() {
         proxy_protocol_out: false,
         server_name: None,
         capabilities: Vec::new(),
+        smtp_auth: MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN,
+        pop3_auth: MAIL_AUTH_PLAIN,
+        imap_auth: MAIL_AUTH_PLAIN,
         auth_http_headers: Vec::new(),
         auth_http_pass_client_cert: false,
         real_ip_from: Vec::new(),
@@ -1672,7 +1678,7 @@ async fn mail_implicit_tls_smtp_greeting_capabilities_and_auth() {
     let last = read_line(&mut tls).await;
     assert_eq!(first, "250-nginr");
     assert_eq!(
-        last, "250 AUTH LOGIN PLAIN",
+        last, "250 AUTH PLAIN LOGIN",
         "после implicit TLS STARTTLS не предлагается"
     );
 
@@ -1689,7 +1695,7 @@ async fn mail_implicit_tls_smtp_greeting_capabilities_and_auth() {
         .unwrap();
     assert_eq!(read_line(&mut tls).await, "READY");
     assert!(lab.seen.reached.load(Ordering::SeqCst), "AUTH не дошёл");
-    assert_auth(&lab.seen, "login", "smtp");
+    assert_auth(&lab.seen, "plain", "smtp");
     assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
 
     server.running.stop().await;
@@ -2181,7 +2187,7 @@ async fn smtp_ehlo_custom_capabilities_on_starttls() {
             "250-SIZE 10485760",
             "250-8BITMIME",
             "250-DSN",
-            "250-AUTH LOGIN PLAIN",
+            "250-AUTH PLAIN LOGIN",
             "250 STARTTLS",
         ]
     );
@@ -2206,7 +2212,7 @@ async fn smtp_ehlo_custom_capabilities_on_starttls() {
             "250-SIZE 10485760",
             "250-8BITMIME",
             "250-DSN",
-            "250 AUTH LOGIN PLAIN",
+            "250 AUTH PLAIN LOGIN",
         ],
         "после TLS STARTTLS больше не рекламируется"
     );
@@ -2257,7 +2263,7 @@ async fn smtp_ehlo_starttls_only_hides_auth_until_tls() {
     tls.write_all(b"EHLO client\r\n").await.unwrap();
     assert_eq!(
         read_smtp_reply(&mut tls).await,
-        vec!["250-mail.example.test", "250-DSN", "250 AUTH LOGIN PLAIN",],
+        vec!["250-mail.example.test", "250-DSN", "250 AUTH PLAIN LOGIN",],
         "после TLS AUTH возвращается, STARTTLS исчезает"
     );
     tls.write_all(b"QUIT\r\n").await.unwrap();
@@ -2276,7 +2282,7 @@ async fn smtp_ehlo_default_and_custom_implicit_tls() {
     client.write_all(b"EHLO client\r\n").await.unwrap();
     assert_eq!(
         read_smtp_reply(&mut client).await,
-        vec!["250-nginr", "250 AUTH LOGIN PLAIN"]
+        vec!["250-nginr", "250 AUTH PLAIN LOGIN"]
     );
     client.write_all(b"HELO client\r\n").await.unwrap();
     assert_eq!(read_line(&mut client).await, "250 nginr");
@@ -2298,7 +2304,7 @@ async fn smtp_ehlo_default_and_custom_implicit_tls() {
     tls.write_all(b"EHLO client\r\n").await.unwrap();
     assert_eq!(
         read_smtp_reply(&mut tls).await,
-        vec!["250-nginr", "250-PIPELINING", "250 AUTH LOGIN PLAIN"],
+        vec!["250-nginr", "250-PIPELINING", "250 AUTH PLAIN LOGIN"],
         "implicit TLS не рекламирует STARTTLS, но показывает custom caps"
     );
     tls.write_all(b"QUIT\r\n").await.unwrap();
@@ -2316,7 +2322,14 @@ async fn pop3_capa_defaults_custom_and_user_state() {
     client.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut client).await,
-        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."]
+        vec![
+            "+OK Capability list follows",
+            "TOP",
+            "USER",
+            "UIDL",
+            "SASL PLAIN LOGIN",
+            "."
+        ]
     );
     client.write_all(b"CAPA extra\r\n").await.unwrap();
     assert_eq!(read_line(&mut client).await, "-ERR");
@@ -2325,7 +2338,14 @@ async fn pop3_capa_defaults_custom_and_user_state() {
     client.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut client).await,
-        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."]
+        vec![
+            "+OK Capability list follows",
+            "TOP",
+            "USER",
+            "UIDL",
+            "SASL PLAIN LOGIN",
+            "."
+        ]
     );
     let pass = pass_sample();
     client
@@ -2347,7 +2367,13 @@ async fn pop3_capa_defaults_custom_and_user_state() {
     client.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut client).await,
-        vec!["+OK Capability list follows", "LAST", "EXPIRE NEVER", "."],
+        vec![
+            "+OK Capability list follows",
+            "LAST",
+            "EXPIRE NEVER",
+            "SASL PLAIN LOGIN",
+            "."
+        ],
         "custom pop3_capabilities заменяет дефолты"
     );
     client.write_all(b"QUIT\r\n").await.unwrap();
@@ -2378,6 +2404,7 @@ async fn pop3_capa_starttls_on_advertises_stls_before_user_only() {
             "TOP",
             "USER",
             "UIDL",
+            "SASL PLAIN LOGIN",
             "STLS",
             "."
         ]
@@ -2387,7 +2414,14 @@ async fn pop3_capa_starttls_on_advertises_stls_before_user_only() {
     client.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut client).await,
-        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."],
+        vec![
+            "+OK Capability list follows",
+            "TOP",
+            "USER",
+            "UIDL",
+            "SASL PLAIN LOGIN",
+            "."
+        ],
         "после USER nginx больше не рекламирует STLS"
     );
     drop(client);
@@ -2407,7 +2441,14 @@ async fn pop3_capa_starttls_on_advertises_stls_before_user_only() {
     tls.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut tls).await,
-        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."],
+        vec![
+            "+OK Capability list follows",
+            "TOP",
+            "USER",
+            "UIDL",
+            "SASL PLAIN LOGIN",
+            "."
+        ],
         "после TLS STLS не рекламируется"
     );
     tls.write_all(b"QUIT\r\n").await.unwrap();
@@ -2435,7 +2476,14 @@ async fn pop3_capa_starttls_only_hides_user_and_stls_after_tls() {
     client.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut client).await,
-        vec!["+OK Capability list follows", "TOP", "UIDL", "STLS", "."],
+        vec![
+            "+OK Capability list follows",
+            "TOP",
+            "UIDL",
+            "SASL PLAIN LOGIN",
+            "STLS",
+            "."
+        ],
         "в starttls only USER скрыт до TLS"
     );
     client.write_all(b"STLS\r\n").await.unwrap();
@@ -2451,7 +2499,14 @@ async fn pop3_capa_starttls_only_hides_user_and_stls_after_tls() {
     tls.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut tls).await,
-        vec!["+OK Capability list follows", "TOP", "USER", "UIDL", "."],
+        vec![
+            "+OK Capability list follows",
+            "TOP",
+            "USER",
+            "UIDL",
+            "SASL PLAIN LOGIN",
+            "."
+        ],
         "после TLS USER возвращается, STLS исчезает"
     );
     tls.write_all(b"QUIT\r\n").await.unwrap();
@@ -2482,7 +2537,13 @@ async fn pop3_capa_implicit_tls_has_custom_caps_without_stls() {
     tls.write_all(b"CAPA\r\n").await.unwrap();
     assert_eq!(
         read_dot_reply(&mut tls).await,
-        vec!["+OK Capability list follows", "LAST", "EXPIRE NEVER", "."],
+        vec![
+            "+OK Capability list follows",
+            "LAST",
+            "EXPIRE NEVER",
+            "SASL PLAIN LOGIN",
+            "."
+        ],
         "implicit TLS CAPA не рекламирует STLS"
     );
     tls.write_all(b"QUIT\r\n").await.unwrap();
@@ -2500,13 +2561,13 @@ async fn imap_capability_defaults_custom_case_and_args() {
     client.write_all(b"a1 CAPABILITY\r\n").await.unwrap();
     assert_eq!(
         read_line(&mut client).await,
-        "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS"
+        "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS AUTH=PLAIN"
     );
     assert_eq!(read_line(&mut client).await, "a1 OK");
     client.write_all(b"a2 capability\r\n").await.unwrap();
     assert_eq!(
         read_line(&mut client).await,
-        "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS"
+        "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS AUTH=PLAIN"
     );
     assert_eq!(read_line(&mut client).await, "a2 OK");
     client.write_all(b"a3 CAPABILITY extra\r\n").await.unwrap();
@@ -2531,7 +2592,7 @@ async fn imap_capability_defaults_custom_case_and_args() {
     client.write_all(b"b1 CAPABILITY\r\n").await.unwrap();
     assert_eq!(
         read_line(&mut client).await,
-        "* CAPABILITY IDLE LITERAL+ QUOTA"
+        "* CAPABILITY IDLE LITERAL+ QUOTA AUTH=PLAIN"
     );
     assert_eq!(read_line(&mut client).await, "b1 OK");
     running.stop().await;
@@ -2557,7 +2618,7 @@ async fn imap_capability_starttls_variants() {
     client.write_all(b"a1 CAPABILITY\r\n").await.unwrap();
     assert_eq!(
         read_line(&mut client).await,
-        "* CAPABILITY IDLE QUOTA STARTTLS"
+        "* CAPABILITY IDLE QUOTA AUTH=PLAIN STARTTLS"
     );
     assert_eq!(read_line(&mut client).await, "a1 OK");
     client.write_all(b"a2 STARTTLS\r\n").await.unwrap();
@@ -2570,7 +2631,10 @@ async fn imap_capability_starttls_variants() {
     .expect("IMAP STARTTLS handshake завис")
     .expect("IMAP STARTTLS handshake не прошёл");
     tls_stream.write_all(b"a3 CAPABILITY\r\n").await.unwrap();
-    assert_eq!(read_line(&mut tls_stream).await, "* CAPABILITY IDLE QUOTA");
+    assert_eq!(
+        read_line(&mut tls_stream).await,
+        "* CAPABILITY IDLE QUOTA AUTH=PLAIN"
+    );
     assert_eq!(read_line(&mut tls_stream).await, "a3 OK");
     tls_stream.write_all(b"a4 LOGOUT\r\n").await.unwrap();
     assert_eq!(read_line(&mut tls_stream).await, "a4 OK");
@@ -2583,7 +2647,7 @@ async fn imap_capability_starttls_variants() {
     client.write_all(b"b1 CAPABILITY\r\n").await.unwrap();
     assert_eq!(
         read_line(&mut client).await,
-        "* CAPABILITY IDLE QUOTA STARTTLS LOGINDISABLED"
+        "* CAPABILITY IDLE QUOTA AUTH=PLAIN STARTTLS LOGINDISABLED"
     );
     assert_eq!(read_line(&mut client).await, "b1 OK");
     client.write_all(b"b2 STARTTLS\r\n").await.unwrap();
@@ -2598,7 +2662,7 @@ async fn imap_capability_starttls_variants() {
     tls_stream.write_all(b"b3 CAPABILITY\r\n").await.unwrap();
     assert_eq!(
         read_line(&mut tls_stream).await,
-        "* CAPABILITY IDLE QUOTA",
+        "* CAPABILITY IDLE QUOTA AUTH=PLAIN",
         "после TLS ни STARTTLS, ни LOGINDISABLED не рекламируются"
     );
     assert_eq!(read_line(&mut tls_stream).await, "b3 OK");
@@ -2625,7 +2689,7 @@ async fn imap_capability_implicit_tls_has_custom_caps_without_starttls() {
     tls.write_all(b"c1 CAPABILITY\r\n").await.unwrap();
     assert_eq!(
         read_line(&mut tls).await,
-        "* CAPABILITY IDLE QUOTA",
+        "* CAPABILITY IDLE QUOTA AUTH=PLAIN",
         "implicit TLS не рекламирует STARTTLS"
     );
     assert_eq!(read_line(&mut tls).await, "c1 OK");
@@ -4033,8 +4097,7 @@ async fn mail_auth_http_custom_headers_are_appended_literally_for_all_protocols(
 
         // Существующие встроенные заголовки не изменились.
         assert!(raw.starts_with("GET /auth HTTP/1.1\r\n"), "{raw}");
-        let method = if protocol == "smtp" { "login" } else { "plain" };
-        assert_eq!(header_of(&raw, "Auth-Method"), Some(method));
+        assert_eq!(header_of(&raw, "Auth-Method"), Some("plain"));
         assert_eq!(header_of(&raw, "Auth-User"), Some("alice"));
         assert_eq!(
             header_values(&raw, "Auth-User"),
@@ -5621,4 +5684,249 @@ async fn mail_proxy_protocol_ssl_is_read_before_coalesced_client_hello() {
     assert_eq!(header_of(&raw, "Proxy-Protocol-Server-Port"), Some("993"));
     running.stop().await;
     lab.shutdown().await;
+}
+
+// ---------- M3a: *_auth bitmasks, advertisement, Auth-Method/escaping ----------
+
+#[test]
+fn mail_auth_masks_defaults_inherit_override_and_validate_tokens() {
+    let config = |top: &str, smtp: &str, pop3: &str, imap: &str| {
+        format!(
+            "events {{ worker_connections 8; }}\nmail {{\n{top}\n\
+             server {{ listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; {smtp} }}\n\
+             server {{ listen 127.0.0.1:10; protocol pop3; auth_http http://127.0.0.1:9/b; {pop3} }}\n\
+             server {{ listen 127.0.0.1:11; protocol imap; auth_http http://127.0.0.1:9/c; {imap} }}\n}}\n"
+        )
+    };
+    let defaults = load_ok(&config("", "", "", ""));
+    assert_eq!(
+        defaults.mail.doors[0].session.smtp_auth,
+        MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN
+    );
+    assert_eq!(defaults.mail.doors[1].session.pop3_auth, MAIL_AUTH_PLAIN);
+    assert_eq!(defaults.mail.doors[2].session.imap_auth, MAIL_AUTH_PLAIN);
+
+    let inherited = load_ok(&config(
+        "smtp_auth PLAIN cram-md5; pop3_auth plain cram-md5; imap_auth external;",
+        "",
+        "",
+        "",
+    ));
+    assert_eq!(
+        inherited.mail.doors[0].session.smtp_auth,
+        MAIL_AUTH_PLAIN | MAIL_AUTH_CRAM_MD5
+    );
+    assert_eq!(
+        inherited.mail.doors[1].session.pop3_auth,
+        MAIL_AUTH_PLAIN | MAIL_AUTH_CRAM_MD5
+    );
+    assert_eq!(
+        inherited.mail.doors[2].session.imap_auth,
+        MAIL_AUTH_EXTERNAL
+    );
+
+    let overridden = load_ok(&config(
+        "smtp_auth plain cram-md5; pop3_auth plain cram-md5; imap_auth login;",
+        "smtp_auth EXTERNAL; smtp_auth external;",
+        "pop3_auth APOP; pop3_auth external;",
+        "imap_auth plain; imap_auth CRAM-MD5 external;",
+    ));
+    assert_eq!(
+        overridden.mail.doors[0].session.smtp_auth, MAIL_AUTH_EXTERNAL,
+        "первая директива server заменяет inherited, повторы дописываются"
+    );
+    assert_eq!(
+        overridden.mail.doors[1].session.pop3_auth,
+        MAIL_AUTH_APOP | MAIL_AUTH_EXTERNAL
+    );
+    assert_eq!(
+        overridden.mail.doors[2].session.imap_auth,
+        MAIL_AUTH_PLAIN | MAIL_AUTH_CRAM_MD5 | MAIL_AUTH_EXTERNAL
+    );
+
+    let duplicates = load_ok(&config(
+        "",
+        "smtp_auth plain plain; smtp_auth PLAIN;",
+        "pop3_auth apop APOP;",
+        "imap_auth login login;",
+    ));
+    assert_eq!(duplicates.mail.doors[0].session.smtp_auth, MAIL_AUTH_PLAIN);
+    assert_eq!(duplicates.mail.doors[1].session.pop3_auth, MAIL_AUTH_APOP);
+    assert_eq!(duplicates.mail.doors[2].session.imap_auth, MAIL_AUTH_LOGIN);
+
+    for (smtp, pop3, imap) in [
+        ("smtp_auth;", "", ""),
+        ("pop3_auth;", "", ""),
+        ("imap_auth;", "", ""),
+        ("smtp_auth bogus;", "", ""),
+        ("smtp_auth apop;", "", ""),
+        ("", "pop3_auth login;", ""),
+        ("", "pop3_auth none;", ""),
+        ("", "", "imap_auth apop;"),
+        ("", "", "imap_auth none;"),
+    ] {
+        let err = load_err(&config("", smtp, pop3, imap));
+        assert!(
+            !err.is_empty(),
+            "accepted invalid auth config: {smtp} {pop3} {imap}"
+        );
+        assert!(
+            err.contains("auth") || err.contains("механизм"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn smtp_auth_mask_controls_ehlo_and_none_hides_auth() {
+    let lab = Lab::open("OK").await;
+    for (directive, expected) in [
+        (
+            "smtp_auth plain login cram-md5 external;",
+            "250 AUTH PLAIN LOGIN CRAM-MD5 EXTERNAL",
+        ),
+        ("smtp_auth cram-md5 external;", "250 AUTH CRAM-MD5 EXTERNAL"),
+        ("smtp_auth none;", "250 nginr"),
+        (
+            "smtp_auth plain; smtp_auth external;",
+            "250 AUTH PLAIN EXTERNAL",
+        ),
+    ] {
+        let running = Running::boot(&mail_conf("smtp", lab.auth_addr, directive)).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        assert_eq!(read_line(&mut client).await, "220 nginr");
+        client.write_all(b"EHLO client\r\n").await.unwrap();
+        let reply = read_smtp_reply(&mut client).await;
+        assert_eq!(
+            reply.last().map(String::as_str),
+            Some(expected),
+            "{directive}: {reply:?}"
+        );
+        let expected_lines = if expected == "250 nginr" { 1 } else { 2 };
+        assert_eq!(reply.len(), expected_lines, "{directive}: {reply:?}");
+        running.stop().await;
+    }
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn pop3_auth_mask_controls_sasl_and_apop_is_not_sasl() {
+    let lab = Lab::open("OK").await;
+    for (directive, sasl) in [
+        ("pop3_auth apop;", "SASL"),
+        (
+            "pop3_auth apop cram-md5 external;",
+            "SASL CRAM-MD5 EXTERNAL",
+        ),
+        ("pop3_auth plain apop;", "SASL PLAIN LOGIN"),
+    ] {
+        let running = Running::boot(&mail_conf("pop3", lab.auth_addr, directive)).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        assert_eq!(read_line(&mut client).await, "+OK nginr");
+        client.write_all(b"CAPA\r\n").await.unwrap();
+        let reply = read_dot_reply(&mut client).await;
+        assert_eq!(
+            reply,
+            vec![
+                "+OK Capability list follows",
+                "TOP",
+                "USER",
+                "UIDL",
+                sasl,
+                "."
+            ],
+            "{directive}"
+        );
+        running.stop().await;
+    }
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn imap_auth_mask_controls_auth_capabilities_before_starttls() {
+    let lab = Lab::open("OK").await;
+    for (directive, expected) in [
+        (
+            "imap_auth login cram-md5 external;",
+            "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS AUTH=LOGIN AUTH=CRAM-MD5 AUTH=EXTERNAL",
+        ),
+        (
+            "imap_auth external; starttls on;",
+            "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS AUTH=EXTERNAL STARTTLS",
+        ),
+        (
+            "imap_auth plain login cram-md5 external;",
+            "* CAPABILITY IMAP4 IMAP4rev1 UIDPLUS AUTH=PLAIN AUTH=LOGIN AUTH=CRAM-MD5 AUTH=EXTERNAL",
+        ),
+    ] {
+        let extra = format!("{directive}\n");
+        // starttls on требует сертификат: для него используем полный extra ниже.
+        if directive.contains("starttls") {
+            let issued = issue_cert();
+            let dir = tempfile::tempdir().unwrap();
+            let cert = dir.path().join("cert.pem");
+            let key = dir.path().join("key.pem");
+            std::fs::write(&cert, &issued.cert_pem).unwrap();
+            std::fs::write(&key, &issued.key_pem).unwrap();
+            let extra = format!("{directive}\n{}", tls_directives(&cert, &key));
+            let running = Running::boot(&mail_conf("imap", lab.auth_addr, &extra)).await;
+            let mut client = TcpStream::connect(running.addr).await.unwrap();
+            assert_eq!(read_line(&mut client).await, "* OK nginr");
+            client.write_all(b"a1 CAPABILITY\r\n").await.unwrap();
+            assert_eq!(read_line(&mut client).await, expected);
+            assert_eq!(read_line(&mut client).await, "a1 OK");
+            running.stop().await;
+        } else {
+            let running = Running::boot(&mail_conf("imap", lab.auth_addr, &extra)).await;
+            let mut client = TcpStream::connect(running.addr).await.unwrap();
+            assert_eq!(read_line(&mut client).await, "* OK nginr");
+            client.write_all(b"a1 CAPABILITY\r\n").await.unwrap();
+            assert_eq!(read_line(&mut client).await, expected);
+            assert_eq!(read_line(&mut client).await, "a1 OK");
+            running.stop().await;
+        }
+    }
+    lab.shutdown().await;
+}
+
+#[test]
+fn mail_auth_method_names_and_request_escaping_match_nginx() {
+    assert_eq!(AuthMethod::Plain.as_str(), "plain");
+    assert_eq!(AuthMethod::Apop.as_str(), "apop");
+    assert_eq!(AuthMethod::CramMd5.as_str(), "cram-md5");
+    assert_eq!(AuthMethod::External.as_str(), "external");
+    assert_eq!(AuthMethod::None.as_str(), "none");
+    assert_eq!(
+        mail_auth_names(
+            MAIL_AUTH_PLAIN
+                | MAIL_AUTH_LOGIN
+                | MAIL_AUTH_CRAM_MD5
+                | MAIL_AUTH_APOP
+                | MAIL_AUTH_EXTERNAL
+                | MAIL_AUTH_NONE
+        ),
+        vec!["PLAIN", "LOGIN", "CRAM-MD5", "EXTERNAL"]
+    );
+    let config = load_ok(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; } }\n",
+    );
+    let session = &config.mail.doors[0].session;
+    let attempt = Attempt {
+        prelude: Vec::new(),
+        method: AuthMethod::Plain,
+        user: "a b%c".into(),
+        pass: "p+a s%".into(),
+        protocol: "imap",
+        client_cert_pem: None,
+        local_addr: None,
+    };
+    let request = auth_request(session, "203.0.113.9:12345".parse().unwrap(), &attempt).unwrap();
+    let text = String::from_utf8(request).unwrap();
+    assert!(text.contains("\r\nAuth-Method: plain\r\n"), "{text}");
+    assert!(text.contains("\r\nAuth-User: a%20b%25c\r\n"), "{text}");
+    assert!(text.contains("\r\nAuth-Pass: p+a%20s%25\r\n"), "{text}");
+    assert!(
+        !text.contains("a b%c") && !text.contains("p+a s%"),
+        "{text}"
+    );
 }

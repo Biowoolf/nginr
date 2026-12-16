@@ -11597,6 +11597,12 @@ struct MailDraft {
     server_name_here: bool,
     smtp_capabilities: Option<Vec<String>>,
     smtp_capabilities_here: bool,
+    smtp_auth: Option<u8>,
+    smtp_auth_here: bool,
+    pop3_auth: Option<u8>,
+    pop3_auth_here: bool,
+    imap_auth: Option<u8>,
+    imap_auth_here: bool,
     pop3_capabilities: Option<Vec<String>>,
     pop3_capabilities_here: bool,
     imap_capabilities: Option<Vec<String>>,
@@ -11667,6 +11673,12 @@ fn fresh_mail() -> MailDraft {
         server_name_here: false,
         smtp_capabilities: None,
         smtp_capabilities_here: false,
+        smtp_auth: None,
+        smtp_auth_here: false,
+        pop3_auth: None,
+        pop3_auth_here: false,
+        imap_auth: None,
+        imap_auth_here: false,
         pop3_capabilities: None,
         pop3_capabilities_here: false,
         imap_capabilities: None,
@@ -11695,6 +11707,9 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.starttls_here = false;
     child.server_name_here = false;
     child.smtp_capabilities_here = false;
+    child.smtp_auth_here = false;
+    child.pop3_auth_here = false;
+    child.imap_auth_here = false;
     child.pop3_capabilities_here = false;
     child.imap_capabilities_here = false;
     child.resolver_here = false;
@@ -11770,12 +11785,7 @@ fn mail_proxy_tls_directive(name: &str) -> bool {
 fn mail_unready(name: &str) -> bool {
     matches!(
         name,
-        "imap_auth"
-            | "pop3_auth"
-            | "smtp_auth"
-            | "proxy_pass_error_message"
-            | "proxy_smtp_auth"
-            | "xclient"
+        "proxy_pass_error_message" | "proxy_smtp_auth" | "xclient"
     )
 }
 
@@ -11926,6 +11936,9 @@ fn mail_setting(name: &str) -> bool {
             | "proxy_timeout"
             | "smtp_greeting_delay"
             | "proxy_protocol"
+            | "smtp_auth"
+            | "pop3_auth"
+            | "imap_auth"
             | "max_errors"
             | "starttls"
             | "smtp_capabilities"
@@ -12044,6 +12057,46 @@ fn apply_mail(
             placed,
             name,
         ),
+        "smtp_auth" => apply_mail_auth_mask(
+            name,
+            args,
+            &mut draft.smtp_auth,
+            &mut draft.smtp_auth_here,
+            &[
+                ("plain", crate::mail::MAIL_AUTH_PLAIN),
+                ("login", crate::mail::MAIL_AUTH_LOGIN),
+                ("cram-md5", crate::mail::MAIL_AUTH_CRAM_MD5),
+                ("external", crate::mail::MAIL_AUTH_EXTERNAL),
+                ("none", crate::mail::MAIL_AUTH_NONE),
+            ],
+            placed,
+        ),
+        "pop3_auth" => apply_mail_auth_mask(
+            name,
+            args,
+            &mut draft.pop3_auth,
+            &mut draft.pop3_auth_here,
+            &[
+                ("plain", crate::mail::MAIL_AUTH_PLAIN),
+                ("apop", crate::mail::MAIL_AUTH_APOP),
+                ("cram-md5", crate::mail::MAIL_AUTH_CRAM_MD5),
+                ("external", crate::mail::MAIL_AUTH_EXTERNAL),
+            ],
+            placed,
+        ),
+        "imap_auth" => apply_mail_auth_mask(
+            name,
+            args,
+            &mut draft.imap_auth,
+            &mut draft.imap_auth_here,
+            &[
+                ("plain", crate::mail::MAIL_AUTH_PLAIN),
+                ("login", crate::mail::MAIL_AUTH_LOGIN),
+                ("cram-md5", crate::mail::MAIL_AUTH_CRAM_MD5),
+                ("external", crate::mail::MAIL_AUTH_EXTERNAL),
+            ],
+            placed,
+        ),
         "resolver" => {
             if draft.resolver_here {
                 return Err(placed.invalid("resolver: директива уже задана на этом уровне"));
@@ -12077,6 +12130,33 @@ fn apply_mail(
         }
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
+}
+
+/// Битовый набор механизмов `smtp_auth`/`pop3_auth`/`imap_auth`: zero args —
+/// ошибка, токены case-insensitive, повторы допустимы; первая директива
+/// уровня заменяет inherited, последующие на том же уровне дописываются.
+fn apply_mail_auth_mask(
+    name: &str,
+    args: &[String],
+    slot: &mut Option<u8>,
+    here: &mut bool,
+    allowed: &[(&str, u8)],
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name}: нужен хотя бы один механизм")));
+    }
+    let mut mask = if *here { slot.unwrap_or(0) } else { 0 };
+    for token in args {
+        let lower = token.to_ascii_lowercase();
+        let Some((_, bit)) = allowed.iter().find(|(candidate, _)| *candidate == lower) else {
+            return Err(placed.invalid(format!("{name}: неизвестный механизм {token}")));
+        };
+        mask |= *bit;
+    }
+    *slot = Some(mask);
+    *here = true;
+    Ok(())
 }
 
 /// `auth_http_header name value` — значение литеральное (nginx не раскрывает
@@ -12563,6 +12643,11 @@ fn finish_mail_session(
         proxy_protocol_out: draft.proxy_protocol.unwrap_or(false),
         server_name: draft.server_name.clone(),
         capabilities,
+        smtp_auth: draft
+            .smtp_auth
+            .unwrap_or(crate::mail::MAIL_AUTH_PLAIN | crate::mail::MAIL_AUTH_LOGIN),
+        pop3_auth: draft.pop3_auth.unwrap_or(crate::mail::MAIL_AUTH_PLAIN),
+        imap_auth: draft.imap_auth.unwrap_or(crate::mail::MAIL_AUTH_PLAIN),
         auth_http_headers: draft.auth_headers.clone(),
         auth_http_pass_client_cert: draft.auth_pass_client_cert.unwrap_or(false),
         real_ip_from: draft.real_ip_from.clone(),
