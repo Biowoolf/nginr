@@ -116,6 +116,16 @@ pub struct App {
     /// affect the uWSGI protocol packet; the other protocols ignore them.
     modifier1: u8,
     modifier2: u8,
+    /// `memcached_gzip_flag`: bit tested in the VALUE flags (0 = disabled).
+    gzip_flag: u32,
+    /// `memcached_bind`: static local address/port for outgoing TCP connects.
+    bind: Option<crate::proxy::ProxyBind>,
+    /// `memcached_socket_keepalive`: SO_KEEPALIVE on outgoing sockets.
+    socket_keepalive: bool,
+    /// `memcached_next_upstream invalid_response`.
+    next_invalid_response: bool,
+    /// `memcached_next_upstream not_found`.
+    next_not_found: bool,
     /// `upstream`-блок, на который смотрит `fastcgi_pass u`. Только он даёт
     /// пул: прямой `fastcgi_pass host:port` в nginx пула не имеет.
     group: Option<Arc<Group>>,
@@ -157,6 +167,11 @@ pub(crate) struct Spec {
     pub keep_conn: bool,
     pub modifier1: u8,
     pub modifier2: u8,
+    pub gzip_flag: u32,
+    pub bind: Option<crate::proxy::ProxyBind>,
+    pub socket_keepalive: bool,
+    pub next_invalid_response: bool,
+    pub next_not_found: bool,
     pub group: Option<Arc<Group>>,
 }
 
@@ -184,6 +199,11 @@ pub(crate) fn open(spec: Spec) -> App {
         keep_conn: spec.keep_conn,
         modifier1: spec.modifier1,
         modifier2: spec.modifier2,
+        gzip_flag: spec.gzip_flag,
+        bind: spec.bind,
+        socket_keepalive: spec.socket_keepalive,
+        next_invalid_response: spec.next_invalid_response,
+        next_not_found: spec.next_not_found,
         group: spec.group,
     }
 }
@@ -223,10 +243,11 @@ impl App {
     }
 
     /// `fastcgi_intercept_errors` / `scgi_intercept_errors` /
-    /// `uwsgi_intercept_errors` (all default off). Memcached has no
-    /// error_page interception switch.
+    /// `uwsgi_intercept_errors` (all default off). Memcached has no switch
+    /// because nginx hardcodes `intercept_errors = 1` and `intercept_404 = 1`
+    /// for the module, so error_page interception is always enabled.
     pub(crate) fn intercept_errors(&self) -> bool {
-        self.kind != Kind::Memcached && self.intercept_errors
+        self.kind == Kind::Memcached || self.intercept_errors
     }
 
     #[cfg(test)]
@@ -256,6 +277,29 @@ impl App {
     pub(crate) fn test_modifiers(&self) -> (u8, u8) {
         (self.modifier1, self.modifier2)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_memcached_settings(
+        &self,
+    ) -> (
+        u32,
+        Option<crate::proxy::ProxyBind>,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) {
+        (
+            self.gzip_flag,
+            self.bind,
+            self.socket_keepalive,
+            self.next_invalid_response,
+            self.next_not_found,
+            self.next_error,
+            self.next_timeout,
+        )
+    }
 }
 
 pub(crate) async fn forward(
@@ -270,7 +314,12 @@ pub(crate) async fn forward(
         Ok(Some(len)) if len > max_body => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
         Ok(_) => {}
     }
-    if app.kind == Kind::Memcached && request.method() != Method::GET {
+    // nginx's memcached handler accepts GET and HEAD only
+    // (`r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)`); it still sends `get`.
+    if app.kind == Kind::Memcached
+        && request.method() != Method::GET
+        && request.method() != Method::HEAD
+    {
         return method_not_allowed();
     }
     let (parts, incoming) = request.into_parts();

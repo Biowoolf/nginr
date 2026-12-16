@@ -22,5 +22,6 @@ pub(super) fn build_scgi(pairs: &[(String, String)], body: &[u8]) -> Result<Outg
         prelude,
         body: Bytes::copy_from_slice(body),
         epilogue: Vec::new(),
+        memcached_key: None,
     })
 }

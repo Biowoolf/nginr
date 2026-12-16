@@ -29,6 +29,7 @@ pub(super) fn build_fastcgi(
         prelude,
         body: Bytes::from(encode_stdin(body)?),
         epilogue: fcgi_record(FCGI_STDIN, &[])?,
+        memcached_key: None,
     })
 }
 

@@ -28,6 +28,11 @@ pub(super) const MAX_REPLY: usize = 8 * 1024 * 1024;
 pub(super) enum Fail {
     Timeout,
     Error,
+    /// Memcached sent a syntactically invalid response (nginx
+    /// `invalid_response` / `NGX_HTTP_UPSTREAM_FT_INVALID_HEADER`).
+    InvalidResponse,
+    /// Memcached `END` without a VALUE (nginx `not_found`, HTTP 404).
+    NotFound,
 }
 
 pub(super) struct Miss {
@@ -40,6 +45,8 @@ pub(super) struct Outgoing {
     pub(super) prelude: Vec<u8>,
     pub(super) body: Bytes,
     pub(super) epilogue: Vec<u8>,
+    /// Expanded memcached key; used to validate the `VALUE <key>` response.
+    pub(super) memcached_key: Option<String>,
 }
 
 /// Соединение с приложением: обычный TCP или Unix domain socket. Оба
@@ -96,10 +103,14 @@ impl AsyncWrite for Stream {
     }
 }
 
-async fn connect_endpoint(addr: &Endpoint) -> io::Result<Stream> {
+pub(super) async fn connect_endpoint(
+    addr: &Endpoint,
+    bind: Option<crate::proxy::ProxyBind>,
+    socket_keepalive: bool,
+) -> io::Result<Stream> {
     match addr {
         Endpoint::Tcp(addr) => {
-            let stream = TcpStream::connect(addr).await?;
+            let stream = crate::proxy::connect_upstream(*addr, bind, socket_keepalive).await?;
             crate::http::disable_nagle(&stream);
             Ok(Stream::Tcp(stream))
         }
@@ -162,8 +173,20 @@ pub(super) fn may_retry(miss: &Miss, app: &App) -> bool {
     let allowed = match miss.fail {
         Fail::Timeout => app.next_timeout,
         Fail::Error => app.next_error,
+        Fail::InvalidResponse => app.next_invalid_response,
+        Fail::NotFound => app.next_not_found,
     };
-    if !allowed || miss.saw_response {
+    if !allowed {
+        return false;
+    }
+    // A 404 FROM `END` is a complete, header-only upstream reply: nginx may
+    // still pass the request to the next server.
+    if miss.fail == Fail::NotFound {
+        return true;
+    }
+    // Once a VALUE header was accepted nginx has already sent the response
+    // headers to the client; a later error cannot be retried.
+    if miss.saw_response {
         return false;
     }
     if !miss.sent {
@@ -176,6 +199,8 @@ pub(super) fn status_of(fail: Fail) -> StatusCode {
     match fail {
         Fail::Timeout => StatusCode::GATEWAY_TIMEOUT,
         Fail::Error => StatusCode::BAD_GATEWAY,
+        Fail::InvalidResponse => StatusCode::BAD_GATEWAY,
+        Fail::NotFound => StatusCode::NOT_FOUND,
     }
 }
 
@@ -262,7 +287,12 @@ pub(super) async fn try_one(
             Some(stream) => stream,
             None => {
                 let connect = attempt.child("app.connect");
-                match timeout(app.connect_timeout, connect_endpoint(addr)).await {
+                match timeout(
+                    app.connect_timeout,
+                    connect_endpoint(addr, app.bind, app.socket_keepalive),
+                )
+                .await
+                {
                     Ok(Ok(stream)) => {
                         finish_traced(connect, AppOutcome::Complete);
                         stream
@@ -416,15 +446,29 @@ pub(super) async fn try_one(
                 }
             }
             Kind::Memcached => {
-                match read_memcached(&mut stream, read_deadline, &mut response_trace).await {
-                    Ok(Some(body)) => {
+                let key = outgoing.memcached_key.as_deref().unwrap_or("");
+                match read_memcached(
+                    &mut stream,
+                    read_deadline,
+                    &mut response_trace,
+                    key,
+                    app.gzip_flag,
+                )
+                .await
+                {
+                    Ok(Some(value)) => {
                         drop(stream);
                         let status = StatusCode::OK;
-                        let bytes = body.len();
+                        let bytes = value.body.len();
                         attempt.record_response(status, bytes);
                         response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
                         attempt.finish(AppOutcome::Complete);
-                        Ok(bytes_response(status, HeaderMap::new(), body))
+                        let mut headers = HeaderMap::new();
+                        if value.gzip {
+                            headers
+                                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                        }
+                        Ok(bytes_response(status, headers, value.body))
                     }
                     Ok(None) => {
                         drop(stream);
@@ -432,15 +476,24 @@ pub(super) async fn try_one(
                         attempt.record_response(status, 0);
                         response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
                         attempt.finish(AppOutcome::Complete);
-                        Ok(text_response(status))
+                        Err(Miss {
+                            fail: Fail::NotFound,
+                            sent: body_sent,
+                            saw_response: true,
+                        })
                     }
                     Err((error, saw_response)) => {
                         drop(stream);
                         let outcome = outcome_for_failure(error.fail, error.kind);
                         response_trace.finish(outcome, None, None);
                         attempt.finish(outcome);
+                        let fail = if error.kind == "protocol" {
+                            Fail::InvalidResponse
+                        } else {
+                            error.fail
+                        };
                         Err(Miss {
-                            fail: error.fail,
+                            fail,
                             sent: body_sent,
                             saw_response,
                         })

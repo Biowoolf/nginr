@@ -7,11 +7,32 @@ use super::transport::{
     read_exact_deadline, read_failure, ReadFailure, Stream, MAX_HEADER, MAX_REPLY,
 };
 
+/// Decoded `VALUE <key> <flags> <bytes>` reply. `gzip` is true when the
+/// configured `memcached_gzip_flag` bit was present in the upstream flags.
+pub(super) struct MemcachedValue {
+    pub(super) body: Bytes,
+    pub(super) gzip: bool,
+}
+
+/// Read one memcached GET reply.
+///
+/// nginx's `ngx_http_memcached_process_header` compares the key in the VALUE
+/// line with the requested key, validates the flags as a number only when
+/// `memcached_gzip_flag` is configured, and treats the rest of the line as
+/// the decimal data length. `END` means 404. A line not terminated by CRLF,
+/// a wrong key, a non-numeric flag/length or an invalid terminator is an
+/// invalid response (`invalid_response` for `memcached_next_upstream`).
+///
+/// The boolean in the error is "response headers were already accepted":
+/// nginx has sent them to the client by then, so a later protocol/body error
+/// cannot be retried on another upstream server.
 pub(super) async fn read_memcached(
     stream: &mut Stream,
     deadline: Instant,
     trace: &mut ResponseTrace,
-) -> Result<Option<Bytes>, (ReadFailure, bool)> {
+    key: &str,
+    gzip_flag: u32,
+) -> Result<Option<MemcachedValue>, (ReadFailure, bool)> {
     let (line, line_bytes) = match read_line(stream, deadline).await {
         Ok(line) => line,
         Err(error) => return Err((error, false)),
@@ -21,12 +42,9 @@ pub(super) async fn read_memcached(
         trace.body_ready(0);
         return Ok(None);
     }
-    let Some(size) = value_size(&line) else {
-        return Err((ReadFailure::protocol(), true));
+    let Some((size, gzip)) = value_header(&line, key, gzip_flag) else {
+        return Err((ReadFailure::protocol(), false));
     };
-    if size > MAX_REPLY {
-        return Err((ReadFailure::protocol(), true));
-    }
     trace.headers_ready(Some(StatusCode::OK), line_bytes);
     let mut data = vec![0u8; size];
     if let Err(fail) = read_exact_deadline(stream, &mut data, deadline).await {
@@ -47,17 +65,40 @@ pub(super) async fn read_memcached(
         return Err((ReadFailure::protocol(), true));
     }
     trace.body_ready(data.len());
-    Ok(Some(Bytes::from(data)))
+    Ok(Some(MemcachedValue {
+        body: Bytes::from(data),
+        gzip,
+    }))
 }
 
-fn value_size(line: &str) -> Option<usize> {
-    let mut parts = line.split(' ');
-    if parts.next() != Some("VALUE") {
+fn value_header(line: &str, key: &str, gzip_flag: u32) -> Option<(usize, bool)> {
+    let rest = line.strip_prefix("VALUE ")?;
+    let rest = rest.strip_prefix(key)?;
+    let rest = rest.strip_prefix(' ')?;
+    let (length_text, gzip) = if gzip_flag != 0 {
+        let (flags_text, rest) = rest.split_once(' ')?;
+        if flags_text.is_empty() || !flags_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        // ngx_atoi returns NGX_ERROR once the value no longer fits ngx_int_t.
+        let flags: u64 = flags_text.parse().ok()?;
+        if flags > i64::MAX as u64 {
+            return None;
+        }
+        (rest, flags & u64::from(gzip_flag) != 0)
+    } else {
+        // With gzip_flag unset nginx skips the flags token without parsing it.
+        let (_flags, rest) = rest.split_once(' ')?;
+        (rest, false)
+    };
+    if length_text.is_empty() || !length_text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let _key = parts.next()?;
-    let _flags = parts.next()?;
-    parts.next()?.parse().ok()
+    let length: u64 = length_text.parse().ok()?;
+    if length > MAX_REPLY as u64 {
+        return None;
+    }
+    usize::try_from(length).ok().map(|size| (size, gzip))
 }
 
 async fn read_line(stream: &mut Stream, deadline: Instant) -> Result<(String, usize), ReadFailure> {
@@ -77,9 +118,11 @@ async fn read_line(stream: &mut Stream, deadline: Instant) -> Result<(String, us
         }
         buf.push(byte[0]);
     }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
+    // nginx requires every memcached line to end with CRLF.
+    if buf.last() != Some(&b'\r') {
+        return Err(ReadFailure::protocol());
     }
+    buf.pop();
     String::from_utf8(buf)
         .map(|text| (text, read))
         .map_err(|_| ReadFailure::protocol())

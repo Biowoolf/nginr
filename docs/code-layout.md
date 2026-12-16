@@ -249,7 +249,7 @@ TLS-терминации и отдельного TLS-модуля здесь н�
 Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::apps::...` сохранены
 определениями/реэкспортами в [apps/mod.rs](../src/apps/mod.rs): `Kind`, `Param`, `App`,
 `Spec`, `open`, `forward`, `connect` и `App::fastcgi_policy`. `apps::tests` остаётся
-модулем модульных тестов (65 тестов: 25 перенесённых + FCGI-01 pool + FCGI-02/03 + PHP P1 + APPS-01 SCGI/uWSGI parity).
+модулем модульных тестов (74 теста: 25 перенесённых + FCGI-01 pool + FCGI-02/03 + PHP P1 + APPS-01 SCGI/uWSGI parity + MEMCACHED-01).
 
 | Файл | Ответственность | Строк |
 |---|---|---|
@@ -264,7 +264,7 @@ TLS-терминации и отдельного TLS-модуля здесь н�
 | [memcached.rs](../src/apps/memcached.rs) | memcached: чтение ответа `VALUE`/`END` (`read_memcached`), `value_size` и построчный `read_line`. | 88 |
 | [response.rs](../src/apps/response.rs) | Общий разбор ответа FastCGI/SCGI/uwsgi: `find_split`, `parse_response_head`/`push_header`, чтение HTTP-подобного ответа (`read_http`), `bytes_response`/`full_body`. | 183 |
 | [tunnel.rs](../src/apps/tunnel.rs) | Туннель CONNECT к адресу настроенного прокси: `connect`, `proxy_addrs` и двусторонний `pipe` с таймаутами. | 87 |
-| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (65 тестов; 25 перенесённых, FCGI-01 pool, FCGI-02/03, PHP P1 vars/direct/Unix, APPS-01 parser/wire/intercept/retry/no-reuse). | 4 683 |
+| [tests.rs](../src/apps/tests.rs) | Модульные тесты приложений (74 теста; 25 перенесённых, FCGI-01 pool, FCGI-02/03, PHP P1 vars/direct/Unix, APPS-01 parser/wire/intercept/retry/no-reuse, MEMCACHED-01 parser/gzip/retry/bind). | 5 277 |
 
 ## Каталог `extra/`
 

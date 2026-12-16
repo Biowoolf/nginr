@@ -29,6 +29,8 @@ BODY-01: new `client_body_buffer_size` (default16k 64-bit/8k32), `client_body_te
 
 APPS-01: parser model http/server/location inherit/override/duplicates for `scgi_`/`uwsgi_intercept_errors` (default off), `scgi_`/`uwsgi_next_upstream_timeout` (default0 disabled), `_tries` (default0 unlimited), `scgi_`/`uwsgi_pass_request_headers`/`body` (default on), `uwsgi_modifier1`/`modifier2` 0..255 default0, `scgi_pass`/`uwsgi_pass unix:/path`; memcached unix reject; fastcgi unchanged. next_upstream flags allowlist error|timeout|non_idempotent|off; invalid_header/http_*/updating/denied config errors (P2). No scgi_/uwsgi_keep_conn/socket_keepalive directives.
 
+MEMCACHED-01 model: `memcached_gzip_flag` decimal u32 bitmask default0; `memcached_bind` static IPv4/[IPv6][:port]|off (vars/params reject); `memcached_socket_keepalive on|off` default off; `memcached_next_upstream` open-source set error|timeout|invalid_response|not_found|off (invalid_header/non_idempotent/denied/http_*/updating reject), timeout/_tries default0 RetryBudget; repeated accumulates/off, first local replaces inherited; HEAD allowed with GET. Nonexistent directives memcached_intercept_errors/pass_request_headers/body and Plus allow_upstream/bind_dynamic reject; memcached_buffer_size rejected P2.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

@@ -3325,14 +3325,24 @@ fn parse_socket(text: &str) -> Result<SocketAddr, ConfigError> {
 /// литеральный IPv4 либо IPv6 в квадратных скобках и необязательный порт
 /// 0..=65535. Переменные относятся к динамическому bind и не принимаются.
 fn parse_proxy_bind(text: &str, placed: &Placed) -> Result<crate::proxy::ProxyBind, ConfigError> {
+    parse_literal_bind("proxy_bind", text, placed)
+}
+
+/// Literal `address[:port]` shared by the static `*_bind` directives. The
+/// directive name is used in diagnostics only.
+fn parse_literal_bind(
+    name: &str,
+    text: &str,
+    placed: &Placed,
+) -> Result<crate::proxy::ProxyBind, ConfigError> {
     let invalid = || {
         placed.invalid(format!(
-            "proxy_bind: нужен литеральный IP с необязательным портом ({text})"
+            "{name}: нужен литеральный IP с необязательным портом ({text})"
         ))
     };
     if text.contains('$') {
         return Err(placed.invalid(format!(
-            "proxy_bind: переменные не принимаются (динамический bind не поддерживается): {text}"
+            "{name}: переменные не принимаются (динамический bind не поддерживается): {text}"
         )));
     }
     if let Some(rest) = text.strip_prefix('[') {
@@ -3344,7 +3354,7 @@ fn parse_proxy_bind(text: &str, placed: &Placed) -> Result<crate::proxy::ProxyBi
         let port = if after.is_empty() {
             0
         } else if let Some(port) = after.strip_prefix(':') {
-            parse_proxy_bind_port(port, placed)?
+            parse_bind_port(name, port, placed)?
         } else {
             return Err(invalid());
         };
@@ -3357,7 +3367,7 @@ fn parse_proxy_bind(text: &str, placed: &Placed) -> Result<crate::proxy::ProxyBi
         if address.is_empty() || address.contains(':') {
             if text.parse::<Ipv6Addr>().is_ok() {
                 return Err(placed.invalid(format!(
-                    "proxy_bind: IPv6-адрес указывается в квадратных скобках ({text})"
+                    "{name}: IPv6-адрес указывается в квадратных скобках ({text})"
                 )));
             }
             return Err(invalid());
@@ -3365,7 +3375,7 @@ fn parse_proxy_bind(text: &str, placed: &Placed) -> Result<crate::proxy::ProxyBi
         let ip: Ipv4Addr = address.parse().map_err(|_| invalid())?;
         return Ok(crate::proxy::ProxyBind {
             ip: IpAddr::V4(ip),
-            port: parse_proxy_bind_port(port, placed)?,
+            port: parse_bind_port(name, port, placed)?,
         });
     }
     let ip: Ipv4Addr = text.parse().map_err(|_| invalid())?;
@@ -3375,12 +3385,12 @@ fn parse_proxy_bind(text: &str, placed: &Placed) -> Result<crate::proxy::ProxyBi
     })
 }
 
-fn parse_proxy_bind_port(text: &str, placed: &Placed) -> Result<u16, ConfigError> {
+fn parse_bind_port(name: &str, text: &str, placed: &Placed) -> Result<u16, ConfigError> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(placed.invalid(format!("proxy_bind: неверный порт ({text})")));
+        return Err(placed.invalid(format!("{name}: неверный порт ({text})")));
     }
     text.parse::<u16>()
-        .map_err(|_| placed.invalid(format!("proxy_bind: порт вне 0..65535 ({text})")))
+        .map_err(|_| placed.invalid(format!("{name}: порт вне 0..65535 ({text})")))
 }
 
 fn server_names(args: &[String], placed: &Placed) -> Result<Vec<String>, ConfigError> {
@@ -6538,6 +6548,26 @@ struct ProtoDraft {
     modifier1_local: bool,
     modifier2: Option<u8>,
     modifier2_local: bool,
+    /// `memcached_gzip_flag`: test this bit in the VALUE flags (default 0 =
+    /// disabled). Only meaningful for the memcached family.
+    gzip_flag: Option<u32>,
+    gzip_flag_local: bool,
+    /// `memcached_bind`: `None` inherits, `Some(None)` is `off`, and
+    /// `Some(Some(..))` is a static local endpoint.
+    bind: Option<Option<crate::proxy::ProxyBind>>,
+    bind_local: bool,
+    /// `memcached_socket_keepalive` (nginx default off).
+    socket_keepalive: Option<bool>,
+    socket_keepalive_local: bool,
+    /// Extra `memcached_next_upstream` bitmask values (nginx open source).
+    next_invalid_response: bool,
+    next_not_found: bool,
+    /// A `*_next_upstream` directive was already seen at this context level.
+    /// The nginx bitmask setter ORs repeated occurrences at one level and
+    /// only replaces the inherited value on the first local occurrence.
+    next_upstream_local: bool,
+    /// `off` was selected locally; nginx merges it to a disabled bitmask.
+    next_off: bool,
 }
 
 #[derive(Clone)]
@@ -6592,6 +6622,16 @@ fn fresh_proto() -> ProtoDraft {
         modifier1_local: false,
         modifier2: None,
         modifier2_local: false,
+        gzip_flag: None,
+        gzip_flag_local: false,
+        bind: None,
+        bind_local: false,
+        socket_keepalive: None,
+        socket_keepalive_local: false,
+        next_invalid_response: false,
+        next_not_found: false,
+        next_upstream_local: false,
+        next_off: false,
     }
 }
 
@@ -6624,6 +6664,10 @@ fn child_apps(parent: &AppsDraft) -> AppsDraft {
         draft.pass_request_body_local = false;
         draft.modifier1_local = false;
         draft.modifier2_local = false;
+        draft.gzip_flag_local = false;
+        draft.bind_local = false;
+        draft.socket_keepalive_local = false;
+        draft.next_upstream_local = false;
     }
     child
 }
@@ -6698,7 +6742,7 @@ fn apply_app(
             draft.send = Some(proxy_time(name, args, placed)?);
             Ok(())
         }
-        "next_upstream" => parse_app_next(name, args, placed, draft),
+        "next_upstream" => parse_app_next(name, args, placed, draft, family),
         "intercept_errors" if is_app_http_proto(family) => app_flag_once(
             &mut draft.intercept_errors,
             &mut draft.intercept_errors_local,
@@ -6720,7 +6764,7 @@ fn apply_app(
             args,
             placed,
         ),
-        "next_upstream_timeout" if is_app_http_proto(family) => {
+        "next_upstream_timeout" if is_app_http_proto(family) || family == "memcached" => {
             if draft.next_upstream_timeout_local {
                 return Err(placed.invalid(format!("{name} повторяется")));
             }
@@ -6731,7 +6775,7 @@ fn apply_app(
             draft.next_upstream_timeout_local = true;
             Ok(())
         }
-        "next_upstream_tries" if is_app_http_proto(family) => {
+        "next_upstream_tries" if is_app_http_proto(family) || family == "memcached" => {
             if draft.next_upstream_tries_local {
                 return Err(placed.invalid(format!("{name} повторяется")));
             }
@@ -6766,6 +6810,52 @@ fn apply_app(
             draft.key = Some(template);
             Ok(())
         }
+        "gzip_flag" if family == "memcached" => {
+            if draft.gzip_flag_local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            let text = one_string(args, placed)?;
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(placed.invalid(format!("{name}: не число ({text})")));
+            }
+            let value: u32 = text
+                .parse()
+                .map_err(|_| placed.invalid(format!("{name}: не число 0..4294967295 ({text})")))?;
+            draft.gzip_flag = Some(value);
+            draft.gzip_flag_local = true;
+            Ok(())
+        }
+        "bind" if family == "memcached" => {
+            if draft.bind_local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            if args.is_empty() {
+                return Err(placed.invalid(format!("{name}: адрес или off")));
+            }
+            if args[0] == "off" {
+                if args.len() != 1 {
+                    return Err(placed.invalid(format!("{name}: off без параметров")));
+                }
+                draft.bind = Some(None);
+            } else {
+                if args.len() > 1 {
+                    return Err(placed.invalid(format!(
+                        "{name}: параметр {} не поддерживается (transparent не реализован)",
+                        args[1]
+                    )));
+                }
+                draft.bind = Some(Some(parse_literal_bind(name, &args[0], placed)?));
+            }
+            draft.bind_local = true;
+            Ok(())
+        }
+        "socket_keepalive" if family == "memcached" => app_flag_once(
+            &mut draft.socket_keepalive,
+            &mut draft.socket_keepalive_local,
+            name,
+            args,
+            placed,
+        ),
         "index" if family == "fastcgi" => {
             if draft.index_local {
                 return Err(placed.invalid("fastcgi_index повторяется"));
@@ -6871,9 +6961,21 @@ fn parse_app_next(
     args: &[String],
     placed: &Placed,
     draft: &mut ProtoDraft,
+    family: &str,
 ) -> Result<(), ConfigError> {
     if args.is_empty() {
         return Err(placed.invalid(format!("{name} без аргументов")));
+    }
+    let memcached = family == "memcached";
+    if !draft.next_upstream_local {
+        // First occurrence at this level replaces the inherited bitmask.
+        draft.next_error = false;
+        draft.next_timeout = false;
+        draft.next_non_idempotent = false;
+        draft.next_invalid_response = false;
+        draft.next_not_found = false;
+        draft.next_off = false;
+        draft.next_upstream_local = true;
     }
     if args.iter().any(|arg| arg == "off") {
         if args.len() != 1 {
@@ -6882,16 +6984,18 @@ fn parse_app_next(
         draft.next_error = false;
         draft.next_timeout = false;
         draft.next_non_idempotent = false;
+        draft.next_invalid_response = false;
+        draft.next_not_found = false;
+        draft.next_off = true;
         return Ok(());
     }
-    draft.next_error = false;
-    draft.next_timeout = false;
-    draft.next_non_idempotent = false;
     for arg in args {
         match arg.as_str() {
-            "error" => draft.next_error = true,
-            "timeout" => draft.next_timeout = true,
-            "non_idempotent" => draft.next_non_idempotent = true,
+            "error" => draft.next_error = !draft.next_off,
+            "timeout" => draft.next_timeout = !draft.next_off,
+            "non_idempotent" if !memcached => draft.next_non_idempotent = !draft.next_off,
+            "invalid_response" if memcached => draft.next_invalid_response = !draft.next_off,
+            "not_found" if memcached => draft.next_not_found = !draft.next_off,
             _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
         }
     }
@@ -7091,6 +7195,11 @@ fn build_app(
         keep_conn: proto.keep_conn.unwrap_or(false),
         modifier1: proto.modifier1.unwrap_or(0),
         modifier2: proto.modifier2.unwrap_or(0),
+        gzip_flag: proto.gzip_flag.unwrap_or(0),
+        bind: proto.bind.flatten(),
+        socket_keepalive: proto.socket_keepalive.unwrap_or(false),
+        next_invalid_response: proto.next_invalid_response,
+        next_not_found: proto.next_not_found,
         group,
     }))
 }
@@ -16089,11 +16198,12 @@ mod tests {
         // The FastCGI/SCGI/uWSGI request controls are module-scoped in nginx:
         // another app module's directive is parsed (and simply not used by the
         // active handler), not a syntax error. Memcached has no such controls
-        // and still rejects them; none of them belongs in an upstream block.
+        // (nginx hardcodes intercept_errors and pass_request_* = 0) and still
+        // rejects them; none of them belongs in an upstream block.
         for text in [
             "location /a { memcached_pass 127.0.0.1:9; memcached_intercept_errors on; }",
             "location /a { memcached_pass 127.0.0.1:9; memcached_pass_request_body off; }",
-            "location /a { memcached_pass 127.0.0.1:9; memcached_next_upstream_tries 1; }",
+            "location /a { memcached_pass 127.0.0.1:9; memcached_next_upstream non_idempotent; }",
         ] {
             assert!(config_with_location(text).is_err(), "{text}");
         }
@@ -16294,6 +16404,285 @@ mod tests {
                     "{family} {flags}: {error}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn memcached_gzip_bind_keepalive_and_retry_policy_follow_nginx() {
+        let bind = |ip: &str, port: u16| crate::proxy::ProxyBind {
+            ip: ip.parse().unwrap(),
+            port,
+        };
+        // Defaults: gzip_flag 0 (disabled), no bind, SO_KEEPALIVE off,
+        // next_upstream "error timeout", no retry limits. nginx hardcodes
+        // intercept_errors/intercept_404 for memcached (no directive).
+        let default = config_with_location("location /a { memcached_pass 127.0.0.1:9; }").unwrap();
+        let app = default.sites[0].locations[0].app.as_ref().unwrap();
+        assert_eq!(
+            app.test_memcached_settings(),
+            (0, None, false, false, false, true, true)
+        );
+        assert_eq!(
+            app.test_fastcgi_policy(),
+            (false, Duration::ZERO, 0, true, true)
+        );
+        assert!(app.intercept_errors());
+
+        let config = text_config(
+            r#"events {} http {
+                memcached_gzip_flag 8;
+                memcached_bind 127.0.0.2;
+                memcached_socket_keepalive on;
+                memcached_next_upstream invalid_response not_found;
+                memcached_next_upstream_timeout 1500ms;
+                memcached_next_upstream_tries 3;
+                server {
+                    listen 127.0.0.1:9; root t;
+                    location /inherit { memcached_pass 127.0.0.1:9; }
+                    location /override {
+                        memcached_pass 127.0.0.1:9;
+                        memcached_gzip_flag 16;
+                        memcached_bind [::1]:0;
+                        memcached_socket_keepalive off;
+                        memcached_next_upstream timeout;
+                        memcached_next_upstream_timeout 2s;
+                        memcached_next_upstream_tries 0;
+                    }
+                    location /off {
+                        memcached_pass 127.0.0.1:9;
+                        memcached_bind off;
+                        memcached_next_upstream off;
+                    }
+                }
+                server {
+                    listen 127.0.0.1:9; root t;
+                    memcached_gzip_flag 0;
+                    memcached_bind 127.0.0.3:8123;
+                    memcached_socket_keepalive off;
+                    memcached_next_upstream error;
+                    location /server { memcached_pass 127.0.0.1:9; }
+                }
+            }"#,
+        )
+        .unwrap();
+        let first = &config.sites[0].locations;
+        assert_eq!(
+            first[0].app.as_ref().unwrap().test_memcached_settings(),
+            (
+                8,
+                Some(bind("127.0.0.2", 0)),
+                true,
+                true,
+                true,
+                false,
+                false
+            )
+        );
+        assert_eq!(
+            first[0].app.as_ref().unwrap().test_fastcgi_policy(),
+            (false, Duration::from_millis(1500), 3, true, true)
+        );
+        assert_eq!(
+            first[1].app.as_ref().unwrap().test_memcached_settings(),
+            (16, Some(bind("::1", 0)), false, false, false, false, true)
+        );
+        assert_eq!(
+            first[1].app.as_ref().unwrap().test_fastcgi_policy(),
+            (false, Duration::from_secs(2), 0, true, true)
+        );
+        assert_eq!(
+            first[2].app.as_ref().unwrap().test_memcached_settings(),
+            (8, None, true, false, false, false, false)
+        );
+        let second = &config.sites[1].locations;
+        assert_eq!(
+            second[0].app.as_ref().unwrap().test_memcached_settings(),
+            (
+                0,
+                Some(bind("127.0.0.3", 8123)),
+                false,
+                false,
+                false,
+                true,
+                false
+            )
+        );
+        assert_eq!(
+            second[0].app.as_ref().unwrap().test_fastcgi_policy(),
+            (false, Duration::from_millis(1500), 3, true, true)
+        );
+
+        // ngx_conf_set_bitmask_slot ORs repeated occurrences at one level.
+        let repeated = config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; \
+             memcached_next_upstream error; memcached_next_upstream not_found; }",
+        )
+        .unwrap();
+        assert_eq!(
+            repeated.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_memcached_settings(),
+            (0, None, false, false, true, true, false)
+        );
+        // nginx merges the off bit to a completely disabled bitmask, even if
+        // further occurrences at the same level set other bits.
+        let off_wins = config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; \
+             memcached_next_upstream error; memcached_next_upstream off; \
+             memcached_next_upstream timeout; }",
+        )
+        .unwrap();
+        assert_eq!(
+            off_wins.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_memcached_settings(),
+            (0, None, false, false, false, false, false)
+        );
+
+        // All open-source memcached_next_upstream tokens are accepted.
+        for flags in [
+            "error",
+            "timeout",
+            "invalid_response",
+            "not_found",
+            "error timeout invalid_response not_found",
+            "off",
+        ] {
+            let result = config_with_location(&format!(
+                "location /a {{ memcached_pass 127.0.0.1:9; memcached_next_upstream {flags}; }}"
+            ));
+            assert!(result.is_ok(), "{flags}: {:?}", result.err());
+        }
+        for flag in ["0", "0008", "8", "2147483648", "4294967295"] {
+            let result = config_with_location(&format!(
+                "location /a {{ memcached_pass 127.0.0.1:9; memcached_gzip_flag {flag}; }}"
+            ));
+            assert!(result.is_ok(), "{flag}: {:?}", result.err());
+        }
+        for directive in [
+            "memcached_bind 127.0.0.1;",
+            "memcached_bind 127.0.0.1:0;",
+            "memcached_bind 127.0.0.1:65535;",
+            "memcached_bind [::1];",
+            "memcached_bind [::ffff:127.0.0.1];",
+            "memcached_bind off;",
+        ] {
+            let result = config_with_location(&format!(
+                "location /a {{ memcached_pass 127.0.0.1:9; {directive} }}"
+            ));
+            assert!(result.is_ok(), "{directive}: {:?}", result.err());
+        }
+        let parsed = config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; memcached_bind [2001:db8::2]:65535; }",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_memcached_settings()
+                .1,
+            Some(bind("2001:db8::2", 65535))
+        );
+        let zero = config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; memcached_gzip_flag 0; \
+             memcached_next_upstream_timeout 0; memcached_next_upstream_tries 0; }",
+        )
+        .unwrap();
+        assert_eq!(
+            zero.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_memcached_settings(),
+            (0, None, false, false, false, true, true)
+        );
+
+        for directive in [
+            "memcached_gzip_flag;",
+            "memcached_gzip_flag 8 16;",
+            "memcached_gzip_flag -1;",
+            "memcached_gzip_flag +8;",
+            "memcached_gzip_flag 0x10;",
+            "memcached_gzip_flag 1.5;",
+            "memcached_gzip_flag on;",
+            "memcached_gzip_flag 4294967296;",
+            "memcached_gzip_flag 8; memcached_gzip_flag 16;",
+            "memcached_bind;",
+            "memcached_bind off extra;",
+            "memcached_bind 127.0.0.1 transparent;",
+            "memcached_bind 127.0.0.1 notransparent;",
+            "memcached_bind 127.0.0.1 freebind;",
+            "memcached_bind localhost;",
+            "memcached_bind example.com:11211;",
+            "memcached_bind $remote_addr;",
+            "memcached_bind 127.0.0.1:$port;",
+            "memcached_bind ::1;",
+            "memcached_bind [::1;",
+            "memcached_bind [::1]:;",
+            "memcached_bind [::1]:65536;",
+            "memcached_bind [127.0.0.1];",
+            "memcached_bind 127.0.0.1:abc;",
+            "memcached_bind 127.0.0.1:80:90;",
+            "memcached_bind 127.0.0.1; memcached_bind off;",
+            "memcached_bind off; memcached_bind 127.0.0.1;",
+            "memcached_socket_keepalive;",
+            "memcached_socket_keepalive on off;",
+            "memcached_socket_keepalive maybe;",
+            "memcached_socket_keepalive 1;",
+            "memcached_socket_keepalive on; memcached_socket_keepalive off;",
+            "memcached_next_upstream;",
+            "memcached_next_upstream off error;",
+            "memcached_next_upstream non_idempotent;",
+            "memcached_next_upstream denied;",
+            "memcached_next_upstream invalid_header;",
+            "memcached_next_upstream http_500;",
+            "memcached_next_upstream updating;",
+            "memcached_next_upstream_timeout;",
+            "memcached_next_upstream_timeout abc;",
+            "memcached_next_upstream_timeout -1;",
+            "memcached_next_upstream_timeout 1s; memcached_next_upstream_timeout 2s;",
+            "memcached_next_upstream_tries;",
+            "memcached_next_upstream_tries abc;",
+            "memcached_next_upstream_tries -1;",
+            "memcached_next_upstream_tries 1.5;",
+            "memcached_next_upstream_tries 1 2;",
+            "memcached_next_upstream_tries 1; memcached_next_upstream_tries 2;",
+        ] {
+            let result = config_with_location(&format!(
+                "location /a {{ memcached_pass 127.0.0.1:9; {directive} }}"
+            ));
+            let error = result.err().map(|err| err.to_string()).unwrap_or_default();
+            assert!(!error.is_empty(), "должно быть отклонено: {directive}");
+        }
+        let variable = config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; memcached_bind $remote_addr; }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(variable.contains("memcached_bind"), "{variable}");
+        assert!(variable.contains("переменные"), "{variable}");
+
+        // The memcached slots live in http/server/location only, like nginx.
+        for directive in [
+            "memcached_gzip_flag 8;",
+            "memcached_bind 127.0.0.2;",
+            "memcached_socket_keepalive on;",
+            "memcached_next_upstream_tries 1;",
+        ] {
+            let text = format!(
+                "events {{}} http {{ upstream u {{ server 127.0.0.1:9; {directive} }} \
+                 server {{ listen 127.0.0.1:9; location /a {{ memcached_pass u; }} }} }}"
+            );
+            assert!(
+                text_config(&text).is_err(),
+                "upstream must reject {directive}"
+            );
         }
     }
 

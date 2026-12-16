@@ -17,10 +17,12 @@ pub(super) fn build_outgoing(
 ) -> Result<Outgoing, ()> {
     if app.kind == Kind::Memcached {
         let key = memcached_key(app, req)?;
+        let prelude = format!("get {key}\r\n").into_bytes();
         return Ok(Outgoing {
-            prelude: format!("get {key}\r\n").into_bytes(),
+            prelude,
             body: Bytes::new(),
             epilogue: Vec::new(),
+            memcached_key: Some(key),
         });
     }
     req.set_fastcgi(app.fastcgi_policy());

@@ -29,5 +29,6 @@ pub(super) fn build_uwsgi(
         prelude,
         body: Bytes::copy_from_slice(body),
         epilogue: Vec::new(),
+        memcached_key: None,
     })
 }

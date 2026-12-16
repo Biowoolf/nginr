@@ -153,6 +153,13 @@ where
     F: Fn(TcpStream) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    accept_loop_on(listener, job).await
+}
+
+async fn accept_loop_on<F>(listener: TcpListener, job: F) -> Door
+where
+    F: Fn(TcpStream) + Send + Sync + 'static,
+{
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(Mutex::new(Vec::new()));
     let accepts = Arc::new(AtomicU32::new(0));
@@ -498,6 +505,11 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         keep_conn: true,
         modifier1: 0,
         modifier2: 0,
+        gzip_flag: 0,
+        bind: None,
+        socket_keepalive: false,
+        next_invalid_response: false,
+        next_not_found: false,
         group: Some(Arc::clone(&group)),
     });
     (app, group)
@@ -595,6 +607,11 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         keep_conn: false,
         modifier1: 0,
         modifier2: 0,
+        gzip_flag: 0,
+        bind: None,
+        socket_keepalive: false,
+        next_invalid_response: false,
+        next_not_found: false,
         group: None,
     })
 }
@@ -1586,6 +1603,583 @@ async fn memcached_get_value_missing_and_other_method() {
     assert_eq!(door.accepts.load(Ordering::SeqCst), 3, "{dump}");
     running.stop().await;
     door.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// MEMCACHED-01: nginx ngx_http_memcached_module open-source parity
+// ---------------------------------------------------------------------------
+
+/// One-request memcached mock. Reads `get <key>\r\n`, records the line and
+/// writes the bytes produced by `reply`.
+async fn memcached_door_on<F>(listener: TcpListener, reply: F) -> Door
+where
+    F: Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+{
+    let reply = Arc::new(reply);
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    let mut door = accept_loop_on(listener, move |mut socket: TcpStream| {
+        let reply = Arc::clone(&reply);
+        let recorded = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                if socket.read_exact(&mut byte).await.is_err() {
+                    return;
+                }
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&line).into_owned();
+            let trimmed = text.trim_end_matches(['\r', '\n']).to_string();
+            push_hit(&recorded, trimmed.clone());
+            let response = reply(&trimmed);
+            let _ = socket.write_all(&response).await;
+        });
+    })
+    .await;
+    door.hits = hits;
+    door
+}
+
+async fn memcached_door<F>(reply: F) -> Door
+where
+    F: Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    memcached_door_on(listener, reply).await
+}
+
+fn memcached_served_reply(line: &str) -> Vec<u8> {
+    let key = line.strip_prefix("get ").unwrap_or("");
+    if key.is_empty() {
+        return b"END\r\n".to_vec();
+    }
+    format!("VALUE {key} 0 6\r\nserved\r\nEND\r\n").into_bytes()
+}
+
+async fn memcached_ipv4_bind_alias_available() -> bool {
+    TcpListener::bind("127.0.0.2:0").await.is_ok()
+}
+
+#[tokio::test]
+async fn memcached_gzip_flag_tests_value_flags_and_preserves_body() {
+    let door = memcached_door(|line| {
+        let key = line.strip_prefix("get ").unwrap_or("");
+        let reply = match key {
+            "/gz" => "VALUE /gz 4 9\r\ngzip-body\r\nEND\r\n",
+            "/masked" => "VALUE /masked 12 12\r\nmasked-field\r\nEND\r\n",
+            "/other" => "VALUE /other 8 11\r\nplain-field\r\nEND\r\n",
+            "/zero" => "VALUE /zero 0 4\r\nzero\r\nEND\r\n",
+            "/junk" => "VALUE /junk junk 4\r\njunk\r\nEND\r\n",
+            "/badflag" => "VALUE /badflag xyz 4\r\nnope\r\nEND\r\n",
+            _ => "ERROR\r\n",
+        };
+        reply.as_bytes().to_vec()
+    })
+    .await;
+    let locations = format!(
+        "location /gz {{ memcached_pass {0}; memcached_gzip_flag 4; }}\n\
+         location /masked {{ memcached_pass {0}; memcached_gzip_flag 4; }}\n\
+         location /other {{ memcached_pass {0}; memcached_gzip_flag 4; }}\n\
+         location /zero {{ memcached_pass {0}; memcached_gzip_flag 4; }}\n\
+         location /badflag {{ memcached_pass {0}; memcached_gzip_flag 4; }}\n\
+         location /junk {{ memcached_pass {0}; }}",
+        door.addr
+    );
+    let running = Running::boot(&conf_locations("", &locations)).await;
+
+    // Flag 4 present: Content-Encoding: gzip with the stored bytes untouched.
+    let gz = ask(running.addr, &get("/gz")).await;
+    assert!(gz.starts_with("HTTP/1.1 200"), "{gz}");
+    assert!(
+        gz.to_ascii_lowercase().contains("content-encoding: gzip"),
+        "{gz}"
+    );
+    assert!(gz.contains("\r\n\r\ngzip-body"), "{gz}");
+    assert!(
+        gz.to_ascii_lowercase().contains("content-length: 9"),
+        "{gz}"
+    );
+    assert_eq!(gz.matches("gzip-body").count(), 1, "{gz}");
+
+    // 12 & 4 != 0: a mask, not equality, selects gzip.
+    let masked = ask(running.addr, &get("/masked")).await;
+    assert!(masked.starts_with("HTTP/1.1 200"), "{masked}");
+    assert!(
+        masked
+            .to_ascii_lowercase()
+            .contains("content-encoding: gzip"),
+        "{masked}"
+    );
+    assert!(masked.contains("\r\n\r\nmasked-field"), "{masked}");
+
+    // Non-matching flags and zero flags do not add Content-Encoding.
+    for (path, body) in [("/other", "plain-field"), ("/zero", "zero")] {
+        let response = ask(running.addr, &get(path)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            !response.to_ascii_lowercase().contains("content-encoding"),
+            "{response}"
+        );
+        assert!(response.contains(&format!("\r\n\r\n{body}")), "{response}");
+    }
+
+    // Without memcached_gzip_flag nginx never parses the flags token, so a
+    // non-numeric flags field is accepted and no encoding is announced.
+    let junk = ask(running.addr, &get("/junk")).await;
+    assert!(junk.starts_with("HTTP/1.1 200"), "{junk}");
+    assert!(junk.contains("\r\n\r\njunk"), "{junk}");
+    assert!(
+        !junk.to_ascii_lowercase().contains("content-encoding"),
+        "{junk}"
+    );
+
+    // With gzip_flag configured, invalid flags are an invalid response.
+    let bad = ask(running.addr, &get("/badflag")).await;
+    assert!(bad.starts_with("HTTP/1.1 502"), "{bad}");
+    assert!(!bad.contains("nope"), "{bad}");
+
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_head_is_allowed_and_sends_the_same_get() {
+    let door = memcached_door(|line| {
+        if line == "get /h" {
+            b"VALUE /h 4 9\r\nhead-body\r\nEND\r\n".to_vec()
+        } else {
+            b"ERROR\r\n".to_vec()
+        }
+    })
+    .await;
+    let running = Running::boot(&conf(
+        "",
+        &format!("memcached_pass {};\nmemcached_gzip_flag 4;", door.addr),
+    ))
+    .await;
+
+    let head = ask(
+        running.addr,
+        "HEAD /h HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-encoding: gzip"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 9"),
+        "{head}"
+    );
+    assert!(!head.contains("head-body"), "{head}");
+    assert_eq!(seen(&door), "get /h", "{}", seen(&door));
+
+    let full = ask(running.addr, &get("/h")).await;
+    assert!(full.contains("head-body"), "{full}");
+
+    // Other methods stay 405, as in the nginx handler.
+    for method in ["POST", "PUT", "DELETE"] {
+        let request = format!(
+            "{method} /h HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        let denied = ask(running.addr, &request).await;
+        assert!(denied.starts_with("HTTP/1.1 405"), "{method}: {denied}");
+    }
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_malformed_replies_are_502_without_upstream_body() {
+    let door = memcached_door(|line| {
+        let key = line.strip_prefix("get ").unwrap_or("");
+        let reply = match key {
+            "/badkey" => "VALUE /other 4 10\r\nLEAKCANARY\r\nEND\r\n",
+            "/badflags" => "VALUE /badflags xyz 10\r\nLEAKCANARY\r\nEND\r\n",
+            "/badlen" => "VALUE /badlen 4 nope\r\nLEAKCANARY\r\nEND\r\n",
+            "/trailing" => "VALUE /trailing 4 10 extra\r\nLEAKCANARY\r\nEND\r\n",
+            "/neg" => "VALUE /neg 4 -10\r\nLEAKCANARY\r\nEND\r\n",
+            "/bare" => "END\n",
+            "/error" => "ERROR\r\n",
+            "/short" => "VALUE /short 4 10\r\nLEAK",
+            "/badend" => "VALUE /badend 4 10\r\nLEAKCANARY\r\nENDX\r\n",
+            "/badcrlf" => "VALUE /badcrlf 4 10\r\nLEAKCANARYXXEND\r\n",
+            _ => "ERROR\r\n",
+        };
+        reply.as_bytes().to_vec()
+    })
+    .await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "memcached_pass {};\nmemcached_gzip_flag 4;\nmemcached_read_timeout 1s;",
+            door.addr
+        ),
+    ))
+    .await;
+    for path in [
+        "/badkey",
+        "/badflags",
+        "/badlen",
+        "/trailing",
+        "/neg",
+        "/bare",
+        "/error",
+        "/short",
+        "/badend",
+        "/badcrlf",
+    ] {
+        let response = ask(running.addr, &get(path)).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{path}: {response}");
+        assert!(!response.contains("LEAKCANARY"), "{path}: {response}");
+    }
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_read_timeout_is_504_and_refused_connect_is_502() {
+    let stall = stall_door().await;
+    let running = Running::boot(&conf(
+        "",
+        &format!("memcached_pass {};\nmemcached_read_timeout 1s;", stall.addr),
+    ))
+    .await;
+    let timed = ask(running.addr, &get("/slow")).await;
+    assert!(timed.starts_with("HTTP/1.1 504"), "{timed}");
+    running.stop().await;
+    stall.stop().await;
+
+    // Port 0 refuses immediately on every platform.
+    let running = Running::boot(&conf("", "memcached_pass 127.0.0.1:0;")).await;
+    let refused = ask(running.addr, &get("/dead")).await;
+    assert!(refused.starts_with("HTTP/1.1 502"), "{refused}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_next_upstream_not_found_and_invalid_response_retry() {
+    let first = memcached_door(|line| match line.strip_prefix("get ").unwrap_or("") {
+        "/notfound" | "/retry" => b"END\r\n".to_vec(),
+        "/invalid" | "/invretry" => b"ERROR\r\n".to_vec(),
+        _ => b"ERROR\r\n".to_vec(),
+    })
+    .await;
+    let second = memcached_door(memcached_served_reply).await;
+    let extra = format!(
+        "upstream u_notfound {{ server {}; server {}; }}\n\
+         upstream u_invalid {{ server {}; server {}; }}",
+        first.addr, second.addr, first.addr, second.addr
+    );
+    let locations = "\
+        location /notfound { memcached_pass u_notfound; }\n\
+        location /retry { memcached_pass u_notfound; memcached_next_upstream not_found; }\n\
+        location /invalid { memcached_pass u_invalid; }\n\
+        location /invretry { memcached_pass u_invalid; memcached_next_upstream invalid_response; }";
+    let running = Running::boot(&conf_locations(&extra, locations)).await;
+
+    let not_found = ask(running.addr, &get("/notfound")).await;
+    assert!(not_found.starts_with("HTTP/1.1 404"), "{not_found}");
+    assert!(!not_found.contains("served"), "{not_found}");
+    let retried = ask(running.addr, &get("/retry")).await;
+    assert!(retried.starts_with("HTTP/1.1 200"), "{retried}");
+    assert!(retried.contains("served"), "{retried}");
+
+    let invalid = ask(running.addr, &get("/invalid")).await;
+    assert!(invalid.starts_with("HTTP/1.1 502"), "{invalid}");
+    assert!(!invalid.contains("served"), "{invalid}");
+    let invalid_retried = ask(running.addr, &get("/invretry")).await;
+    assert!(
+        invalid_retried.starts_with("HTTP/1.1 200"),
+        "{invalid_retried}"
+    );
+    assert!(invalid_retried.contains("served"), "{invalid_retried}");
+
+    assert_eq!(first.accepts.load(Ordering::SeqCst), 4);
+    assert_eq!(second.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_next_upstream_retries_error_timeout_with_tries_and_timeout_limits() {
+    let stall = stall_door().await;
+    let live = memcached_door(memcached_served_reply).await;
+    let extra = format!(
+        "upstream u_timeout {{ server {}; server {}; }}\n\
+         upstream u_connect {{ server 127.0.0.1:0; server {}; }}",
+        stall.addr, live.addr, live.addr
+    );
+    let locations = "\
+        location /timeout-retry { memcached_pass u_timeout; memcached_next_upstream timeout; memcached_read_timeout 1s; }\n\
+        location /timeout-limit { memcached_pass u_timeout; memcached_next_upstream timeout; memcached_read_timeout 1s; memcached_next_upstream_timeout 50ms; }\n\
+        location /tries1 { memcached_pass u_timeout; memcached_next_upstream timeout; memcached_read_timeout 1s; memcached_next_upstream_tries 1; }\n\
+        location /tries2 { memcached_pass u_timeout; memcached_next_upstream timeout; memcached_read_timeout 1s; memcached_next_upstream_tries 2; }\n\
+        location /connect-default { memcached_pass u_connect; }\n\
+        location /connect-off { memcached_pass u_connect; memcached_next_upstream off; }";
+    let running = Running::boot(&conf_locations(&extra, locations)).await;
+
+    let timeout_retried = ask(running.addr, &get("/timeout-retry")).await;
+    assert!(
+        timeout_retried.starts_with("HTTP/1.1 200"),
+        "{timeout_retried}"
+    );
+    assert!(timeout_retried.contains("served"), "{timeout_retried}");
+
+    let deadline_limited = ask(running.addr, &get("/timeout-limit")).await;
+    assert!(
+        deadline_limited.starts_with("HTTP/1.1 504"),
+        "{deadline_limited}"
+    );
+    assert!(!deadline_limited.contains("served"), "{deadline_limited}");
+
+    let one_try = ask(running.addr, &get("/tries1")).await;
+    assert!(one_try.starts_with("HTTP/1.1 504"), "{one_try}");
+    assert!(!one_try.contains("served"), "{one_try}");
+    let two_tries = ask(running.addr, &get("/tries2")).await;
+    assert!(two_tries.starts_with("HTTP/1.1 200"), "{two_tries}");
+    assert!(two_tries.contains("served"), "{two_tries}");
+
+    // error is part of nginx's default next_upstream error timeout set.
+    let connect_retried = ask(running.addr, &get("/connect-default")).await;
+    assert!(
+        connect_retried.starts_with("HTTP/1.1 200"),
+        "{connect_retried}"
+    );
+    assert!(connect_retried.contains("served"), "{connect_retried}");
+    let off = ask(running.addr, &get("/connect-off")).await;
+    assert!(off.starts_with("HTTP/1.1 502"), "{off}");
+    assert!(!off.contains("served"), "{off}");
+
+    assert_eq!(stall.accepts.load(Ordering::SeqCst), 4);
+    assert_eq!(live.accepts.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    stall.stop().await;
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_error_page_interception_is_always_on() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("e404.html"), "custom-404-page").unwrap();
+    std::fs::write(dir.path().join("e502.html"), "custom-502-page").unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let door = memcached_door(|line| {
+        let key = line.strip_prefix("get ").unwrap_or("");
+        let reply = match key {
+            "/gone" => "END\r\n".to_string(),
+            "/bad" => "ERROR\r\n".to_string(),
+            _ => format!("VALUE {key} 0 4\r\nlive\r\nEND\r\n"),
+        };
+        reply.into_bytes()
+    })
+    .await;
+    let extra = format!("root {root};\nerror_page 404 /e404.html;\nerror_page 502 /e502.html;");
+    let locations = format!(
+        "location / {{ memcached_pass {}; }}\nlocation /dead {{ memcached_pass 127.0.0.1:0; }}",
+        door.addr
+    );
+    let running = Running::boot(&conf_locations(&extra, &locations)).await;
+
+    for (path, status, page) in [
+        ("/gone", "404", "custom-404-page"),
+        ("/bad", "502", "custom-502-page"),
+        ("/dead", "502", "custom-502-page"),
+    ] {
+        let response = ask(running.addr, &get(path)).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{path}: {response}"
+        );
+        assert!(response.contains(page), "{path}: {response}");
+        assert!(!response.contains("live"), "{path}: {response}");
+    }
+    let ok = ask(running.addr, &get("/ok")).await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(ok.contains("live"), "{ok}");
+    assert!(!ok.contains("custom-"), "{ok}");
+
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn memcached_peer_door() -> (Door, Arc<Mutex<Vec<SocketAddr>>>) {
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&peers);
+    let door = accept_loop(move |mut socket: TcpStream| {
+        let recorded = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            if let Ok(peer) = socket.peer_addr() {
+                recorded
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(peer);
+            }
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                if socket.read_exact(&mut byte).await.is_err() {
+                    break;
+                }
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&line).into_owned();
+            let key = text.trim().strip_prefix("get ").unwrap_or("");
+            let response = format!("VALUE {key} 0 2\r\nok\r\nEND\r\n");
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+    })
+    .await;
+    (door, peers)
+}
+
+fn recorded_peers(peers: &Arc<Mutex<Vec<SocketAddr>>>) -> Vec<SocketAddr> {
+    peers.lock().unwrap_or_else(|err| err.into_inner()).clone()
+}
+
+#[tokio::test]
+async fn memcached_bind_uses_configured_source_address_port_and_family() {
+    // Wrong family: rejected before any connect attempt.
+    let wrong = memcached_door(memcached_served_reply).await;
+    let running = Running::boot(&conf(
+        "",
+        &format!("memcached_pass {};\nmemcached_bind [::1];", wrong.addr),
+    ))
+    .await;
+    let rejected = ask(running.addr, &get("/family")).await;
+    assert!(rejected.starts_with("HTTP/1.1 502"), "{rejected}");
+    assert_eq!(wrong.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    wrong.stop().await;
+
+    if !memcached_ipv4_bind_alias_available().await {
+        return;
+    }
+
+    let (door, peers) = memcached_peer_door().await;
+    let running = Running::boot(&conf(
+        "",
+        &format!("memcached_pass {};\nmemcached_bind 127.0.0.2;", door.addr),
+    ))
+    .await;
+    let response = ask(running.addr, &get("/bind")).await;
+    assert!(
+        response.starts_with("HTTP/1.1 200") && response.contains("ok"),
+        "{response}"
+    );
+    let seen_peers = recorded_peers(&peers);
+    assert_eq!(seen_peers.len(), 1, "{seen_peers:?}");
+    assert_eq!(seen_peers[0].ip().to_string(), "127.0.0.2");
+    assert_ne!(seen_peers[0].port(), 0);
+    running.stop().await;
+
+    // Explicit source port. The probe may be reused between drop and bind;
+    // try a few fresh ports like the proxy_bind runtime test does.
+    let mut bound = false;
+    for _ in 0..3 {
+        let probe = TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let source_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let running = Running::boot(&conf(
+            "",
+            &format!(
+                "memcached_pass {};\nmemcached_bind 127.0.0.2:{source_port};",
+                door.addr
+            ),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/bind")).await;
+        running.stop().await;
+        if response.starts_with("HTTP/1.1 200") {
+            let seen_peers = recorded_peers(&peers);
+            assert_eq!(
+                seen_peers.last(),
+                Some(&SocketAddr::new("127.0.0.2".parse().unwrap(), source_port)),
+                "{seen_peers:?}"
+            );
+            bound = true;
+            break;
+        }
+    }
+    assert!(bound, "не удалось занять свободный исходный порт");
+    door.stop().await;
+
+    // IPv6 source bind and target when the environment has ::1.
+    if let Ok(listener) = TcpListener::bind("[::1]:0").await {
+        let addr = listener.local_addr().unwrap();
+        let door = memcached_door_on(listener, memcached_served_reply).await;
+        let running = Running::boot(&conf(
+            "",
+            &format!(
+                "memcached_pass [::1]:{};\nmemcached_bind [::1];",
+                addr.port()
+            ),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/v6")).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.contains("served"),
+            "{response}"
+        );
+        assert!(seen(&door).contains("get /v6"), "{}", seen(&door));
+        running.stop().await;
+        door.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn memcached_socket_keepalive_reaches_the_outgoing_socket() {
+    fn expect_tcp(stream: super::transport::Stream) -> TcpStream {
+        match stream {
+            super::transport::Stream::Tcp(socket) => socket,
+            #[cfg(unix)]
+            super::transport::Stream::Unix(_) => panic!("TCP stream expected"),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(socket);
+            });
+        }
+    });
+
+    let plain = super::transport::connect_endpoint(&Endpoint::Tcp(addr), None, false)
+        .await
+        .unwrap();
+    let plain = expect_tcp(plain);
+    assert!(
+        !socket2::SockRef::from(&plain).keepalive().unwrap(),
+        "off must leave SO_KEEPALIVE disabled"
+    );
+    drop(plain);
+
+    let kept = super::transport::connect_endpoint(&Endpoint::Tcp(addr), None, true)
+        .await
+        .unwrap();
+    let kept = expect_tcp(kept);
+    assert!(
+        socket2::SockRef::from(&kept).keepalive().unwrap(),
+        "on must enable SO_KEEPALIVE"
+    );
+    drop(kept);
+    task.abort();
 }
 
 #[tokio::test]
