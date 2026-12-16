@@ -258,10 +258,7 @@ async fn proxy_bind_hostname_target_uses_bound_address_after_mixed_retry() {
         return;
     };
     let v6_addr = v6_listener.local_addr().unwrap();
-    let resolved: Vec<SocketAddr> = ("localhost.", v6_addr.port())
-        .to_socket_addrs()
-        .map(|iter| iter.collect())
-        .unwrap_or_default();
+    let resolved = startup_os_addrs("localhost.", v6_addr.port());
     if !resolved.iter().any(SocketAddr::is_ipv6) {
         return;
     }

@@ -6588,13 +6588,42 @@ fn hostname_with_port(text: &str) -> Option<(String, Option<u16>)> {
     Some((host.to_string(), port))
 }
 
+/// Startup OS lookup with a fallback for absolute FQDNs. nginx accepts a
+/// trailing dot, but some `getaddrinfo` setups (notably minimal container
+/// `/etc/hosts` files without a `localhost.` alias) reject the dotted form
+/// even though the same name without the root dot resolves. Retry the name
+/// without exactly one trailing dot only when the verbatim lookup fails or
+/// returns no addresses; malformed `name..` and the root `.` are untouched.
+/// If the fallback also fails, keep the error from the original lookup.
+fn os_resolve_host_with<F>(host: &str, mut lookup: F) -> std::io::Result<Vec<SocketAddr>>
+where
+    F: FnMut(&str) -> std::io::Result<Vec<SocketAddr>>,
+{
+    let first = lookup(host);
+    if matches!(&first, Ok(addrs) if !addrs.is_empty()) {
+        return first;
+    }
+    let Some(stripped) = host
+        .strip_suffix('.')
+        .filter(|name| !name.is_empty() && !name.ends_with('.'))
+    else {
+        return first;
+    };
+    match lookup(stripped) {
+        Ok(addrs) if !addrs.is_empty() => Ok(addrs),
+        _ => first,
+    }
+}
+
 /// Startup system resolution of a hostname: collect every A/AAAA address,
 /// IPv4 first (stable) for deterministic round-robin, and deduplicate.
 fn os_resolve_host(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-    addrs.sort_by_key(|addr| addr.is_ipv6());
-    addrs.dedup();
-    Ok(addrs)
+    os_resolve_host_with(host, |name| {
+        let mut addrs: Vec<SocketAddr> = (name, port).to_socket_addrs()?.collect();
+        addrs.sort_by_key(|addr| addr.is_ipv6());
+        addrs.dedup();
+        Ok(addrs)
+    })
 }
 
 /// Действующий набор `proxy_redirect` для location.
@@ -19763,10 +19792,8 @@ mod tests {
         }
         // Startup OS resolution collects every address returned by the
         // operating system, IPv4 first and deduplicated.
-        let mut expected: Vec<SocketAddr> =
-            ("localhost.", 9u16).to_socket_addrs().unwrap().collect();
-        expected.sort_by_key(|addr| addr.is_ipv6());
-        expected.dedup();
+        let expected = os_resolve_host("localhost.", 9).unwrap();
+        assert!(expected.contains(&"127.0.0.1:9".parse().unwrap()));
         let host = match &name.target {
             Target::Host(host) => host,
             _ => unreachable!(),
@@ -19786,10 +19813,7 @@ mod tests {
             Target::Group(group) => group,
             other => panic!("expected upstream group, got {other:?}"),
         };
-        let mut expected: Vec<SocketAddr> =
-            ("localhost.", 8080u16).to_socket_addrs().unwrap().collect();
-        expected.sort_by_key(|addr| addr.is_ipv6());
-        expected.dedup();
+        let expected = os_resolve_host("localhost.", 8080).unwrap();
         assert!(expected.contains(&"127.0.0.1:8080".parse().unwrap()));
         assert_eq!(group.live_addrs(), expected);
 
@@ -19810,6 +19834,81 @@ mod tests {
                 "127.0.0.1:10".parse().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn startup_os_lookup_falls_back_only_for_a_single_trailing_dot() {
+        let v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let v6: SocketAddr = "[::1]:8080".parse().unwrap();
+
+        // A rejected absolute FQDN is retried once without the root dot; the
+        // address list (including all IPv4/IPv6 results) is returned intact.
+        let mut calls = Vec::new();
+        let resolved = os_resolve_host_with("localhost.", |name| {
+            calls.push(name.to_string());
+            if name == "localhost." {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "dotted name rejected",
+                ))
+            } else {
+                Ok(vec![v4, v6])
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, vec!["localhost.", "localhost"]);
+        assert_eq!(resolved, vec![v4, v6]);
+
+        // A successful verbatim lookup is never retried.
+        let mut calls = Vec::new();
+        let resolved = os_resolve_host_with("localhost.", |name| {
+            calls.push(name.to_string());
+            Ok(vec![v6])
+        })
+        .unwrap();
+        assert_eq!(calls, vec!["localhost."]);
+        assert_eq!(resolved, vec![v6]);
+
+        // An empty answer is treated like a failed lookup for the fallback.
+        let mut calls = Vec::new();
+        let resolved = os_resolve_host_with("localhost.", |name| {
+            calls.push(name.to_string());
+            Ok(if name == "localhost." {
+                Vec::new()
+            } else {
+                vec![v4]
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, vec!["localhost.", "localhost"]);
+        assert_eq!(resolved, vec![v4]);
+
+        // At most one dot is removed; double dots and the root stay untouched.
+        for host in ["localhost..", ".", ""] {
+            let mut calls = Vec::new();
+            let result = os_resolve_host_with(host, |name| {
+                calls.push(name.to_string());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "rejected",
+                ))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, vec![host], "must not strip a non-FQDN host");
+        }
+
+        // If the fallback fails too, keep the error from the original lookup.
+        let mut calls = Vec::new();
+        let err = os_resolve_host_with("missing.invalid.", |name| {
+            calls.push(name.to_string());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cannot resolve {name}"),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls, vec!["missing.invalid.", "missing.invalid"]);
+        assert_eq!(err.to_string(), "cannot resolve missing.invalid.");
     }
 
     fn if_config(if_text: &str) -> String {

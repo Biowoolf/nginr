@@ -13950,7 +13950,9 @@ mod tests {
                         location /on/ {{ alias "{root_text}/"; disable_symlinks on; }}
                         location /onfrom/ {{
                             alias "{root_text}/";
-                            disable_symlinks on from="{root_text}/from";
+                            # nginx treats a quote inside an unquoted token as
+                            # a literal character, so from= must be unquoted.
+                            disable_symlinks on from={root_text}/from;
                         }}
                     }}
                 }}

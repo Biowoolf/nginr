@@ -230,3 +230,30 @@ async fn read_message(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     Some((head, body))
 }
 
+/// Test-side mirror of the startup OS-resolution fallback in the config
+/// resolver: a verbatim lookup is tried first and a single trailing-dot FQDN
+/// is retried without the root dot only when the first lookup fails or is
+/// empty. Used for expected address lists so the tests also work in minimal
+/// containers whose getaddrinfo rejects `localhost.`.
+fn startup_os_addrs(host: &str, port: u16) -> Vec<SocketAddr> {
+    use std::net::ToSocketAddrs;
+
+    let resolve = |name: &str| -> std::io::Result<Vec<SocketAddr>> {
+        let mut addrs: Vec<SocketAddr> = (name, port).to_socket_addrs()?.collect();
+        addrs.sort_by_key(|addr| addr.is_ipv6());
+        addrs.dedup();
+        Ok(addrs)
+    };
+    let first = resolve(host);
+    if matches!(&first, Ok(addrs) if !addrs.is_empty()) {
+        return first.unwrap();
+    }
+    let fallback = host
+        .strip_suffix('.')
+        .filter(|name| !name.is_empty() && !name.ends_with('.'))
+        .and_then(|name| resolve(name).ok().filter(|addrs| !addrs.is_empty()));
+    match fallback {
+        Some(addrs) => addrs,
+        None => first.unwrap_or_default(),
+    }
+}

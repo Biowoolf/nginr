@@ -2,7 +2,7 @@
 // `config::nginx_conf::tests`; these tests exercise runtime hostname
 // resolution through the async DNS core with a local fake DNS server.
 
-use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 
 const QTYPE_A: u16 = 1;
@@ -473,9 +473,7 @@ async fn upstream_group_hostname_resolves_to_all_startup_addresses() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = Backend::serve(listener, "group").await;
     let port = backend.addr.port();
-    let mut expected: Vec<SocketAddr> = ("localhost.", port).to_socket_addrs().unwrap().collect();
-    expected.sort_by_key(|addr| addr.is_ipv6());
-    expected.dedup();
+    let expected = startup_os_addrs("localhost.", port);
     assert!(expected.contains(&SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)));
     let config = format!(
         "events {{ worker_connections 64; }}\nhttp {{\n\
@@ -894,9 +892,7 @@ async fn upstream_hostname_without_resolve_still_uses_startup_os_resolution() {
         "proxy_pass http://backends;",
     );
     let (running, proxy, _metrics) = Running::boot_watched(&config).await;
-    let mut expected: Vec<SocketAddr> = ("localhost.", port).to_socket_addrs().unwrap().collect();
-    expected.sort_by_key(|addr| addr.is_ipv6());
-    expected.dedup();
+    let expected = startup_os_addrs("localhost.", port);
     match &proxy.target {
         Target::Group(group) => {
             assert!(!group.has_dynamic());
