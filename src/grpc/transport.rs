@@ -6,6 +6,7 @@ pub(super) struct TlsUp {
     pub(super) config: Arc<ClientConfig>,
     pub(super) server_name: bool,
     pub(super) name: Option<String>,
+    pub(super) default_name: Option<String>,
 }
 
 impl Clone for TlsUp {
@@ -14,6 +15,7 @@ impl Clone for TlsUp {
             config: Arc::clone(&self.config),
             server_name: self.server_name,
             name: self.name.clone(),
+            default_name: self.default_name.clone(),
         }
     }
 }
@@ -23,12 +25,11 @@ pub(super) async fn connect(
     addr: SocketAddr,
     parent: Option<&TraceContext>,
 ) -> Result<hyper::client::conn::http2::SendRequest<ReqBody>, Fail> {
-    let tcp = match timeout(grpc.connect_timeout, TcpStream::connect(addr)).await {
+    let tcp = match timeout(grpc.connect_timeout, tcp_connect(grpc, addr)).await {
         Err(_) => return Err(Fail::Timeout),
         Ok(Err(_)) => return Err(Fail::Error),
         Ok(Ok(stream)) => stream,
     };
-    let _ = tcp.set_nodelay(true);
     let io = tls_wrap(grpc, addr, tcp, parent).await?;
     let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
     let watched = Watched {
@@ -53,6 +54,15 @@ pub(super) async fn connect(
         Ok(Ok(true)) => Ok(sender),
         Ok(_) => Err(Fail::Error),
     }
+}
+
+/// Новое TCP-соединение gRPC через общий с HTTP-прокси `connect_upstream`:
+/// `grpc_bind` (статический локальный адрес) и `grpc_socket_keepalive`
+/// (SO_KEEPALIVE) применяются одинаково для plain и TLS-апстримов.
+pub(super) async fn tcp_connect(grpc: &Grpc, addr: SocketAddr) -> io::Result<TcpStream> {
+    let stream = crate::proxy::connect_upstream(addr, grpc.bind, grpc.socket_keepalive).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 pub(super) async fn tls_wrap(
@@ -110,15 +120,14 @@ pub(super) async fn tls_wrap(
 }
 
 pub(super) fn tls_name(tls: &TlsUp, addr: SocketAddr) -> Result<ServerName<'static>, Fail> {
-    let text = if let Some(name) = &tls.name {
-        if tls.server_name || !name.is_empty() {
-            name.clone()
-        } else {
-            addr.ip().to_string()
-        }
-    } else {
-        addr.ip().to_string()
-    };
+    // `grpc_ssl_server_name` управляет только SNI (config.enable_sni);
+    // проверяемое имя берётся из `grpc_ssl_name`, а без него — из хоста
+    // `grpc_pass` (как в nginx), с fallback на адрес апстрима.
+    let text = tls
+        .name
+        .clone()
+        .or_else(|| tls.default_name.clone())
+        .unwrap_or_else(|| addr.ip().to_string());
     ServerName::try_from(text).map_err(|_| Fail::Error)
 }
 
@@ -221,53 +230,22 @@ impl AsyncWrite for Io {
     }
 }
 
-pub(super) fn load_roots(path: &Path) -> Result<RootCertStore, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|_| format!("grpc_ssl_trusted_certificate: нет файла {}", path.display()))?;
-    if meta.len() > 1024 * 1024 {
-        return Err("grpc_ssl_trusted_certificate: файл больше 1 МиБ".into());
-    }
-    let bytes = std::fs::read(path)
-        .map_err(|_| format!("grpc_ssl_trusted_certificate: нет файла {}", path.display()))?;
-    let certs = CertificateDer::pem_slice_iter(&bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| {
-            format!(
-                "grpc_ssl_trusted_certificate не разобран: {}",
-                path.display()
-            )
-        })?;
-    if certs.is_empty() {
-        return Err(format!(
-            "grpc_ssl_trusted_certificate пуст: {}",
-            path.display()
-        ));
-    }
-    let mut roots = RootCertStore::empty();
-    for cert in certs {
-        roots
-            .add(cert)
-            .map_err(|_| format!("grpc_ssl_trusted_certificate не принят: {}", path.display()))?;
-    }
-    Ok(roots)
-}
-
-pub(super) fn client_config(
-    roots: RootCertStore,
-    tls12: bool,
-    tls13: bool,
-) -> Result<ClientConfig, String> {
-    let versions: &[&rustls::SupportedProtocolVersion] = match (tls12, tls13) {
-        (true, true) => &[&TLS12, &TLS13],
-        (true, false) => &[&TLS12],
-        (false, true) => &[&TLS13],
-        (false, false) => return Err("grpc_ssl_protocols пуст".into()),
-    };
-    let mut config = ClientConfig::builder_with_provider(crate::tls::ring_provider())
-        .with_protocol_versions(versions)
-        .map_err(|_| "grpc_ssl_protocols не поддерживаются".to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    Ok(config)
+pub(super) fn client_config(spec: &Spec, verify: bool) -> Result<ClientConfig, String> {
+    crate::tls::build_client_config(&crate::tls::ClientTlsRequest {
+        // Имя проверки для gRPC выбирается на каждый запрос (`grpc_ssl_name`),
+        // поэтому общий конструктор конфигурации его не использует.
+        name: String::new(),
+        server_name: spec.server_name,
+        verify,
+        trusted: spec.trusted.clone(),
+        tls12: spec.tls12,
+        tls13: spec.tls13,
+        client_cert: spec.client_cert.clone(),
+        client_key: spec.client_key.clone(),
+        session_reuse: spec.session_reuse.unwrap_or(true),
+        ciphers: spec.ciphers.clone(),
+        crl: spec.crl.clone(),
+        http2: true,
+        owner: crate::tls::TlsClientOwner::Grpc,
+    })
 }

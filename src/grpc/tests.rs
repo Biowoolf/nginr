@@ -1,10 +1,12 @@
 //! Модульные тесты gRPC (перенесены из старого `grpc.rs` без изменения сценариев).
 
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+use rustls::version::{TLS12, TLS13};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -12,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 struct Door {
     addr: SocketAddr,
     hits: Arc<Mutex<Vec<String>>>,
+    /// Адреса, с которых приходили TCP-подключения (для grpc_bind).
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
     accepts: Arc<AtomicU32>,
     closed: Arc<AtomicU32>,
     shutdown: CancellationToken,
@@ -48,12 +52,20 @@ enum Job {
     SlowAndReset,
     /// `/slow` висит без ответа, `/reset` рвёт свой поток, остальные пути отвечают.
     HoldSlowResetFresh,
+    /// Ответ с заданным HTTP-статусом и произвольными заголовками (для
+    /// grpc_intercept_errors/hide/pass/ignore тестов).
+    CustomReply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        payload: Bytes,
+    },
 }
 
 async fn h2_peer(job: Job) -> Door {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(Mutex::new(Vec::new()));
+    let peers = Arc::new(Mutex::new(Vec::new()));
     let accepts = Arc::new(AtomicU32::new(0));
     let closed = Arc::new(AtomicU32::new(0));
     let shutdown = CancellationToken::new();
@@ -61,13 +73,18 @@ async fn h2_peer(job: Job) -> Door {
     let seen = Arc::clone(&hits);
     let opened = Arc::clone(&accepts);
     let done = Arc::clone(&closed);
+    let seen_peers = Arc::clone(&peers);
     let task = tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
                 () = stop.cancelled() => break,
                 result = listener.accept() => result,
             };
-            let Ok((socket, _)) = accepted else { break };
+            let Ok((socket, peer)) = accepted else { break };
+            seen_peers
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(peer);
             opened.fetch_add(1, Ordering::SeqCst);
             let job = job.clone();
             let hits = Arc::clone(&seen);
@@ -144,6 +161,7 @@ async fn h2_peer(job: Job) -> Door {
     Door {
         addr,
         hits,
+        peers,
         accepts,
         closed,
         shutdown,
@@ -245,6 +263,31 @@ async fn serve_one(
             }
             _ => send_reply(respond, Bytes::from_static(b"fresh-body")),
         },
+        Job::CustomReply {
+            status,
+            headers,
+            payload,
+        } => {
+            let mut response = Response::builder().status(status);
+            for (name, value) in &headers {
+                response = response.header(name.as_str(), value.as_str());
+            }
+            let Ok(response) = response.body(()) else {
+                return;
+            };
+            let Ok(mut send) = respond.send_response(response, false) else {
+                return;
+            };
+            if send.send_data(payload, false).is_err() {
+                return;
+            }
+            let mut trailers = HeaderMap::new();
+            trailers.insert(
+                HeaderName::from_static("grpc-status"),
+                HeaderValue::from_static("0"),
+            );
+            let _ = send.send_trailers(trailers);
+        }
     }
 }
 
@@ -307,6 +350,7 @@ async fn accept_drop() -> Door {
     Door {
         addr,
         hits,
+        peers: Arc::new(Mutex::new(Vec::new())),
         accepts,
         closed,
         shutdown,
@@ -344,6 +388,7 @@ async fn stall() -> Door {
     Door {
         addr,
         hits,
+        peers: Arc::new(Mutex::new(Vec::new())),
         accepts,
         closed,
         shutdown,
@@ -387,6 +432,7 @@ async fn hold_headers() -> Door {
     Door {
         addr,
         hits,
+        peers: Arc::new(Mutex::new(Vec::new())),
         accepts,
         closed,
         shutdown,
@@ -1304,16 +1350,89 @@ fn issued(name: &str) -> (String, String, String) {
     (ca_cert.pem(), cert.pem(), key.serialize_pem())
 }
 
+struct IssuedBundle {
+    ca_pem: String,
+    server_cert: String,
+    server_key: String,
+    client_cert: String,
+    client_key: String,
+    /// CRL, отзывающая `SERVER_SERIAL` (сертификат сервера).
+    crl_pem: String,
+}
+
+fn issued_bundle() -> IssuedBundle {
+    const SERVER_SERIAL: u64 = 4242;
+    let mut ca_params = rcgen::CertificateParams::new(vec!["ca.example".to_string()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let mut server_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    server_params.serial_number = Some(rcgen::SerialNumber::from(SERVER_SERIAL));
+    server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    server_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+    let client_key = rcgen::KeyPair::generate().unwrap();
+    let mut client_params =
+        rcgen::CertificateParams::new(vec!["client.example".to_string()]).unwrap();
+    client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    client_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+
+    let now = time::OffsetDateTime::now_utc();
+    let crl = rcgen::CertificateRevocationListParams {
+        this_update: now - time::Duration::hours(1),
+        next_update: now + time::Duration::days(30),
+        crl_number: rcgen::SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: vec![rcgen::RevokedCertParams {
+            serial_number: rcgen::SerialNumber::from(SERVER_SERIAL),
+            revocation_time: now - time::Duration::hours(1),
+            reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+            invalidity_date: None,
+        }],
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&issuer)
+    .unwrap();
+
+    IssuedBundle {
+        ca_pem: ca_cert.pem(),
+        server_cert: server_cert.pem(),
+        server_key: server_key.serialize_pem(),
+        client_cert: client_cert.pem(),
+        client_key: client_key.serialize_pem(),
+        crl_pem: crl.pem().unwrap(),
+    }
+}
+
 async fn tls_peer(
     cert_pem: String,
     key_pem: String,
+    payload: &'static [u8],
+) -> (SocketAddr, Arc<AtomicU32>) {
+    tls_peer_with_config(server_config(&cert_pem, &key_pem), payload).await
+}
+
+async fn tls_peer_with_config(
+    config: Arc<rustls::ServerConfig>,
     payload: &'static [u8],
 ) -> (SocketAddr, Arc<AtomicU32>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicU32::new(0));
     let opened = Arc::clone(&accepts);
-    let config = server_config(&cert_pem, &key_pem);
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let payload = Bytes::from_static(payload);
     tokio::spawn(async move {
@@ -1368,6 +1487,36 @@ fn server_config(cert_pem: &str, key_pem: &str) -> Arc<rustls::ServerConfig> {
     Arc::new(config)
 }
 
+fn server_config_mtls(
+    cert_pem: &str,
+    key_pem: &str,
+    client_ca_pem: &str,
+) -> Arc<rustls::ServerConfig> {
+    let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(client_ca_pem.as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let provider = crate::tls::ring_provider();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS12, &TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Arc::new(config)
+}
+
 fn load_text(text: &str) -> Result<crate::config::Config, crate::config::ConfigError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nginx.conf");
@@ -1393,6 +1542,18 @@ fn parses_defaults_and_rejects_the_rest() {
     assert!(grpc.next_error && grpc.next_timeout);
     assert!(!grpc.next_non_idempotent);
     assert!(grpc.tls.is_none());
+    assert!(!grpc.intercept_errors);
+    assert_eq!(grpc.ignore_headers, 0);
+    assert!(grpc.bind.is_none());
+    assert!(!grpc.socket_keepalive);
+    assert_eq!(
+        grpc.hide,
+        crate::grpc::DEFAULT_HIDE_HEADERS
+            .iter()
+            .map(|field| (*field).to_string())
+            .collect::<Vec<_>>(),
+        "gRPC default hide list (no X-Pad, unlike proxy)"
+    );
     let proxy = load_text(&skeleton("proxy_pass http://127.0.0.1:9;")).unwrap();
     assert!(proxy.sites[0].locations[0].proxy.is_some());
     assert!(proxy.sites[0].locations[0].grpc.is_none());
@@ -1415,7 +1576,6 @@ fn parses_defaults_and_rejects_the_rest() {
             "grpc_pass grpc://127.0.0.1:1; proxy_pass http://127.0.0.1:1;",
             "вместе",
         ),
-        ("grpc_pass grpc://127.0.0.1:1; root t;", "вместе"),
         (
             "grpc_connect_timeout 0s; grpc_pass grpc://127.0.0.1:1;",
             "от 1 до 600",
@@ -1429,10 +1589,6 @@ fn parses_defaults_and_rejects_the_rest() {
             "ещё не принимается",
         ),
         (
-            "grpc_ssl_verify off; grpc_pass grpc://127.0.0.1:1;",
-            "grpc_ssl_verify off",
-        ),
-        (
             "grpc_ssl_protocols TLSv1; grpc_pass grpcs://127.0.0.1:1;",
             "TLS ниже 1.2 не принимается",
         ),
@@ -1441,52 +1597,20 @@ fn parses_defaults_and_rejects_the_rest() {
             "TLS ниже 1.2 не принимается",
         ),
         (
-            "grpc_bind 127.0.0.1; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
-            "grpc_intercept_errors on; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
             "grpc_ignore_headers X; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
-            "grpc_pass_header X; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
-            "grpc_ssl_certificate a; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
-            "grpc_ssl_certificate_key a; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "grpc_ignore_headers",
         ),
         (
             "grpc_ssl_ciphers DEFAULT; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
-            "grpc_ssl_crl a; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "допустимы только точные TLS1.2-имена",
         ),
         (
             "grpc_ssl_password_file a; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
-            "grpc_ssl_session_reuse off; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "grpc_ssl_password_file",
         ),
         (
             "grpc_ssl_verify_depth 2; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
-        ),
-        (
-            "grpc_socket_keepalive on; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "grpc_ssl_verify_depth",
         ),
         (
             "grpc_allow_upstream 127.0.0.1; grpc_pass grpc://127.0.0.1:1;",
@@ -1507,6 +1631,42 @@ fn parses_defaults_and_rejects_the_rest() {
         (
             "grpc_pass grpcs://127.0.0.1:1;",
             "grpc_ssl_trusted_certificate",
+        ),
+        (
+            "grpc_bind $remote_addr; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_bind",
+        ),
+        (
+            "grpc_bind 127.0.0.1 transparent; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_bind",
+        ),
+        (
+            "grpc_bind not-an-ip; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_bind",
+        ),
+        (
+            "grpc_ssl_verify off; grpc_ssl_trusted_certificate any.pem; grpc_pass grpcs://127.0.0.1:1;",
+            "grpc_ssl_verify off",
+        ),
+        (
+            "grpc_ssl_verify off; grpc_ssl_crl any.crl; grpc_pass grpcs://127.0.0.1:1;",
+            "grpc_ssl_crl",
+        ),
+        (
+            "grpc_ssl_certificate cert.pem; grpc_pass grpcs://127.0.0.1:1;",
+            "grpc_ssl_certificate_key",
+        ),
+        (
+            "grpc_ssl_certificate_key key.pem; grpc_pass grpcs://127.0.0.1:1;",
+            "grpc_ssl_certificate_key",
+        ),
+        (
+            "grpc_ssl_name host:443; grpc_pass grpcs://127.0.0.1:1;",
+            "grpc_ssl_name",
+        ),
+        (
+            "grpc_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:UNKNOWN; grpc_pass grpc://127.0.0.1:1;",
+            "UNKNOWN",
         ),
     ];
     for (location, needle) in rejected {
@@ -2419,4 +2579,697 @@ async fn trace_grpc_tls_handshake_timeout() {
     assert_eq!(attr_str(handshake, "version"), None);
     assert_eq!(attr_str(handshake, "alpn"), None);
     quiet.stop().await;
+}
+
+#[test]
+fn grpc_bind_keepalive_intercept_and_header_directives_inherit_and_override() {
+    let config = load_text(
+        "events { worker_connections 8; }\n\
+         http {\n\
+           grpc_bind 127.0.0.1:40123;\n\
+           grpc_socket_keepalive on;\n\
+           grpc_intercept_errors on;\n\
+           grpc_ignore_headers X-Accel-Redirect X-Accel-Expires;\n\
+           grpc_hide_header X-Http-Hide;\n\
+           grpc_pass_header Server;\n\
+           server {\n\
+             listen 127.0.0.1:9;\n\
+             location /inherit { grpc_pass grpc://127.0.0.1:1; }\n\
+             location /override {\n\
+               grpc_bind off;\n\
+               grpc_socket_keepalive off;\n\
+               grpc_intercept_errors off;\n\
+               grpc_ignore_headers Vary;\n\
+               grpc_ignore_headers Set-Cookie;\n\
+               grpc_hide_header X-Local-Hide;\n\
+               grpc_pass_header X-Local-Pass;\n\
+               grpc_pass grpc://127.0.0.1:2;\n\
+             }\n\
+           }\n\
+         }\n",
+    )
+    .unwrap();
+    let locations = &config.sites[0].locations;
+    let a = locations[0].grpc.as_ref().unwrap();
+    assert_eq!(
+        a.bind,
+        Some(crate::proxy::ProxyBind {
+            ip: "127.0.0.1".parse().unwrap(),
+            port: 40123,
+        })
+    );
+    assert!(a.socket_keepalive);
+    assert!(a.intercept_errors);
+    assert_eq!(
+        a.ignore_headers,
+        crate::proxy::ignore_header_bit("X-Accel-Redirect").unwrap()
+            | crate::proxy::ignore_header_bit("X-Accel-Expires").unwrap()
+    );
+    assert!(a.hide.contains(&"x-http-hide".to_string()), "{:?}", a.hide);
+    assert!(a.hide.contains(&"date".to_string()), "{:?}", a.hide);
+    assert!(
+        !a.hide.iter().any(|field| field == "server"),
+        "pass_header removes default hidden name: {:?}",
+        a.hide
+    );
+
+    let b = locations[1].grpc.as_ref().unwrap();
+    assert!(b.bind.is_none(), "grpc_bind off cancels inherited bind");
+    assert!(!b.socket_keepalive);
+    assert!(!b.intercept_errors);
+    assert_eq!(
+        b.ignore_headers,
+        crate::proxy::ignore_header_bit("Vary").unwrap()
+            | crate::proxy::ignore_header_bit("Set-Cookie").unwrap(),
+        "first local grpc_ignore_headers replaces inherited mask, repeats OR"
+    );
+    assert!(b.hide.contains(&"x-local-hide".to_string()), "{:?}", b.hide);
+    assert!(
+        !b.hide.iter().any(|field| field == "x-http-hide"),
+        "local hide list replaces inherited hide list: {:?}",
+        b.hide
+    );
+    assert!(
+        b.hide.iter().any(|field| field == "server"),
+        "local pass list replaces inherited pass list: {:?}",
+        b.hide
+    );
+    assert!(!b.hide.iter().any(|field| field == "x-local-pass"));
+}
+
+#[test]
+fn grpc_ssl_directives_inherit_override_and_parse_supported_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ca_pem, _cert, _key) = issued("localhost");
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+    let text = format!(
+        "events {{ worker_connections 8; }} http {{ \
+         grpc_ssl_server_name on; grpc_ssl_name http.test; grpc_ssl_session_reuse off; \
+         grpc_ssl_protocols TLSv1.2; grpc_ssl_trusted_certificate \"{ca}\"; \
+         grpc_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; \
+         server {{ listen 127.0.0.1:9; \
+           location /inherit {{ grpc_pass grpcs://127.0.0.1:1; }} \
+           location /override {{ grpc_ssl_server_name off; grpc_ssl_name $arg_name; \
+             grpc_ssl_session_reuse on; grpc_ssl_protocols TLSv1.3; grpc_ssl_verify on; \
+             grpc_pass grpcs://127.0.0.1:2; }} \
+         }} }}",
+        ca = slash(&ca_path)
+    );
+    let config = load_text(&text).unwrap();
+    let a = config.sites[0].locations[0].grpc.as_ref().unwrap();
+    let at = a.tls.as_ref().unwrap();
+    assert!(at.config.enable_sni);
+    assert_eq!(at.name.as_deref(), Some("http.test"));
+    assert!(a.name_template.is_none());
+    assert_eq!(at.config.alpn_protocols, vec![b"h2".to_vec()]);
+    assert_eq!(at.config.crypto_provider().cipher_suites.len(), 4);
+    assert!(
+        at.config
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .any(|suite| suite.suite()
+                == rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+    );
+    assert!(!at
+        .config
+        .crypto_provider()
+        .cipher_suites
+        .iter()
+        .any(|suite| suite.suite() == rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256));
+    let resumption_off = format!("{:?}", at.config.resumption);
+
+    let b = config.sites[0].locations[1].grpc.as_ref().unwrap();
+    let bt = b.tls.as_ref().unwrap();
+    assert!(!bt.config.enable_sni);
+    assert!(
+        bt.name.is_none(),
+        "dynamic grpc_ssl_name is resolved per request"
+    );
+    assert!(b.name_template.is_some());
+    assert_ne!(
+        resumption_off,
+        format!("{:?}", bt.config.resumption),
+        "grpc_ssl_session_reuse on overrides inherited off"
+    );
+}
+
+#[test]
+fn grpc_new_directives_reject_duplicates_and_unsupported_forms() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "grpc_intercept_errors on; grpc_intercept_errors off; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_intercept_errors",
+        ),
+        (
+            "grpc_socket_keepalive on; grpc_socket_keepalive off; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_socket_keepalive",
+        ),
+        (
+            "grpc_bind 127.0.0.1; grpc_bind off; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_bind",
+        ),
+        (
+            "grpc_bind off extra; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_bind",
+        ),
+        (
+            "grpc_ignore_headers; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_ignore_headers",
+        ),
+        (
+            "grpc_ssl_verify on; grpc_ssl_verify on; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_ssl_verify",
+        ),
+        (
+            "grpc_ssl_name a.test; grpc_ssl_name b.test; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_ssl_name",
+        ),
+        (
+            "grpc_ssl_session_reuse off; grpc_ssl_session_reuse on; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_ssl_session_reuse",
+        ),
+        (
+            "grpc_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; grpc_ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_ssl_ciphers",
+        ),
+        (
+            "grpc_ssl_verify_depth 1; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_ssl_verify_depth",
+        ),
+        (
+            "grpc_ssl_password_file pass.txt; grpc_pass grpc://127.0.0.1:1;",
+            "grpc_ssl_password_file",
+        ),
+    ];
+    for (location, needle) in cases {
+        let err = load_text(&skeleton(location)).unwrap_err().to_string();
+        assert!(err.contains(needle), "{location} -> {err}");
+    }
+    // A duplicate grpc_ssl_protocols is not an error in nginx: the bitmask is
+    // OR-ed at one level.
+    let config = load_text(&skeleton(
+        "grpc_ssl_protocols TLSv1.2; grpc_ssl_protocols TLSv1.3; grpc_pass grpc://127.0.0.1:1;",
+    ))
+    .unwrap();
+    let grpc = config.sites[0].locations[0].grpc.as_ref().unwrap();
+    assert!(grpc.tls.is_none());
+}
+
+#[tokio::test]
+async fn grpc_bind_sets_source_address_and_socket_keepalive() {
+    let mock = h2_peer(Job::Reply(Bytes::from_static(b"bound-body"))).await;
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!("grpc_bind 127.0.0.2;\ngrpc_pass grpc://{};", mock.addr),
+    ))
+    .await;
+    let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(response.contains("bound-body"), "{response}");
+    let peers = mock
+        .peers
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(
+        peers[0].ip().to_string(),
+        "127.0.0.2",
+        "grpc_bind должен задать локальный адрес исходящего TCP"
+    );
+    running.stop().await;
+
+    let keep = grpc_from_conf(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!("grpc_socket_keepalive on;\ngrpc_pass grpc://{};", mock.addr),
+    ));
+    let stream = super::transport::tcp_connect(&keep, mock.addr)
+        .await
+        .unwrap();
+    assert!(
+        socket2::SockRef::from(&stream).keepalive().unwrap(),
+        "grpc_socket_keepalive on должен включать SO_KEEPALIVE"
+    );
+    drop(stream);
+    let plain = grpc_from_conf(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!("grpc_pass grpc://{};", mock.addr),
+    ));
+    let stream = super::transport::tcp_connect(&plain, mock.addr)
+        .await
+        .unwrap();
+    assert!(
+        !socket2::SockRef::from(&stream).keepalive().unwrap(),
+        "по умолчанию SO_KEEPALIVE выключен"
+    );
+    drop(stream);
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn grpc_intercept_errors_replaces_only_matching_statuses_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("err.html"), b"custom-grpc-error-page").unwrap();
+    let root = slash(dir.path());
+    let mock = h2_peer(Job::CustomReply {
+        status: 503,
+        headers: vec![
+            ("content-type".to_string(), "application/grpc".to_string()),
+            ("x-orig".to_string(), "upstream-orig".to_string()),
+        ],
+        payload: Bytes::from_static(b"upstream-error-body"),
+    })
+    .await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!(
+            "grpc_intercept_errors on;\nerror_page 503 /err.html;\nroot \"{root}\";\ngrpc_pass grpc://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(response.contains("custom-grpc-error-page"), "{response}");
+    assert!(!response.contains("upstream-error-body"), "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("x-orig"),
+        "исходные заголовки gRPC-ответа должны быть отброшены: {response}"
+    );
+    running.stop().await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!(
+            "grpc_intercept_errors off;\nerror_page 503 /err.html;\nroot \"{root}\";\ngrpc_pass grpc://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(response.contains("upstream-error-body"), "{response}");
+    assert!(!response.contains("custom-grpc-error-page"), "{response}");
+    assert!(response.contains("upstream-orig"), "{response}");
+    running.stop().await;
+
+    // on, но error_page для этого статуса нет — upstream-ответ не меняется.
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!("grpc_intercept_errors on;\ngrpc_pass grpc://{};", mock.addr),
+    ))
+    .await;
+    let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(response.contains("upstream-error-body"), "{response}");
+    assert!(response.contains("upstream-orig"), "{response}");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn grpc_hide_pass_and_default_hide_lists_apply_to_response_headers() {
+    let headers = vec![
+        ("content-type".to_string(), "application/grpc".to_string()),
+        ("server".to_string(), "upstream-server-value".to_string()),
+        (
+            "date".to_string(),
+            "Mon, 01 Jan 2024 00:00:00 GMT".to_string(),
+        ),
+        (
+            "x-accel-buffering".to_string(),
+            "upstream-buffering-value".to_string(),
+        ),
+        ("x-custom".to_string(), "custom-value-here".to_string()),
+        ("x-hide".to_string(), "explicit-hidden-value".to_string()),
+        ("x-show".to_string(), "visible-value-here".to_string()),
+    ];
+    let mock = h2_peer(Job::CustomReply {
+        status: 200,
+        headers,
+        payload: Bytes::from_static(b"header-body"),
+    })
+    .await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!("grpc_hide_header X-Hide;\ngrpc_pass grpc://{};", mock.addr),
+    ))
+    .await;
+    let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    let lower = response.to_ascii_lowercase();
+    assert!(response.contains("header-body"), "{response}");
+    assert!(response.contains("visible-value-here"), "{response}");
+    assert!(response.contains("custom-value-here"), "{response}");
+    assert!(!response.contains("explicit-hidden-value"), "{response}");
+    assert!(!response.contains("upstream-server-value"), "{response}");
+    assert!(!response.contains("x-accel-buffering"), "{lower}");
+    assert!(
+        !lower.contains("upstream-buffering-value"),
+        "default hidden X-Accel-Buffering: {response}"
+    );
+    running.stop().await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!(
+            "grpc_pass_header Server;\n\
+             grpc_pass_header X-Accel-Buffering;\n\
+             grpc_pass_header X-Custom;\n\
+             grpc_hide_header X-Custom;\n\
+             grpc_hide_header X-Hide;\n\
+             grpc_hide_header X-Show;\n\
+             grpc_pass grpc://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    let lower = response.to_ascii_lowercase();
+    assert!(response.contains("upstream-server-value"), "{response}");
+    assert!(response.contains("upstream-buffering-value"), "{response}");
+    assert!(
+        response.contains("custom-value-here"),
+        "grpc_pass_header сильнее grpc_hide_header, как в nginx: {response}"
+    );
+    assert!(!response.contains("visible-value-here"), "{response}");
+    assert!(!lower.contains("x-hide:"), "{response}");
+    assert!(!response.contains("explicit-hidden-value"), "{response}");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn grpc_set_header_expands_request_variables() {
+    let mock = h2_peer(Job::Reply(Bytes::from_static(b"vars-body"))).await;
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!(
+            "grpc_set_header X-Test \"$arg_q|$http_x_custom|$remote_addr\";\ngrpc_pass grpc://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "POST /demo.Svc/Call?q=hello HTTP/1.1\r\nHost: t\r\nX-Custom: from-header\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("vars-body"), "{response}");
+    let seen = seen(&mock);
+    assert!(
+        seen.contains("x-test: hello|from-header|127.0.0.1"),
+        "grpc_set_header должен раскрывать переменные: {seen}"
+    );
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn grpcs_client_certificate_authenticates_to_mtls_upstream() {
+    let bundle = issued_bundle();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let client_cert_path = dir.path().join("client.pem");
+    let client_key_path = dir.path().join("client.key");
+    std::fs::write(&ca_path, &bundle.ca_pem).unwrap();
+    std::fs::write(&client_cert_path, &bundle.client_cert).unwrap();
+    std::fs::write(&client_key_path, &bundle.client_key).unwrap();
+    let server = server_config_mtls(&bundle.server_cert, &bundle.server_key, &bundle.ca_pem);
+    let (addr, _) = tls_peer_with_config(server, b"mtls-body").await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+        &format!(
+            "grpc_pass grpcs://{addr};\n\
+             grpc_ssl_trusted_certificate \"{}\";\n\
+             grpc_ssl_server_name on;\n\
+             grpc_ssl_name localhost;\n\
+             grpc_ssl_certificate \"{}\";\n\
+             grpc_ssl_certificate_key \"{}\";",
+            slash(&ca_path),
+            slash(&client_cert_path),
+            slash(&client_key_path)
+        ),
+    ))
+    .await;
+    let ok = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(ok.contains("mtls-body"), "{ok}");
+    running.stop().await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+        &format!(
+            "grpc_pass grpcs://{addr};\n\
+             grpc_ssl_trusted_certificate \"{}\";\n\
+             grpc_ssl_server_name on;\n\
+             grpc_ssl_name localhost;",
+            slash(&ca_path)
+        ),
+    ))
+    .await;
+    let rejected = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(
+        rejected.contains("502") || rejected.contains("504"),
+        "{rejected}"
+    );
+    assert!(!rejected.contains("mtls-body"), "{rejected}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn grpcs_default_ssl_name_uses_the_host_from_grpc_pass() {
+    let (ca_pem, cert_pem, key_pem) = issued("localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+    let (addr, _) = tls_peer(cert_pem, key_pem, b"default-name-body").await;
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+        &format!(
+            "grpc_pass grpcs://localhost:{};\ngrpc_ssl_trusted_certificate \"{}\";",
+            addr.port(),
+            slash(&ca_path)
+        ),
+    ))
+    .await;
+    let response = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(
+        response.contains("default-name-body"),
+        "по умолчанию grpc_ssl_name = хост из grpc_pass: {response}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn grpcs_verify_off_and_dynamic_ssl_name_work_without_leaking_verification() {
+    let (ca_pem, cert_pem, key_pem) = issued("localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+    let (addr, _) = tls_peer(cert_pem, key_pem, b"verify-body").await;
+
+    // grpc_ssl_verify off: без trusted-сертификата и без проверки имени.
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!(
+            "grpc_pass grpcs://{addr};\ngrpc_ssl_verify off;\ngrpc_ssl_name localhost;\ngrpc_ssl_server_name on;"
+        ),
+    ))
+    .await;
+    let ok = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(ok.contains("verify-body"), "{ok}");
+    running.stop().await;
+
+    // Безопасный default остаётся on: grpcs без trusted-сертификата отвергается.
+    let err = load_text(&skeleton(&format!(
+        "grpc_pass grpcs://{addr};\ngrpc_ssl_name localhost;"
+    )))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("grpc_ssl_trusted_certificate"), "{err}");
+
+    // SNI off не отключает проверку имени: grpc_ssl_name всё ещё проверяется.
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "",
+        &format!(
+            "grpc_pass grpcs://{addr};\ngrpc_ssl_trusted_certificate \"{}\";\ngrpc_ssl_verify on;\ngrpc_ssl_server_name off;\ngrpc_ssl_name localhost;",
+            slash(&ca_path)
+        ),
+    ))
+    .await;
+    let no_sni = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(no_sni.contains("verify-body"), "{no_sni}");
+    running.stop().await;
+
+    // grpc_ssl_name с переменной раскрывается на каждый запрос.
+    let dynamic = format!(
+        "grpc_pass grpcs://{addr};\ngrpc_ssl_trusted_certificate \"{}\";\ngrpc_ssl_verify on;\ngrpc_ssl_server_name on;\ngrpc_ssl_name $arg_sni;",
+        slash(&ca_path)
+    );
+    let running = Running::boot(&conf("127.0.0.1:0", "", &dynamic)).await;
+    let good = ask(running.addr, &post("/demo.Svc/Call?sni=localhost", "ping")).await;
+    assert!(good.contains("verify-body"), "{good}");
+    running.stop().await;
+
+    let running = Running::boot(&conf("127.0.0.1:0", "", &dynamic)).await;
+    let bad = ask(
+        running.addr,
+        &post("/demo.Svc/Call?sni=wrong.example", "ping"),
+    )
+    .await;
+    assert!(bad.contains("502") || bad.contains("504"), "{bad}");
+    assert!(!bad.contains("verify-body"), "{bad}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn grpcs_crl_rejects_revoked_server_certificate() {
+    let bundle = issued_bundle();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let crl_path = dir.path().join("crl.pem");
+    std::fs::write(&ca_path, &bundle.ca_pem).unwrap();
+    std::fs::write(&crl_path, &bundle.crl_pem).unwrap();
+    let (addr, _) = tls_peer(bundle.server_cert, bundle.server_key, b"crl-body").await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+        &format!(
+            "grpc_pass grpcs://{addr};\n\
+             grpc_ssl_trusted_certificate \"{}\";\n\
+             grpc_ssl_server_name on;\n\
+             grpc_ssl_name localhost;",
+            slash(&ca_path)
+        ),
+    ))
+    .await;
+    let ok = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(ok.contains("crl-body"), "{ok}");
+    running.stop().await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+        &format!(
+            "grpc_pass grpcs://{addr};\n\
+             grpc_ssl_trusted_certificate \"{}\";\n\
+             grpc_ssl_crl \"{}\";\n\
+             grpc_ssl_server_name on;\n\
+             grpc_ssl_name localhost;",
+            slash(&ca_path),
+            slash(&crl_path)
+        ),
+    ))
+    .await;
+    let revoked = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(
+        revoked.contains("502") || revoked.contains("504"),
+        "{revoked}"
+    );
+    assert!(!revoked.contains("crl-body"), "{revoked}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn grpcs_ciphers_are_enforced_and_session_reuse_is_configurable() {
+    let (ca_pem, cert_pem, key_pem) = issued("localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+    let (addr, _) = tls_peer(cert_pem, key_pem, b"cipher-body").await;
+
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+        &format!(
+            "grpc_pass grpcs://{addr};\n\
+             grpc_ssl_trusted_certificate \"{}\";\n\
+             grpc_ssl_server_name on;\n\
+             grpc_ssl_name localhost;\n\
+             grpc_ssl_protocols TLSv1.2;\n\
+             grpc_ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;",
+            slash(&ca_path)
+        ),
+    ))
+    .await;
+    let ok = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(ok.contains("cipher-body"), "{ok}");
+    running.stop().await;
+
+    // ECDSA-сертификат несовместим с RSA-only allowlist — клиент обязан
+    // отвергнуть handshake, а не проигнорировать grpc_ssl_ciphers.
+    let running = Running::boot(&conf(
+        "127.0.0.1:0",
+        "grpc_connect_timeout 15s; grpc_read_timeout 15s; grpc_send_timeout 15s;",
+        &format!(
+            "grpc_pass grpcs://{addr};\n\
+             grpc_ssl_trusted_certificate \"{}\";\n\
+             grpc_ssl_server_name on;\n\
+             grpc_ssl_name localhost;\n\
+             grpc_ssl_protocols TLSv1.2;\n\
+             grpc_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256;",
+            slash(&ca_path)
+        ),
+    ))
+    .await;
+    let bad = ask(running.addr, &post("/demo.Svc/Call", "ping")).await;
+    assert!(bad.contains("502") || bad.contains("504"), "{bad}");
+    assert!(!bad.contains("cipher-body"), "{bad}");
+    running.stop().await;
+
+    let config_for = |reuse: &str| {
+        load_text(&skeleton(&format!(
+            "grpc_pass grpcs://127.0.0.1:1;\n\
+             grpc_ssl_trusted_certificate \"{}\";\n\
+             grpc_ssl_session_reuse {reuse};",
+            slash(&ca_path)
+        )))
+        .unwrap()
+    };
+    let on = config_for("on");
+    let off = config_for("off");
+    let on_debug = format!(
+        "{:?}",
+        on.sites[0].locations[0]
+            .grpc
+            .as_ref()
+            .unwrap()
+            .tls
+            .as_ref()
+            .unwrap()
+            .config
+            .resumption
+    );
+    let off_debug = format!(
+        "{:?}",
+        off.sites[0].locations[0]
+            .grpc
+            .as_ref()
+            .unwrap()
+            .tls
+            .as_ref()
+            .unwrap()
+            .config
+            .resumption
+    );
+    assert_ne!(
+        on_debug, off_debug,
+        "grpc_ssl_session_reuse off disables resumption"
+    );
 }

@@ -33,11 +33,16 @@
 
 ### Added
 
-- HTTP `listen ... proxy_protocol` для plain HTTP и HTTP/2 cleartext (H2c) с разбором PROXY v1/v2, строгой проверкой заголовков и доверенным `real_ip_header proxy_protocol`; добавлены `$proxy_protocol_addr`/`$proxy_protocol_port` и `$proxy_protocol_server_addr`/`$proxy_protocol_server_port`, а `real_ip_recursive` для заголовочного пути документирован.
+- HTTP `listen ... proxy_protocol` для plain HTTP и HTTP/2 cleartext (H2c) с разбором PROXY v1/v2, строгой проверкой заголовков и доверенным `real_ip_header proxy_protocol`; добавлены `$proxy_protocol_addr`/`$proxy_protocol_port` и `$proxy_protocol_server_addr`/`$proxy_protocol_server_port`, а `real_ip_recursive` для заголовочного пути документирован. (3306fb2)
+- gRPC: `grpc_bind`, `grpc_socket_keepalive`, перехват ответов через `error_page`, управление hide/pass/ignore заголовками, шаблоны `grpc_set_header` после access-фазы, mTLS-сертификаты, CRL, TLS 1.2 ciphers, `grpc_ssl_session_reuse`, динамический `grpc_ssl_name` и SNI. Остаются ограничения: `grpc_ignore_headers` сохраняется, но X-Accel не обрабатывается; `grpc_ssl_verify_depth` и `grpc_ssl_password_file` отвергаются.
 
 ### Docs
 
-- Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите.
+- Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите. (0e3112f)
+
+### Security
+
+- gRPC TLS-проверка сертификата остаётся включённой по умолчанию; явный `grpc_ssl_verify off` теперь разрешён только с `NoCertificateVerification` и предупреждением, а сочетание с trusted certificate/CRL отвергается. Добавлены CRL с fail-closed истечением и точный allowlist TLS 1.2 ciphers.
 
 ## История — 2026-12-16
 

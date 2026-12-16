@@ -30,6 +30,8 @@ LIMITS-01: per-zone connection/request limiting uses generic key templates (text
 
 EDGE-REALIP-01: HTTP listen ... proxy_protocol plain HTTP and H2c accepted; ssl/quic/http3+proxy_protocol reject, Unix listen unavailable. Missing/malformed/truncated/oversize/timeout PROXY closes connection without HTTP response/no fallback; leftover bytes via Prefixed H1/H2c. H2 task-local reinstall per request; LogSnapshot carries ProxyInfo so access_log sees $proxy_protocol_*; H2 handle Box::pin avoids debug stack overflow. `$proxy_protocol_addr`/`port`/`server_addr`/`server_port` builtins always available trusted/untrusted all templates; UNKNOWN/LOCAL/UNIX/UNSPEC empty/no addr replace. `real_ip_header proxy_protocol` trusted socket peer only updates remote_addr/binary_remote_addr/remote_port (auth subrequest/proxy ctx too); untrusted keeps peer/ignores realip headers; real_ip_recursive no effect for proxy_protocol.
 
+GRPC-01: `grpc_pass` locations may have files/error_page with `grpc_intercept_errors` (default off; effective error_page root/alias/server; status>=300 replaces grpc response incl headers/body/trailers dropped; 401 keeps WWW-Authenticate; off/unmatched unchanged). grpc_hide/pass header defaults/merge, ignore_headers stored no runtime X-Accel limitation; grpc_set_header resolved after access with vars/templates. grpc_bind/socket_keepalive via shared transport/keepalive; TLS config shared with proxy.
+
 ## Зависимости
 
 `config`, `reply`, `proxy`, `grpc`, `apps`, `acme`, `access`, `vars`.

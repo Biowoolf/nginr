@@ -1307,7 +1307,7 @@ fn parse_http(
                 )?;
             }
             Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
-                apply_grpc(name, args, &placed, &mut inherit.grpc, base)?;
+                apply_grpc(name, args, &placed, &mut inherit.grpc, base, &known, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
                 apply_app(name, args, &placed, &mut inherit.apps, &known)?;
@@ -2177,7 +2177,7 @@ fn parse_server(
                 apply_proxy(name, args, &placed, &mut draft, known, base, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
-                apply_grpc(name, args, &placed, &mut grpc_draft, base)?;
+                apply_grpc(name, args, &placed, &mut grpc_draft, base, known, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
                 apply_app(name, args, &placed, &mut apps_draft, known)?;
@@ -2494,7 +2494,15 @@ fn parse_location_block(
                 apply_proxy(name, args, &placed, &mut draft, script.known, base, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_grpc_directive(name) => {
-                apply_grpc(name, args, &placed, &mut grpc_draft, base)?;
+                apply_grpc(
+                    name,
+                    args,
+                    &placed,
+                    &mut grpc_draft,
+                    base,
+                    script.known,
+                    limits,
+                )?;
             }
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
                 apply_app(name, args, &placed, &mut apps_draft, script.known)?;
@@ -2639,11 +2647,6 @@ fn finish_server(
     } else {
         let mut locations = Vec::new();
         for location in server.locations {
-            let has_files = location.root.is_some()
-                || location.alias.is_some()
-                || location.index.is_some()
-                || location.try_files.is_some()
-                || location.error_page.is_some();
             if location.pass.is_some() && location.grpc.is_some() {
                 return Err(ConfigError::Invalid("grpc_pass вместе с proxy_pass".into()));
             }
@@ -2722,13 +2725,36 @@ fn finish_server(
                 continue;
             }
             if let Some(parsed) = location.grpc {
-                if has_files {
-                    return Err(ConfigError::Invalid("grpc_pass вместе с файлами".into()));
-                }
+                // grpc_intercept_errors использует ту же effective error_page
+                // (включая root/alias), что и proxy_intercept_errors. Файлы
+                // собираются как у прокси: собственные директивы location
+                // поверх унаследованных server-овых.
+                let (grpc_root, grpc_alias) = if location.alias.is_some() {
+                    (None, location.alias.clone())
+                } else {
+                    (location.root.clone().or_else(|| server.root.clone()), None)
+                };
+                let grpc_index = location.index.clone().or_else(|| server.index.clone());
+                let grpc_error_page = location
+                    .error_page
+                    .clone()
+                    .or_else(|| server.error_page.clone());
+                let grpc_own = file_args(
+                    &grpc_root,
+                    &grpc_alias,
+                    &grpc_index,
+                    &location.try_files,
+                    &grpc_error_page,
+                );
+                let grpc_files = if grpc_own.any() {
+                    Some(build_files(&grpc_own, server_files.as_ref())?)
+                } else {
+                    server_files.clone()
+                };
                 let grpc = build_grpc(parsed, &location.grpc_draft, upstreams)?;
                 locations.push(Location {
                     kind: location.kind,
-                    files: None,
+                    files: grpc_files,
                     proxy: None,
                     grpc: Some(grpc),
                     app: None,
@@ -2970,14 +2996,22 @@ fn parse_ssl_ciphers(
     args: &[String],
     placed: &Placed,
 ) -> Result<crate::tls::CipherPolicy, ConfigError> {
+    parse_tls12_ciphers("ssl_ciphers", args, placed)
+}
+
+fn parse_tls12_ciphers(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<crate::tls::CipherPolicy, ConfigError> {
     let [text] = args else {
-        return Err(placed.invalid(
-            "ssl_ciphers: одно двоеточийное значение (OpenSSL-выражения не принимаются)",
-        ));
+        return Err(placed.invalid(format!(
+            "{name}: одно двоеточийное значение (OpenSSL-выражения не принимаются)"
+        )));
     };
     if text.is_empty() {
         return Err(placed.invalid(format!(
-            "ssl_ciphers пуст; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}; DHE-имена {SSL_DHE_SHIM:?} только SHIM+WARN"
+            "{name} пуст; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}; DHE-имена {SSL_DHE_SHIM:?} только SHIM+WARN"
         )));
     }
     let mut suites = Vec::new();
@@ -2985,7 +3019,7 @@ fn parse_ssl_ciphers(
     for token in text.split(':') {
         if token.is_empty() {
             return Err(placed.invalid(format!(
-                "ssl_ciphers: пустой токен; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}"
+                "{name}: пустой токен; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}"
             )));
         }
         if let Some(suite) = ssl_cipher_suite(token) {
@@ -3001,12 +3035,12 @@ fn parse_ssl_ciphers(
             continue;
         }
         return Err(placed.invalid(format!(
-            "ssl_ciphers: неизвестный или неподдерживаемый набор {token}; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}; селекторы HIGH/DEFAULT/ALL, !/@/+/- и CBC/RC4/3DES не принимаются"
+            "{name}: неизвестный или неподдерживаемый набор {token}; допустимы только точные TLS1.2-имена: {SSL_CIPHER_ALLOWLIST}; селекторы HIGH/DEFAULT/ALL, !/@/+/- и CBC/RC4/3DES не принимаются"
         )));
     }
     if suites.is_empty() {
         return Err(placed.invalid(format!(
-            "ssl_ciphers: не осталось ни одного поддерживаемого TLS1.2-набора (DHE отсутствует в ring); допустимы: {SSL_CIPHER_ALLOWLIST}"
+            "{name}: не осталось ни одного поддерживаемого TLS1.2-набора (DHE отсутствует в ring); допустимы: {SSL_CIPHER_ALLOWLIST}"
         )));
     }
     Ok(crate::tls::CipherPolicy {
@@ -4872,10 +4906,14 @@ fn parse_cookie_flags_rule(
 }
 
 fn ssl_once(draft: &mut ProxyDraft, name: &str, placed: &Placed) -> Result<(), ConfigError> {
-    if draft.ssl_seen.iter().any(|item| item == name) {
+    seen_once(&mut draft.ssl_seen, name, placed)
+}
+
+fn seen_once(seen: &mut Vec<String>, name: &str, placed: &Placed) -> Result<(), ConfigError> {
+    if seen.iter().any(|item| item == name) {
         return Err(placed.invalid(format!("{name} повторяется")));
     }
-    draft.ssl_seen.push(name.to_string());
+    seen.push(name.to_string());
     Ok(())
 }
 
@@ -6125,6 +6163,10 @@ fn build_proxy(
             client_cert: draft.ssl_certificate.clone(),
             client_key: draft.ssl_certificate_key.clone(),
             session_reuse: draft.ssl_session_reuse.unwrap_or(true),
+            ciphers: None,
+            crl: None,
+            http2: false,
+            owner: crate::tls::TlsClientOwner::Proxy,
         })
         .map_err(ConfigError::Invalid)?;
         Some(Arc::new(profile))
@@ -6285,6 +6327,17 @@ struct GrpcDraft {
     headers: Vec<SetHeader>,
     headers_local: bool,
     hide: Vec<String>,
+    hide_local: bool,
+    pass_headers: Vec<String>,
+    pass_headers_local: bool,
+    ignore_headers: u32,
+    ignore_headers_local: bool,
+    intercept_errors: Option<bool>,
+    intercept_errors_local: bool,
+    bind: Option<Option<crate::proxy::ProxyBind>>,
+    bind_local: bool,
+    socket_keepalive: Option<bool>,
+    socket_keepalive_local: bool,
     connect: Option<Duration>,
     read: Option<Duration>,
     send: Option<Duration>,
@@ -6293,13 +6346,25 @@ struct GrpcDraft {
     next_non_idempotent: bool,
     server_name: Option<bool>,
     ssl_name: Option<String>,
+    ssl_name_template: Option<vars::Template>,
+    ssl_verify: Option<bool>,
     protocols: Option<(bool, bool)>,
+    protocols_local: bool,
     trusted: Option<PathBuf>,
+    certificate: Option<PathBuf>,
+    certificate_key: Option<PathBuf>,
+    crl: Option<PathBuf>,
+    ciphers: Option<crate::tls::CipherPolicy>,
+    session_reuse: Option<bool>,
+    /// `grpc_ssl_*`, уже заданные на этом уровне (duplicate error).
+    ssl_seen: Vec<String>,
 }
 
 struct ParsedGrpc {
     target: PassTarget,
     tls: bool,
+    /// Хост из `grpc_pass` — значение `grpc_ssl_name` по умолчанию, как в nginx.
+    default_name: String,
 }
 
 fn fresh_grpc() -> GrpcDraft {
@@ -6307,6 +6372,17 @@ fn fresh_grpc() -> GrpcDraft {
         headers: Vec::new(),
         headers_local: false,
         hide: Vec::new(),
+        hide_local: false,
+        pass_headers: Vec::new(),
+        pass_headers_local: false,
+        ignore_headers: 0,
+        ignore_headers_local: false,
+        intercept_errors: None,
+        intercept_errors_local: false,
+        bind: None,
+        bind_local: false,
+        socket_keepalive: None,
+        socket_keepalive_local: false,
         connect: None,
         read: None,
         send: None,
@@ -6315,14 +6391,31 @@ fn fresh_grpc() -> GrpcDraft {
         next_non_idempotent: false,
         server_name: None,
         ssl_name: None,
+        ssl_name_template: None,
+        ssl_verify: None,
         protocols: None,
+        protocols_local: false,
         trusted: None,
+        certificate: None,
+        certificate_key: None,
+        crl: None,
+        ciphers: None,
+        session_reuse: None,
+        ssl_seen: Vec::new(),
     }
 }
 
 fn child_grpc(parent: &GrpcDraft) -> GrpcDraft {
     let mut draft = parent.clone();
     draft.headers_local = false;
+    draft.hide_local = false;
+    draft.pass_headers_local = false;
+    draft.ignore_headers_local = false;
+    draft.intercept_errors_local = false;
+    draft.bind_local = false;
+    draft.socket_keepalive_local = false;
+    draft.ssl_seen.clear();
+    draft.protocols_local = false;
     draft
 }
 
@@ -6365,6 +6458,8 @@ fn apply_grpc(
     placed: &Placed,
     draft: &mut GrpcDraft,
     base: &Path,
+    known: &HashSet<String>,
+    limits: &mut Limits,
 ) -> Result<(), ConfigError> {
     match name {
         "grpc_set_header" => {
@@ -6374,7 +6469,27 @@ fn apply_grpc(
             if !header_token(&args[0]) {
                 return Err(placed.invalid("grpc_set_header: имя"));
             }
-            let value = header_val(name, &args[1], placed)?;
+            let text = &args[1];
+            if text
+                .bytes()
+                .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+            {
+                return Err(placed.invalid("grpc_set_header: перевод строки в значении"));
+            }
+            let (value, template) = match header_val(name, text, placed) {
+                Ok(value) => (value, None),
+                Err(legacy) => {
+                    // Переменные сверх legacy-набора — полноценный шаблон,
+                    // как у proxy_set_header; раскрывается в http.rs после
+                    // access-фазы (`auth_request_set` уже виден).
+                    if !text.contains('$') {
+                        return Err(legacy);
+                    }
+                    let template = vars::parse_template(text, false, known)
+                        .map_err(|message| placed.invalid(format!("grpc_set_header: {message}")))?;
+                    (HeaderVal::Literal(String::new()), Some(template))
+                }
+            };
             if !draft.headers_local {
                 draft.headers.clear();
                 draft.headers_local = true;
@@ -6382,7 +6497,7 @@ fn apply_grpc(
             draft.headers.push(SetHeader {
                 name: args[0].clone(),
                 value,
-                template: None,
+                template,
             });
         }
         "grpc_hide_header" => {
@@ -6390,7 +6505,78 @@ fn apply_grpc(
             if !header_token(&field) {
                 return Err(placed.invalid("grpc_hide_header: имя"));
             }
+            if !draft.hide_local {
+                draft.hide.clear();
+                draft.hide_local = true;
+            }
             draft.hide.push(field.to_ascii_lowercase());
+        }
+        "grpc_pass_header" => {
+            let field = one_string(args, placed)?;
+            if !header_token(&field) {
+                return Err(placed.invalid("grpc_pass_header: имя"));
+            }
+            if !draft.pass_headers_local {
+                draft.pass_headers.clear();
+                draft.pass_headers_local = true;
+            }
+            draft.pass_headers.push(field.to_ascii_lowercase());
+        }
+        "grpc_ignore_headers" => {
+            if args.is_empty() {
+                return Err(placed.invalid("grpc_ignore_headers: field ..."));
+            }
+            let mut mask = 0u32;
+            for arg in args {
+                // nginx grpc_ignore_headers использует тот же
+                // ngx_http_upstream_ignore_headers_masks, что и proxy.
+                let Some(bit) = crate::proxy::ignore_header_bit(arg) else {
+                    return Err(placed.invalid(format!("grpc_ignore_headers: {arg}")));
+                };
+                mask |= bit;
+            }
+            if !draft.ignore_headers_local {
+                draft.ignore_headers = 0;
+                draft.ignore_headers_local = true;
+            }
+            draft.ignore_headers |= mask;
+        }
+        "grpc_intercept_errors" => {
+            if draft.intercept_errors_local {
+                return Err(placed.invalid("grpc_intercept_errors: директива уже задана"));
+            }
+            draft.intercept_errors = Some(on_off(args, placed, name)?);
+            draft.intercept_errors_local = true;
+        }
+        "grpc_bind" => {
+            if draft.bind_local {
+                return Err(placed.invalid("grpc_bind: директива уже задана"));
+            }
+            if args.is_empty() {
+                return Err(placed.invalid("grpc_bind: адрес или off"));
+            }
+            if args[0] == "off" {
+                if args.len() != 1 {
+                    return Err(placed.invalid("grpc_bind: off без параметров"));
+                }
+                draft.bind = Some(None);
+            } else {
+                if args.len() > 1 {
+                    return Err(placed.invalid(format!(
+                        "grpc_bind: параметр {} не поддерживается (transparent, notransparent, accept_filter, ipv6only, freebind не реализованы)",
+                        args[1]
+                    )));
+                }
+                draft.bind = Some(Some(parse_literal_bind("grpc_bind", &args[0], placed)?));
+            }
+            draft.bind_local = true;
+        }
+        "grpc_socket_keepalive" => {
+            if draft.socket_keepalive_local {
+                return Err(placed.invalid("grpc_socket_keepalive: директива уже задана"));
+            }
+            draft.socket_keepalive = Some(on_off(args, placed, name)?);
+            draft.socket_keepalive_local = true;
         }
         "grpc_connect_timeout" => {
             draft.connect = Some(proxy_time(name, args, placed)?);
@@ -6403,44 +6589,97 @@ fn apply_grpc(
         }
         "grpc_next_upstream" => parse_grpc_next(args, placed, draft)?,
         "grpc_ssl_server_name" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
             draft.server_name = Some(on_off(args, placed, name)?);
         }
         "grpc_ssl_name" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
             let value = one_string(args, placed)?;
             if value.contains('$') {
-                return Err(placed.invalid("grpc_ssl_name: ещё не принимается"));
+                let template = vars::parse_template(&value, false, known)
+                    .map_err(|message| placed.invalid(format!("grpc_ssl_name: {message}")))?;
+                draft.ssl_name = None;
+                draft.ssl_name_template = Some(template);
+            } else {
+                if !crate::tls::valid_client_name(&value) {
+                    return Err(placed
+                        .invalid("grpc_ssl_name: только DNS-имя или IP без порта, схемы, пути"));
+                }
+                draft.ssl_name = Some(value);
+                draft.ssl_name_template = None;
             }
-            if value.is_empty() || value.contains(['/', '\\', ' ', '\r', '\n']) {
-                return Err(placed.invalid("grpc_ssl_name"));
-            }
-            draft.ssl_name = Some(value);
         }
         "grpc_ssl_protocols" => {
-            draft.protocols = Some(parse_protocols(args, placed)?);
+            // ngx_conf_set_bitmask_slot: повторы на одном уровне OR-ятся,
+            // первая локальная директива заменяет унаследованную маску.
+            let (tls12, tls13) = parse_protocols(args, placed)?;
+            if !draft.protocols_local {
+                draft.protocols = Some((false, false));
+                draft.protocols_local = true;
+            }
+            let current = draft.protocols.unwrap_or((false, false));
+            draft.protocols = Some((current.0 || tls12, current.1 || tls13));
         }
         "grpc_ssl_trusted_certificate" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
             let text = one_string(args, placed)?;
             reject_var_path(&text, placed, name)?;
             draft.trusted = Some(config_file(base, &text, placed, name)?);
         }
         "grpc_ssl_verify" => {
-            if !on_off(args, placed, name)? {
-                return Err(placed.invalid("grpc_ssl_verify off не принимается"));
+            seen_once(&mut draft.ssl_seen, name, placed)?;
+            let value = on_off(args, placed, name)?;
+            draft.ssl_verify = Some(value);
+            if !value {
+                limits.warnings.insert(
+                    "grpc_ssl_verify off: проверка TLS-сертификата upstream отключена (небезопасно)"
+                        .to_string(),
+                );
             }
         }
-        "grpc_bind"
-        | "grpc_intercept_errors"
-        | "grpc_ignore_headers"
-        | "grpc_pass_header"
-        | "grpc_ssl_certificate"
-        | "grpc_ssl_certificate_key"
-        | "grpc_ssl_ciphers"
-        | "grpc_ssl_crl"
-        | "grpc_ssl_password_file"
-        | "grpc_ssl_session_reuse"
-        | "grpc_ssl_verify_depth"
-        | "grpc_socket_keepalive"
-        | "grpc_allow_upstream"
+        "grpc_ssl_certificate" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            draft.certificate = Some(config_file(base, &text, placed, name)?);
+        }
+        "grpc_ssl_certificate_key" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            draft.certificate_key = Some(config_file(base, &text, placed, name)?);
+        }
+        "grpc_ssl_crl" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            draft.crl = Some(config_file(base, &text, placed, name)?);
+        }
+        "grpc_ssl_ciphers" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
+            let policy = parse_tls12_ciphers("grpc_ssl_ciphers", args, placed)?;
+            for skipped in &policy.skipped_dhe {
+                limits.warnings.insert(format!(
+                    "grpc_ssl_ciphers: {skipped} не поддерживается (DHE отсутствует в ring) и пропущен"
+                ));
+            }
+            draft.ciphers = Some(policy);
+        }
+        "grpc_ssl_session_reuse" => {
+            seen_once(&mut draft.ssl_seen, name, placed)?;
+            draft.session_reuse = Some(on_off(args, placed, name)?);
+        }
+        "grpc_ssl_verify_depth" => {
+            return Err(placed.invalid(
+                "grpc_ssl_verify_depth не поддерживается: rustls не настраивает глубину проверки цепочки",
+            ));
+        }
+        "grpc_ssl_password_file" => {
+            return Err(placed.invalid(
+                "grpc_ssl_password_file не поддерживается: зашифрованные ключи rustls/ring не читает",
+            ));
+        }
+        "grpc_allow_upstream"
         | "grpc_bind_dynamic"
         | "grpc_request_dynamic"
         | "grpc_ssl_key_log" => {
@@ -6498,6 +6737,19 @@ fn parse_grpc_pass(args: &[String], placed: &Placed) -> Result<ParsedGrpc, Confi
         return Err(placed.invalid("grpc_pass: адрес"));
     }
     let default_port = if tls { 443 } else { 80 };
+    let default_name = if let Some(after) = rest.strip_prefix('[') {
+        after.split(']').next().unwrap_or("").to_string()
+    } else if rest.parse::<IpAddr>().is_ok() {
+        rest.to_string()
+    } else if let Some((host, port)) = rest.rsplit_once(':') {
+        if port.parse::<u16>().is_ok() {
+            host.to_string()
+        } else {
+            rest.to_string()
+        }
+    } else {
+        rest.to_string()
+    };
     let target = if let Ok(addr) = socket_with_port(rest, default_port) {
         PassTarget::Addr(addr)
     } else if upstream_name(rest) {
@@ -6505,7 +6757,11 @@ fn parse_grpc_pass(args: &[String], placed: &Placed) -> Result<ParsedGrpc, Confi
     } else {
         return Err(placed.invalid("grpc_pass: адрес или upstream"));
     };
-    Ok(ParsedGrpc { target, tls })
+    Ok(ParsedGrpc {
+        target,
+        tls,
+        default_name,
+    })
 }
 
 fn build_grpc(
@@ -6530,6 +6786,44 @@ fn build_grpc(
     };
     let (tls12, tls13) = draft.protocols.unwrap_or((true, true));
     let seconds = Duration::from_secs(60);
+    if parsed.tls {
+        if draft.certificate.is_some() != draft.certificate_key.is_some() {
+            return Err(ConfigError::Invalid(
+                "grpc_ssl_certificate и grpc_ssl_certificate_key задаются только вместе".into(),
+            ));
+        }
+        let verify = draft.ssl_verify.unwrap_or(true);
+        if !verify && draft.trusted.is_some() {
+            return Err(ConfigError::Invalid(
+                "grpc_ssl_trusted_certificate несовместим с grpc_ssl_verify off".into(),
+            ));
+        }
+        if !verify && draft.crl.is_some() {
+            return Err(ConfigError::Invalid(
+                "grpc_ssl_crl несовместим с grpc_ssl_verify off".into(),
+            ));
+        }
+    }
+    // ngx_http_upstream_hide_headers_hash: дефолтный grpc-список плюс явные
+    // grpc_hide_header, после чего grpc_pass_header убирает имя из итогового
+    // хеша (в nginx pass сильнее hide, в том числе для явного hide).
+    let mut hide: Vec<String> = crate::grpc::DEFAULT_HIDE_HEADERS
+        .iter()
+        .map(|field| (*field).to_string())
+        .collect();
+    for field in &draft.hide {
+        if !hide.iter().any(|hidden| hidden.eq_ignore_ascii_case(field)) {
+            hide.push(field.clone());
+        }
+    }
+    if !draft.pass_headers.is_empty() {
+        hide.retain(|field| {
+            !draft
+                .pass_headers
+                .iter()
+                .any(|passed| passed.eq_ignore_ascii_case(field))
+        });
+    }
     crate::grpc::open(crate::grpc::Spec {
         addrs,
         tls: parsed.tls,
@@ -6538,8 +6832,20 @@ fn build_grpc(
         tls13,
         server_name: draft.server_name.unwrap_or(false),
         name: draft.ssl_name.clone(),
+        default_name: Some(parsed.default_name),
+        name_template: draft.ssl_name_template.clone(),
+        verify: draft.ssl_verify,
+        client_cert: draft.certificate.clone(),
+        client_key: draft.certificate_key.clone(),
+        crl: draft.crl.clone(),
+        ciphers: draft.ciphers.clone(),
+        session_reuse: draft.session_reuse,
         headers: draft.headers.clone(),
-        hide: draft.hide.clone(),
+        hide,
+        ignore_headers: draft.ignore_headers,
+        intercept_errors: draft.intercept_errors.unwrap_or(false),
+        bind: draft.bind.flatten(),
+        socket_keepalive: draft.socket_keepalive.unwrap_or(false),
         connect_timeout: draft.connect.unwrap_or(seconds),
         read_timeout: draft.read.unwrap_or(seconds),
         send_timeout: draft.send.unwrap_or(seconds),

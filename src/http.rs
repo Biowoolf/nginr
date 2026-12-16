@@ -2589,6 +2589,25 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                 Ok(request) => request,
                 Err(response) => return finish(response, reply, true, guard, &req),
             };
+            // `grpc_set_header`/`grpc_ssl_name` с переменными раскрываются
+            // после access-фазы, как и proxy_set_header у HTTP-прокси.
+            let resolved_grpc;
+            let grpc: &crate::grpc::Grpc = match grpc.resolve_request(&mut req) {
+                Ok(Some(resolved)) => {
+                    resolved_grpc = resolved;
+                    &resolved_grpc
+                }
+                Ok(None) => grpc,
+                Err(()) => {
+                    return finish(
+                        text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                        reply,
+                        false,
+                        guard,
+                        &req,
+                    )
+                }
+            };
             let response = crate::grpc::forward(
                 request,
                 grpc,
@@ -2599,6 +2618,30 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                 },
             )
             .await;
+            // GRPC-01: как proxy_intercept_errors/fastcgi_intercept_errors —
+            // только при enable+совпадении error_page для HTTP-статуса >=300;
+            // исходный gRPC-ответ (заголовки/тело/трейлеры) отбрасывается.
+            // gRPC-ошибки с HTTP 200 и grpc-status в трейлерах не перехватываются.
+            if grpc.intercept_errors {
+                let status = response.status();
+                if status.as_u16() >= 300 {
+                    if let Some(files) = &location.files {
+                        if files.error_page.contains_key(&status.as_u16()) {
+                            let head = ask.method == Method::HEAD;
+                            let mut page =
+                                error_response(files, status, head, &reply, &ask.headers).await;
+                            // nginx переносит WWW-Authenticate перехваченного 401.
+                            if status == StatusCode::UNAUTHORIZED {
+                                for value in response.headers().get_all(header::WWW_AUTHENTICATE) {
+                                    page.headers_mut()
+                                        .append(header::WWW_AUTHENTICATE, value.clone());
+                                }
+                            }
+                            return finish(page, reply, false, guard, &req);
+                        }
+                    }
+                }
+            }
             return finish(response, reply, true, guard, &req);
         }
         if let Some(app) = &location.app {

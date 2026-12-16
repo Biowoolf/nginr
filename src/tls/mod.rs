@@ -6,7 +6,8 @@ mod session;
 mod tests;
 
 pub(crate) use client::{
-    build_client_profile, valid_client_name, ClientTlsRequest, TlsClientProfile,
+    build_client_config, build_client_profile, valid_client_name, ClientTlsRequest, TlsClientOwner,
+    TlsClientProfile,
 };
 pub(crate) use quic::quic_rustls;
 pub(crate) use server::{certified_from_pem, CertSlots};

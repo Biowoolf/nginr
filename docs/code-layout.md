@@ -134,12 +134,12 @@
 |---|---|---|
 | [mod.rs](../src/grpc/mod.rs) | Документация, объявления подмодулей, реэкспорт `PoolSnapshot`; `Grpc`, `Spec`, `Ctx`, `open` и `forward` — публичный API, сборка TLS-профиля gRPC и перебор адресов с ретраями. | 203 |
 | [pool.rs](../src/grpc/pool.rs) | `GrpcPool`/`AddrPool`: аренда и повторное использование HTTP/2-соединений, поколения, idle TTL, evict, счётчики и гистограммы пула. | 365 |
-| [transport.rs](../src/grpc/transport.rs) | `TlsUp`, TCP/TLS-подключение, HTTP/2 handshake и проверка живости, `Io`/`Watched` (AsyncRead/AsyncWrite), загрузка корней и клиентский TLS-конфиг gRPC. | 273 |
+| [transport.rs](../src/grpc/transport.rs) | `TlsUp`, TCP/TLS-подключение, HTTP/2 handshake/проверка живости, `Io`/`Watched`; GRPC-01 bind/socket_keepalive through connect_upstream, TLS через shared `tls::client::build_client_config`. | 251 |
 | [metadata.rs](../src/grpc/metadata.rs) | Заголовки и метаданные: `Ask`, `request_target`/`upstream_uri`, исходящие заголовки и `SetHeader`, `strip`/hop-by-hop, `content_length`, `grpc-status`, сборка ответа клиенту. | 232 |
 | [body.rs](../src/grpc/body.rs) | Потоковые тела: `ReqBody` с лимитом, таймаутом и replay-буфером, `UpBody` с трейлерами/таймаутом и трассировкой, `Share` для повтора. | 323 |
 | [attempt.rs](../src/grpc/attempt.rs) | Одна попытка `try_one`: `Fail`/`Miss`, классификация неуспеха, `status_of`/`may_retry`, `fail_from`/`settle`. | 225 |
 | [spans.rs](../src/grpc/spans.rs) | Наблюдаемость: `TraceOutcome`, `finish_span`, `phase_span*`, `outcome_for_fail`, классификация ошибок TLS/HTTP/2 и `record_reset`. | 102 |
-| [tests.rs](../src/grpc/tests.rs) | Модульные тесты gRPC (сценарии и количество перенесены из старого файла). | 2 422 |
+| [tests.rs](../src/grpc/tests.rs) | Модульные тесты gRPC (44 tests: базовые + GRPC-01 parser/bind/SO_KEEPALIVE/intercept/default hide-hide-pass/set_header vars/mTLS/verify off/SNI/dynamic ssl_name/CRL/cipher/session/default ssl_name). | 3 275 |
 
 ## Каталог `tls/`
 
@@ -152,7 +152,7 @@
 | [mod.rs](../src/tls/mod.rs) | Документация, объявления подмодулей, реэкспорты; общие типы политики (`ClientVerify`, `CipherPolicy`, `Curve*`, `Session*`), `TlsSetup`, `TlsRequest`, `Identity`, `ring_provider`, `build*`, `version_name`/`alpn_name`. | 229 |
 | [server.rs](../src/tls/server.rs) | Серверный `ServerConfig`: `finish`, `CertSlots`/`NamedCerts` (SNI-resolver), `server_provider` (ciphers/curves), `build_client_verifier` (mTLS/CRL), загрузка PEM-сертификатов/ключей/корней/CRL. | 313 |
 | [session.rs](../src/tls/session.rs) | Сессии: `TtlSessionStore`/`TtlCache`, `NoTickets`, `policy_fingerprint`, `shared_session_store`, `apply_sessions` (TTL, shared-зоны, tickets). | 367 |
-| [client.rs](../src/tls/client.rs) | Клиентский профиль HTTPS-апстрима/gRPC: `ClientTlsRequest`, `TlsClientProfile`, `valid_client_name`, `build_client_profile`, `NoCertificateVerification`. | 177 |
+| [client.rs](../src/tls/client.rs) | Клиентский профиль proxy+gRPC: `ClientTlsRequest`, `TlsClientProfile`, `build_client_config`, `build_client_profile`, `valid_client_name`, `NoCertificateVerification`; GRPC-01 mTLS/CRL WebPkiServerVerifier with_crls/ciphers TLS1.2 rustls allowlist/verify off warning/session reuse/SNI/name variables. | 273 |
 | [quic.rs](../src/tls/quic.rs) | `quic_rustls`: `ServerConfig` только TLSv1.3 и ALPN `h3` поверх серверного профиля. | 24 |
 | [tests.rs](../src/tls/tests.rs) | Модульные тесты TLS (сценарии и количество перенесены из старого файла). | 1 119 |
 

@@ -163,7 +163,6 @@ pub(super) fn to_client(
         timeout: grpc.read_timeout,
         sleep: None,
         trailers: http2,
-        hide: grpc.hide.clone(),
         trace,
         body_timer: crate::metrics::PhaseTimer::start(crate::metrics::HistogramKind::GrpcBody),
     }

@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// Какой модуль nginx собирает клиентский TLS-профиль. От этого зависят
+/// имена директив в диагностике (`proxy_ssl_*` / `grpc_ssl_*`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TlsClientOwner {
+    Proxy,
+    Grpc,
+}
+
+impl TlsClientOwner {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy_ssl",
+            Self::Grpc => "grpc_ssl",
+        }
+    }
+}
+
 /// Запрос на сборку неизменяемого TLS-профиля обычного HTTP/1.1 upstream.
 pub(crate) struct ClientTlsRequest {
     /// Эффективное TLS-имя: `proxy_ssl_name` или логический proxy host/имя
@@ -19,6 +36,13 @@ pub(crate) struct ClientTlsRequest {
     pub client_key: Option<PathBuf>,
     /// `proxy_ssl_session_reuse` (TLS resumption, не HTTP keepalive).
     pub session_reuse: bool,
+    /// Точный TLS1.2-allowlist из `*_ssl_ciphers`; TLS1.3-наборы не сужаются.
+    pub ciphers: Option<CipherPolicy>,
+    /// `*_ssl_crl`: PEM-список или один DER-encoded CRL (только при verify on).
+    pub crl: Option<PathBuf>,
+    /// ALPN `h2` для gRPC, иначе `http/1.1` для обычного прокси.
+    pub http2: bool,
+    pub owner: TlsClientOwner,
 }
 
 /// Один раз собранный при загрузке конфига профиль TLS-клиента. `ClientConfig`
@@ -54,37 +78,112 @@ pub(crate) fn valid_client_name(text: &str) -> bool {
 }
 
 pub(crate) fn build_client_profile(request: ClientTlsRequest) -> Result<TlsClientProfile, String> {
+    let name = ServerName::try_from(request.name.clone()).map_err(|_| {
+        format!(
+            "{}_name: {:?} не DNS-имя и не IP",
+            request.owner.prefix(),
+            request.name
+        )
+    })?;
+    let name_label = name.to_str().into_owned();
+    let verify = request.verify;
+    let mtls = request.client_cert.is_some();
+    let config = build_client_config(&request)?;
+    let id = NEXT_CLIENT_PROFILE_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(TlsClientProfile {
+        config: Arc::new(config),
+        name,
+        name_label,
+        verify,
+        mtls,
+        id,
+    })
+}
+
+/// Общий конструктор rustls-конфигурации для HTTP-прокси и gRPC. Имя
+/// проверяемого сервера здесь не фиксируется: gRPC раскрывает
+/// `grpc_ssl_name` на каждый запрос, а профиль прокси хранит имя отдельно.
+pub(crate) fn build_client_config(request: &ClientTlsRequest) -> Result<ClientConfig, String> {
+    let prefix = request.owner.prefix();
     if request.client_cert.is_some() != request.client_key.is_some() {
-        return Err(
-            "proxy_ssl_certificate и proxy_ssl_certificate_key задаются только вместе".into(),
-        );
+        return Err(format!(
+            "{prefix}_certificate и {prefix}_certificate_key задаются только вместе"
+        ));
     }
     if !request.verify && request.trusted.is_some() {
-        return Err("proxy_ssl_trusted_certificate несовместим с proxy_ssl_verify off".into());
+        return Err(format!(
+            "{prefix}_trusted_certificate несовместим с {prefix}_verify off"
+        ));
+    }
+    if !request.verify && request.crl.is_some() {
+        return Err(format!("{prefix}_crl несовместим с {prefix}_verify off"));
     }
     let versions: &[&SupportedProtocolVersion] = match (request.tls12, request.tls13) {
         (true, true) => &[&TLS12, &TLS13],
         (true, false) => &[&TLS12],
         (false, true) => &[&TLS13],
-        (false, false) => return Err("proxy_ssl_protocols пуст".into()),
+        (false, false) => return Err(format!("{prefix}_protocols пуст")),
     };
-    let name = ServerName::try_from(request.name.clone())
-        .map_err(|_| format!("proxy_ssl_name: {:?} не DNS-имя и не IP", request.name))?;
-    let name_label = name.to_str().into_owned();
     let provider = ring_provider();
+    let provider = match &request.ciphers {
+        Some(policy) => {
+            let mut selected = (*provider).clone();
+            let mut suites: Vec<_> = provider
+                .cipher_suites
+                .iter()
+                .filter(|suite| suite.version() == &TLS13)
+                .copied()
+                .collect();
+            for wanted in &policy.suites {
+                let found = provider
+                    .cipher_suites
+                    .iter()
+                    .find(|suite| suite.suite() == *wanted && suite.version() == &TLS12)
+                    .copied()
+                    .ok_or_else(|| format!("{prefix}_ciphers: {wanted:?} отсутствует в ring"))?;
+                if !suites.contains(&found) {
+                    suites.push(found);
+                }
+            }
+            if suites.iter().all(|suite| suite.version() != &TLS12) {
+                return Err(format!(
+                    "{prefix}_ciphers не оставил ни одного TLS1.2-набора"
+                ));
+            }
+            selected.cipher_suites = suites;
+            Arc::new(selected)
+        }
+        None => provider,
+    };
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
-        .map_err(|_| "proxy_ssl_protocols не поддерживаются".to_string())?;
+        .map_err(|_| format!("{prefix}_protocols не поддерживаются"))?;
     let builder = if request.verify {
         let roots = match &request.trusted {
-            Some(path) => client_roots_named(path, "proxy_ssl_trusted_certificate")?,
+            Some(path) => client_roots_named(path, &format!("{prefix}_trusted_certificate"))?,
             None => {
                 let mut roots = RootCertStore::empty();
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                 roots
             }
         };
-        builder.with_root_certificates(roots)
+        match &request.crl {
+            Some(path) => {
+                let crls = load_crls_named(path, &format!("{prefix}_crl"))?;
+                let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    Arc::clone(&provider),
+                )
+                .with_crls(crls)
+                // fail-closed: как и для клиентских сертификатов на сервере,
+                // просроченная CRL отвергается.
+                .enforce_revocation_expiration()
+                .build()
+                .map_err(|_| format!("{prefix}_crl не принят"))?;
+                builder.with_webpki_verifier(verifier)
+            }
+            None => builder.with_root_certificates(roots),
+        }
     } else {
         builder
             .dangerous()
@@ -92,31 +191,28 @@ pub(crate) fn build_client_profile(request: ClientTlsRequest) -> Result<TlsClien
                 &provider,
             ))))
     };
-    let mtls = request.client_cert.is_some();
     let mut config = match (&request.client_cert, &request.client_key) {
         (Some(cert), Some(key)) => {
-            let certs = load_certs(cert, "proxy_ssl_certificate")?;
-            let key = load_key(key, "proxy_ssl_certificate_key")?;
+            let certs = load_certs(cert, &format!("{prefix}_certificate"))?;
+            let key = load_key(key, &format!("{prefix}_certificate_key"))?;
             builder.with_client_auth_cert(certs, key).map_err(|_| {
-                "proxy_ssl_certificate/proxy_ssl_certificate_key: сертификат и ключ не совпадают или не приняты".to_string()
+                format!(
+                    "{prefix}_certificate/{prefix}_certificate_key: сертификат и ключ не совпадают или не приняты"
+                )
             })?
         }
         _ => builder.with_no_client_auth(),
     };
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = if request.http2 {
+        vec![b"h2".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     config.enable_sni = request.server_name;
     if !request.session_reuse {
         config.resumption = Resumption::disabled();
     }
-    let id = NEXT_CLIENT_PROFILE_ID.fetch_add(1, Ordering::Relaxed);
-    Ok(TlsClientProfile {
-        config: Arc::new(config),
-        name,
-        name_label,
-        verify: request.verify,
-        mtls,
-        id,
-    })
+    Ok(config)
 }
 
 /// `proxy_ssl_verify off`: принимает любой сертификат (без проверки цепочки,

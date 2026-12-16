@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,18 +36,29 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::client::ClientConfig;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::version::{TLS12, TLS13};
-use rustls::RootCertStore;
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout, Sleep};
 use tokio_rustls::TlsConnector;
 
 use crate::http::{text_response, RespBody};
-use crate::proxy::{HeaderVal, SetHeader};
+use crate::proxy::{HeaderVal, ProxyBind, SetHeader};
 use crate::trace::{self, Span, SpanKind, TraceContext};
+use crate::vars::Template;
+
+/// Заголовки, которые nginx не отдаёт клиенту по умолчанию для gRPC
+/// (`ngx_http_grpc_hide_headers`). В отличие от прокси здесь нет `X-Pad`;
+/// `grpc_pass_header` убирает имя из этого списка.
+pub(crate) const DEFAULT_HIDE_HEADERS: &[&str] = &[
+    "date",
+    "server",
+    "x-accel-expires",
+    "x-accel-redirect",
+    "x-accel-limit-rate",
+    "x-accel-buffering",
+    "x-accel-charset",
+];
 
 /// Прокси gRPC одного location. Тело запроса и ответ идут потоком.
 #[derive(Clone)]
@@ -56,6 +67,19 @@ pub struct Grpc {
     tls: Option<TlsUp>,
     headers: Vec<SetHeader>,
     hide: Vec<String>,
+    /// Битовая маска `grpc_ignore_headers` (`proxy::IGNORE_*`), как в nginx.
+    /// Ответный путь gRPC в nginr пока не обрабатывает X-Accel-Redirect и
+    /// X-Accel-Charset, поэтому маска только хранится и диагностируется.
+    pub ignore_headers: u32,
+    /// `grpc_intercept_errors on` (по умолчанию off).
+    pub intercept_errors: bool,
+    /// `grpc_bind`: статический локальный адрес для новых TCP-соединений.
+    bind: Option<ProxyBind>,
+    /// `grpc_socket_keepalive on` (по умолчанию off): SO_KEEPALIVE на новых
+    /// TCP-соединениях, общий helper с `proxy_bind`/`proxy_socket_keepalive`.
+    socket_keepalive: bool,
+    /// `grpc_ssl_name` с переменными: раскрывается на каждый запрос.
+    name_template: Option<Template>,
     connect_timeout: Duration,
     read_timeout: Duration,
     send_timeout: Duration,
@@ -93,6 +117,36 @@ impl Grpc {
     pub(crate) fn addrs_count(&self) -> usize {
         self.addrs.len()
     }
+
+    /// Раскрыть шаблонные `grpc_set_header` и `grpc_ssl_name` после access-фазы.
+    /// Возвращает `None`, если раскрывать нечего. Ошибка раскрытия — как у
+    /// прокси: запрос получает 500.
+    pub(crate) fn resolve_request(
+        &self,
+        req: &mut crate::vars::Req<'_>,
+    ) -> Result<Option<Grpc>, ()> {
+        let needs_headers = self.headers.iter().any(|set| set.template.is_some());
+        let needs_name = self.name_template.is_some() && self.tls.is_some();
+        if !needs_headers && !needs_name {
+            return Ok(None);
+        }
+        let mut resolved = self.clone();
+        if let Some(template) = &self.name_template {
+            let value = req.expand(template)?;
+            if let Some(tls) = resolved.tls.as_mut() {
+                tls.name = Some(value);
+            }
+            resolved.name_template = None;
+        }
+        for set in &mut resolved.headers {
+            if let Some(template) = &set.template {
+                let text = req.expand(template)?;
+                set.value = HeaderVal::Literal(text);
+                set.template = None;
+            }
+        }
+        Ok(Some(resolved))
+    }
 }
 
 pub(crate) struct Spec {
@@ -103,8 +157,21 @@ pub(crate) struct Spec {
     pub tls13: bool,
     pub server_name: bool,
     pub name: Option<String>,
+    /// Имя из `grpc_pass` для проверки сертификата, если `grpc_ssl_name` не задан.
+    pub default_name: Option<String>,
+    pub name_template: Option<Template>,
+    pub verify: Option<bool>,
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
+    pub crl: Option<PathBuf>,
+    pub ciphers: Option<crate::tls::CipherPolicy>,
+    pub session_reuse: Option<bool>,
     pub headers: Vec<SetHeader>,
     pub hide: Vec<String>,
+    pub ignore_headers: u32,
+    pub intercept_errors: bool,
+    pub bind: Option<ProxyBind>,
+    pub socket_keepalive: bool,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub send_timeout: Duration,
@@ -121,16 +188,16 @@ pub(crate) struct Ctx {
 
 pub(crate) fn open(spec: Spec) -> Result<Grpc, String> {
     let tls = if spec.tls {
-        let path = spec
-            .trusted
-            .as_ref()
-            .ok_or_else(|| "grpcs без grpc_ssl_trusted_certificate".to_string())?;
-        let roots = load_roots(path)?;
-        let config = client_config(roots, spec.tls12, spec.tls13)?;
+        let verify = spec.verify.unwrap_or(true);
+        if verify && spec.trusted.is_none() {
+            return Err("grpcs без grpc_ssl_trusted_certificate".to_string());
+        }
+        let config = client_config(&spec, verify)?;
         Some(TlsUp {
             config: Arc::new(config),
             server_name: spec.server_name,
             name: spec.name,
+            default_name: spec.default_name,
         })
     } else {
         None
@@ -140,6 +207,11 @@ pub(crate) fn open(spec: Spec) -> Result<Grpc, String> {
         tls,
         headers: spec.headers,
         hide: spec.hide,
+        ignore_headers: spec.ignore_headers,
+        intercept_errors: spec.intercept_errors,
+        bind: spec.bind,
+        socket_keepalive: spec.socket_keepalive,
+        name_template: spec.name_template,
         connect_timeout: spec.connect_timeout,
         read_timeout: spec.read_timeout,
         send_timeout: spec.send_timeout,

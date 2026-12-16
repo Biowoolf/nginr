@@ -180,7 +180,6 @@ pub(super) struct UpBody {
     pub(super) timeout: Duration,
     pub(super) sleep: Option<Pin<Box<Sleep>>>,
     pub(super) trailers: bool,
-    pub(super) hide: Vec<String>,
     pub(super) trace: Option<GrpcBodyTrace>,
     /// Гистограмма `grpc_body_duration_ms`; стартует на заголовках ответа.
     pub(super) body_timer: crate::metrics::PhaseTimer,
@@ -302,19 +301,14 @@ impl Body for UpBody {
                             this.body_timer.finish();
                             return Poll::Ready(None);
                         }
-                        let clean = strip(&trailers, &this.hide);
-                        if clean.is_empty() {
-                            if let Some(trace) = this.trace.as_mut() {
-                                trace.complete(None);
-                            }
-                            this.body_timer.finish();
-                            return Poll::Ready(None);
-                        }
                         if let Some(trace) = this.trace.as_mut() {
                             trace.complete(None);
                         }
                         this.body_timer.finish();
-                        return Poll::Ready(Some(Ok(Frame::trailers(clean))));
+                        // nginx: trailer fields received from a gRPC server are
+                        // passed to a client as is, without interpretation
+                        // (`grpc_hide_header` applies only to response headers).
+                        return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
                     }
                 }
             }

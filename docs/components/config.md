@@ -33,6 +33,8 @@ MEMCACHED-01 model: `memcached_gzip_flag` decimal u32 bitmask default0; `memcach
 
 EDGE-REALIP-01 model: HTTP listen ... proxy_protocol accepted for plain HTTP and http2 (H2c); ssl|quic|http3+proxy_protocol explicit reject; Unix listen unavailable; same address repeated listens differing proxy_protocol config error; each Endpoint independent; Config.proxy_protocol first listener. `real_ip_header proxy_protocol` accepted; real_ip_recursive no effect for proxy_protocol. Standalone proxy_protocol on; reject.
 
+GRPC-01 parser/config: grpc_bind static literal/off; grpc_socket_keepalive on|off; grpc_intercept_errors default off; grpc_hide_header/grpc_pass_header merge defaults (Date,Server,X-Accel-Expires/Redirect/Limit-Rate/Buffering/Charset; no X-Pad)+explicit/pass stronger; grpc_ignore_headers full9-name mask repeats OR/first local replaces inherited (stored, runtime none); grpc_set_header full vars/templates after access; grpc_ssl_certificate/key, grpc_ssl_crl, grpc_ssl_ciphers exact rustls TLS1.2 allowlist (DHE shim warn), grpc_ssl_verify default on/off allowed warning, session_reuse, grpc_ssl_name vars, grpc_ssl_server_name; verify_depth/password_file explicit reject.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

@@ -267,13 +267,20 @@ pub(super) fn client_roots_named(path: &Path, name: &str) -> Result<RootCertStor
 }
 
 pub(super) fn load_crls(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
-    let bytes = read_limited(path, "ssl_crl")?;
+    load_crls_named(path, "ssl_crl")
+}
+
+pub(super) fn load_crls_named(
+    path: &Path,
+    name: &str,
+) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
+    let bytes = read_limited(path, name)?;
     if bytes.is_empty() {
-        return Err(format!("ssl_crl пуст: {}", path.display()));
+        return Err(format!("{name} пуст: {}", path.display()));
     }
     let pem = CertificateRevocationListDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| format!("ssl_crl не разобран: {}", path.display()))?;
+        .map_err(|_| format!("{name} не разобран: {}", path.display()))?;
     if !pem.is_empty() {
         return Ok(pem);
     }
