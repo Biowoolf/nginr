@@ -759,6 +759,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
     let mut stream_body = None;
     let mut mail_body = None;
     let mut main_error_log: Option<ErrorLog> = None;
+    let mut main_error_log_own = false;
     for stmt in stmts {
         let placed = place_of(&stmt);
         match stmt {
@@ -767,7 +768,13 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
                 Limits::set(&mut limits.shutdown_timeout, value, &placed, &name)?;
             }
             Stmt::Dir { name, args, .. } if name == "error_log" => {
-                apply_error_log(&args, &placed, &mut limits, &mut main_error_log)?;
+                apply_error_log(
+                    &args,
+                    &placed,
+                    &mut limits,
+                    &mut main_error_log,
+                    &mut main_error_log_own,
+                )?;
             }
             Stmt::Block {
                 name, args, body, ..
@@ -1070,7 +1077,7 @@ fn apply_access_log(
         return Ok(());
     }
     let syslog = if args[0].starts_with("syslog:") {
-        Some(syslog_access_sink(&args[0], placed)?)
+        Some(parse_syslog_sink(&args[0], placed, "access_log")?)
     } else {
         None
     };
@@ -1208,7 +1215,12 @@ fn push_access_log_sink(draft: &mut ReplyDraft, sink: AccessLogSink) {
 /// `server` обязателен; `server`/`facility`/`severity`/`tag` не повторяются;
 /// `nohostname` можно повторять. Никаких `nofail`/`escape`/TCP у nginx нет —
 /// это неизвестные параметры.
-fn syslog_access_sink(spec: &str, placed: &Placed) -> Result<Arc<SyslogSink>, ConfigError> {
+fn parse_syslog_sink(
+    spec: &str,
+    placed: &Placed,
+    directive: &str,
+) -> Result<Arc<SyslogSink>, ConfigError> {
+    let invalid = |message: String| placed.invalid(format!("{directive}: {message}"));
     let body = &spec["syslog:".len()..];
     let mut server: Option<SyslogServer> = None;
     let mut facility: Option<u8> = None;
@@ -1218,58 +1230,53 @@ fn syslog_access_sink(spec: &str, placed: &Placed) -> Result<Arc<SyslogSink>, Co
     for item in body.split(',') {
         if let Some(value) = item.strip_prefix("server=") {
             if server.is_some() {
-                return Err(placed.invalid("access_log: duplicate syslog \"server\""));
+                return Err(invalid("duplicate syslog \"server\"".to_string()));
             }
-            let parsed = SyslogServer::parse(value).map_err(|err| {
-                placed.invalid(format!("access_log: {err} in syslog server \"{value}\""))
-            })?;
+            let parsed = SyslogServer::parse(value)
+                .map_err(|err| invalid(format!("{err} in syslog server \"{value}\"")))?;
             server = Some(parsed);
         } else if let Some(value) = item.strip_prefix("facility=") {
             if facility.is_some() {
-                return Err(placed.invalid("access_log: duplicate syslog \"facility\""));
+                return Err(invalid("duplicate syslog \"facility\"".to_string()));
             }
             let Some(code) = syslog_facility(value) else {
-                return Err(
-                    placed.invalid(format!("access_log: unknown syslog facility \"{value}\""))
-                );
+                return Err(invalid(format!("unknown syslog facility \"{value}\"")));
             };
             facility = Some(code);
         } else if let Some(value) = item.strip_prefix("severity=") {
             if severity.is_some() {
-                return Err(placed.invalid("access_log: duplicate syslog \"severity\""));
+                return Err(invalid("duplicate syslog \"severity\"".to_string()));
             }
             let Some(code) = syslog_severity(value) else {
-                return Err(
-                    placed.invalid(format!("access_log: unknown syslog severity \"{value}\""))
-                );
+                return Err(invalid(format!("unknown syslog severity \"{value}\"")));
             };
             severity = Some(code);
         } else if let Some(value) = item.strip_prefix("tag=") {
             if tag.is_some() {
-                return Err(placed.invalid("access_log: duplicate syslog \"tag\""));
+                return Err(invalid("duplicate syslog \"tag\"".to_string()));
             }
             // RFC 3164: TAG — до 32 символов; nginx (после tolower) разрешает
             // только ASCII-цифры, буквы и подчёркивание.
             if value.len() > 32 {
-                return Err(placed.invalid("access_log: syslog tag length exceeds 32"));
+                return Err(invalid("syslog tag length exceeds 32".to_string()));
             }
             if !value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
             {
-                return Err(placed.invalid(
-                    "access_log: syslog \"tag\" only allows alphanumeric characters and underscore",
+                return Err(invalid(
+                    "syslog \"tag\" only allows alphanumeric characters and underscore".to_string(),
                 ));
             }
             tag = Some(value.to_string());
         } else if item == "nohostname" {
             nohostname = true;
         } else {
-            return Err(placed.invalid(format!("access_log: unknown syslog parameter \"{item}\"")));
+            return Err(invalid(format!("unknown syslog parameter \"{item}\"")));
         }
     }
     let Some(server) = server else {
-        return Err(placed.invalid("access_log: no syslog server specified"));
+        return Err(invalid("no syslog server specified".to_string()));
     };
     Ok(Arc::new(SyslogSink::new(
         server,
@@ -1359,12 +1366,15 @@ fn parse_access_log_flush(text: &str) -> Result<Duration, ()> {
     Ok(Duration::from_millis(total_ms))
 }
 
-/// `error_log path|stderr|off [level];`. Уровень по умолчанию — error.
+/// `error_log path|stderr|off|syslog:... [level];`. Уровень по умолчанию —
+/// error. Несколько директив на одном уровне копятся (как в nginx 1.5.2+),
+/// первая собственная директива контекста отменяет наследование.
 fn apply_error_log(
     args: &[String],
     placed: &Placed,
     limits: &mut Limits,
     slot: &mut Option<ErrorLog>,
+    own: &mut bool,
 ) -> Result<(), ConfigError> {
     let Some(target) = args.first() else {
         return Err(placed.invalid("error_log: путь, stderr или off"));
@@ -1377,25 +1387,35 @@ fn apply_error_log(
             .ok_or_else(|| placed.invalid(format!("error_log: неизвестный уровень {text}")))?,
         None => LogLevel::Error,
     };
-    let log = match target.as_str() {
-        "off" => ErrorLog::off(),
-        "stderr" => ErrorLog {
-            target: ErrorLogTarget::Stderr,
-            level,
-        },
-        "syslog" => return Err(placed.invalid("error_log: syslog ещё не принимается")),
+    if target == "off" {
+        // Сохранённая совместимость: `off` выключает контекст и перекрывает
+        // ранее заданные на этом же уровне цели (как раньше одна цель).
+        *slot = Some(ErrorLog::off());
+        *own = true;
+        return Ok(());
+    }
+    let target = match target.as_str() {
+        "stderr" => ErrorLogTarget::Stderr,
         path if path.starts_with("syslog:") => {
-            return Err(placed.invalid("error_log: syslog ещё не принимается"))
+            ErrorLogTarget::Syslog(parse_syslog_sink(path, placed, "error_log")?)
         }
         path => {
             let file = log_file_handle(limits, Path::new(path), placed, "error_log")?;
-            ErrorLog {
-                target: ErrorLogTarget::File(file),
-                level,
-            }
+            ErrorLogTarget::File(file)
         }
     };
-    *slot = Some(log);
+    if *own {
+        let log = slot.get_or_insert_with(ErrorLog::default);
+        // `off`, за которым снова следует активная цель: последняя директива
+        // снимает выключение (прежняя семантика single-target last wins).
+        if log.only_off() {
+            log.clear();
+        }
+        log.push(target, level);
+    } else {
+        *slot = Some(ErrorLog::single(target, level));
+        *own = true;
+    }
     Ok(())
 }
 
@@ -1447,7 +1467,6 @@ fn parse_http(
         }
     }
     inherit.reply.error_log = main_error_log.clone();
-    let mut error_log = main_error_log;
     // log_format может стоять после access_log, который на него ссылается:
     // собираем форматы заранее (как и nginx, формат живёт в http целиком).
     for stmt in body {
@@ -1476,8 +1495,13 @@ fn parse_http(
         match stmt {
             Stmt::Dir { name, .. } if name == "log_format" => {}
             Stmt::Dir { name, args, .. } if name == "error_log" => {
-                apply_error_log(args, &placed, limits, &mut error_log)?;
-                inherit.reply.error_log = error_log.clone();
+                apply_error_log(
+                    args,
+                    &placed,
+                    limits,
+                    &mut inherit.reply.error_log,
+                    &mut inherit.reply.error_log_own,
+                )?;
             }
             Stmt::Dir { name, args, .. } if name == "access_log" => {
                 apply_access_log(args, &placed, &mut inherit.reply, limits, &log_known)?;
@@ -1745,7 +1769,13 @@ fn parse_http(
     };
     let zones = Arc::new(zones);
     let (endpoints, jobs) = assemble(servers, &upstreams, &issuers, &zones, &caches, limits)?;
-    Ok((endpoints, jobs, zones, Arc::new(http_vars), error_log))
+    Ok((
+        endpoints,
+        jobs,
+        zones,
+        Arc::new(http_vars),
+        inherit.reply.error_log.clone(),
+    ))
 }
 
 struct IssuerDraft {
@@ -2416,7 +2446,13 @@ fn parse_server(
                 merge_error_page(&mut server.error_page, args, &placed)?;
             }
             Stmt::Dir { name, args, .. } if name == "error_log" => {
-                apply_error_log(args, &placed, limits, &mut server.reply.error_log)?;
+                apply_error_log(
+                    args,
+                    &placed,
+                    limits,
+                    &mut server.reply.error_log,
+                    &mut server.reply.error_log_own,
+                )?;
             }
             Stmt::Dir { name, args, .. } if name == "access_log" => {
                 apply_access_log(args, &placed, &mut server.reply, limits, log_known)?;
@@ -2728,7 +2764,13 @@ fn parse_location_block(
                 )?;
             }
             Stmt::Dir { name, args, .. } if name == "error_log" => {
-                apply_error_log(args, &placed, limits, &mut location.reply.error_log)?;
+                apply_error_log(
+                    args,
+                    &placed,
+                    limits,
+                    &mut location.reply.error_log,
+                    &mut location.reply.error_log_own,
+                )?;
             }
             Stmt::Dir { name, args, .. } if name == "access_log" => {
                 apply_access_log(args, &placed, &mut location.reply, limits, script.log_known)?;
@@ -8534,6 +8576,8 @@ struct ReplyDraft {
     access_log_own: bool,
     /// Действующий error_log контекста (наследуется как значение).
     error_log: Option<ErrorLog>,
+    /// Были ли уже директивы `error_log` именно на этом уровне.
+    error_log_own: bool,
 }
 
 fn fresh_reply() -> ReplyDraft {
@@ -8581,6 +8625,7 @@ fn fresh_reply() -> ReplyDraft {
         access_logs: None,
         access_log_own: false,
         error_log: None,
+        error_log_own: false,
     }
 }
 
@@ -8609,6 +8654,7 @@ fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
     child.own_headers.clear();
     child.headers_inherit_local = false;
     child.access_log_own = false;
+    child.error_log_own = false;
     child.gunzip_local = false;
     child.expires_local = false;
     // Ядровые значения унаследованы, но на новом уровне их можно задать снова.
@@ -16755,11 +16801,18 @@ mod tests {
         );
         let config = text_config(&text).unwrap();
         let main_sink = config.error_log.as_ref().unwrap();
-        assert_eq!(main_sink.level, LogLevel::Warn);
-        assert!(matches!(main_sink.target, ErrorLogTarget::File(_)));
+        assert_eq!(main_sink.entries().len(), 1);
+        assert_eq!(main_sink.entries()[0].level, LogLevel::Warn);
+        assert!(matches!(
+            main_sink.entries()[0].target,
+            ErrorLogTarget::File(_)
+        ));
         let first = &config.sites[0].locations[0].reply.error_log;
         assert!(matches!(
-            first.as_ref().map(|log| &log.target),
+            first
+                .as_ref()
+                .and_then(|log| log.entries().first())
+                .map(|entry| &entry.target),
             Some(ErrorLogTarget::File(_))
         ));
         // http error_log имеет приоритет над main и наследуется server/location.
@@ -16773,17 +16826,19 @@ mod tests {
             .error_log
             .clone()
             .unwrap();
+        let root_entry = &root.entries()[0];
         assert!(
-            matches!(root.target, ErrorLogTarget::File(ref file) if file.path() == Path::new(&http))
+            matches!(root_entry.target, ErrorLogTarget::File(ref file) if file.path() == Path::new(&http))
         );
-        assert_eq!(root.level, LogLevel::Error);
+        assert_eq!(root_entry.level, LogLevel::Error);
         // server error_log off сильнее унаследованного http.
         assert!(matches!(
             config.sites[1].locations[0]
                 .reply
                 .error_log
                 .as_ref()
-                .map(|log| &log.target),
+                .and_then(|log| log.entries().first())
+                .map(|entry| &entry.target),
             Some(ErrorLogTarget::Off)
         ));
         let debug = config.sites[1].locations[1]
@@ -16791,8 +16846,9 @@ mod tests {
             .error_log
             .as_ref()
             .unwrap();
-        assert!(matches!(debug.target, ErrorLogTarget::Stderr));
-        assert_eq!(debug.level, LogLevel::Info);
+        assert_eq!(debug.entries().len(), 1);
+        assert!(matches!(debug.entries()[0].target, ErrorLogTarget::Stderr));
+        assert_eq!(debug.entries()[0].level, LogLevel::Info);
     }
 
     #[test]
@@ -16837,10 +16893,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("log_format"), "{err}");
-        // error_log: неизвестный уровень и syslog.
+        // error_log: неизвестный уровень и отсутствующий syslog server.
         let err = text_config("error_log stderr loud; events {} http {}").unwrap_err();
         assert!(err.to_string().contains("уровень"), "{err}");
-        let err = text_config("error_log syslog:server=127.0.0.1; events {} http {}").unwrap_err();
+        let err = text_config("error_log syslog:facility=local0; events {} http {}").unwrap_err();
         assert!(err.to_string().contains("syslog"), "{err}");
         // Невозможный путь: ошибка открытия называет путь.
         let missing = log_path(&dir.path().join("no-such-dir").join("x.log"));
@@ -17278,6 +17334,354 @@ mod tests {
     #[test]
     fn access_log_syslog_unix_path_is_config_error_without_unix_domains() {
         let error = syslog_config("access_log syslog:server=unix:/tmp/nginr-test.sock;")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("syslog"), "{error}");
+    }
+
+    #[test]
+    fn error_log_syslog_parses_nginx_parameters_defaults_and_inheritance() {
+        use crate::config::{SYSLOG_FACILITIES, SYSLOG_SEVERITIES};
+
+        let config = syslog_config("error_log syslog:server=127.0.0.1;").unwrap();
+        let log = config.sites[0].locations[0]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap();
+        assert_eq!(log.entries().len(), 1);
+        assert_eq!(log.entries()[0].level, LogLevel::Error);
+        let ErrorLogTarget::Syslog(sink) = &log.entries()[0].target else {
+            panic!("expected syslog error_log target");
+        };
+        assert_eq!(
+            sink.server(),
+            &SyslogServer::Inet("127.0.0.1:514".parse().unwrap())
+        );
+        assert_eq!((sink.facility(), sink.severity()), (23, 6));
+        assert_eq!(sink.priority(), 190);
+        assert_eq!(sink.tag(), "nginx");
+        assert!(sink.hostname().is_some_and(|name| !name.is_empty()));
+
+        // Параметры syslog идут через запятую в любом порядке; уровень —
+        // обычный второй аргумент error_log и не входит в syslog-параметры.
+        let config = syslog_config(
+            "error_log syslog:facility=local0,server=127.0.0.1:1514,severity=debug,tag=My_Tag,nohostname debug;",
+        )
+        .unwrap();
+        let log = config.sites[0].locations[0]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap();
+        assert_eq!(log.entries().len(), 1);
+        assert_eq!(log.entries()[0].level, LogLevel::Debug);
+        let ErrorLogTarget::Syslog(sink) = &log.entries()[0].target else {
+            panic!("expected syslog error_log target");
+        };
+        assert_eq!(
+            sink.server(),
+            &SyslogServer::Inet("127.0.0.1:1514".parse().unwrap())
+        );
+        assert_eq!((sink.facility(), sink.severity()), (16, 7));
+        assert_eq!(sink.priority(), 135);
+        assert_eq!(sink.tag(), "My_Tag");
+        assert_eq!(sink.hostname(), None);
+
+        // nohostname можно повторять (nginx не считает это дублем).
+        let config =
+            syslog_config("error_log syslog:server=127.0.0.1,nohostname,nohostname;").unwrap();
+        let ErrorLogTarget::Syslog(sink) = &config.sites[0].locations[0]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap()
+            .entries()[0]
+            .target
+        else {
+            panic!("expected syslog error_log target");
+        };
+        assert_eq!(sink.hostname(), None);
+
+        for (code, name) in SYSLOG_FACILITIES.iter().enumerate() {
+            let config = syslog_config(&format!(
+                "error_log syslog:server=127.0.0.1,facility={name};"
+            ))
+            .unwrap();
+            let ErrorLogTarget::Syslog(sink) = &config.sites[0].locations[0]
+                .reply
+                .error_log
+                .as_ref()
+                .unwrap()
+                .entries()[0]
+                .target
+            else {
+                panic!("expected syslog error_log target");
+            };
+            assert_eq!(sink.facility(), code as u8, "{name}");
+        }
+        for (code, name) in SYSLOG_SEVERITIES.iter().enumerate() {
+            let config = syslog_config(&format!(
+                "error_log syslog:server=127.0.0.1,severity={name};"
+            ))
+            .unwrap();
+            let ErrorLogTarget::Syslog(sink) = &config.sites[0].locations[0]
+                .reply
+                .error_log
+                .as_ref()
+                .unwrap()
+                .entries()[0]
+                .target
+            else {
+                panic!("expected syslog error_log target");
+            };
+            // severity= принимается и сохраняется в пире, но для error_log
+            // nginx берёт severity из уровня события.
+            assert_eq!(sink.severity(), code as u8, "{name}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = log_path(&dir.path().join("main-error.log"));
+        let text = format!(
+            r#"
+            error_log "{main}" warn;
+            events {{}}
+            http {{
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    error_log syslog:server=127.0.0.1:1514;
+                    error_log syslog:server=127.0.0.1:1515,tag=second debug;
+                    location /inherit {{}}
+                    location /own {{ error_log stderr info; }}
+                    location /off {{ error_log off; }}
+                }}
+                server {{
+                    listen 127.0.0.1:9;
+                    root t;
+                    error_log off;
+                    location /bydefault {{}}
+                }}
+            }}
+            "#
+        );
+        let config = text_config(&text).unwrap();
+        let main_log = config.error_log.as_ref().unwrap();
+        assert_eq!(main_log.entries().len(), 1);
+        assert_eq!(main_log.entries()[0].level, LogLevel::Warn);
+        assert!(matches!(
+            main_log.entries()[0].target,
+            ErrorLogTarget::File(_)
+        ));
+
+        let server_log = config.sites[0].reply.error_log.as_ref().unwrap();
+        assert_eq!(server_log.entries().len(), 2);
+        assert_eq!(server_log.entries()[0].level, LogLevel::Error);
+        assert_eq!(server_log.entries()[1].level, LogLevel::Debug);
+        let ErrorLogTarget::Syslog(first) = &server_log.entries()[0].target else {
+            panic!("expected first syslog target");
+        };
+        let ErrorLogTarget::Syslog(second) = &server_log.entries()[1].target else {
+            panic!("expected second syslog target");
+        };
+        assert_eq!(first.tag(), "nginx");
+        assert_eq!(second.tag(), "second");
+        // Собственные error_log server перекрывают унаследованный main, а не
+        // дописываются к нему.
+        assert!(server_log
+            .entries()
+            .iter()
+            .all(|entry| matches!(entry.target, ErrorLogTarget::Syslog(_))));
+
+        let inherited = config.sites[0].locations[0]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap();
+        assert_eq!(inherited.entries().len(), 2);
+        assert!(Arc::ptr_eq(
+            match &inherited.entries()[0].target {
+                ErrorLogTarget::Syslog(sink) => sink,
+                other => panic!("expected syslog target, got {other:?}"),
+            },
+            first
+        ));
+        let own = config.sites[0].locations[1]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap();
+        assert_eq!(own.entries().len(), 1);
+        assert!(matches!(own.entries()[0].target, ErrorLogTarget::Stderr));
+        assert_eq!(own.entries()[0].level, LogLevel::Info);
+        let off = config.sites[0].locations[2]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap();
+        assert_eq!(off.entries().len(), 1);
+        assert!(matches!(off.entries()[0].target, ErrorLogTarget::Off));
+        let bydefault = config.sites[1].locations[0]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap();
+        assert_eq!(bydefault.entries().len(), 1);
+        assert!(matches!(bydefault.entries()[0].target, ErrorLogTarget::Off));
+    }
+
+    #[test]
+    fn error_log_syslog_rejects_invalid_parameters_buffering_and_extensions() {
+        let long_tag = format!("error_log syslog:server=127.0.0.1,tag={};", "a".repeat(33));
+        assert!(syslog_config(&long_tag)
+            .unwrap_err()
+            .to_string()
+            .contains("32"));
+        let max_tag = format!("error_log syslog:server=127.0.0.1,tag={};", "a".repeat(32));
+        assert!(syslog_config(&max_tag).is_ok());
+
+        for (directives, needle) in [
+            ("error_log syslog:;", "syslog"),
+            ("error_log syslog:server=127.0.0.1,;", "syslog"),
+            ("error_log syslog:server=;", "syslog"),
+            ("error_log syslog:facility=local0;", "syslog"),
+            ("error_log syslog:server=127.0.0.1:0;", "syslog"),
+            ("error_log syslog:server=127.0.0.1:65536;", "syslog"),
+            ("error_log syslog:server=127.0.0.1:abc;", "syslog"),
+            ("error_log syslog:server=127.0.0.1:+80;", "syslog"),
+            ("error_log syslog:server=127.0.0.1/x;", "syslog"),
+            ("error_log syslog:server=127.0.0.1?x;", "syslog"),
+            ("error_log syslog:server=[::1;", "syslog"),
+            ("error_log syslog:server=::1;", "syslog"),
+            ("error_log syslog:server=tcp:127.0.0.1:514;", "syslog"),
+            (
+                "error_log syslog:server=127.0.0.1,server=127.0.0.1;",
+                "duplicate",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,facility=user,facility=mail;",
+                "duplicate",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,severity=info,severity=warn;",
+                "duplicate",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,tag=a,tag=b;",
+                "duplicate",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,facility=local8;",
+                "facility",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,facility=syslog;",
+                "facility",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,facility=LOCAL0;",
+                "facility",
+            ),
+            ("error_log syslog:server=127.0.0.1,facility=;", "facility"),
+            (
+                "error_log syslog:server=127.0.0.1,severity=err;",
+                "severity",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,severity=warning;",
+                "severity",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,severity=INFO;",
+                "severity",
+            ),
+            ("error_log syslog:server=127.0.0.1,severity=;", "severity"),
+            ("error_log syslog:server=127.0.0.1,tag=bad-tag;", "tag"),
+            ("error_log syslog:server=127.0.0.1,tag=tag.one;", "tag"),
+            ("error_log syslog:server=127.0.0.1,tag=тег;", "tag"),
+            ("error_log syslog:server=127.0.0.1,unknown=1;", "unknown"),
+            ("error_log syslog:server=127.0.0.1,nofail;", "nofail"),
+            ("error_log syslog:server=127.0.0.1,escape=json;", "escape"),
+            (
+                "error_log syslog:server=127.0.0.1,nohostname=1;",
+                "nohostname",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1,tcp;",
+                "unknown syslog parameter",
+            ),
+            // У error_log нет buffer/gzip/flush/if: после syslog-цели это
+            // либо неизвестный уровень, либо лишний аргумент директивы.
+            ("error_log syslog:server=127.0.0.1 buffer=1k;", "уровень"),
+            ("error_log syslog:server=127.0.0.1 gzip;", "уровень"),
+            (
+                "error_log syslog:server=127.0.0.1 debug buffer=1k;",
+                "цель и необязательный уровень",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1 debug gzip;",
+                "цель и необязательный уровень",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1 debug flush=1s;",
+                "цель и необязательный уровень",
+            ),
+            (
+                "error_log syslog:server=127.0.0.1 debug if=$status;",
+                "цель и необязательный уровень",
+            ),
+            // Все syslog-параметры — части одного токена через запятую;
+            // пробел после server= превращает их в лишние аргументы error_log.
+            (
+                "error_log syslog:server=127.0.0.1:1514 facility=local5,nohostname,tag=nginx debug;",
+                "цель и необязательный уровень",
+            ),
+            // nginx принимает только одно имя уровня, без warning и регистра.
+            ("error_log syslog:server=127.0.0.1 warning;", "уровень"),
+            ("error_log syslog:server=127.0.0.1 ERROR;", "уровень"),
+            (
+                "error_log syslog:server=127.0.0.1 info debug;",
+                "цель и необязательный уровень",
+            ),
+        ] {
+            let error = syslog_config(directives)
+                .err()
+                .unwrap_or_else(|| panic!("must be rejected: {directives}"))
+                .to_string();
+            assert!(
+                error.contains(needle),
+                "{directives}: want {needle:?} in {error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn error_log_syslog_accepts_unix_datagram_path_at_parse() {
+        let config =
+            syslog_config("error_log syslog:server=unix:/tmp/nginr-error-test.sock,tag=unix;")
+                .unwrap();
+        let ErrorLogTarget::Syslog(sink) = &config.sites[0].locations[0]
+            .reply
+            .error_log
+            .as_ref()
+            .unwrap()
+            .entries()[0]
+            .target
+        else {
+            panic!("expected syslog error_log target");
+        };
+        assert_eq!(
+            sink.server(),
+            &SyslogServer::Unix(PathBuf::from("/tmp/nginr-error-test.sock"))
+        );
+        assert_eq!(sink.tag(), "unix");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn error_log_syslog_unix_path_is_config_error_without_unix_domains() {
+        let error = syslog_config("error_log syslog:server=unix:/tmp/nginr-error-test.sock;")
             .unwrap_err()
             .to_string();
         assert!(error.contains("syslog"), "{error}");

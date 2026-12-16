@@ -141,10 +141,7 @@ fn error_log_writes_level_filtered_nginx_lines_to_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("error.log");
     let file = LogFile::open(&path).unwrap();
-    let log = ErrorLog {
-        target: ErrorLogTarget::File(file),
-        level: LogLevel::Warn,
-    };
+    let log = ErrorLog::single(ErrorLogTarget::File(file), LogLevel::Warn);
     log.write(LogLevel::Error, "boom-message");
     log.write(LogLevel::Info, "ignored-message");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -218,10 +215,10 @@ async fn request_error_log_overrides_global_layer_for_the_task() {
     let config = load(&conf).unwrap();
     let subscriber = tracing_subscriber::registry().with(config.error_log_layer());
     let _guard = tracing::subscriber::set_default(subscriber);
-    let local_log = ErrorLog {
-        target: ErrorLogTarget::File(LogFile::open(&local).unwrap()),
-        level: LogLevel::Warn,
-    };
+    let local_log = ErrorLog::single(
+        ErrorLogTarget::File(LogFile::open(&local).unwrap()),
+        LogLevel::Warn,
+    );
     with_request_error_log(Some(local_log), async {
         tracing::error!(target: "test", "local-event");
         tracing::info!(target: "test", "local-info-ignored");
@@ -373,4 +370,235 @@ fn syslog_facilities_severities_and_rfc3164_header_follow_nginx() {
         custom.render(december, "x"),
         "<87>Dec 16 23:59:58 Custom_Tag: x"
     );
+}
+
+fn recv_syslog(socket: &std::net::UdpSocket) -> String {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut buffer = vec![0u8; 8192];
+    let size = socket.recv(&mut buffer).expect("syslog datagram");
+    buffer.truncate(size);
+    String::from_utf8(buffer).expect("syslog datagram is UTF-8")
+}
+
+fn assert_no_syslog(socket: &std::net::UdpSocket) {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut buffer = [0u8; 256];
+    assert!(
+        socket.recv(&mut buffer).is_err(),
+        "unexpected syslog datagram"
+    );
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+}
+
+/// Отделить `<PRI>Mmm dd hh:mm:ss ` от остатка заголовка и сообщения.
+fn split_syslog_header(datagram: &str) -> (u16, String) {
+    assert!(
+        !datagram.ends_with('\n'),
+        "error_log syslog не добавляет перевод строки: {datagram:?}"
+    );
+    let (priority, rest) = datagram
+        .strip_prefix('<')
+        .expect("syslog PRI")
+        .split_once('>')
+        .expect("syslog PRI close");
+    let priority: u16 = priority.parse().expect("numeric syslog PRI");
+    assert!(rest.len() > 16, "short syslog header: {datagram:?}");
+    let (_timestamp, rest) = rest.split_at(15);
+    let rest = rest
+        .strip_prefix(' ')
+        .expect("space after syslog timestamp");
+    (priority, rest.to_string())
+}
+
+#[test]
+fn error_log_syslog_uses_event_severity_nginx_header_and_level_filter() {
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sink = Arc::new(SyslogSink::new(
+        SyslogServer::parse(&format!("127.0.0.1:{port}")).unwrap(),
+        21, // local5
+        7,  // severity=debug в пире...
+        "Custom_Tag".to_string(),
+        true,
+    ));
+    let log = ErrorLog::single(ErrorLogTarget::Syslog(sink.clone()), LogLevel::Debug);
+    // ...но для error_log severity берётся из уровня события.
+    let levels = [
+        (LogLevel::Emerg, 0u16),
+        (LogLevel::Alert, 1),
+        (LogLevel::Crit, 2),
+        (LogLevel::Error, 3),
+        (LogLevel::Warn, 4),
+        (LogLevel::Notice, 5),
+        (LogLevel::Info, 6),
+        (LogLevel::Debug, 7),
+    ];
+    for (level, severity) in levels {
+        log.write(level, &format!("event-{}", level.as_str()));
+        let datagram = recv_syslog(&listener);
+        let (priority, rest) = split_syslog_header(&datagram);
+        assert_eq!(priority, 21 * 8 + severity, "{level:?}: {datagram:?}");
+        let message = rest
+            .strip_prefix("Custom_Tag: ")
+            .unwrap_or_else(|| panic!("tag/nohostname header expected: {rest:?}"));
+        assert_eq!(message.as_bytes().get(4), Some(&b'/'), "{message:?}");
+        assert_eq!(message.as_bytes().get(7), Some(&b'/'), "{message:?}");
+        assert!(
+            message.contains(&format!(" [{}] ", level.as_str())),
+            "{message:?}"
+        );
+        assert!(
+            message.contains(&format!(
+                "{}#0: event-{}",
+                std::process::id(),
+                level.as_str()
+            )),
+            "{message:?}"
+        );
+        // В датаграмме ровно один syslog-заголовок: сообщение — это готовая
+        // строка error_log, без повторного `<PRI>... tag:`.
+        assert!(!message.contains('<'), "{message:?}");
+        assert!(!message.contains("Custom_Tag: "), "{message:?}");
+    }
+    assert_eq!(sink.severity(), 7);
+    assert_eq!(sink.priority(), 175);
+
+    // Уровень error_log — отдельный фильтр для каждого контекста/цели.
+    let filtered = ErrorLog::single(ErrorLogTarget::Syslog(sink.clone()), LogLevel::Error);
+    filtered.write(LogLevel::Warn, "filtered-warn");
+    assert_no_syslog(&listener);
+    filtered.write(LogLevel::Error, "visible-error");
+    let (priority, rest) = split_syslog_header(&recv_syslog(&listener));
+    assert_eq!(priority, 21 * 8 + 3);
+    assert!(rest.starts_with("Custom_Tag: "), "{rest:?}");
+    assert!(rest.contains("visible-error"), "{rest:?}");
+
+    // Без nohostname заголовок содержит имя хоста, снятое при разборе конфига.
+    let host_listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let host_port = host_listener.local_addr().unwrap().port();
+    let host_sink = Arc::new(SyslogSink::new(
+        SyslogServer::parse(&format!("127.0.0.1:{host_port}")).unwrap(),
+        23,
+        6,
+        "nginx".to_string(),
+        false,
+    ));
+    let hostname = host_sink.hostname().expect("hostname").to_string();
+    ErrorLog::single(ErrorLogTarget::Syslog(host_sink), LogLevel::Error)
+        .write(LogLevel::Error, "host-visible");
+    let (priority, rest) = split_syslog_header(&recv_syslog(&host_listener));
+    assert_eq!(priority, 23 * 8 + 3);
+    let message = rest
+        .strip_prefix(&format!("{hostname} nginx: "))
+        .unwrap_or_else(|| panic!("hostname header expected: {rest:?}"));
+    assert!(message.contains(" [error] "), "{message:?}");
+    assert!(message.ends_with("host-visible"), "{message:?}");
+
+    // Несколько целей одного контекста: файл с более подробным порогом и
+    // syslog с более строгим; file-логирование не меняется.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("both.log");
+    let file = LogFile::open(&path).unwrap();
+    let mut both = ErrorLog::default();
+    both.push(ErrorLogTarget::File(file), LogLevel::Notice);
+    both.push(ErrorLogTarget::Syslog(sink), LogLevel::Error);
+    both.write(LogLevel::Warn, "warn-only-file");
+    assert_no_syslog(&listener);
+    both.write(LogLevel::Error, "error-both");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.ends_with('\n'), "{text:?}");
+    assert!(text.contains("warn-only-file"), "{text:?}");
+    assert!(text.contains("error-both"), "{text:?}");
+    let (priority, rest) = split_syslog_header(&recv_syslog(&listener));
+    assert_eq!(priority, 21 * 8 + 3);
+    assert!(rest.starts_with("Custom_Tag: "), "{rest:?}");
+    assert!(rest.contains("error-both"), "{rest:?}");
+}
+
+#[test]
+fn error_log_layer_sends_filtered_tracing_events_to_syslog() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conf = dir.path().join("nginx.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "error_log syslog:server=127.0.0.1:{port},facility=local5,severity=debug,tag=probe,nohostname warn;\n\
+             events {{}}\nhttp {{ server {{ listen 127.0.0.1:9; root t; }} }}\n"
+        ),
+    )
+    .unwrap();
+    let config = load(&conf).unwrap();
+    let subscriber = tracing_subscriber::registry().with(config.error_log_layer());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug!(target: "compat", "debug-hidden");
+        tracing::info!(target: "compat", "info-hidden");
+        tracing::info!(target: "access", "access-hidden");
+        tracing::warn!(target: "compat", "warn-visible");
+        tracing::error!(target: "compat", "error-visible");
+    });
+
+    let (priority, rest) = split_syslog_header(&recv_syslog(&listener));
+    assert_eq!(priority, 21 * 8 + 4, "warn -> syslog severity 4");
+    let message = rest
+        .strip_prefix("probe: ")
+        .unwrap_or_else(|| panic!("tag/nohostname header expected: {rest:?}"));
+    assert!(message.contains(" [warn] "), "{message:?}");
+    assert!(message.ends_with("warn-visible"), "{message:?}");
+    assert!(!message.contains("info-hidden"), "{message:?}");
+    assert!(!message.contains("debug-hidden"), "{message:?}");
+    assert!(!message.contains("error-visible"), "{message:?}");
+
+    let (priority, rest) = split_syslog_header(&recv_syslog(&listener));
+    assert_eq!(priority, 21 * 8 + 3, "error -> syslog severity 3");
+    let message = rest
+        .strip_prefix("probe: ")
+        .unwrap_or_else(|| panic!("tag/nohostname header expected: {rest:?}"));
+    assert!(message.contains(" [error] "), "{message:?}");
+    assert!(message.ends_with("error-visible"), "{message:?}");
+    assert_no_syslog(&listener);
+}
+
+#[cfg(unix)]
+#[test]
+fn error_log_syslog_unix_datagram_sends_error_line() {
+    use std::os::unix::net::UnixDatagram;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("syslog.sock");
+    let listener = UnixDatagram::bind(&socket_path).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let socket_text = socket_path.display().to_string().replace('\\', "/");
+    let conf = dir.path().join("nginx.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "error_log syslog:server=unix:{socket_text},tag=unix_probe,nohostname error;\n\
+             events {{}}\nhttp {{ server {{ listen 127.0.0.1:9; root t; }} }}\n"
+        ),
+    )
+    .unwrap();
+    let config = load(&conf).unwrap();
+    let log = config.error_log.as_ref().unwrap();
+    assert_eq!(log.entries().len(), 1);
+    log.write(LogLevel::Error, "unix-error");
+    let mut buffer = vec![0u8; 8192];
+    let size = listener.recv(&mut buffer).expect("unix syslog datagram");
+    let datagram = std::str::from_utf8(&buffer[..size]).unwrap();
+    let (priority, rest) = split_syslog_header(datagram);
+    assert_eq!(priority, 23 * 8 + 3);
+    let message = rest
+        .strip_prefix("unix_probe: ")
+        .unwrap_or_else(|| panic!("tag/nohostname header expected: {rest:?}"));
+    assert!(message.contains(" [error] "), "{message:?}");
+    assert!(message.ends_with("unix-error"), "{message:?}");
 }

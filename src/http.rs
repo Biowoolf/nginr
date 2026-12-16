@@ -10042,6 +10042,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nginx_error_log_syslog_udp_captures_rewrite_debug_and_cycle_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root_text = slash_text(&root);
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let syslog_port = listener.local_addr().unwrap().port();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    error_log syslog:server=127.0.0.1:{syslog_port},facility=local5,tag=http_probe,nohostname,severity=debug debug;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        rewrite_log on;
+                        location = /old {{ rewrite ^/old$ /echo?x=1 last; }}
+                        location = /echo {{ return 200 "ok-body"; }}
+                        location = /loop {{ rewrite ^ /loop last; }}
+                        location / {{ return 200 root; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let subscriber = tracing_subscriber::registry().with(config.error_log_layer());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        // Реальный запрос порождает tracing::debug!(target: "rewrite"). Его
+        // должна получить syslog-цель http-контекста (унаследованная server/
+        // location через task-local error_log).
+        let (response, _) = h1_exchange(
+            addr,
+            "GET /old?token=topsecret HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("ok-body"), "{response}");
+
+        let mut seen = Vec::new();
+        let mut rewrite_seen = false;
+        let mut buffer = vec![0u8; 8192];
+        for _ in 0..12 {
+            let Ok(Ok((size, _))) =
+                tokio::time::timeout(Duration::from_millis(500), listener.recv_from(&mut buffer))
+                    .await
+            else {
+                break;
+            };
+            let (priority, timestamp, rest) = parse_syslog_datagram(&buffer[..size]);
+            assert_syslog_timestamp(&timestamp);
+            seen.push(format!("<{priority}> {rest}"));
+            if priority != 175 {
+                continue;
+            }
+            let Some(message) = rest.strip_prefix("http_probe: ") else {
+                continue;
+            };
+            if !message.contains(" [debug] ") || !message.contains("rewrite") {
+                continue;
+            }
+            assert!(message.contains("/old"), "{message:?}");
+            assert!(!message.contains("topsecret"), "{message:?}");
+            // Сообщение — уже готовая строка error_log: syslog-заголовок
+            // добавляется один раз, новых `<PRI>`/`http_probe:` внутри нет.
+            assert!(!message.contains('<'), "{message:?}");
+            assert!(!message.contains("http_probe: "), "{message:?}");
+            rewrite_seen = true;
+            break;
+        }
+        assert!(rewrite_seen, "rewrite debug не пришёл в syslog: {seen:?}");
+
+        // Настоящая ошибка (цикл rewrite) получает severity error (PRI 171)
+        // независимо от severity=debug в параметрах syslog-пира.
+        let (response, _) = h1_exchange(
+            addr,
+            "GET /loop HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{response}"
+        );
+        let mut seen = Vec::new();
+        let mut error_seen = false;
+        for _ in 0..20 {
+            let Ok(Ok((size, _))) =
+                tokio::time::timeout(Duration::from_millis(500), listener.recv_from(&mut buffer))
+                    .await
+            else {
+                break;
+            };
+            let (priority, timestamp, rest) = parse_syslog_datagram(&buffer[..size]);
+            assert_syslog_timestamp(&timestamp);
+            seen.push(format!("<{priority}> {rest}"));
+            if priority != 171 {
+                continue;
+            }
+            let Some(message) = rest.strip_prefix("http_probe: ") else {
+                continue;
+            };
+            if message.contains(" [error] ")
+                && message.contains("rewrite or internal redirection cycle")
+            {
+                assert!(!message.contains('<'), "{message:?}");
+                assert!(!message.contains("http_probe: "), "{message:?}");
+                error_seen = true;
+                break;
+            }
+        }
+        assert!(
+            error_seen,
+            "rewrite cycle error не пришёл в syslog: {seen:?}"
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nginx_error_log_syslog_delivery_error_never_fails_request_and_file_sink_coexists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root_text = slash_text(&root);
+        let file_log = dir.path().join("error.log");
+        let file_text = slash_text(&file_log);
+        // Порт, который больше никто не слушает: connect/send могут вернуть
+        // ошибку, но запрос не должен из-за этого упасть.
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                error_log syslog:server=127.0.0.1:{closed_port},tag=dead debug;
+                error_log "{file_text}" debug;
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        rewrite_log on;
+                        location = /ok {{ rewrite ^/never$ /none break; return 200 "still-ok"; }}
+                        location / {{ return 200 "still-ok"; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let entries = config.error_log.as_ref().unwrap().entries();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            entries[0].target,
+            crate::config::ErrorLogTarget::Syslog(_)
+        ));
+        assert!(matches!(
+            entries[1].target,
+            crate::config::ErrorLogTarget::File(_)
+        ));
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let subscriber = tracing_subscriber::registry().with(config.error_log_layer());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        for _ in 0..3 {
+            let (response, _) = h1_exchange(
+                addr,
+                "GET /ok HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+            assert!(response.contains("still-ok"), "{response}");
+        }
+        let _ = wait_log_lines(&file_log, 1).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = std::fs::read_to_string(&file_log).unwrap_or_default();
+            if text.contains("[debug]") && text.contains("rewrite") {
+                assert!(text.contains("/ok"), "{text:?}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rewrite debug не записан в файл: {text:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn nginx_access_log_works_for_cleartext_http2() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");

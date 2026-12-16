@@ -25,7 +25,7 @@ impl LogLevel {
             "debug" => Self::Debug,
             "info" => Self::Info,
             "notice" => Self::Notice,
-            "warn" | "warning" => Self::Warn,
+            "warn" => Self::Warn,
             "error" => Self::Error,
             "crit" => Self::Crit,
             "alert" => Self::Alert,
@@ -303,26 +303,75 @@ pub enum ErrorLogTarget {
     Off,
     Stderr,
     File(Arc<LogFile>),
+    Syslog(Arc<SyslogSink>),
 }
 
-/// nginx-совместимый error_log: цель, минимальный уровень и формат строки.
+/// Один приёмник контекста error_log: цель и её минимальный уровень.
 #[derive(Debug, Clone)]
-pub struct ErrorLog {
+pub struct ErrorLogEntry {
     pub target: ErrorLogTarget,
     pub level: LogLevel,
 }
 
+/// Контекст nginx error_log: несколько целей на одном уровне конфигурации
+/// (nginx 1.5.2+), каждая со своим порогом. Пустой список либо список из
+/// `Off` ничего не пишет.
+#[derive(Debug, Clone, Default)]
+pub struct ErrorLog {
+    entries: Vec<ErrorLogEntry>,
+}
+
 impl ErrorLog {
-    pub fn off() -> Self {
+    pub fn single(target: ErrorLogTarget, level: LogLevel) -> Self {
         Self {
-            target: ErrorLogTarget::Off,
-            level: LogLevel::Error,
+            entries: vec![ErrorLogEntry { target, level }],
         }
+    }
+
+    pub fn off() -> Self {
+        Self::single(ErrorLogTarget::Off, LogLevel::Error)
+    }
+
+    pub fn entries(&self) -> &[ErrorLogEntry] {
+        &self.entries
+    }
+
+    /// Есть ли в контексте приёмник, пропускающий сообщение этого уровня.
+    pub fn accepts(&self, level: LogLevel) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| !matches!(entry.target, ErrorLogTarget::Off) && level >= entry.level)
+    }
+
+    /// Самый подробный порог среди активных целей (нужен tracing-слою).
+    pub fn min_level(&self) -> Option<LogLevel> {
+        self.entries
+            .iter()
+            .filter(|entry| !matches!(entry.target, ErrorLogTarget::Off))
+            .map(|entry| entry.level)
+            .min()
+    }
+
+    /// Все цели контекста уже выключены через `off`.
+    pub(crate) fn only_off(&self) -> bool {
+        !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|entry| matches!(entry.target, ErrorLogTarget::Off))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn push(&mut self, target: ErrorLogTarget, level: LogLevel) {
+        self.entries.push(ErrorLogEntry { target, level });
     }
 
     /// Записать сообщение, если его уровень не ниже настроенного порога.
     pub fn write(&self, level: LogLevel, message: &str) {
-        if level < self.level {
+        if !self.accepts(level) {
             return;
         }
         let line = format!(
@@ -332,10 +381,16 @@ impl ErrorLog {
             std::process::id(),
             message
         );
-        match &self.target {
-            ErrorLogTarget::Off => {}
-            ErrorLogTarget::Stderr => eprintln!("{line}"),
-            ErrorLogTarget::File(file) => file.write_line(&line),
+        for entry in &self.entries {
+            if level < entry.level {
+                continue;
+            }
+            match &entry.target {
+                ErrorLogTarget::Off => {}
+                ErrorLogTarget::Stderr => eprintln!("{line}"),
+                ErrorLogTarget::File(file) => file.write_line(&line),
+                ErrorLogTarget::Syslog(sink) => sink.send_error(level, &line),
+            }
         }
     }
 }
@@ -614,6 +669,15 @@ impl SyslogSink {
     /// День дополнен пробелом, месяц английский, время локальное. Строка
     /// access-лога идёт без завершающего `\n` (nginx его не добавляет).
     pub fn render(&self, now: time::OffsetDateTime, message: &str) -> String {
+        self.render_with_severity(now, self.severity, message)
+    }
+
+    fn render_with_severity(
+        &self,
+        now: time::OffsetDateTime,
+        severity: u8,
+        message: &str,
+    ) -> String {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
@@ -622,10 +686,11 @@ impl SyslogSink {
             48 + self.hostname.as_ref().map_or(0, String::len) + self.tag.len() + message.len(),
         );
         let month = usize::from(u8::from(now.month())).saturating_sub(1);
+        let priority = self.facility.saturating_mul(8).saturating_add(severity);
         let _ = write!(
             line,
             "<{}>{} {:2} {:02}:{:02}:{:02} ",
-            self.priority(),
+            priority,
             MONTHS[month.min(MONTHS.len() - 1)],
             now.day(),
             now.hour(),
@@ -650,7 +715,28 @@ impl SyslogSink {
     pub fn send(&self, message: &str) {
         let now =
             time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-        let payload = self.render(now, message);
+        self.send_payload(self.render(now, message));
+    }
+
+    /// error_log: nginx не использует настроенный `severity=` для ошибок, а
+    /// берёт severity из уровня сообщения (`ngx_syslog_writer`: level - 1).
+    fn send_error(&self, level: LogLevel, message: &str) {
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let severity = match level {
+            LogLevel::Emerg => 0,
+            LogLevel::Alert => 1,
+            LogLevel::Crit => 2,
+            LogLevel::Error => 3,
+            LogLevel::Warn => 4,
+            LogLevel::Notice => 5,
+            LogLevel::Info => 6,
+            LogLevel::Debug => 7,
+        };
+        self.send_payload(self.render_with_severity(now, severity, message));
+    }
+
+    fn send_payload(&self, payload: String) {
         let mut slot = self
             .socket
             .lock()
@@ -908,7 +994,7 @@ where
             return;
         };
         let level = tracing_level(event.metadata().level());
-        if level < sink.level {
+        if !sink.accepts(level) {
             return;
         }
         let mut fields = EventFields::default();
@@ -934,8 +1020,8 @@ impl Config {
         let mut active: Option<LogLevel> = None;
         let mut consider = |sink: &Option<ErrorLog>| {
             if let Some(log) = sink {
-                if !matches!(log.target, ErrorLogTarget::Off) {
-                    active = Some(active.map_or(log.level, |current| current.min(log.level)));
+                if let Some(level) = log.min_level() {
+                    active = Some(active.map_or(level, |current| current.min(level)));
                 }
             }
         };
