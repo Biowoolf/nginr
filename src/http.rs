@@ -9413,18 +9413,20 @@ mod tests {
     // --- P0-02/P0-03: снимок переменных и файловые access-логи ---
 
     fn unit_access_sink(dir: &tempfile::TempDir, name: &str, format: &str) -> Arc<AccessLogSink> {
-        use crate::config::{LogFile, LogFormat};
+        use crate::config::{AccessLogDestination, LogFile, LogFormat};
         let path = dir.path().join(name);
         let template =
             vars::parse_template(format, false, &std::collections::HashSet::new()).unwrap();
         Arc::new(AccessLogSink {
-            path: path.clone(),
             format: Arc::new(LogFormat {
                 name: "unit".to_string(),
                 template,
                 escape: vars::LogEscape::Default,
             }),
-            file: LogFile::open(&path).unwrap(),
+            destination: AccessLogDestination::File {
+                path: path.clone(),
+                file: LogFile::open(&path).unwrap(),
+            },
             condition: None,
         })
     }
@@ -9481,7 +9483,7 @@ mod tests {
         fields.log = Some(unit_log_snapshot(sent.clone()));
         let mut response = access_logged(response, fields);
         while next_frame(&mut response).is_some() {}
-        let text = std::fs::read_to_string(&sink.path).unwrap();
+        let text = std::fs::read_to_string(sink.path().unwrap()).unwrap();
         let fields: Vec<&str> = text.trim_end().split('|').collect();
         assert_eq!(fields.len(), 6, "{text}");
         assert_eq!(fields[0], "200");
@@ -9494,7 +9496,10 @@ mod tests {
         assert_eq!(fields[5], "GET /stream?x=1 HTTP/1.1");
         drop(response);
         assert_eq!(
-            std::fs::read_to_string(&sink.path).unwrap().lines().count(),
+            std::fs::read_to_string(sink.path().unwrap())
+                .unwrap()
+                .lines()
+                .count(),
             1
         );
 
@@ -9511,11 +9516,13 @@ mod tests {
         let frame = response.body_mut().frame().await.unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"abc"));
         assert!(
-            std::fs::read_to_string(&sink.path).unwrap().is_empty(),
+            std::fs::read_to_string(sink.path().unwrap())
+                .unwrap()
+                .is_empty(),
             "до завершения H3-тела строка не пишется"
         );
         drop(response);
-        let text = std::fs::read_to_string(&sink.path).unwrap();
+        let text = std::fs::read_to_string(sink.path().unwrap()).unwrap();
         // 3 байта тела + 19 байт оценки заголовков (статус-строка 17 + CRLF 2).
         assert_eq!(text.trim_end(), "200|3|22", "{text}");
 
@@ -9538,7 +9545,7 @@ mod tests {
         let frame = next_frame(&mut response).unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"ab"));
         drop(response);
-        let text = std::fs::read_to_string(&sink.path).unwrap();
+        let text = std::fs::read_to_string(sink.path().unwrap()).unwrap();
         assert_eq!(text.trim_end(), "200|2|21", "{text}");
     }
 
@@ -9567,6 +9574,58 @@ mod tests {
             .unwrap()
             .unwrap();
         (String::from_utf8_lossy(&raw).into_owned(), local_port)
+    }
+
+    /// `<PRI>Mmm dd hh:mm:ss ` — ровно 15 символов локального времени nginx
+    /// (`%s %2d %02d:%02d:%02d`), день дополнен пробелом.
+    fn assert_syslog_timestamp(timestamp: &str) {
+        let bytes = timestamp.as_bytes();
+        assert_eq!(bytes.len(), 15, "{timestamp:?}");
+        assert!(
+            bytes[..3].iter().all(|byte| byte.is_ascii_alphabetic()),
+            "{timestamp:?}"
+        );
+        assert_eq!(bytes[3], b' ', "{timestamp:?}");
+        assert!(
+            bytes[4] == b' ' || bytes[4].is_ascii_digit(),
+            "day must be space padded: {timestamp:?}"
+        );
+        assert!(bytes[5].is_ascii_digit(), "{timestamp:?}");
+        assert_eq!(bytes[6], b' ', "{timestamp:?}");
+        for index in [7, 8, 10, 11, 13, 14] {
+            assert!(bytes[index].is_ascii_digit(), "{timestamp:?}");
+        }
+        assert_eq!(bytes[9], b':', "{timestamp:?}");
+        assert_eq!(bytes[12], b':', "{timestamp:?}");
+    }
+
+    /// Разобрать датаграмму на PRI, timestamp и остаток заголовка+сообщения.
+    fn parse_syslog_datagram(datagram: &[u8]) -> (u16, String, String) {
+        let text = std::str::from_utf8(datagram).expect("syslog datagram is UTF-8");
+        assert!(
+            !text.ends_with('\n'),
+            "syslog access_log не добавляет перевод строки файла: {text:?}"
+        );
+        let rest = text.strip_prefix('<').expect("syslog PRI");
+        let (priority, rest) = rest.split_once('>').expect("syslog PRI close");
+        let priority: u16 = priority.parse().expect("numeric syslog PRI");
+        assert!(rest.len() > 16, "short syslog header: {text:?}");
+        let (timestamp, rest) = rest.split_at(15);
+        assert_syslog_timestamp(timestamp);
+        let rest = rest
+            .strip_prefix(' ')
+            .expect("space after syslog timestamp");
+        (priority, timestamp.to_string(), rest.to_string())
+    }
+
+    async fn recv_syslog_datagram(socket: &tokio::net::UdpSocket) -> Vec<u8> {
+        let mut buffer = vec![0u8; 8192];
+        let (size, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
+            .await
+            .expect("syslog datagram was not delivered")
+            .unwrap();
+        buffer.truncate(size);
+        buffer
     }
 
     #[tokio::test]
@@ -9695,6 +9754,288 @@ mod tests {
             before_quiet,
             "свой формат location не должен дублироваться в server-лог"
         );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_syslog_udp_default_combined_and_repeated_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"syslog-body").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let syslog_port = listener.local_addr().unwrap().port();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        access_log syslog:server=127.0.0.1:{syslog_port};
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let sink = config.sites[0].reply.access_logs[0]
+            .syslog()
+            .expect("default syslog sink")
+            .clone();
+        assert_eq!((sink.facility(), sink.severity()), (23, 6));
+        assert_eq!(sink.tag(), "nginx");
+        let hostname = sink
+            .hostname()
+            .expect("default syslog header includes hostname")
+            .to_string();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let request = "GET /index.html HTTP/1.1\r\nHost: t\r\nUser-Agent: agent-x\r\nConnection: close\r\n\r\n";
+        for _ in 0..2 {
+            let (response, _) = h1_exchange(addr, request).await;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        }
+        for _ in 0..2 {
+            let datagram = recv_syslog_datagram(&listener).await;
+            let (priority, _timestamp, rest) = parse_syslog_datagram(&datagram);
+            assert_eq!(priority, 190, "PRI по умолчанию: local7 * 8 + info");
+            let message = rest
+                .strip_prefix(&format!("{hostname} nginx: "))
+                .unwrap_or_else(|| panic!("unexpected syslog header: {rest:?}"));
+            assert!(message.starts_with("127.0.0.1 - - ["), "{message}");
+            assert!(
+                message.contains("\"GET /index.html HTTP/1.1\" 200 11 \"-\" \"agent-x\""),
+                "{message}"
+            );
+            assert!(!message.contains('\n'), "{message:?}");
+        }
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_syslog_udp_params_condition_nohostname_and_file_sink_coexist() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"ok-bytes").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let file_log = dir.path().join("file.log");
+        let file_text = file_log.display().to_string().replace('\\', "/");
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let syslog_port = listener.local_addr().unwrap().port();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format probe '$status|$uri';
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        access_log syslog:server=127.0.0.1:{syslog_port},facility=authpriv,severity=debug,tag=Custom_Tag,nohostname probe if=$arg_log;
+                        access_log syslog:server=127.0.0.1:{syslog_port},facility=local2,severity=notice,tag=second probe;
+                        access_log "{file_text}" probe;
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let sinks = &config.sites[0].reply.access_logs;
+        assert_eq!(sinks.len(), 3);
+        let conditional = sinks[0].syslog().unwrap().clone();
+        let unconditional = sinks[1].syslog().unwrap().clone();
+        assert_eq!(conditional.priority(), 87, "authpriv(10)*8 + debug(7)");
+        assert!(conditional.hostname().is_none(), "nohostname убирает хост");
+        assert_eq!(unconditional.priority(), 149, "local2(18)*8 + notice(5)");
+        let second_host = unconditional.hostname().unwrap().to_string();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        // if=$arg_log=1: пишут оба syslog-приёмника и файл.
+        let (response, _) = h1_exchange(
+            addr,
+            "GET /index.html?log=1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let (priority, timestamp, rest) =
+            parse_syslog_datagram(&recv_syslog_datagram(&listener).await);
+        assert_eq!(priority, 87);
+        assert_syslog_timestamp(&timestamp);
+        assert_eq!(rest, "Custom_Tag: 200|/index.html");
+        let (priority, timestamp, rest) =
+            parse_syslog_datagram(&recv_syslog_datagram(&listener).await);
+        assert_eq!(priority, 149);
+        assert_syslog_timestamp(&timestamp);
+        assert_eq!(rest, format!("{second_host} second: 200|/index.html"));
+        assert_eq!(wait_log_lines(&file_log, 1).await, "200|/index.html\n");
+
+        // if=$arg_log=0: условный приёмник молчит, остальные пишут.
+        let (response, _) = h1_exchange(
+            addr,
+            "GET /index.html?log=0 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let (priority, _, rest) = parse_syslog_datagram(&recv_syslog_datagram(&listener).await);
+        assert_eq!(priority, 149);
+        assert_eq!(rest, format!("{second_host} second: 200|/index.html"));
+        let mut extra = [0u8; 256];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), listener.recv_from(&mut extra))
+                .await
+                .is_err(),
+            "if=$arg_log=0 должен подавлять только свой приёмник"
+        );
+        assert_eq!(
+            wait_log_lines(&file_log, 2).await,
+            "200|/index.html\n200|/index.html\n"
+        );
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nginx_access_log_syslog_delivery_error_never_fails_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"still-served").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let file_log = dir.path().join("file.log");
+        let file_text = file_log.display().to_string().replace('\\', "/");
+        // Порт, который больше никто не слушает: UDP-датаграмма уходит в
+        // никуда, а на Windows/Linux возможна ошибка send/ICMP unreachable.
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format probe '$status|$uri';
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        access_log syslog:server=127.0.0.1:{closed_port},tag=dead probe;
+                        access_log "{file_text}" probe;
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        assert!(config.sites[0].reply.access_logs[0].syslog().is_some());
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let request = "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        for _ in 0..3 {
+            let (response, _) = h1_exchange(addr, request).await;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+            assert!(response.contains("still-served"), "{response}");
+        }
+        // Ошибка доставки в syslog не мешает остальным приёмникам.
+        let lines = wait_log_lines(&file_log, 3).await;
+        assert_eq!(lines, "200|/index.html\n200|/index.html\n200|/index.html\n");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nginx_access_log_syslog_unix_datagram_socket() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"unix-dgram").unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let socket_path = dir.path().join("syslog.sock");
+        let listener = UnixDatagram::bind(&socket_path).unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let socket_text = socket_path.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    log_format probe '$status|$uri';
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        access_log syslog:server=unix:{socket_text},tag=unix probe;
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let sink = config.sites[0].reply.access_logs[0]
+            .syslog()
+            .unwrap()
+            .clone();
+        let hostname = sink.hostname().unwrap().to_string();
+        let server = crate::server::Server::bind(config).await.unwrap();
+        let addr = server.local_addr();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let serve = tokio::spawn(async move { server.serve(stop).await.unwrap() });
+
+        let (response, _) = h1_exchange(
+            addr,
+            "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let received = tokio::task::spawn_blocking(move || {
+            let mut buffer = vec![0u8; 8192];
+            let size = listener.recv(&mut buffer).expect("unix syslog datagram");
+            buffer.truncate(size);
+            buffer
+        })
+        .await
+        .unwrap();
+        let (priority, timestamp, rest) = parse_syslog_datagram(&received);
+        assert_eq!(priority, 190);
+        assert_syslog_timestamp(&timestamp);
+        assert_eq!(rest, format!("{hostname} unix: 200|/index.html"));
 
         shutdown.cancel();
         serve.await.unwrap();

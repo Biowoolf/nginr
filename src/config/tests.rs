@@ -236,3 +236,141 @@ async fn request_error_log_overrides_global_layer_for_the_task() {
     assert!(global_text.contains("global-event"), "{global_text}");
     assert!(!global_text.contains("local-event"), "{global_text}");
 }
+
+#[test]
+fn syslog_server_parser_matches_nginx_url_forms() {
+    assert_eq!(
+        SyslogServer::parse("127.0.0.1").unwrap(),
+        SyslogServer::Inet("127.0.0.1:514".parse().unwrap())
+    );
+    assert_eq!(
+        SyslogServer::parse("127.0.0.1:1514").unwrap(),
+        SyslogServer::Inet("127.0.0.1:1514".parse().unwrap())
+    );
+    assert_eq!(
+        SyslogServer::parse("[2001:db8::1]").unwrap(),
+        SyslogServer::Inet("[2001:db8::1]:514".parse().unwrap())
+    );
+    assert_eq!(
+        SyslogServer::parse("[2001:db8::1]:12345").unwrap(),
+        SyslogServer::Inet("[2001:db8::1]:12345".parse().unwrap())
+    );
+    // Имя хоста разрешается при разборе конфига; порт сохраняется, адрес
+    // loopback (localhost может дать 127.0.0.1 или ::1 — оба допустимы).
+    match SyslogServer::parse("localhost:1514").unwrap() {
+        SyslogServer::Inet(address) => {
+            assert_eq!(address.port(), 1514);
+            assert!(address.ip().is_loopback());
+        }
+        #[cfg(unix)]
+        other => panic!("expected inet address, got {other:?}"),
+    }
+    match SyslogServer::parse("localhost").unwrap() {
+        SyslogServer::Inet(address) => assert_eq!(address.port(), 514),
+        #[cfg(unix)]
+        other => panic!("expected inet address, got {other:?}"),
+    }
+    for bad in [
+        "",
+        ":",
+        "127.0.0.1:",
+        "127.0.0.1:0",
+        "127.0.0.1:65536",
+        "127.0.0.1:abc",
+        "127.0.0.1:+80",
+        "127.0.0.1/x",
+        "127.0.0.1?x",
+        "[::1",
+        "[]",
+        "[127.0.0.1]:514",
+        "[::1]extra",
+        "[::1]:0",
+        "::1",
+        "unix:",
+    ] {
+        assert!(SyslogServer::parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn syslog_server_parser_accepts_unix_domain_datagram_path() {
+    assert_eq!(
+        SyslogServer::parse("unix:/tmp/nginr-test.sock").unwrap(),
+        SyslogServer::Unix(std::path::PathBuf::from("/tmp/nginr-test.sock"))
+    );
+    // ngx_parse_url сравнивает префикс unix: без учёта регистра.
+    assert_eq!(
+        SyslogServer::parse("UNIX:/tmp/nginr-test.sock").unwrap(),
+        SyslogServer::Unix(std::path::PathBuf::from("/tmp/nginr-test.sock"))
+    );
+    assert!(SyslogServer::parse(&format!("unix:/{}", "a".repeat(120))).is_err());
+}
+
+#[cfg(not(unix))]
+#[test]
+fn syslog_unix_domain_socket_is_rejected_without_unix_domains() {
+    assert!(SyslogServer::parse("unix:/tmp/nginr-test.sock").is_err());
+}
+
+#[test]
+fn syslog_facilities_severities_and_rfc3164_header_follow_nginx() {
+    for (code, name) in SYSLOG_FACILITIES.iter().enumerate() {
+        assert_eq!(syslog_facility(name), Some(code as u8), "{name}");
+    }
+    for (code, name) in SYSLOG_SEVERITIES.iter().enumerate() {
+        assert_eq!(syslog_severity(name), Some(code as u8), "{name}");
+    }
+    assert_eq!(SYSLOG_FACILITIES[23], "local7");
+    assert_eq!(syslog_facility("syslog"), None);
+    assert_eq!(syslog_facility("local8"), None);
+    assert_eq!(syslog_facility("LOCAL0"), None);
+    assert_eq!(syslog_facility(""), None);
+    assert_eq!(syslog_severity("err"), None);
+    assert_eq!(syslog_severity("warning"), None);
+    assert_eq!(syslog_severity("ERROR"), None);
+    assert_eq!(syslog_severity(""), None);
+
+    let march = time::Date::from_calendar_date(2025, time::Month::March, 6)
+        .unwrap()
+        .with_hms(7, 8, 9)
+        .unwrap()
+        .assume_utc();
+    let default = SyslogSink::new(
+        SyslogServer::Inet("127.0.0.1:514".parse().unwrap()),
+        23,
+        6,
+        "nginx".to_string(),
+        false,
+    );
+    assert_eq!(default.priority(), 190);
+    let hostname = default.hostname().expect("hostname").to_string();
+    assert!(!hostname.is_empty());
+    assert_eq!(
+        default.render(march, "GET / HTTP/1.1"),
+        format!("<190>Mar  6 07:08:09 {hostname} nginx: GET / HTTP/1.1")
+    );
+
+    let custom = SyslogSink::new(
+        SyslogServer::Inet("127.0.0.1:514".parse().unwrap()),
+        10,
+        7,
+        "Custom_Tag".to_string(),
+        true,
+    );
+    assert_eq!(custom.priority(), 87);
+    assert_eq!(custom.hostname(), None);
+    assert_eq!(
+        custom.render(march, "status=200"),
+        "<87>Mar  6 07:08:09 Custom_Tag: status=200"
+    );
+    let december = time::Date::from_calendar_date(2025, time::Month::December, 16)
+        .unwrap()
+        .with_hms(23, 59, 58)
+        .unwrap()
+        .assume_utc();
+    assert_eq!(
+        custom.render(december, "x"),
+        "<87>Dec 16 23:59:58 Custom_Tag: x"
+    );
+}

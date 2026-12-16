@@ -28,8 +28,11 @@ pub(crate) use logs::with_request_error_log;
 #[allow(unused_imports)]
 pub use logs::ErrorLogLayer;
 pub use logs::{
-    AccessLogSink, ErrorLog, ErrorLogTarget, LogFile, LogFormat, LogLevel, COMBINED_LOG_FORMAT,
+    syslog_facility, syslog_severity, AccessLogDestination, AccessLogSink, ErrorLog,
+    ErrorLogTarget, LogFile, LogFormat, LogLevel, SyslogServer, SyslogSink, COMBINED_LOG_FORMAT,
 };
+#[allow(unused_imports)]
+pub use logs::{SYSLOG_FACILITIES, SYSLOG_SEVERITIES};
 #[allow(unused_imports)]
 pub use model::FALLBACK_CONTENT_TYPE;
 pub use model::{

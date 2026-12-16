@@ -1,4 +1,5 @@
 use std::io::Write as _;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -363,12 +364,367 @@ pub struct LogFormat {
     pub escape: crate::vars::LogEscape,
 }
 
+/// Список facility nginx (`ngx_syslog.c`): индекс в массиве — код facility
+/// по RFC 3164. `intern` — это RFC-шный `syslog`, `cron` — RFC-шный `clock2`.
+pub const SYSLOG_FACILITIES: [&str; 24] = [
+    "kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv",
+    "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4",
+    "local5", "local6", "local7",
+];
+
+/// Уровни severity в nginx-написании (`error`/`warn`, не `err`/`warning`).
+pub const SYSLOG_SEVERITIES: [&str; 8] = [
+    "emerg", "alert", "crit", "error", "warn", "notice", "info", "debug",
+];
+
+pub fn syslog_facility(name: &str) -> Option<u8> {
+    SYSLOG_FACILITIES
+        .iter()
+        .position(|facility| *facility == name)
+        .and_then(|index| u8::try_from(index).ok())
+}
+
+pub fn syslog_severity(name: &str) -> Option<u8> {
+    SYSLOG_SEVERITIES
+        .iter()
+        .position(|severity| *severity == name)
+        .and_then(|index| u8::try_from(index).ok())
+}
+
+/// Адрес syslog-пира. nginx работает только с датаграммами: UDP для
+/// `host:port` и `SOCK_DGRAM` для `unix:/path` (никакого TCP/RFC 6587).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyslogServer {
+    Inet(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl std::fmt::Display for SyslogServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inet(address) => write!(formatter, "{address}"),
+            #[cfg(unix)]
+            Self::Unix(path) => write!(formatter, "unix:{}", path.display()),
+        }
+    }
+}
+
+impl SyslogServer {
+    /// Разбор `server=` по правилам `ngx_parse_url` (default_port=514).
+    /// Имя хоста разрешается один раз здесь, при загрузке конфига; берётся
+    /// первый адрес, как в nginx. Ошибки — короткие причины nginx.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"unix:"))
+        {
+            let path = &text[5..];
+            if path.is_empty() {
+                return Err("no path in the unix domain socket".to_string());
+            }
+            #[cfg(unix)]
+            {
+                // nginx сравнивает длину с sizeof(sun_path) уже с учётом NUL.
+                if path.as_bytes().len() >= 108 {
+                    return Err("too long path in the unix domain socket".to_string());
+                }
+                return Ok(Self::Unix(PathBuf::from(path)));
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(
+                    "the unix domain sockets are not supported on this platform".to_string()
+                );
+            }
+        }
+        if text.is_empty() {
+            return Err("no host".to_string());
+        }
+        if let Some(rest) = text.strip_prefix('[') {
+            let Some((host, after)) = rest.split_once(']') else {
+                return Err("invalid host".to_string());
+            };
+            if host.is_empty() {
+                return Err("no host".to_string());
+            }
+            let address = host
+                .parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "invalid IPv6 address".to_string())?;
+            let port = if after.is_empty() {
+                514
+            } else if let Some(port) = after.strip_prefix(':') {
+                parse_syslog_port(port)?
+            } else {
+                return Err("invalid host".to_string());
+            };
+            return Ok(Self::Inet(SocketAddr::from((address, port))));
+        }
+        if text.contains('/') || text.contains('?') {
+            return Err("invalid host".to_string());
+        }
+        let (host, port) = match text.split_once(':') {
+            Some((host, port)) => (host, parse_syslog_port(port)?),
+            None => (text, 514),
+        };
+        if host.is_empty() {
+            return Err("no host".to_string());
+        }
+        if let Ok(address) = host.parse::<std::net::Ipv4Addr>() {
+            return Ok(Self::Inet(SocketAddr::from((address, port))));
+        }
+        let resolved = (host, port)
+            .to_socket_addrs()
+            .map_err(|err| format!("host not found: {err}"))?;
+        // nginx берёт первый адрес из getaddrinfo.
+        resolved
+            .into_iter()
+            .next()
+            .map(Self::Inet)
+            .ok_or_else(|| "host not found".to_string())
+    }
+}
+
+fn parse_syslog_port(text: &str) -> Result<u16, String> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid port".to_string());
+    }
+    match text.parse::<u32>() {
+        Ok(port) if (1..=65535).contains(&port) => Ok(port as u16),
+        _ => Err("invalid port".to_string()),
+    }
+}
+
+enum SyslogSocket {
+    Inet(UdpSocket),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixDatagram),
+}
+
+impl SyslogSocket {
+    fn connect(server: &SyslogServer) -> std::io::Result<Self> {
+        match server {
+            SyslogServer::Inet(address) => {
+                let bind: SocketAddr = if address.is_ipv4() {
+                    SocketAddr::from(([0, 0, 0, 0], 0))
+                } else {
+                    SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 0], 0))
+                };
+                let socket = UdpSocket::bind(bind)?;
+                socket.set_nonblocking(true)?;
+                socket.connect(address)?;
+                Ok(Self::Inet(socket))
+            }
+            #[cfg(unix)]
+            SyslogServer::Unix(path) => {
+                let socket = std::os::unix::net::UnixDatagram::unbound()?;
+                socket.set_nonblocking(true)?;
+                socket.connect(path)?;
+                Ok(Self::Unix(socket))
+            }
+        }
+    }
+
+    fn send(&self, payload: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Inet(socket) => socket.send(payload),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.send(payload),
+        }
+    }
+}
+
+/// Один syslog-пир access-лога: неизменяемые параметры из конфига и ленивое
+/// неблокирующее датаграммное соединение (как `ngx_syslog_peer_t`).
+pub struct SyslogSink {
+    server: SyslogServer,
+    facility: u8,
+    severity: u8,
+    tag: String,
+    /// `None` для `nohostname`; иначе имя хоста, снятое при разборе конфига.
+    hostname: Option<String>,
+    socket: Mutex<Option<SyslogSocket>>,
+}
+
+impl std::fmt::Debug for SyslogSink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SyslogSink")
+            .field("server", &self.server)
+            .field("facility", &self.facility)
+            .field("severity", &self.severity)
+            .field("tag", &self.tag)
+            .field("hostname", &self.hostname)
+            .finish()
+    }
+}
+
+impl SyslogSink {
+    pub fn new(
+        server: SyslogServer,
+        facility: u8,
+        severity: u8,
+        tag: String,
+        nohostname: bool,
+    ) -> Self {
+        Self {
+            server,
+            facility,
+            severity,
+            tag,
+            hostname: if nohostname {
+                None
+            } else {
+                Some(system_hostname())
+            },
+            socket: Mutex::new(None),
+        }
+    }
+
+    pub fn server(&self) -> &SyslogServer {
+        &self.server
+    }
+
+    pub fn facility(&self) -> u8 {
+        self.facility
+    }
+
+    pub fn severity(&self) -> u8 {
+        self.severity
+    }
+
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// Имя хоста в заголовке; `None` — включён `nohostname`.
+    pub fn hostname(&self) -> Option<&str> {
+        self.hostname.as_deref()
+    }
+
+    /// PRI = facility * 8 + severity.
+    pub fn priority(&self) -> u8 {
+        self.facility
+            .saturating_mul(8)
+            .saturating_add(self.severity)
+    }
+
+    /// Собрать RFC 3164-датаграмму nginx: `<PRI>Mmm dd hh:mm:ss host tag: msg`.
+    /// День дополнен пробелом, месяц английский, время локальное. Строка
+    /// access-лога идёт без завершающего `\n` (nginx его не добавляет).
+    pub fn render(&self, now: time::OffsetDateTime, message: &str) -> String {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        use std::fmt::Write as _;
+        let mut line = String::with_capacity(
+            48 + self.hostname.as_ref().map_or(0, String::len) + self.tag.len() + message.len(),
+        );
+        let month = usize::from(u8::from(now.month())).saturating_sub(1);
+        let _ = write!(
+            line,
+            "<{}>{} {:2} {:02}:{:02}:{:02} ",
+            self.priority(),
+            MONTHS[month.min(MONTHS.len() - 1)],
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
+        if let Some(hostname) = &self.hostname {
+            line.push_str(hostname);
+            line.push(' ');
+        }
+        line.push_str(&self.tag);
+        line.push_str(": ");
+        line.push_str(message);
+        line
+    }
+
+    /// Отправить одну готовую строку access-лога. Вызывается в лог-фазе
+    /// запроса: только неблокирующий `send` по уже разрешённому адресу,
+    /// никаких DNS/connect-ожиданий. Ошибка доставки не влияет на запрос:
+    /// пишется в stderr, сокет закрывается для переподключения на следующей
+    /// строке (как `ngx_syslog_send`; кроме NGX_AGAIN/`WouldBlock`).
+    pub fn send(&self, message: &str) {
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let payload = self.render(now, message);
+        let mut slot = self
+            .socket
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot.is_none() {
+            match SyslogSocket::connect(&self.server) {
+                Ok(socket) => *slot = Some(socket),
+                Err(err) => {
+                    eprintln!("syslog {}: connect не удался: {err}", self.server);
+                    return;
+                }
+            }
+        }
+        let Some(socket) = slot.as_ref() else {
+            return;
+        };
+        let result = socket.send(payload.as_bytes());
+        match result {
+            Ok(written) if written == payload.len() => {}
+            Ok(written) => {
+                eprintln!(
+                    "syslog {}: отправлено только {written} из {} байт",
+                    self.server,
+                    payload.len()
+                );
+            }
+            Err(err) => {
+                eprintln!("syslog {}: send не удался: {err}", self.server);
+                // Как ngx_syslog_send: NGX_AGAIN (неблокирующий буфер полон)
+                // оставляет сокет открытым, остальные ошибки — переподключение
+                // на следующей строке.
+                if err.kind() != std::io::ErrorKind::WouldBlock {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+/// Имя хоста, которое nginx кладёт в заголовок (`cycle->hostname` из
+/// gethostname()). Без libc/unsafe: ядро Linux отдаёт его в /proc, Windows —
+/// в COMPUTERNAME; fallback — localhost.
+fn system_hostname() -> String {
+    fn from_file(path: &str) -> Option<String> {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    }
+    fn from_env(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    }
+    from_file("/proc/sys/kernel/hostname")
+        .or_else(|| from_env("HOSTNAME"))
+        .or_else(|| from_env("COMPUTERNAME"))
+        .or_else(|| from_file("/etc/hostname"))
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+/// Куда пишется строка access-лога: файл (возможно с буфером/gzip) или syslog.
+#[derive(Debug, Clone)]
+pub enum AccessLogDestination {
+    File { path: PathBuf, file: Arc<LogFile> },
+    Syslog(Arc<SyslogSink>),
+}
+
 /// Куда и в каком формате пишется строка access-лога.
 #[derive(Debug, Clone)]
 pub struct AccessLogSink {
-    pub path: PathBuf,
     pub format: Arc<LogFormat>,
-    pub file: Arc<LogFile>,
+    pub destination: AccessLogDestination,
     /// `if=condition`: пустое значение или ровно `0` подавляет запись.
     pub condition: Option<crate::vars::Template>,
 }
@@ -422,7 +778,39 @@ impl AccessLogSink {
         let Some(line) = line else {
             return;
         };
-        self.file.write_access_line(&line);
+        match &self.destination {
+            AccessLogDestination::File { file, .. } => file.write_access_line(&line),
+            AccessLogDestination::Syslog(sink) => sink.send(&line),
+        }
+    }
+
+    /// Файл-приёмник (для тестов/диагностики); у syslog его нет.
+    pub fn file(&self) -> Option<&Arc<LogFile>> {
+        match &self.destination {
+            AccessLogDestination::File { file, .. } => Some(file),
+            AccessLogDestination::Syslog(_) => None,
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match &self.destination {
+            AccessLogDestination::File { path, .. } => Some(path),
+            AccessLogDestination::Syslog(_) => None,
+        }
+    }
+
+    pub fn syslog(&self) -> Option<&Arc<SyslogSink>> {
+        match &self.destination {
+            AccessLogDestination::Syslog(sink) => Some(sink),
+            AccessLogDestination::File { .. } => None,
+        }
+    }
+
+    /// Сбросить буфер файлового приёмника; syslog отправляется сразу.
+    pub fn flush(&self) {
+        if let AccessLogDestination::File { file, .. } = &self.destination {
+            file.flush_access();
+        }
     }
 }
 
@@ -576,11 +964,11 @@ impl Config {
     pub fn flush_access_logs(&self) {
         fn flush_site(site: &crate::config::Site) {
             for sink in &site.reply.access_logs {
-                sink.file.flush_access();
+                sink.flush();
             }
             for location in &site.locations {
                 for sink in &location.reply.access_logs {
-                    sink.file.flush_access();
+                    sink.flush();
                 }
             }
         }

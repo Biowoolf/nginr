@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use super::{
     build_files, check_location_path, compile_regex, file_args, in_range, normalize_names,
-    AccessLogSink, AddHeader, BodyEdit, BodyJail, ClientBody, Config, ConfigError, ContentTypes,
-    DisableSymlinks, ErrorLog, ErrorLogTarget, Expires, Files, GzipStatic, HttpCore,
-    IfModifiedSince, Location, LocationKind, LogFile, LogFormat, LogLevel, Reply, ServerTokens,
-    Site, COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
+    syslog_facility, syslog_severity, AccessLogDestination, AccessLogSink, AddHeader, BodyEdit,
+    BodyJail, ClientBody, Config, ConfigError, ContentTypes, DisableSymlinks, ErrorLog,
+    ErrorLogTarget, Expires, Files, GzipStatic, HttpCore, IfModifiedSince, Location, LocationKind,
+    LogFile, LogFormat, LogLevel, Reply, ServerTokens, Site, SyslogServer, SyslogSink,
+    COMBINED_LOG_FORMAT, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_TIMEOUT_SECS,
     MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
@@ -1068,13 +1069,19 @@ fn apply_access_log(
         draft.access_log_own = true;
         return Ok(());
     }
-    if args[0].starts_with("syslog:") {
-        return Err(placed.invalid("access_log: syslog не поддерживается"));
-    }
-    let path = Path::new(&args[0]);
-    if args[0].contains('$') {
-        return Err(placed.invalid("access_log: переменные в пути ещё не принимаются"));
-    }
+    let syslog = if args[0].starts_with("syslog:") {
+        Some(syslog_access_sink(&args[0], placed)?)
+    } else {
+        None
+    };
+    let path = if syslog.is_some() {
+        None
+    } else {
+        if args[0].contains('$') {
+            return Err(placed.invalid("access_log: переменные в пути ещё не принимаются"));
+        }
+        Some(Path::new(&args[0]))
+    };
     let mut format_name = "combined";
     let mut index = 1;
     // nginx всегда считает второй аргумент именем формата: параметры без
@@ -1136,11 +1143,27 @@ fn apply_access_log(
         buffer_size = Some(64 * 1024);
     }
     if flush.is_some() && buffer_size.is_none() {
-        return Err(placed.invalid(format!(
-            "access_log: для {} не задан buffer",
-            path.display()
-        )));
+        return Err(placed.invalid(format!("access_log: для {} не задан buffer", args[0])));
     }
+    // nginx: с syslog нельзя buffer/gzip/flush. `flush=` без buffer уже
+    // отклонён выше (как "no buffer is defined"), `buffer=`/`gzip` — здесь.
+    if let Some(syslog) = syslog {
+        if buffer_size.is_some() {
+            return Err(placed.invalid("access_log: logs to syslog cannot be buffered"));
+        }
+        push_access_log_sink(
+            draft,
+            AccessLogSink {
+                format,
+                destination: AccessLogDestination::Syslog(syslog),
+                condition,
+            },
+        );
+        return Ok(());
+    }
+    let Some(path) = path else {
+        return Err(placed.invalid("access_log: путь или syslog"));
+    };
     let file = log_file_handle(limits, path, placed, "access_log")?;
     if let Some(size) = buffer_size {
         let capacity = usize::try_from(size)
@@ -1153,6 +1176,23 @@ fn apply_access_log(
                 ))
             })?;
     }
+    push_access_log_sink(
+        draft,
+        AccessLogSink {
+            format,
+            destination: AccessLogDestination::File {
+                path: path.to_path_buf(),
+                file,
+            },
+            condition,
+        },
+    );
+    Ok(())
+}
+
+/// Добавить приёмник в текущий контекст. Первый собственный `access_log`
+/// отменяет наследование; несколько директив на одном уровне копятся.
+fn push_access_log_sink(draft: &mut ReplyDraft, sink: AccessLogSink) {
     if !draft.access_log_own {
         draft.access_logs = Some(Vec::new());
         draft.access_log_own = true;
@@ -1160,13 +1200,84 @@ fn apply_access_log(
     draft
         .access_logs
         .get_or_insert_with(Vec::new)
-        .push(Arc::new(AccessLogSink {
-            path: path.to_path_buf(),
-            format,
-            file,
-            condition,
-        }));
-    Ok(())
+        .push(Arc::new(sink));
+}
+
+/// `syslog:server=address[,facility=...][,severity=...][,tag=...][,nohostname]`
+/// по `ngx_syslog_parse_args`. Параметры — через запятую в любом порядке;
+/// `server` обязателен; `server`/`facility`/`severity`/`tag` не повторяются;
+/// `nohostname` можно повторять. Никаких `nofail`/`escape`/TCP у nginx нет —
+/// это неизвестные параметры.
+fn syslog_access_sink(spec: &str, placed: &Placed) -> Result<Arc<SyslogSink>, ConfigError> {
+    let body = &spec["syslog:".len()..];
+    let mut server: Option<SyslogServer> = None;
+    let mut facility: Option<u8> = None;
+    let mut severity: Option<u8> = None;
+    let mut tag: Option<String> = None;
+    let mut nohostname = false;
+    for item in body.split(',') {
+        if let Some(value) = item.strip_prefix("server=") {
+            if server.is_some() {
+                return Err(placed.invalid("access_log: duplicate syslog \"server\""));
+            }
+            let parsed = SyslogServer::parse(value).map_err(|err| {
+                placed.invalid(format!("access_log: {err} in syslog server \"{value}\""))
+            })?;
+            server = Some(parsed);
+        } else if let Some(value) = item.strip_prefix("facility=") {
+            if facility.is_some() {
+                return Err(placed.invalid("access_log: duplicate syslog \"facility\""));
+            }
+            let Some(code) = syslog_facility(value) else {
+                return Err(
+                    placed.invalid(format!("access_log: unknown syslog facility \"{value}\""))
+                );
+            };
+            facility = Some(code);
+        } else if let Some(value) = item.strip_prefix("severity=") {
+            if severity.is_some() {
+                return Err(placed.invalid("access_log: duplicate syslog \"severity\""));
+            }
+            let Some(code) = syslog_severity(value) else {
+                return Err(
+                    placed.invalid(format!("access_log: unknown syslog severity \"{value}\""))
+                );
+            };
+            severity = Some(code);
+        } else if let Some(value) = item.strip_prefix("tag=") {
+            if tag.is_some() {
+                return Err(placed.invalid("access_log: duplicate syslog \"tag\""));
+            }
+            // RFC 3164: TAG — до 32 символов; nginx (после tolower) разрешает
+            // только ASCII-цифры, буквы и подчёркивание.
+            if value.len() > 32 {
+                return Err(placed.invalid("access_log: syslog tag length exceeds 32"));
+            }
+            if !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(placed.invalid(
+                    "access_log: syslog \"tag\" only allows alphanumeric characters and underscore",
+                ));
+            }
+            tag = Some(value.to_string());
+        } else if item == "nohostname" {
+            nohostname = true;
+        } else {
+            return Err(placed.invalid(format!("access_log: unknown syslog parameter \"{item}\"")));
+        }
+    }
+    let Some(server) = server else {
+        return Err(placed.invalid("access_log: no syslog server specified"));
+    };
+    Ok(Arc::new(SyslogSink::new(
+        server,
+        facility.unwrap_or(23), // local7
+        severity.unwrap_or(6),  // info
+        tag.unwrap_or_else(|| "nginx".to_string()),
+        nohostname,
+    )))
 }
 
 /// `buffer=size` по правилам `ngx_parse_size`: целое без знака и
@@ -16573,9 +16684,12 @@ mod tests {
         let own = &site.locations[2].reply.access_logs;
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].format.name, "combined");
-        assert_eq!(own[0].path, Path::new(&loc_log));
+        assert_eq!(own[0].path().unwrap(), Path::new(&loc_log));
         // Один и тот же путь — общий append-обработчик.
-        assert!(!Arc::ptr_eq(&inherited[0].file, &own[0].file));
+        assert!(!Arc::ptr_eq(
+            inherited[0].file().unwrap(),
+            own[0].file().unwrap()
+        ));
         // Файл создаётся при разборе (append), а не при первом запросе.
         assert!(dir.path().join("http-access.log").exists());
         assert!(dir.path().join("loc-access.log").exists());
@@ -16604,8 +16718,14 @@ mod tests {
         let server_sink = &site.reply.access_logs[0];
         let inherited = &site.locations[0].reply.access_logs[0];
         let own = &site.locations[1].reply.access_logs[0];
-        assert!(Arc::ptr_eq(&server_sink.file, &inherited.file));
-        assert!(Arc::ptr_eq(&server_sink.file, &own.file));
+        assert!(Arc::ptr_eq(
+            server_sink.file().unwrap(),
+            inherited.file().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            server_sink.file().unwrap(),
+            own.file().unwrap()
+        ));
     }
 
     #[test]
@@ -16816,7 +16936,7 @@ mod tests {
         assert_eq!(sink.format.name, "test");
         assert!(sink.condition.is_some());
         assert_eq!(
-            sink.file.path(),
+            sink.file().unwrap().path(),
             Path::new(&log_path(&dir.path().join("case-12.log")))
         );
 
@@ -16862,8 +16982,6 @@ mod tests {
             );
         }
 
-        let err = parse("access_log syslog:server=127.0.0.1;").unwrap_err();
-        assert!(err.to_string().contains("syslog"), "{err}");
         let err = parse("access_log \"@LOG@\" buffer=1k;").unwrap_err();
         assert!(err.to_string().contains("неизвестный формат"), "{err}");
 
@@ -16897,6 +17015,272 @@ mod tests {
             inherited_sink,
             &inherited.sites[0].reply.access_logs[0]
         ));
+    }
+
+    fn syslog_config(directives: &str) -> Result<Config, ConfigError> {
+        text_config(&format!(
+            "events {{}} http {{ log_format probe '$status|$uri'; server {{ listen 127.0.0.1:9; root t; location / {{ {directives} }} }} }}"
+        ))
+    }
+
+    #[test]
+    fn access_log_syslog_parses_nginx_parameters_defaults_and_inheritance() {
+        use crate::config::{SYSLOG_FACILITIES, SYSLOG_SEVERITIES};
+
+        let config = syslog_config("access_log syslog:server=127.0.0.1;").unwrap();
+        let access = &config.sites[0].locations[0].reply.access_logs[0];
+        assert!(access.file().is_none() && access.path().is_none());
+        assert_eq!(access.format.name, "combined");
+        assert!(access.condition.is_none());
+        let sink = access.syslog().unwrap();
+        assert_eq!(
+            sink.server(),
+            &SyslogServer::Inet("127.0.0.1:514".parse().unwrap())
+        );
+        assert_eq!((sink.facility(), sink.severity()), (23, 6));
+        assert_eq!(sink.priority(), 190);
+        assert_eq!(sink.tag(), "nginx");
+        assert!(sink.hostname().is_some_and(|name| !name.is_empty()));
+
+        // Параметры syslog идут через запятую в любом порядке; format и if=
+        // — обычные аргументы access_log.
+        let config = syslog_config(
+            "access_log syslog:facility=local0,server=127.0.0.1:1514,severity=debug,tag=My_Tag,nohostname probe if=$status;",
+        )
+        .unwrap();
+        let access = &config.sites[0].locations[0].reply.access_logs[0];
+        let sink = access.syslog().unwrap();
+        assert_eq!(
+            sink.server(),
+            &SyslogServer::Inet("127.0.0.1:1514".parse().unwrap())
+        );
+        assert_eq!((sink.facility(), sink.severity()), (16, 7));
+        assert_eq!(sink.priority(), 135);
+        assert_eq!(sink.tag(), "My_Tag");
+        assert_eq!(sink.hostname(), None);
+        assert_eq!(access.format.name, "probe");
+        assert!(access.condition.is_some());
+
+        // nohostname можно повторять (nginx не считает это дублем).
+        let config =
+            syslog_config("access_log syslog:server=127.0.0.1,nohostname,nohostname;").unwrap();
+        assert_eq!(
+            config.sites[0].locations[0].reply.access_logs[0]
+                .syslog()
+                .unwrap()
+                .hostname(),
+            None
+        );
+
+        for (code, name) in SYSLOG_FACILITIES.iter().enumerate() {
+            let config = syslog_config(&format!(
+                "access_log syslog:server=127.0.0.1,facility={name};"
+            ))
+            .unwrap();
+            assert_eq!(
+                config.sites[0].locations[0].reply.access_logs[0]
+                    .syslog()
+                    .unwrap()
+                    .facility(),
+                code as u8,
+                "{name}"
+            );
+        }
+        for (code, name) in SYSLOG_SEVERITIES.iter().enumerate() {
+            let config = syslog_config(&format!(
+                "access_log syslog:server=127.0.0.1,severity={name};"
+            ))
+            .unwrap();
+            assert_eq!(
+                config.sites[0].locations[0].reply.access_logs[0]
+                    .syslog()
+                    .unwrap()
+                    .severity(),
+                code as u8,
+                "{name}"
+            );
+        }
+
+        // Несколько syslog-приёмников и файл на одном уровне; syslog
+        // наследуется server→location, а собственный access_log отменяет
+        // наследование.
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_path(&dir.path().join("mixed.log"));
+        let config = text_config(&format!(
+            r#"events {{}} http {{ server {{ listen 127.0.0.1:9; root t;
+                access_log syslog:server=127.0.0.1:1514;
+                access_log "{log}" combined;
+                access_log syslog:server=127.0.0.1:1515,tag=own;
+                location /a {{ }}
+                location /b {{ access_log syslog:server=127.0.0.1:1516,tag=local; }}
+            }} }}"#
+        ))
+        .unwrap();
+        let server = &config.sites[0].reply.access_logs;
+        assert_eq!(server.len(), 3);
+        assert_eq!(server[0].syslog().unwrap().tag(), "nginx");
+        assert!(server[1].file().is_some());
+        assert_eq!(server[2].syslog().unwrap().tag(), "own");
+        let inherited = &config.sites[0].locations[0].reply.access_logs;
+        assert_eq!(inherited.len(), 3);
+        assert!(Arc::ptr_eq(&inherited[0], &server[0]));
+        assert!(Arc::ptr_eq(&inherited[2], &server[2]));
+        let own = &config.sites[0].locations[1].reply.access_logs;
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].syslog().unwrap().tag(), "local");
+    }
+
+    #[test]
+    fn access_log_syslog_rejects_invalid_parameters_buffering_and_extensions() {
+        let long_tag = format!("access_log syslog:server=127.0.0.1,tag={};", "a".repeat(33));
+        assert!(syslog_config(&long_tag)
+            .unwrap_err()
+            .to_string()
+            .contains("32"));
+        // 32 символа включительно допустимы.
+        let max_tag = format!("access_log syslog:server=127.0.0.1,tag={};", "a".repeat(32));
+        assert!(syslog_config(&max_tag).is_ok());
+
+        for (directives, needle) in [
+            ("access_log syslog:;", "syslog"),
+            ("access_log syslog:server=127.0.0.1,;", "syslog"),
+            ("access_log syslog:server=;", "syslog"),
+            ("access_log syslog:facility=local0;", "syslog"),
+            ("access_log syslog:server=127.0.0.1:0;", "syslog"),
+            ("access_log syslog:server=127.0.0.1:65536;", "syslog"),
+            ("access_log syslog:server=127.0.0.1:abc;", "syslog"),
+            ("access_log syslog:server=127.0.0.1:+80;", "syslog"),
+            ("access_log syslog:server=127.0.0.1/x;", "syslog"),
+            ("access_log syslog:server=127.0.0.1?x;", "syslog"),
+            ("access_log syslog:server=[::1;", "syslog"),
+            ("access_log syslog:server=::1;", "syslog"),
+            (
+                "access_log syslog:server=127.0.0.1,server=127.0.0.1;",
+                "duplicate",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,facility=user,facility=mail;",
+                "duplicate",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,severity=info,severity=warn;",
+                "duplicate",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,tag=a,tag=b;",
+                "duplicate",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,facility=local8;",
+                "facility",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,facility=syslog;",
+                "facility",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,facility=LOCAL0;",
+                "facility",
+            ),
+            ("access_log syslog:server=127.0.0.1,facility=;", "facility"),
+            (
+                "access_log syslog:server=127.0.0.1,severity=err;",
+                "severity",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,severity=warning;",
+                "severity",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1,severity=INFO;",
+                "severity",
+            ),
+            ("access_log syslog:server=127.0.0.1,severity=;", "severity"),
+            ("access_log syslog:server=127.0.0.1,tag=bad-tag;", "tag"),
+            ("access_log syslog:server=127.0.0.1,tag=tag.one;", "tag"),
+            ("access_log syslog:server=127.0.0.1,tag=тег;", "tag"),
+            ("access_log syslog:server=127.0.0.1,unknown=1;", "unknown"),
+            ("access_log syslog:server=127.0.0.1,nofail;", "nofail"),
+            ("access_log syslog:server=127.0.0.1,escape=json;", "escape"),
+            (
+                "access_log syslog:server=127.0.0.1,nohostname=1;",
+                "nohostname",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 missing;",
+                "неизвестный формат",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 buffer=1k;",
+                "неизвестный формат",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe buffer=1k;",
+                "cannot be buffered",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe gzip;",
+                "cannot be buffered",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe gzip=9;",
+                "cannot be buffered",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe flush=1s;",
+                "buffer",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe buffer=1k flush=1s;",
+                "cannot be buffered",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe if=$nosuch;",
+                "$nosuch",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe escape=json;",
+                "неизвестный параметр",
+            ),
+            (
+                "access_log syslog:server=127.0.0.1 probe nofail;",
+                "неизвестный параметр",
+            ),
+            ("access_log syslog:server=127.0.0.1; access_log off;", "off"),
+        ] {
+            let error = syslog_config(directives)
+                .err()
+                .unwrap_or_else(|| panic!("must be rejected: {directives}"))
+                .to_string();
+            assert!(
+                error.contains(needle),
+                "{directives}: want {needle:?} in {error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_log_syslog_accepts_unix_datagram_path_at_parse() {
+        let config =
+            syslog_config("access_log syslog:server=unix:/tmp/nginr-test.sock,tag=unix;").unwrap();
+        let sink = config.sites[0].locations[0].reply.access_logs[0]
+            .syslog()
+            .unwrap();
+        assert_eq!(
+            sink.server(),
+            &SyslogServer::Unix(PathBuf::from("/tmp/nginr-test.sock"))
+        );
+        assert_eq!(sink.tag(), "unix");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn access_log_syslog_unix_path_is_config_error_without_unix_domains() {
+        let error = syslog_config("access_log syslog:server=unix:/tmp/nginr-test.sock;")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("syslog"), "{error}");
     }
 
     #[test]
