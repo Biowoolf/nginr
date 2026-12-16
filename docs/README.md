@@ -74,6 +74,7 @@ Python-тесты стенда запускаются без Docker и серв�
 
 - Очередь и критерии готовности: [plan.md](../plan.md)
 - Итоги оптимизаций: [optimization-log.md](optimization-log.md)
+- История изменений: [CHANGELOG.md](../CHANGELOG.md)
 - Трассировка TRACE-001: [tracing-task.md](tracing-task.md)
 - Как участвовать и обязательные проверки: [CONTRIBUTING.md](../CONTRIBUTING.md)
 - Как сообщить об уязвимости: [SECURITY.md](../SECURITY.md)
