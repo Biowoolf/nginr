@@ -5421,6 +5421,8 @@ fn parse_upstream(
     let mut keepalive = 0u32;
     let mut keepalive_set = false;
     let mut keepalive_timeout = None;
+    let mut keepalive_time = None;
+    let mut keepalive_requests = None;
     let mut balance = None;
     let mut sticky = None;
     for stmt in body {
@@ -5444,6 +5446,22 @@ fn parse_upstream(
                     return Err(placed.invalid("keepalive_timeout повторяется"));
                 }
                 keepalive_timeout = Some(upstream_keepalive_time(name, args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "keepalive_time" => {
+                if keepalive_time.is_some() {
+                    return Err(placed.invalid("keepalive_time повторяется"));
+                }
+                keepalive_time = Some(upstream_keepalive_time(name, args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "keepalive_requests" => {
+                if keepalive_requests.is_some() {
+                    return Err(placed.invalid("keepalive_requests повторяется"));
+                }
+                let value = one_u32(args, &placed)?;
+                if value == 0 {
+                    return Err(placed.invalid("keepalive_requests вне диапазона"));
+                }
+                keepalive_requests = Some(value);
             }
             Stmt::Dir { name, args, .. } if name == "hash" => {
                 set_balance(&mut balance, parse_hash(args, &placed)?, &placed)?;
@@ -5484,6 +5502,8 @@ fn parse_upstream(
             peers,
             keepalive,
             keepalive_timeout.unwrap_or(Duration::from_secs(60)),
+            keepalive_time.unwrap_or(Duration::from_secs(60 * 60)),
+            keepalive_requests.unwrap_or(1000),
             balance.unwrap_or(Balance::RoundRobin),
             sticky,
         ),
@@ -5690,8 +5710,12 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<Vec<Peer>, ConfigError
             "fail_timeout" => {
                 let parsed =
                     parse_time(value).map_err(|_| placed.invalid("server: fail_timeout"))?;
-                fail_timeout =
-                    check_duration("fail_timeout", parsed).map_err(|err| placed.wrap(err))?;
+                // nginx `ngx_conf_set_msec_slot`: допускает 0 и доли секунды
+                // (`250ms`), в отличие от обычных таймаутов >=1s.
+                if parsed > Duration::from_secs(365 * 24 * 60 * 60) {
+                    return Err(placed.invalid("fail_timeout: время больше 365 дней"));
+                }
+                fail_timeout = parsed;
             }
             "route" => {
                 if !cookie_token(value) {
@@ -15790,6 +15814,84 @@ mod tests {
             ))
             .unwrap_err();
             assert!(!error.to_string().is_empty(), "{upstream}");
+        }
+    }
+
+    #[test]
+    fn upstream_keepalive_time_and_requests_defaults_and_are_validated() {
+        let config = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; keepalive 4; keepalive_time 250ms; keepalive_timeout 5s; keepalive_requests 3; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            config.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_pool_policy(),
+            Some((4, Duration::from_secs(5), Duration::from_millis(250), 3))
+        );
+
+        let default = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; keepalive 4; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            default.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_pool_policy(),
+            Some((
+                4,
+                Duration::from_secs(60),
+                Duration::from_secs(60 * 60),
+                1000
+            ))
+        );
+
+        // 0 keepalive_time — msec-слот nginx принимает; соединение не
+        // переиспользуется после первого запроса.
+        let zero = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; keepalive 2; keepalive_time 0; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            zero.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_pool_policy()
+                .map(|policy| policy.2),
+            Some(Duration::ZERO)
+        );
+
+        for upstream in [
+            "upstream u { server 127.0.0.1:9; keepalive_time 1s; keepalive_time 2s; }",
+            "upstream u { server 127.0.0.1:9; keepalive_time; }",
+            "upstream u { server 127.0.0.1:9; keepalive_time 1s 2s; }",
+            "upstream u { server 127.0.0.1:9; keepalive_time nope; }",
+            "upstream u { server 127.0.0.1:9; keepalive_time -1s; }",
+            "upstream u { server 127.0.0.1:9; keepalive_requests 10; keepalive_requests 20; }",
+            "upstream u { server 127.0.0.1:9; keepalive_requests; }",
+            "upstream u { server 127.0.0.1:9; keepalive_requests 1 2; }",
+            "upstream u { server 127.0.0.1:9; keepalive_requests nope; }",
+            "upstream u { server 127.0.0.1:9; keepalive_requests -1; }",
+            "upstream u { server 127.0.0.1:9; keepalive_requests 0; }",
+        ] {
+            let error = text_config(&format!(
+                "events {{}} http {{ {upstream} server {{ listen 127.0.0.1:9; root t; location /a {{ fastcgi_pass u; }} }} }}"
+            ))
+            .unwrap_err();
+            assert!(!error.to_string().is_empty(), "{upstream}");
+        }
+
+        // keepalive_time — директива только upstream-блока.
+        for text in [
+            "events {} http { keepalive_time 1s; server { listen 127.0.0.1:9; root t; } }",
+            "events {} http { server { listen 127.0.0.1:9; root t; keepalive_time 1s; } }",
+        ] {
+            assert!(text_config(text).is_err(), "{text}");
         }
     }
 

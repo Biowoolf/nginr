@@ -1,12 +1,16 @@
 use super::*;
 
 pub(super) async fn dispatch(
-    mut sender: hyper::client::conn::http1::SendRequest<ReqBody>,
+    mut sender: Pooled,
     outgoing: Outgoing<'_>,
     carry: &mut Option<Incoming>,
     replay: Option<Replay>,
     attempt: &mut AttemptTrace,
 ) -> Attempt {
+    // nginx `c->requests++`: запрос учитывается при начале работы с
+    // соединением; `Group::release` закроет его после лимита
+    // `keepalive_requests`.
+    sender.requests = sender.requests.saturating_add(1);
     let headers_started = Instant::now();
     let mut send_headers = attempt.child("upstream.send_headers", SpanKind::Client);
     let Outgoing {
@@ -94,7 +98,7 @@ pub(super) async fn dispatch(
             }
         }
     }
-    let response = sender.send_request(outgoing);
+    let response = sender.sender.send_request(outgoing);
     send_headers.finish();
     let mut response_headers = attempt.child("upstream.response_headers", SpanKind::Client);
     match tokio::time::timeout(proxy.read_timeout, response).await {
@@ -729,7 +733,7 @@ impl Body for ReqBody {
 }
 
 pub(super) struct Recycle {
-    pub(super) sender: Option<hyper::client::conn::http1::SendRequest<ReqBody>>,
+    pub(super) sender: Option<Pooled>,
     pub(super) group: Arc<Group>,
     pub(super) key: PoolKey,
 }

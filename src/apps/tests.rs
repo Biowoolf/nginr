@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::net::SocketAddr;
@@ -479,6 +479,8 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         }],
         keepalive,
         Duration::from_secs(60),
+        Duration::from_secs(60 * 60),
+        1000,
         crate::proxy::Balance::RoundRobin,
         None,
     );
@@ -5274,4 +5276,216 @@ async fn scgi_uwsgi_read_timeout_is_504() {
         running.stop().await;
         door.stop().await;
     }
+}
+
+#[tokio::test]
+async fn fastcgi_keepalive_requests_closes_after_the_limit() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; keepalive_requests 2; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..3 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("200"), "{response}");
+        assert_eq!(response.matches("pool-ok").count(), 1, "{response}");
+    }
+    running.stop().await;
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 3);
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_keepalive_time_limits_connection_lifetime() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; keepalive_time 150ms; keepalive_timeout 30s; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("200"), "{response}");
+    }
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.contains("200"), "{response}");
+    assert_eq!(
+        door.accepts.load(Ordering::SeqCst),
+        2,
+        "connection reached keepalive_time and must be replaced"
+    );
+    assert_eq!(door.requests.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_keepalive_time_zero_closes_after_each_request() {
+    let door = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; keepalive_time 0; keepalive_timeout 30s; }}\nfastcgi_keep_conn on;",
+            door.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("200"), "{response}");
+    }
+    running.stop().await;
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(door.requests.load(Ordering::SeqCst), 2);
+    door.stop().await;
+}
+
+/// FastCGI-заглушка с переключаемой исправностью: при `healthy` отвечает
+/// `page`, иначе читает запрос и закрывает соединение без ответа.
+async fn switchable_fcgi_door(healthy: Arc<AtomicBool>, page: &'static str) -> Door {
+    accept_loop(move |mut socket: TcpStream| {
+        let healthy = Arc::clone(&healthy);
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() && healthy.load(Ordering::SeqCst) {
+                let _ = socket.write_all(&fcgi_stdout(page)).await;
+            }
+        });
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fastcgi_passive_health_marks_failure_ejects_and_recovers() {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let bad = switchable_fcgi_door(Arc::clone(&healthy), FCGI_PAGE).await;
+    let good = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_FAILOVER) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {} max_fails=1 fail_timeout=250ms; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("failover-ok"), "{first}");
+    assert!(!first.contains("pool-ok"), "{first}");
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(good.requests.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.contains("failover-ok"), "{second}");
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        1,
+        "failed FCGI peer must be skipped for fail_timeout"
+    );
+    assert_eq!(good.requests.load(Ordering::SeqCst), 2);
+
+    healthy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let third = ask(running.addr, &get("/app")).await;
+    assert!(third.contains("pool-ok"), "{third}");
+    assert!(!third.contains("failover-ok"), "{third}");
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        2,
+        "after fail_timeout the peer is probed again"
+    );
+    assert_eq!(good.requests.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_max_fails_zero_disables_ejection() {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let bad = switchable_fcgi_door(healthy, FCGI_PAGE).await;
+    let good = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_FAILOVER) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {} max_fails=0; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    for _ in 0..3 {
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.contains("failover-ok"), "{response}");
+    }
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        3,
+        "max_fails=0 must disable failure accounting"
+    );
+    assert_eq!(good.requests.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_stale_pooled_retry_is_not_a_peer_failure() {
+    let opened = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&opened);
+    let a = accept_loop(move |mut socket: TcpStream| {
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() {
+                if index == 0 {
+                    let _ = socket.write_all(&fcgi_stdout(FCGI_PAGE)).await;
+                    // Соединение лежит в пуле; следующий запрос закрываем без
+                    // ответа, чтобы сработал прозрачный stale-retry.
+                    let mut probe = [0u8; 1];
+                    let _ = socket.read(&mut probe).await;
+                } else {
+                    let _ = socket.write_all(&fcgi_stdout(FCGI_FAILOVER)).await;
+                }
+            }
+        });
+    })
+    .await;
+    let b = keepalive_door(|_n, _raw| async { fcgi_stdout(FCGI_PAGE) }).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {} max_fails=1 fail_timeout=60s; server {}; keepalive 4; }}\nfastcgi_keep_conn on;",
+            a.addr, b.addr
+        ),
+        "fastcgi_pass u;",
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app")).await;
+    assert!(first.contains("pool-ok"), "{first}");
+    let second = ask(running.addr, &get("/app")).await;
+    assert!(second.contains("failover-ok"), "{second}");
+    let third = ask(running.addr, &get("/app")).await;
+    assert!(third.contains("failover-ok"), "{third}");
+    assert!(
+        !third.contains("pool-ok"),
+        "stale pooled retry must not eject peer a: {third}"
+    );
+    assert_eq!(
+        a.accepts.load(Ordering::SeqCst),
+        3,
+        "peer a must stay available after the stale retry"
+    );
+    assert_eq!(
+        b.requests.load(Ordering::SeqCst),
+        0,
+        "backup healthy peer b must not be selected"
+    );
+    running.stop().await;
+    a.stop().await;
+    b.stop().await;
 }

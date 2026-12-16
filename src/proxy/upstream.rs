@@ -141,9 +141,17 @@ pub struct Group {
     pub(super) peers: Vec<Peer>,
     pub(crate) keepalive: u32,
     /// `keepalive_timeout` из upstream-блока (nginx default 60s, 0 — без
-    /// таймаута). Сейчас используется FastCGI-пулом; HTTP-пул прокси пока
-    /// хранит только счётчик `keepalive`.
+    /// таймаута). Используется HTTP- и FastCGI-пулами.
     pub(crate) keepalive_timeout: Duration,
+    /// `keepalive_time` (nginx default 1h): максимальное время жизни
+    /// keepalive-соединения от создания до возврата в пул.
+    pub(crate) keepalive_time: Duration,
+    /// `keepalive_requests` (nginx default 1000): максимум запросов через
+    /// одно keepalive-соединение.
+    pub(crate) keepalive_requests: u32,
+    /// В nginx группа из одного основного server'а игнорирует
+    /// `max_fails`/`fail_timeout` (docs: single server never unavailable).
+    single_primary: bool,
     pub(super) balance: Balance,
     pub(super) sticky: Option<Sticky>,
     pub(super) inner: Mutex<Inner>,
@@ -206,6 +214,10 @@ pub(super) struct Inner {
 pub(super) struct Fail {
     pub(super) count: u32,
     pub(super) until: Option<Instant>,
+    /// Полуоткрытое состояние: после истечения `fail_timeout` ровно один
+    /// запрос-проба может быть отправлен на peer. Остальные пропускаются,
+    /// пока проба не завершится успехом/ошибкой или не будет отменена.
+    pub(super) probing: bool,
 }
 
 impl Group {
@@ -213,10 +225,13 @@ impl Group {
         peers: Vec<Peer>,
         keepalive: u32,
         keepalive_timeout: Duration,
+        keepalive_time: Duration,
+        keepalive_requests: u32,
         balance: Balance,
         sticky: Option<Sticky>,
     ) -> Arc<Self> {
         let count = peers.len();
+        let single_primary = peers.iter().filter(|peer| !peer.backup).count() == 1;
         let seed = peers.iter().fold(0x9E37_79B9_7F4A_7C15u64, |acc, peer| {
             acc.wrapping_mul(31)
                 .wrapping_add(u64::from(peer.addr.port()))
@@ -226,6 +241,9 @@ impl Group {
             peers,
             keepalive,
             keepalive_timeout,
+            keepalive_time,
+            keepalive_requests,
+            single_primary,
             balance,
             sticky,
             inner: Mutex::new(Inner {
@@ -234,6 +252,7 @@ impl Group {
                     .map(|_| Fail {
                         count: 0,
                         until: None,
+                        probing: false,
                     })
                     .collect(),
                 conns: vec![0; count],
@@ -266,14 +285,10 @@ impl Group {
         primary
     }
 
-    pub(super) fn pick(
-        self: &Arc<Self>,
-        tried: &[usize],
-        relaxed: &mut bool,
-        key: &Pick<'_>,
-    ) -> Option<ConnGuard> {
+    pub(super) fn pick(self: &Arc<Self>, tried: &[usize], key: &Pick<'_>) -> Option<ConnGuard> {
         let mut inner = lock(&self.inner);
-        let index = select(self, &mut inner, tried, relaxed, key)?;
+        let index = select(self, &mut inner, tried, key)?;
+        let probe = reserve_probe(&mut inner.fails[index], Instant::now())?;
         inner.conns[index] = inner.conns[index].saturating_add(1);
         drop(inner);
         Some(ConnGuard {
@@ -281,27 +296,138 @@ impl Group {
             index,
             started: Instant::now(),
             headers_seen: false,
+            health: HealthGuard {
+                group: Arc::clone(self),
+                index,
+                probe,
+                settled: false,
+            },
         })
     }
 
     pub(super) fn mark_fail(&self, index: usize) {
         let peer = &self.peers[index];
-        if peer.max_fails == 0 {
+        if peer.max_fails == 0 || (!peer.backup && self.single_primary) {
             return;
         }
         let mut inner = lock(&self.inner);
         let fail = &mut inner.fails[index];
-        fail.count += 1;
+        fail.probing = false;
+        fail.count = fail.count.saturating_add(1);
         if fail.count >= peer.max_fails {
-            fail.count = 0;
             fail.until = Some(Instant::now() + peer.fail_timeout);
         }
     }
 
     pub(super) fn mark_ok(&self, index: usize) {
         let mut inner = lock(&self.inner);
-        inner.fails[index].count = 0;
-        inner.fails[index].until = None;
+        let fail = &mut inner.fails[index];
+        fail.count = 0;
+        fail.until = None;
+        fail.probing = false;
+    }
+
+    fn cancel_probe(&self, index: usize) {
+        let mut inner = lock(&self.inner);
+        inner.fails[index].probing = false;
+    }
+
+    /// Reserve one attempt for an app endpoint that belongs to this upstream
+    /// group. `Ok(Some(guard))` — peer найден и доступен (для полуоткрытой
+    /// пробы резервируется единственный слот); `Ok(None)` — адреса нет в
+    /// группе (его ведёт кто-то другой); `Err(())` — peer недоступен.
+    pub(crate) fn begin_peer_addr(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+    ) -> Result<Option<HealthGuard>, ()> {
+        let mut inner = lock(&self.inner);
+        let now = Instant::now();
+        let mut found = false;
+        for (index, peer) in self.peers.iter().enumerate() {
+            if peer.addr != addr || peer.down {
+                continue;
+            }
+            found = true;
+            let ignored = !peer.backup && self.single_primary;
+            let probe = if ignored {
+                Some(false)
+            } else {
+                reserve_probe(&mut inner.fails[index], now)
+            };
+            if let Some(probe) = probe {
+                return Ok(Some(HealthGuard {
+                    group: Arc::clone(self),
+                    index,
+                    probe,
+                    settled: false,
+                }));
+            }
+        }
+        if found {
+            Err(())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// RAII-резерв попытки к peer'у. Если future отменён (клиент закрыл
+/// соединение), Drop снимает только полуоткрытую пробу — отмена не считается
+/// ошибкой peer'а. Явные `ok`/`fail` фиксируют результат ровно один раз.
+pub(crate) struct HealthGuard {
+    group: Arc<Group>,
+    index: usize,
+    probe: bool,
+    settled: bool,
+}
+
+impl HealthGuard {
+    pub(crate) fn ok(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        self.group.mark_ok(self.index);
+    }
+
+    pub(crate) fn fail(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        self.group.mark_fail(self.index);
+    }
+}
+
+impl Drop for HealthGuard {
+    fn drop(&mut self) {
+        if !self.settled && self.probe {
+            self.group.cancel_probe(self.index);
+        }
+    }
+}
+
+/// Доступен ли peer для выбора: не в периоде `fail_timeout` и не занят
+/// единственной полуоткрытой пробой.
+fn available(fail: &Fail, now: Instant) -> bool {
+    match fail.until {
+        Some(until) if now < until => false,
+        Some(_) => !fail.probing,
+        None => true,
+    }
+}
+
+/// Проверить доступность и, если истёк `fail_timeout`, зарезервировать
+/// полуоткрытую пробу. `None` — peer сейчас недоступен.
+fn reserve_probe(fail: &mut Fail, now: Instant) -> Option<bool> {
+    if !available(fail, now) {
+        return None;
+    }
+    if fail.until.is_some() {
+        fail.probing = true;
+        Some(true)
+    } else {
+        Some(false)
     }
 }
 
@@ -319,12 +445,8 @@ pub(super) fn choose(
         if tried.contains(&index) || peer.down || peer.backup != backup {
             continue;
         }
-        if let Some(until) = inner.fails[index].until {
-            if now < until {
-                continue;
-            }
-            inner.fails[index].until = None;
-            inner.fails[index].count = 0;
+        if !available(&inner.fails[index], now) {
+            continue;
         }
         let weight = i32::try_from(peer.weight).unwrap_or(i32::MAX);
         inner.weights[index] += weight;
@@ -352,9 +474,18 @@ pub(super) struct ConnGuard {
     pub(super) index: usize,
     pub(super) started: Instant,
     pub(super) headers_seen: bool,
+    health: HealthGuard,
 }
 
 impl ConnGuard {
+    pub(super) fn health_ok(&mut self) {
+        self.health.ok();
+    }
+
+    pub(super) fn health_fail(&mut self) {
+        self.health.fail();
+    }
+
     pub(super) fn saw_headers(&mut self) {
         if self.headers_seen {
             return;
@@ -379,7 +510,6 @@ pub(super) fn select(
     group: &Group,
     inner: &mut Inner,
     tried: &[usize],
-    relaxed: &mut bool,
     key: &Pick<'_>,
 ) -> Option<usize> {
     if let Some(index) = sticky_peer(group, inner, tried, key.cookie) {
@@ -391,16 +521,7 @@ pub(super) fn select(
     if let Some(index) = method_peer(group, inner, tried, true, key) {
         return Some(index);
     }
-    if *relaxed {
-        return None;
-    }
-    *relaxed = true;
-    for fail in &mut inner.fails {
-        fail.until = None;
-        fail.count = 0;
-    }
-    method_peer(group, inner, tried, false, key)
-        .or_else(|| method_peer(group, inner, tried, true, key))
+    None
 }
 
 pub(super) fn method_peer(
@@ -462,7 +583,7 @@ pub(super) fn sticky_peer(
         if tried.contains(&index) || peer.down || peer.backup || peer_id(peer) != value {
             return None;
         }
-        if !fail_open(inner, index, now) {
+        if !available(&inner.fails[index], now) {
             return None;
         }
         Some(index)
@@ -483,21 +604,10 @@ pub(super) fn eligible(
             !tried.contains(index)
                 && !peer.down
                 && peer.backup == backup
-                && fail_open(inner, *index, now)
+                && available(&inner.fails[*index], now)
         })
         .map(|(index, _)| index)
         .collect()
-}
-
-pub(super) fn fail_open(inner: &mut Inner, index: usize, now: Instant) -> bool {
-    if let Some(until) = inner.fails[index].until {
-        if now < until {
-            return false;
-        }
-        inner.fails[index].until = None;
-        inner.fails[index].count = 0;
-    }
-    true
 }
 
 pub(super) fn by_weight(peers: &[Peer], eligible: &[usize], hash: u32) -> Option<usize> {

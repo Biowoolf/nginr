@@ -76,17 +76,29 @@ impl Proxy {
     }
 }
 
-pub(super) struct Idle {
-    pub(super) key: PoolKey,
+/// Живое HTTP/1.1-соединение с метаданными nginx keepalive-модуля:
+/// `created` — время создания (граница `keepalive_time`), `requests` — число
+/// уже начатых через него запросов (граница `keepalive_requests`).
+pub(super) struct Pooled {
     pub(super) sender: hyper::client::conn::http1::SendRequest<ReqBody>,
+    pub(super) created: Instant,
+    pub(super) requests: u32,
 }
 
-impl std::fmt::Debug for Idle {
+impl std::fmt::Debug for Pooled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Idle")
-            .field("addr", &self.key.addr)
+        f.debug_struct("Pooled")
+            .field("requests", &self.requests)
             .finish()
     }
+}
+
+#[derive(Debug)]
+pub(super) struct Idle {
+    pub(super) key: PoolKey,
+    pub(super) conn: Pooled,
+    /// Момент возврата в idle-пул (граница `keepalive_timeout`).
+    pub(super) since: Instant,
 }
 
 /// Полный ключ переиспользуемого HTTP/1.1-соединения. TLS-профили с разным
@@ -112,38 +124,53 @@ impl Group {
         self.keepalive > 0
     }
 
-    pub(super) fn acquire(
-        &self,
-        key: &PoolKey,
-    ) -> Option<hyper::client::conn::http1::SendRequest<ReqBody>> {
+    fn purge_http_expired(&self, pool: &mut VecDeque<Idle>, now: Instant) {
+        pool.retain(|idle| {
+            let idle_alive = self.keepalive_timeout.is_zero()
+                || now.saturating_duration_since(idle.since) < self.keepalive_timeout;
+            let life_alive = now.saturating_duration_since(idle.conn.created) < self.keepalive_time;
+            let requests_left = idle.conn.requests < self.keepalive_requests;
+            idle_alive && life_alive && requests_left
+        });
+    }
+
+    pub(super) fn acquire(&self, key: &PoolKey) -> Option<Pooled> {
         if self.keepalive == 0 {
             return None;
         }
         let mut pool = lock(&self.pool);
+        self.purge_http_expired(&mut pool, Instant::now());
         while let Some(pos) = pool.iter().position(|idle| idle.key == *key) {
             let Some(idle) = pool.remove(pos) else {
                 continue;
             };
-            if !idle.sender.is_closed() && idle.sender.is_ready() {
-                return Some(idle.sender);
+            if !idle.conn.sender.is_closed() && idle.conn.sender.is_ready() {
+                return Some(idle.conn);
             }
         }
         None
     }
 
-    pub(super) fn release(
-        &self,
-        key: PoolKey,
-        sender: hyper::client::conn::http1::SendRequest<ReqBody>,
-    ) -> bool {
-        if self.keepalive == 0 || sender.is_closed() || !sender.is_ready() {
+    pub(super) fn release(&self, key: PoolKey, conn: Pooled) -> bool {
+        if self.keepalive == 0 || conn.sender.is_closed() || !conn.sender.is_ready() {
+            return false;
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(conn.created) >= self.keepalive_time
+            || conn.requests >= self.keepalive_requests
+        {
             return false;
         }
         let mut pool = lock(&self.pool);
+        self.purge_http_expired(&mut pool, now);
         if pool.len() >= self.keepalive as usize {
             return false;
         }
-        pool.push_back(Idle { key, sender });
+        pool.push_back(Idle {
+            key,
+            conn,
+            since: now,
+        });
         true
     }
 }
@@ -463,7 +490,11 @@ pub(super) async fn send_once(
         }
     });
     let result = dispatch(
-        sender,
+        Pooled {
+            sender,
+            created: Instant::now(),
+            requests: 0,
+        },
         Outgoing {
             method,
             headers,

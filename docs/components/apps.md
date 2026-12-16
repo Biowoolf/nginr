@@ -38,6 +38,9 @@
 
 - MEMCACHED-01 extra contract: gzip flag u32 vs nginx64 difference; buffer memory8MiB; no round-robin weights beyond existing retries; no keepalive notion (socket only). +10 tests (9 runtime) parser validation/bind/keepalive/tries/timeout/repeated and TCP mocks.
 
+UPSTREAM-01a slice (UPSTREAM-01 remains open): upstream-only parser `keepalive_time` default1h accepts0/ms cap365d; `keepalive_requests` default1000 u32 0 rejected duplicate/invalid; `keepalive_timeout` HTTP now actually enforced default60s convention0=infinite, existing FCGI; `fail_timeout` nginx msec accepts0/250ms cap365d default10s; `max_fails` default1. Group fields; HTTP pool per-connection created-at/requests-used/idle-since through Pooled→Delivered→Recycle; lazy purge pre-checkout timeout/time/requests; release closes after lifetime/request limit; FCGI same metadata/lifetime/requests; Group+peer key unchanged. HTTP pool full remains reject new not LRU. Passive health: half-open single probe after fail_timeout with RAII HealthGuard (client cancel/drop only cancels probe, not peer failure); failure count retained while ejected so failed probe re-ejects; success resets count/time; max_fails=0 disables accounting; fail_timeout=0 immediate probe; single-primary group ignores max_fails/fail_timeout nginx source; removed old relaxed all-failed retry; FastCGI upstream groups health skip ejected/mark final errors/reset success; stale pooled retry transparent not counted. HTTP status failed only when configured in next_status. No active health. +18 tests (846→864). Remaining UPSTREAM-01: upstream zone/resolver/resolver_timeout, sticky route/learn, DNS continuation; passive health only FastCGI among apps (not SCGI/uWSGI/memcached); Plus queue/state/ntlm/active health excluded.
+
+
 ## Зависимости
 
 `http` (ответ и разбор длины), `proxy` (адрес `proxy_pass` для CONNECT), `vars` (подстановка в параметрах и ключе).

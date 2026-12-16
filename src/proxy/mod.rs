@@ -380,7 +380,7 @@ enum Attempt {
 
 struct Delivered {
     response: Response<Incoming>,
-    sender: hyper::client::conn::http1::SendRequest<ReqBody>,
+    sender: Pooled,
     group: Option<Arc<Group>>,
     addr: SocketAddr,
     guard: Option<ConnGuard>,
@@ -860,7 +860,6 @@ async fn drive_inner(
     }
     let mut tried = Vec::new();
     let mut single_used = false;
-    let mut relaxed = false;
     let mut last_status: Option<Delivered> = None;
     let mut last_timeout = false;
     let mut last_invalid_header = false;
@@ -896,7 +895,7 @@ async fn drive_inner(
                     query: input.query.as_deref(),
                     cookie: cookie.as_deref(),
                 };
-                group.pick(&tried, &mut relaxed, &key).map(|guard| {
+                group.pick(&tried, &key).map(|guard| {
                     tried.push(guard.index);
                     Held {
                         choice: Choice::Peer {
@@ -955,7 +954,7 @@ async fn drive_inner(
         {
             Attempt::Limit => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
             Attempt::ConnectTimeout => {
-                mark(&choice, false);
+                mark(&mut guard, false);
                 last_status = None;
                 last_timeout = true;
                 last_invalid_header = false;
@@ -965,7 +964,7 @@ async fn drive_inner(
                 break;
             }
             Attempt::ConnectReset => {
-                mark(&choice, false);
+                mark(&mut guard, false);
                 last_status = None;
                 last_timeout = false;
                 last_invalid_header = false;
@@ -975,7 +974,7 @@ async fn drive_inner(
                 break;
             }
             Attempt::SendTimeout => {
-                mark(&choice, false);
+                mark(&mut guard, false);
                 last_status = None;
                 last_timeout = true;
                 last_invalid_header = false;
@@ -985,7 +984,7 @@ async fn drive_inner(
                 break;
             }
             Attempt::SendReset => {
-                mark(&choice, false);
+                mark(&mut guard, false);
                 last_status = None;
                 last_timeout = false;
                 last_invalid_header = false;
@@ -995,7 +994,7 @@ async fn drive_inner(
                 break;
             }
             Attempt::SendInvalidHeader => {
-                mark(&choice, false);
+                mark(&mut guard, false);
                 last_status = None;
                 last_timeout = false;
                 last_invalid_header = true;
@@ -1010,20 +1009,21 @@ async fn drive_inner(
                 if let Some(guard) = guard.as_mut() {
                     guard.saw_headers();
                 }
-                delivered.guard = guard;
                 let status = delivered.response.status().as_u16();
                 if allows
                     && replayable
                     && proxy.next_status.contains(&status)
                     && retry_budget.retry_allowed()
                 {
-                    mark(&choice, false);
+                    mark(&mut guard, false);
+                    delivered.guard = guard;
                     last_status = Some(delivered);
                     last_timeout = false;
                     last_invalid_header = false;
                     continue;
                 }
-                mark(&choice, true);
+                mark(&mut guard, true);
+                delivered.guard = guard;
                 if slice_on {
                     return finish_slice(
                         delivered,
@@ -1176,12 +1176,12 @@ struct Held {
     guard: Option<ConnGuard>,
 }
 
-fn mark(choice: &Choice, ok: bool) {
-    if let Choice::Peer { group, index } = choice {
+fn mark(guard: &mut Option<ConnGuard>, ok: bool) {
+    if let Some(guard) = guard.as_mut() {
         if ok {
-            group.mark_ok(*index);
+            guard.health_ok();
         } else {
-            group.mark_fail(*index);
+            guard.health_fail();
         }
     }
 }

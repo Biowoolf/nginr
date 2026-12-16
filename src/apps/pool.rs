@@ -24,9 +24,19 @@ pub(crate) struct Key {
 }
 
 #[derive(Debug)]
-pub(crate) struct Idle {
-    pub(crate) key: Key,
+pub(crate) struct Pooled {
     pub(crate) stream: Stream,
+    /// Момент создания TCP-соединения (граница `keepalive_time`).
+    pub(crate) created: Instant,
+    /// Число начатых запросов (граница `keepalive_requests`).
+    pub(crate) requests: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct Idle {
+    key: Key,
+    conn: Pooled,
+    /// Момент возврата в idle-пул (граница `keepalive_timeout`).
     pub(crate) since: Instant,
 }
 
@@ -64,7 +74,7 @@ impl Group {
     /// Взять самое старое (реже всего используемое) живое idle-соединение
     /// этого ключа. Просроченные и уже закрытые сервером соединения
     /// отбрасываются; если живых нет — `None`, вызывающий откроет новое.
-    pub(super) fn fcgi_acquire(&self, key: Key) -> Option<Stream> {
+    pub(super) fn fcgi_acquire(&self, key: Key) -> Option<Pooled> {
         if self.keepalive == 0 {
             return None;
         }
@@ -74,8 +84,13 @@ impl Group {
         loop {
             let index = pool.iter().position(|idle| idle.key == key)?;
             let mut idle = pool.remove(index).expect("index came from position");
-            if clean(&mut idle.stream) {
-                return Some(idle.stream);
+            if now.saturating_duration_since(idle.conn.created) >= self.keepalive_time
+                || idle.conn.requests >= self.keepalive_requests
+            {
+                continue;
+            }
+            if clean(&mut idle.conn.stream) {
+                return Some(idle.conn);
             }
             // Соединение умерло, пока лежало в пуле (EOF/ошибка/лишние
             // байты). Закрываем его Drop'ом и пробуем следующее.
@@ -85,11 +100,16 @@ impl Group {
     /// Вернуть полностью прочитанное соединение в пул. false — соединение не
     /// принято (выключен keepalive, EOF, лишние байты, истёк timeout);
     /// вызывающий в этом случае просто дропает его.
-    pub(super) fn fcgi_release(&self, key: Key, mut stream: Stream) -> bool {
-        if self.keepalive == 0 || !clean(&mut stream) {
+    pub(super) fn fcgi_release(&self, key: Key, mut conn: Pooled) -> bool {
+        if self.keepalive == 0 || !clean(&mut conn.stream) {
             return false;
         }
         let now = Instant::now();
+        if now.saturating_duration_since(conn.created) >= self.keepalive_time
+            || conn.requests >= self.keepalive_requests
+        {
+            return false;
+        }
         let mut pool = lock(&self.fcgi_pool);
         purge_expired(&mut pool, now, self.keepalive_timeout);
         // Вытесняем самые старые idle-соединения: nginx закрывает LRU, а не
@@ -99,7 +119,7 @@ impl Group {
         }
         pool.push_back(Idle {
             key,
-            stream,
+            conn,
             since: now,
         });
         true

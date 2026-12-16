@@ -269,6 +269,18 @@ impl App {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_pool_policy(&self) -> Option<(u32, Duration, Duration, u32)> {
+        self.group.as_ref().map(|group| {
+            (
+                group.keepalive,
+                group.keepalive_timeout,
+                group.keepalive_time,
+                group.keepalive_requests,
+            )
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_endpoints(&self) -> &[Endpoint] {
         &self.addrs
     }
@@ -369,18 +381,41 @@ pub(crate) async fn forward(
     let mut last = Fail::Error;
     let mut budget = RetryBudget::new(app);
     let mut started = false;
+    // Пассивная проверка max_fails/fail_timeout общая с HTTP-группой и
+    // применяется к FastCGI-upstream (SCGI/uWSGI не имеют keepalive-семантики
+    // и здесь остаются в прежнем порядке адресов).
+    let health_group = (app.kind == Kind::Fastcgi)
+        .then_some(app.group.as_ref())
+        .flatten();
     for (index, addr) in app.addrs.iter().enumerate() {
         // The first attempt is always made; both limits only gate retries,
         // exactly like nginx's next_upstream checks.
         if started && !budget.retry_allowed() {
             break;
         }
+        let mut health = match (health_group, addr) {
+            (Some(group), Endpoint::Tcp(addr)) => match group.begin_peer_addr(*addr) {
+                Ok(guard) => guard,
+                Err(()) => continue,
+            },
+            _ => None,
+        };
         budget.record();
         started = true;
         let missed = match try_one(app, addr, &outgoing, index, app.addrs.len(), &mut budget).await
         {
-            Ok(response) => return response,
-            Err(missed) => missed,
+            Ok(response) => {
+                if let Some(guard) = health.as_mut() {
+                    guard.ok();
+                }
+                return response;
+            }
+            Err(missed) => {
+                if let Some(guard) = health.as_mut() {
+                    guard.fail();
+                }
+                missed
+            }
         };
         last = missed.fail;
         let more = index + 1 < app.addrs.len();

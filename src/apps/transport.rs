@@ -283,8 +283,8 @@ pub(super) async fn try_one(
     let body_sent = !outgoing.body.is_empty();
     loop {
         let was_reused = recycled.is_some();
-        let mut stream = match recycled.take() {
-            Some(stream) => stream,
+        let mut conn = match recycled.take() {
+            Some(conn) => conn,
             None => {
                 let connect = attempt.child("app.connect");
                 match timeout(
@@ -295,7 +295,11 @@ pub(super) async fn try_one(
                 {
                     Ok(Ok(stream)) => {
                         finish_traced(connect, AppOutcome::Complete);
-                        stream
+                        super::pool::Pooled {
+                            stream,
+                            created: std::time::Instant::now(),
+                            requests: 0,
+                        }
                     }
                     Ok(Err(_)) => {
                         finish_traced(connect, AppOutcome::Error("connect"));
@@ -318,17 +322,18 @@ pub(super) async fn try_one(
                 }
             }
         };
+        conn.requests = conn.requests.saturating_add(1);
         let mut send = attempt.child("app.send_request");
         if send.is_recording() {
             send.set_i64("request.bytes", usize_i64(request_bytes));
         }
         let send_deadline = Instant::now() + app.send_timeout;
-        match send_outgoing(&mut stream, outgoing, send_deadline).await {
+        match send_outgoing(&mut conn.stream, outgoing, send_deadline).await {
             Ok(()) => finish_traced(send, AppOutcome::Complete),
             Err((fail, sent)) => {
                 let outcome = outcome_for_io_fail(fail);
                 finish_traced(send, outcome);
-                drop(stream);
+                drop(conn);
                 // Idle-соединение могло быть закрыто сервером прямо перед
                 // отправкой (гонка с FIN). Ровно один раз пробуем свежее
                 // соединение к тому же адресу.
@@ -349,7 +354,14 @@ pub(super) async fn try_one(
         let read_deadline = Instant::now() + app.read_timeout;
         return match app.kind {
             Kind::Fastcgi => {
-                match read_fcgi(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                match read_fcgi(
+                    &mut conn.stream,
+                    read_deadline,
+                    &app.hide,
+                    &mut response_trace,
+                )
+                .await
+                {
                     Ok(stdout) => {
                         let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
                         let status = response.status();
@@ -368,16 +380,16 @@ pub(super) async fn try_one(
                         response_trace.finish(outcome, Some(status), Some(bytes));
                         let pooled = if head_ok {
                             match group {
-                                Some(group) => group.fcgi_release(key, stream),
+                                Some(group) => group.fcgi_release(key, conn),
                                 None => {
-                                    drop(stream);
+                                    drop(conn);
                                     false
                                 }
                             }
                         } else {
                             // Битый CGI-заголовок: ответ невалиден, соединение
                             // не возвращаем в пул.
-                            drop(stream);
+                            drop(conn);
                             false
                         };
                         attempt
@@ -387,7 +399,7 @@ pub(super) async fn try_one(
                     Err((error, saw_response)) => {
                         let outcome = outcome_for_failure(error.fail, error.kind);
                         response_trace.finish(outcome, None, None);
-                        drop(stream);
+                        drop(conn);
                         // Закрытое сервером idle-соединение упало до первых
                         // байтов ответа: одна попытка на свежем соединении.
                         if was_reused
@@ -410,10 +422,17 @@ pub(super) async fn try_one(
                 }
             }
             Kind::Scgi | Kind::Uwsgi => {
-                match read_http(&mut stream, read_deadline, &app.hide, &mut response_trace).await {
+                match read_http(
+                    &mut conn.stream,
+                    read_deadline,
+                    &app.hide,
+                    &mut response_trace,
+                )
+                .await
+                {
                     Ok((head, body)) => match parse_response_head(&head, &app.hide) {
                         Ok((status, headers)) => {
-                            drop(stream);
+                            drop(conn);
                             let bytes = body.len();
                             attempt.record_response(status, bytes);
                             response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
@@ -421,7 +440,7 @@ pub(super) async fn try_one(
                             Ok(bytes_response(status, headers, Bytes::from(body)))
                         }
                         Err(()) => {
-                            drop(stream);
+                            drop(conn);
                             let outcome = AppOutcome::Error("protocol");
                             response_trace.finish(outcome, None, None);
                             attempt.finish(outcome);
@@ -433,7 +452,7 @@ pub(super) async fn try_one(
                         }
                     },
                     Err((error, saw_response)) => {
-                        drop(stream);
+                        drop(conn);
                         let outcome = outcome_for_failure(error.fail, error.kind);
                         response_trace.finish(outcome, None, None);
                         attempt.finish(outcome);
@@ -448,7 +467,7 @@ pub(super) async fn try_one(
             Kind::Memcached => {
                 let key = outgoing.memcached_key.as_deref().unwrap_or("");
                 match read_memcached(
-                    &mut stream,
+                    &mut conn.stream,
                     read_deadline,
                     &mut response_trace,
                     key,
@@ -457,7 +476,7 @@ pub(super) async fn try_one(
                 .await
                 {
                     Ok(Some(value)) => {
-                        drop(stream);
+                        drop(conn);
                         let status = StatusCode::OK;
                         let bytes = value.body.len();
                         attempt.record_response(status, bytes);
@@ -471,7 +490,7 @@ pub(super) async fn try_one(
                         Ok(bytes_response(status, headers, value.body))
                     }
                     Ok(None) => {
-                        drop(stream);
+                        drop(conn);
                         let status = StatusCode::NOT_FOUND;
                         attempt.record_response(status, 0);
                         response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
@@ -483,7 +502,7 @@ pub(super) async fn try_one(
                         })
                     }
                     Err((error, saw_response)) => {
-                        drop(stream);
+                        drop(conn);
                         let outcome = outcome_for_failure(error.fail, error.kind);
                         response_trace.finish(outcome, None, None);
                         attempt.finish(outcome);

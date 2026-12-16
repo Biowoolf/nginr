@@ -44,6 +44,14 @@
 
 - gRPC TLS-проверка сертификата остаётся включённой по умолчанию; явный `grpc_ssl_verify off` теперь разрешён только с `NoCertificateVerification` и предупреждением, а сочетание с trusted certificate/CRL отвергается. Добавлены CRL с fail-closed истечением и точный allowlist TLS 1.2 ciphers.
 
+### Changed
+
+- UPSTREAM-01a: upstream `keepalive_time` (по умолчанию 1h, 0 допустим), `keepalive_requests` (1000) и `keepalive_timeout` теперь реально ограничивают HTTP-пул и FastCGI; пул учитывает created-at/requests/idle, закрывает соединения по lifetime/request limit и сохраняет reject-new при заполнении. Пассивный health-check стал half-open с единственной пробой, учитывает fail_timeout/max_fails (включая 0 и single-primary исключение), считает только настроенные `next_status`; stale pooled retry не штрафует peer. Это только срез UPSTREAM-01: zone/resolver/sticky и passive health для SCGI/uWSGI/memcached остаются открытыми.
+
+### Fixed
+
+- `fail_timeout` upstream разбирается как nginx-время в миллисекундах (0/250ms, предел 365d, default10s), `max_fails` default1; удалён старый ослабленный all-failed retry..
+
 ## История — 2026-12-16
 
 ### Added

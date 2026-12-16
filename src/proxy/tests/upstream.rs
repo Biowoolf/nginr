@@ -499,3 +499,409 @@ fn rejects_unknown_balancer_and_a_second_method() {
     }
 }
 
+#[tokio::test]
+async fn http_keepalive_requests_closes_after_the_limit() {
+    let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; keepalive_requests 2; }}",
+            mock.addr
+        ),
+        "proxy_http_version 1.1;\nproxy_pass http://u;",
+    ))
+    .await;
+    for _ in 0..3 {
+        let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert!(response.contains("200"), "{response}");
+        assert!(response.contains("ok"), "{response}");
+    }
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 2);
+    let fourth = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(fourth.contains("200"), "{fourth}");
+    assert_eq!(
+        mock.accepts.load(Ordering::SeqCst),
+        2,
+        "second connection still has requests left"
+    );
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_keepalive_time_limits_connection_lifetime() {
+    let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; keepalive_time 150ms; keepalive_timeout 30s; }}",
+            mock.addr
+        ),
+        "proxy_http_version 1.1;\nproxy_pass http://u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert!(response.contains("200"), "{response}");
+    }
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 1);
+    sleep(Duration::from_millis(350)).await;
+    let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(response.contains("200"), "{response}");
+    assert_eq!(
+        mock.accepts.load(Ordering::SeqCst),
+        2,
+        "connection reached keepalive_time and must be replaced"
+    );
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_keepalive_timeout_expires_the_idle_pool_connection() {
+    let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; keepalive_timeout 150ms; keepalive_time 30s; }}",
+            mock.addr
+        ),
+        "proxy_http_version 1.1;\nproxy_pass http://u;",
+    ))
+    .await;
+    let first = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(first.contains("200"), "{first}");
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 1);
+    sleep(Duration::from_millis(350)).await;
+    let second = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(second.contains("200"), "{second}");
+    assert_eq!(
+        mock.accepts.load(Ordering::SeqCst),
+        2,
+        "idle connection exceeded keepalive_timeout"
+    );
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_keepalive_time_zero_closes_after_each_request() {
+    let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {}; keepalive 4; keepalive_time 0; keepalive_timeout 30s; }}",
+            mock.addr
+        ),
+        "proxy_http_version 1.1;\nproxy_pass http://u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert!(response.contains("200"), "{response}");
+    }
+    assert_eq!(mock.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    mock.stop().await;
+}
+
+/// Динамический HTTP mock: читает запрос и, если `healthy`, отвечает 200 с
+/// телом `body`; иначе закрывает соединение без ответа (communication error).
+async fn switchable_http_mock(
+    healthy: Arc<AtomicBool>,
+    body: &'static str,
+) -> Mock {
+    Mock::run(move |mut socket, hits| {
+        let healthy = Arc::clone(&healthy);
+        async move {
+            if let Some((head, _)) = read_message(&mut socket).await {
+                hits.lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(head);
+                if healthy.load(Ordering::SeqCst) {
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_passive_health_marks_failure_ejects_and_recovers() {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let bad = switchable_http_mock(Arc::clone(&healthy), "bad").await;
+    let good = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ least_conn; server {} max_fails=1 fail_timeout=250ms; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "proxy_pass http://u;",
+    ))
+    .await;
+    let first = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(first.contains("good"), "{first}");
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(second.contains("good"), "{second}");
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        1,
+        "failed peer must be skipped for fail_timeout"
+    );
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 2);
+
+    healthy.store(true, Ordering::SeqCst);
+    sleep(Duration::from_millis(350)).await;
+    let third = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(third.contains("bad"), "{third}");
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        2,
+        "after fail_timeout the peer gets one probe"
+    );
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 2);
+    let fourth = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(fourth.contains("bad"), "{fourth}");
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn http_passive_health_needs_max_fails_and_success_resets_them() {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let bad = switchable_http_mock(Arc::clone(&healthy), "bad").await;
+    let good = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ least_conn; server {} max_fails=2 fail_timeout=1s; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "proxy_pass http://u;",
+    ))
+    .await;
+    // 1-я ошибка: count=1 < max_fails=2, peer ещё доступен.
+    let first = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(first.contains("good"), "{first}");
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 1);
+    // Успех сбрасывает счётчик ошибок.
+    healthy.store(true, Ordering::SeqCst);
+    let second = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(second.contains("bad"), "{second}");
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 2);
+    healthy.store(false, Ordering::SeqCst);
+    // После сброса снова нужны две ошибки, а не одна.
+    let third = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(third.contains("good"), "{third}");
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 3);
+    let fourth = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(fourth.contains("good"), "{fourth}");
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 4);
+    let fifth = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(fifth.contains("good"), "{fifth}");
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        4,
+        "after max_fails=2 failures peer is skipped for fail_timeout"
+    );
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn http_max_fails_zero_disables_ejection() {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let bad = switchable_http_mock(Arc::clone(&healthy), "bad").await;
+    let good = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ least_conn; server {} max_fails=0; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "proxy_pass http://u;",
+    ))
+    .await;
+    for _ in 0..3 {
+        let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert!(response.contains("good"), "{response}");
+    }
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        3,
+        "max_fails=0 must disable failure accounting"
+    );
+    assert_eq!(good.accepts.load(Ordering::SeqCst), 3);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn http_fail_timeout_zero_immediately_allows_another_attempt() {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let bad = switchable_http_mock(Arc::clone(&healthy), "bad").await;
+    let good = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ least_conn; server {} max_fails=1 fail_timeout=0; server {}; }}",
+            bad.addr, good.addr
+        ),
+        "proxy_pass http://u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert!(response.contains("good"), "{response}");
+    }
+    assert_eq!(bad.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    bad.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn http_single_server_group_ignores_max_fails() {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let bad = switchable_http_mock(healthy, "bad").await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ server {} max_fails=1 fail_timeout=60s; }}",
+            bad.addr
+        ),
+        "proxy_pass http://u;",
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert!(response.contains("502"), "{response}");
+    }
+    assert_eq!(
+        bad.accepts.load(Ordering::SeqCst),
+        2,
+        "single-server group is never marked unavailable by max_fails"
+    );
+    running.stop().await;
+    bad.stop().await;
+}
+
+#[tokio::test]
+async fn http_passive_health_counts_read_timeout() {
+    let slow = Mock::stall().await;
+    let good = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ least_conn; server {} max_fails=1 fail_timeout=1500ms; server {}; }}",
+            slow.addr, good.addr
+        ),
+        "proxy_read_timeout 1s;\nproxy_pass http://u;",
+    ))
+    .await;
+    let first = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(first.contains("good"), "{first}");
+    assert_eq!(slow.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(second.contains("good"), "{second}");
+    assert_eq!(
+        slow.accepts.load(Ordering::SeqCst),
+        1,
+        "timed-out peer is skipped for fail_timeout"
+    );
+    sleep(Duration::from_millis(1700)).await;
+    let third = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert!(third.contains("good"), "{third}");
+    assert_eq!(
+        slow.accepts.load(Ordering::SeqCst),
+        2,
+        "expired peer is probed again"
+    );
+    running.stop().await;
+    slow.stop().await;
+    good.stop().await;
+}
+
+#[tokio::test]
+async fn http_stale_pooled_connection_retry_is_not_a_peer_failure() {
+    let opened = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&opened);
+    let a = Mock::run(move |mut socket, hits| {
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if let Some((head, _)) = read_message(&mut socket).await {
+                hits.lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(head);
+                if index == 0 {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+                        .await;
+                    // Соединение лежит в пуле. Следующий запрос закрываем без
+                    // ответа — это stale pooled retry того же peer'а.
+                    let mut probe = [0u8; 1];
+                    let _ = socket.read(&mut probe).await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+                        )
+                        .await;
+                }
+            }
+        }
+    })
+    .await;
+    let b = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb",
+        false,
+    )
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ least_conn; server {} max_fails=1 fail_timeout=60s; server {}; }}",
+            a.addr, b.addr
+        ),
+        "proxy_http_version 1.1;\nproxy_pass http://u;",
+    ))
+    .await;
+    for _ in 0..3 {
+        let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert!(response.contains("a"), "{response}");
+    }
+    assert_eq!(
+        a.accepts.load(Ordering::SeqCst),
+        3,
+        "stale pooled retry must not eject the peer"
+    );
+    assert_eq!(
+        b.accepts.load(Ordering::SeqCst),
+        0,
+        "healthy peer a must still be selected"
+    );
+    running.stop().await;
+    a.stop().await;
+    b.stop().await;
+}
