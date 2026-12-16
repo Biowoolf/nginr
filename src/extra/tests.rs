@@ -46,22 +46,15 @@ fn bad_link_does_not_open_a_path() {
 fn missing_referer_needs_none() {
     let rules = Referers {
         none: true,
-        blocked: false,
-        server_names: false,
-        exact: vec!["example.com".to_string()],
-        suffix: Vec::new(),
+        hosts: vec![RefererHost {
+            pattern: "example.com".to_string(),
+            path: None,
+        }],
+        ..Referers::default()
     };
-    assert!(referer_allows(&rules, None, Some("t")));
-    assert!(!referer_allows(
-        &rules,
-        Some("http://evil.test/x"),
-        Some("t")
-    ));
-    assert!(referer_allows(
-        &rules,
-        Some("http://example.com/a"),
-        Some("t")
-    ));
+    assert!(referer_allows(&rules, None));
+    assert!(!referer_allows(&rules, Some("http://evil.test/x")));
+    assert!(referer_allows(&rules, Some("http://example.com/a")));
 }
 
 use std::net::SocketAddr;
@@ -105,6 +98,965 @@ impl Running {
         self.shutdown.cancel();
         self.task.await.unwrap();
     }
+}
+
+fn header_block(raw: &[u8]) -> String {
+    String::from_utf8_lossy(split_raw(raw).0).to_ascii_lowercase()
+}
+
+fn base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]) << 16;
+        let second = chunk.get(1).map_or(0, |byte| u32::from(*byte) << 8);
+        let third = chunk.get(2).map_or(0, |byte| u32::from(*byte));
+        let value = first | second | third;
+        out.push(TABLE[((value >> 18) & 63) as usize] as char);
+        out.push(TABLE[((value >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((value >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(value & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn referer_matching_follows_nginx_forms() {
+    let exact = Referers {
+        hosts: vec![RefererHost {
+            pattern: "example.com".to_string(),
+            path: None,
+        }],
+        ..Referers::default()
+    };
+    assert!(referer_allows(&exact, Some("http://example.com/x")));
+    assert!(referer_allows(&exact, Some("HTTPS://EXAMPLE.COM:8443/x")));
+    assert!(!referer_allows(&exact, Some("http://user@example.com/x")));
+    assert!(!referer_allows(&exact, Some("http://example.com.evil/x")));
+    assert!(!referer_allows(&exact, Some("//example.com/x")));
+    assert!(!referer_allows(&exact, None));
+    // В nginx значение короче "http://i.ru" не считается схемой.
+    assert!(!referer_allows(&exact, Some("http://x")));
+    let blocked = Referers {
+        blocked: true,
+        hosts: vec![RefererHost {
+            pattern: "example.com".to_string(),
+            path: None,
+        }],
+        ..Referers::default()
+    };
+    assert!(referer_allows(&blocked, Some("http://x")));
+    assert!(referer_allows(&blocked, Some("ftp://example.com/x")));
+    assert!(referer_allows(&blocked, Some("not a url")));
+    assert!(!referer_allows(&blocked, Some("http://evil.test/x")));
+    let none = Referers {
+        none: true,
+        hosts: vec![RefererHost {
+            pattern: "example.com".to_string(),
+            path: None,
+        }],
+        ..Referers::default()
+    };
+    assert!(referer_allows(&none, None));
+    assert!(!referer_allows(&none, Some("mailto:x@y")));
+    // Пустой набор правил nginx считает valid для любого referer'а.
+    assert!(referer_allows(&Referers::default(), None));
+    assert!(referer_allows(&Referers::default(), Some("anything")));
+}
+
+#[test]
+fn referer_matching_wildcards_paths_server_names_and_regex() {
+    let hosts = |pattern: &str, path: Option<&str>| Referers {
+        hosts: vec![RefererHost {
+            pattern: pattern.to_string(),
+            path: path.map(str::to_string),
+        }],
+        ..Referers::default()
+    };
+    let star = hosts("*.example.com", None);
+    assert!(referer_allows(&star, Some("http://a.example.com/x")));
+    assert!(referer_allows(&star, Some("http://deep.a.example.com/x")));
+    assert!(!referer_allows(&star, Some("http://example.com/x")));
+    let dot = hosts(".example.com", None);
+    assert!(referer_allows(&dot, Some("http://example.com/x")));
+    assert!(referer_allows(&dot, Some("http://a.example.com/x")));
+    assert!(!referer_allows(&dot, Some("http://badexample.com/x")));
+    let tail = hosts("example.*", None);
+    assert!(referer_allows(&tail, Some("http://example.com/x")));
+    assert!(referer_allows(&tail, Some("http://example.co.uk/x")));
+    assert!(!referer_allows(&tail, Some("http://badexample.com/x")));
+    assert!(!referer_allows(&tail, Some("http://example/x")));
+
+    let path = hosts("example.com", Some("/ok"));
+    assert!(referer_allows(&path, Some("http://example.com/ok")));
+    assert!(referer_allows(&path, Some("http://example.com/ok/x")));
+    assert!(referer_allows(&path, Some("http://example.com/okay")));
+    assert!(referer_allows(&path, Some("http://example.com:8080/ok/x")));
+    assert!(!referer_allows(&path, Some("http://example.com/bad")));
+    assert!(!referer_allows(&path, Some("http://example.com")));
+    assert!(!referer_allows(&path, Some("http://example.com/OK")));
+
+    let names = Referers {
+        server_names: true,
+        server_names_values: vec!["t".to_string(), ".wild.test".to_string()],
+        ..Referers::default()
+    };
+    // С коротким "http://t/x" (10 байт) nginx не распознаёт схему вовсе.
+    assert!(!referer_allows(&names, Some("http://t/x")));
+    assert!(referer_allows(&names, Some("http://t/xx")));
+    assert!(referer_allows(&names, Some("http://a.wild.test/x")));
+    assert!(referer_allows(&names, Some("http://wild.test/x")));
+    assert!(!referer_allows(&names, Some("http://evil.test/x")));
+
+    let regex = Referers {
+        regex: vec![RefererRegex {
+            pattern: "^re[.]test(/|$)".to_string(),
+            compiled: regex::bytes::RegexBuilder::new("^re[.]test(/|$)")
+                .case_insensitive(true)
+                .build()
+                .unwrap(),
+        }],
+        ..Referers::default()
+    };
+    assert!(referer_allows(&regex, Some("http://RE.TEST/x")));
+    assert!(!referer_allows(
+        &regex,
+        Some("http://other.test/?next=re.test")
+    ));
+    assert!(!referer_allows(&regex, None));
+}
+
+#[test]
+fn browser_masks_versions_and_values_follow_nginx() {
+    use super::browser::BrowserClass;
+    let draft = BrowserDraft {
+        modern_set: true,
+        modern: vec![
+            ModernBrowser {
+                browser: BrowserName::Msie,
+                version: parse_version_arg("7.0").unwrap(),
+            },
+            ModernBrowser {
+                browser: BrowserName::Gecko,
+                version: parse_version_arg("1.9").unwrap(),
+            },
+            ModernBrowser {
+                browser: BrowserName::Safari,
+                version: parse_version_arg("500").unwrap(),
+            },
+            ModernBrowser {
+                browser: BrowserName::Konqueror,
+                version: parse_version_arg("3.4").unwrap(),
+            },
+        ],
+        ..BrowserDraft::default()
+    };
+    let browser = draft.resolve(&Browser::default());
+    assert_eq!(browser.modern[0].browser, BrowserName::Opera);
+    assert_eq!(browser.modern[0].version, 4_001_000_000);
+    let class = |ua: &str| browser.class(Some(ua.as_bytes()));
+    assert_eq!(
+        class("Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 6.0)"),
+        BrowserClass::Modern
+    );
+    assert_eq!(
+        class("Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)"),
+        BrowserClass::Ancient
+    );
+    assert_eq!(
+        class("Mozilla/4.0 (compatible; MSIE 10.0; Windows NT 6.2)"),
+        BrowserClass::Modern
+    );
+    assert_eq!(
+        class("Mozilla/5.0 (Windows; U; Windows NT 5.1; ru-RU; rv:1.9) Gecko/20090605"),
+        BrowserClass::Modern
+    );
+    assert_eq!(
+        class("Mozilla/5.0 (Windows; U; Windows NT 5.1; ru-RU; rv:1.8.1) Gecko/20061010"),
+        BrowserClass::Ancient
+    );
+    assert_eq!(
+        class("Mozilla/5.0 (Macintosh; U; PPC Mac OS X; en) AppleWebKit/418.8 (KHTML, like Gecko) Safari/500"),
+        BrowserClass::Modern
+    );
+    assert_eq!(
+        class("Mozilla/5.0 (Macintosh; U; PPC Mac OS X; en) AppleWebKit/418.8 (KHTML, like Gecko) Safari/499"),
+        BrowserClass::Ancient
+    );
+    assert_eq!(
+        class("Mozilla/5.0 (compatible; Konqueror/3.5; FreeBSD) KHTML/3.5.1"),
+        BrowserClass::Modern
+    );
+    assert_eq!(
+        class("Mozilla/5.0 (compatible; Konqueror/3.3; FreeBSD) KHTML/3.3.1"),
+        BrowserClass::Ancient
+    );
+    // Opera ищется первой и не считается современной из-за MSIE в UA:
+    // при отсутствии явной Opera nginx добавляет её с недостижимой версией.
+    assert_eq!(
+        class("Mozilla/4.0 (compatible; MSIE 9.0; Windows NT 6.1) Opera 9.0"),
+        BrowserClass::Ancient
+    );
+    assert_eq!(class("Opera/12.0 (Windows NT 6.1)"), BrowserClass::Ancient);
+    assert_eq!(browser.modern_browser(Some(b"curl/8.0")), "");
+    assert_eq!(browser.ancient_browser(Some(b"curl/8.0")), "1");
+    assert_eq!(browser.modern_browser(None), "");
+    assert_eq!(browser.ancient_browser(None), "1");
+
+    let unlisted = BrowserDraft {
+        modern_set: true,
+        modern_unlisted: true,
+        ancient_set: true,
+        ancient: vec!["Old".to_string()],
+        netscape4: true,
+        modern_value: Some("M".to_string()),
+        ancient_value: Some("A".to_string()),
+        ..BrowserDraft::default()
+    }
+    .resolve(&Browser::default());
+    assert_eq!(unlisted.class(Some(b"curl/8.0")), BrowserClass::Modern);
+    assert_eq!(unlisted.modern_browser(Some(b"curl/8.0")), "M");
+    assert_eq!(unlisted.class(Some(b"MyOld/1")), BrowserClass::Ancient);
+    assert_eq!(unlisted.ancient_browser(Some(b"MyOld/1")), "A");
+    assert_eq!(
+        unlisted.class(Some(
+            b"Mozilla/4.72 (X11; U; Linux 2.4.2 i386; en-US; rv:0.9.2)"
+        )),
+        BrowserClass::Ancient
+    );
+    assert_eq!(
+        unlisted.class(Some(b"Mozilla/5.0 (X11; U; Linux; rv:1.9) Gecko/1")),
+        BrowserClass::Modern
+    );
+    assert!(msie_browser(Some(
+        b"Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1)"
+    )));
+    assert!(!msie_browser(Some(
+        b"Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1) Opera 9.0"
+    )));
+    assert!(!msie_browser(Some(b"MSIE 6")));
+    assert!(!msie_browser(Some(b"msie 8.0")));
+    assert!(!msie_browser(None));
+}
+
+#[tokio::test]
+async fn empty_gif_serves_exact_bytes_headers_head_and_conditionals() {
+    let dir = tempfile::tempdir().unwrap();
+    write_conf(
+        dir.path(),
+        "server { listen 127.0.0.1:0; location = /gif { empty_gif; empty_gif; } }",
+    );
+    let running = Running::boot(dir.path()).await;
+    let raw = ask_bytes(running.addr, &get("/gif", &[])).await;
+    assert!(status_has(&raw, "200"));
+    let head = header_block(&raw);
+    assert!(head.contains("content-type: image/gif\r\n"), "{head}");
+    assert!(head.contains("content-length: 43\r\n"), "{head}");
+    assert!(
+        head.contains("last-modified: mon, 28 sep 1970 06:00:00 gmt\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("etag:"), "{head}");
+    assert!(!head.contains("accept-ranges:"), "{head}");
+    let (_, body) = split_raw(&raw);
+    assert_eq!(body, EMPTY_GIF.as_slice());
+    assert_eq!(
+        base64_standard(body),
+        "R0lGODlhAQABAIABAAAAAP///yH5BAEAAAEALAAAAAABAAEAAAICTAEAOw=="
+    );
+    assert_eq!(
+        body.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        "47494638396101000100800100000000ffffff21f90401000001002c00000000010001000002024c01003b"
+    );
+
+    let raw = ask_bytes(running.addr, &call("HEAD", "/gif", "", "")).await;
+    assert!(status_has(&raw, "200"));
+    let head = header_block(&raw);
+    assert!(head.contains("content-type: image/gif\r\n"), "{head}");
+    assert!(head.contains("content-length: 43\r\n"), "{head}");
+    assert!(split_raw(&raw).1.is_empty());
+
+    let raw = ask_bytes(running.addr, &call("POST", "/gif", "", "")).await;
+    assert!(status_has(&raw, "405"), "{}", header_block(&raw));
+    assert_ne!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/gif", &["Range: bytes=0-3"])).await;
+    assert!(status_has(&raw, "200"));
+    assert_eq!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+
+    let raw = ask_bytes(
+        running.addr,
+        &get(
+            "/gif",
+            &["If-Modified-Since: Mon, 28 Sep 1970 06:00:00 GMT"],
+        ),
+    )
+    .await;
+    assert!(status_has(&raw, "304"), "{}", header_block(&raw));
+    let head = header_block(&raw);
+    assert!(
+        head.contains("last-modified: mon, 28 sep 1970 06:00:00 gmt\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("content-type:"), "{head}");
+    assert!(!head.contains("content-length:"), "{head}");
+    assert!(split_raw(&raw).1.is_empty());
+    let raw = ask_bytes(
+        running.addr,
+        &get(
+            "/gif",
+            &["If-Modified-Since: Tue, 29 Sep 1970 06:00:00 GMT"],
+        ),
+    )
+    .await;
+    assert!(status_has(&raw, "200"));
+    assert_eq!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/gif", &["If-None-Match: *"])).await;
+    assert!(status_has(&raw, "304"));
+    assert!(split_raw(&raw).1.is_empty());
+    let raw = ask_bytes(running.addr, &get("/gif", &["If-None-Match: \"x\""])).await;
+    assert!(status_has(&raw, "200"));
+    assert_eq!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/gif", &["If-Match: \"x\""])).await;
+    assert!(status_has(&raw, "412"));
+    assert_ne!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/gif", &["If-Match: *"])).await;
+    assert!(status_has(&raw, "200"));
+    let raw = ask_bytes(
+        running.addr,
+        &get(
+            "/gif",
+            &["If-Unmodified-Since: Sun, 27 Sep 1970 06:00:00 GMT"],
+        ),
+    )
+    .await;
+    assert!(status_has(&raw, "412"));
+    let raw = ask_bytes(
+        running.addr,
+        &get(
+            "/gif",
+            &["If-Unmodified-Since: Mon, 28 Sep 1970 06:00:00 GMT"],
+        ),
+    )
+    .await;
+    assert!(status_has(&raw, "200"));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn empty_gif_runs_after_access_and_internal_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let root = slash(&root);
+    let users = dir.path().join("users");
+    std::fs::write(&users, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n").unwrap();
+    let users = slash(&users);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\";
+                location = /denied {{ empty_gif; deny all; }}
+                location = /only-get {{ empty_gif; limit_except GET {{ deny all; }} }}
+                location = /auth {{ empty_gif; auth_basic \"gif\"; auth_basic_user_file \"{users}\"; }}
+                location = /hidden {{ empty_gif; internal; }}
+                location = /hop {{ rewrite ^/hop$ /hidden last; }}
+            }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let raw = ask_bytes(running.addr, &get("/denied", &[])).await;
+    assert!(status_has(&raw, "403"), "{}", header_block(&raw));
+    assert_ne!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/only-get", &[])).await;
+    assert!(status_has(&raw, "200"));
+    assert_eq!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &call("POST", "/only-get", "", "")).await;
+    assert!(status_has(&raw, "403"), "{}", header_block(&raw));
+    assert_ne!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/auth", &[])).await;
+    assert!(status_has(&raw, "401"), "{}", header_block(&raw));
+    assert_ne!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(
+        running.addr,
+        &get("/auth", &["Authorization: Basic YWxpY2U6cGFzc3dvcmQ="]),
+    )
+    .await;
+    assert!(status_has(&raw, "200"), "{}", header_block(&raw));
+    assert_eq!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/hidden", &[])).await;
+    assert!(status_has(&raw, "404"), "{}", header_block(&raw));
+    assert_ne!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    let raw = ask_bytes(running.addr, &get("/hop", &[])).await;
+    assert!(status_has(&raw, "200"), "{}", header_block(&raw));
+    assert_eq!(split_raw(&raw).1, EMPTY_GIF.as_slice());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn browser_variables_follow_ua_boundaries_and_inheritance() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let root = slash(&root);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{
+                listen 127.0.0.1:0;
+                root \"{root}\";
+                modern_browser msie 7.0;
+                modern_browser gecko 1.9;
+                modern_browser safari 500;
+                modern_browser konqueror 3.4;
+                modern_browser_value modern;
+                ancient_browser Netscape;
+                ancient_browser_value old;
+                location = /ua {{ return 200 \"m=$modern_browser a=$ancient_browser i=$msie\"; }}
+                location = /unlisted {{
+                    modern_browser unlisted;
+                    modern_browser msie 8.0;
+                    modern_browser_value M;
+                    ancient_browser_value A;
+                    return 200 \"m=$modern_browser a=$ancient_browser\";
+                }}
+                location = /old {{
+                    modern_browser unlisted;
+                    ancient_browser MyOld;
+                    return 200 \"m=$modern_browser a=$ancient_browser\";
+                }}
+            }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let ua = |agent: &str| get("/ua", &[&format!("User-Agent: {agent}")]);
+    let cases: [(&str, &str); 12] = [
+        (
+            "Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 6.0)",
+            "m=modern a= i=1",
+        ),
+        (
+            "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)",
+            "m= a=old i=1",
+        ),
+        (
+            "Mozilla/4.0 (compatible; MSIE 10.0; Windows NT 6.2)",
+            "m=modern a= i=1",
+        ),
+        (
+            "Mozilla/5.0 (Windows; U; Windows NT 5.1; ru-RU; rv:1.9) Gecko/20090605",
+            "m=modern a= i=",
+        ),
+        (
+            "Mozilla/5.0 (Windows; U; Windows NT 5.1; ru-RU; rv:1.8.1) Gecko/20061010",
+            "m= a=old i=",
+        ),
+        (
+            "Mozilla/5.0 (Macintosh; U; PPC Mac OS X; en) AppleWebKit/418.8 (KHTML, like Gecko) Safari/500",
+            "m=modern a= i=",
+        ),
+        (
+            "Mozilla/5.0 (Macintosh; U; PPC Mac OS X; en) AppleWebKit/418.8 (KHTML, like Gecko) Safari/499",
+            "m= a=old i=",
+        ),
+        (
+            "Mozilla/5.0 (compatible; Konqueror/3.5; FreeBSD) KHTML/3.5.1",
+            "m=modern a= i=",
+        ),
+        (
+            "Mozilla/5.0 (compatible; Konqueror/3.3; FreeBSD) KHTML/3.3.1",
+            "m= a=old i=",
+        ),
+        (
+            "Mozilla/4.0 (compatible; MSIE 9.0; Windows NT 6.1) Opera 9.0",
+            "m= a=old i=",
+        ),
+        ("curl/8.0", "m= a=old i="),
+        ("Netscape 4.7", "m= a=old i="),
+    ];
+    for (agent, expected) in cases {
+        let raw = ask(running.addr, &ua(agent)).await;
+        assert!(raw.contains("HTTP/1.1 200"), "{agent}: {raw}");
+        assert_eq!(body_of(&raw), expected, "{agent}");
+    }
+    let raw = ask(running.addr, &get("/ua", &[])).await;
+    assert_eq!(body_of(&raw), "m= a=old i=");
+    let raw = ask(running.addr, &get("/ua", &["User-Agent: MSIE 6"])).await;
+    assert_eq!(body_of(&raw), "m= a=old i=");
+    let raw = ask(running.addr, &get("/ua", &["User-Agent: msie 9.0"])).await;
+    assert_eq!(body_of(&raw), "m= a=old i=");
+
+    let raw = ask(running.addr, &get("/unlisted", &["User-Agent: curl/8.0"])).await;
+    assert_eq!(body_of(&raw), "m=M a=");
+    let raw = ask(
+        running.addr,
+        &get(
+            "/unlisted",
+            &["User-Agent: Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 6.0)"],
+        ),
+    )
+    .await;
+    assert_eq!(body_of(&raw), "m= a=A");
+    let raw = ask(
+        running.addr,
+        &get(
+            "/unlisted",
+            &["User-Agent: Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1)"],
+        ),
+    )
+    .await;
+    assert_eq!(body_of(&raw), "m=M a=");
+    let raw = ask(
+        running.addr,
+        &get("/unlisted", &["User-Agent: Netscape 4.7"]),
+    )
+    .await;
+    assert_eq!(body_of(&raw), "m= a=A");
+
+    let raw = ask(running.addr, &get("/old", &["User-Agent: Netscape 4.7"])).await;
+    assert_eq!(body_of(&raw), "m=modern a=");
+    let raw = ask(running.addr, &get("/old", &["User-Agent: MyOld/1"])).await;
+    assert_eq!(body_of(&raw), "m= a=old");
+    let raw = ask(
+        running.addr,
+        &get(
+            "/old",
+            &["User-Agent: Mozilla/4.0 (compatible; MSIE 9.0; Windows NT 6.1)"],
+        ),
+    )
+    .await;
+    assert_eq!(body_of(&raw), "m=modern a=");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn browser_and_referer_variables_work_at_server_level_and_in_add_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let root = slash(&root);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{
+                listen 127.0.0.1:0;
+                root \"{root}\";
+                server_name t;
+                modern_browser msie 7.0;
+                modern_browser_value yes;
+                valid_referers example.com;
+                if ($arg_server = 1) {{ return 200 \"server:$modern_browser:$invalid_referer\"; }}
+                location / {{
+                    add_header X-Modern $modern_browser always;
+                    add_header X-Invalid $invalid_referer always;
+                    return 200 \"loc:$modern_browser:$ancient_browser:$invalid_referer\";
+                }}
+            }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let modern = "User-Agent: Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1)";
+    let old = "User-Agent: curl/8.0";
+    let raw = ask(
+        running.addr,
+        &get("/", &[modern, "Referer: http://example.com/x"]),
+    )
+    .await;
+    let head = header_block(raw.as_bytes());
+    assert_eq!(body_of(&raw), "loc:yes::");
+    assert!(head.contains("x-modern: yes\r\n"), "{head}");
+    assert!(
+        head.lines().all(|line| {
+            !line.starts_with("x-invalid:") || line["x-invalid:".len()..].trim().is_empty()
+        }),
+        "{head}"
+    );
+    let raw = ask(
+        running.addr,
+        &get("/", &[old, "Referer: http://evil.test/x"]),
+    )
+    .await;
+    let head = header_block(raw.as_bytes());
+    assert_eq!(body_of(&raw), "loc::1:1");
+    assert!(
+        head.lines().all(|line| {
+            !line.starts_with("x-modern:") || line["x-modern:".len()..].trim().is_empty()
+        }),
+        "{head}"
+    );
+    assert!(head.contains("x-invalid: 1\r\n"), "{head}");
+    let raw = ask(
+        running.addr,
+        &get("/?server=1", &[modern, "Referer: http://example.com/x"]),
+    )
+    .await;
+    assert_eq!(body_of(&raw), "server:yes:");
+    let raw = ask(
+        running.addr,
+        &get("/?server=1", &[old, "Referer: http://evil.test/x"]),
+    )
+    .await;
+    assert_eq!(body_of(&raw), "server::1");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn referer_variables_cover_wildcards_paths_regex_ports_and_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "REFERER-FILE").unwrap();
+    let root = slash(&root);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{
+                listen 127.0.0.1:0;
+                root \"{root}\";
+                server_name t;
+                valid_referers none blocked server_names *.example.com example.* .dot.com \"~^re[.]test(/|$)\";
+                location = /ref {{ return 200 \"i=$invalid_referer\"; }}
+                location = /path {{
+                    valid_referers example.com/ok;
+                    return 200 \"i=$invalid_referer\";
+                }}
+                location = /override {{
+                    valid_referers other.com;
+                    return 200 \"i=$invalid_referer\";
+                }}
+                location = /star {{
+                    valid_referers *.example.com;
+                    return 200 \"i=$invalid_referer\";
+                }}
+                location = /names {{
+                    valid_referers server_names;
+                    return 200 \"i=$invalid_referer\";
+                }}
+                location = /if {{
+                    valid_referers example.com;
+                    if ($invalid_referer) {{ return 403; }}
+                    return 200 \"ok\";
+                }}
+                location = /file {{ try_files /note.txt =404; }}
+            }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let with_ref = |path: &str, referer: &str| get(path, &[&format!("Referer: {referer}")]);
+    let cases: [(&str, &str); 13] = [
+        ("http://evil.test/x", "i=1"),
+        ("http://t/xx", "i="),
+        ("HTTP://T:8080/x", "i="),
+        ("http://a.example.com/x", "i="),
+        ("http://example.co.uk/x", "i="),
+        ("http://example.com/x", "i="),
+        ("http://badexample.com/x", "i=1"),
+        ("http://dot.com/x", "i="),
+        ("http://a.dot.com/x", "i="),
+        ("http://re.test/x", "i="),
+        ("http://xre.test/x", "i=1"),
+        ("http://user@t/x", "i=1"),
+        ("http://t.evil/x", "i=1"),
+    ];
+    for (referer, expected) in cases {
+        let raw = ask(running.addr, &with_ref("/ref", referer)).await;
+        assert!(raw.contains("HTTP/1.1 200"), "{referer}: {raw}");
+        assert_eq!(body_of(&raw), expected, "{referer}");
+    }
+    for referer in [
+        "http://a.example.com:8080/x",
+        "ftp://example.com/x",
+        "not a url",
+        "",
+    ] {
+        let raw = ask(running.addr, &with_ref("/ref", referer)).await;
+        assert_eq!(body_of(&raw), "i=", "{referer}");
+    }
+    let raw = ask(running.addr, &get("/ref", &[])).await;
+    assert_eq!(body_of(&raw), "i=");
+    let raw = ask(running.addr, &with_ref("/ref", "http://example.com")).await;
+    assert_eq!(body_of(&raw), "i=", "tail wildcard matches a bare host");
+
+    for (referer, expected) in [
+        ("http://example.com/ok", "i="),
+        ("http://example.com/ok/x", "i="),
+        ("http://example.com/okay", "i="),
+        ("http://example.com:8080/ok/x", "i="),
+        ("http://example.com/bad", "i=1"),
+        ("http://example.com", "i=1"),
+        ("http://example.com/OK", "i=1"),
+    ] {
+        let raw = ask(running.addr, &with_ref("/path", referer)).await;
+        assert_eq!(body_of(&raw), expected, "{referer}");
+    }
+    let raw = ask(running.addr, &get("/path", &[])).await;
+    assert_eq!(body_of(&raw), "i=1");
+
+    let raw = ask(running.addr, &with_ref("/override", "http://other.com/x")).await;
+    assert_eq!(body_of(&raw), "i=");
+    let raw = ask(
+        running.addr,
+        &with_ref("/override", "http://a.example.com/x"),
+    )
+    .await;
+    assert_eq!(body_of(&raw), "i=1");
+    let raw = ask(running.addr, &get("/override", &[])).await;
+    assert_eq!(body_of(&raw), "i=1");
+
+    let raw = ask(running.addr, &with_ref("/star", "http://example.com/x")).await;
+    assert_eq!(body_of(&raw), "i=1");
+    let raw = ask(running.addr, &with_ref("/star", "http://a.example.com/x")).await;
+    assert_eq!(body_of(&raw), "i=");
+
+    let raw = ask(running.addr, &with_ref("/names", "http://t/xx")).await;
+    assert_eq!(body_of(&raw), "i=");
+    let raw = ask(running.addr, &with_ref("/names", "http://other.test/x")).await;
+    assert_eq!(body_of(&raw), "i=1");
+    let raw = ask(running.addr, &with_ref("/names", "http://t/x")).await;
+    assert_eq!(body_of(&raw), "i=1");
+
+    let raw = ask(running.addr, &with_ref("/if", "http://evil.test/x")).await;
+    assert!(raw.contains("HTTP/1.1 403"), "{raw}");
+    let raw = ask(running.addr, &with_ref("/if", "http://example.com/x")).await;
+    assert!(raw.contains("HTTP/1.1 200"), "{raw}");
+    assert_eq!(body_of(&raw), "ok");
+
+    let raw = ask(running.addr, &with_ref("/file", "http://evil.test/x")).await;
+    assert!(raw.contains("HTTP/1.1 403"), "{raw}");
+    assert!(!body_of(&raw).contains("REFERER-FILE"));
+    let raw = ask(running.addr, &with_ref("/file", "http://example.com/x")).await;
+    assert!(raw.contains("HTTP/1.1 200"), "{raw}");
+    assert!(body_of(&raw).contains("REFERER-FILE"));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn browser_and_referer_variables_are_in_access_log_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let root = slash(&root);
+    let log = slash(&dir.path().join("access.log"));
+    write_conf(
+        dir.path(),
+        &format!(
+            "log_format vars \"$modern_browser|$ancient_browser|$msie|$invalid_referer\";
+            server {{
+                listen 127.0.0.1:0;
+                root \"{root}\";
+                server_name t;
+                access_log \"{log}\" vars;
+                modern_browser msie 7.0;
+                modern_browser_value M;
+                ancient_browser_value A;
+                valid_referers example.com;
+                location = /log {{ return 200 \"ok\"; }}
+            }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let raw = ask(
+        running.addr,
+        &get(
+            "/log",
+            &[
+                "User-Agent: Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1)",
+                "Referer: http://evil.test/x",
+            ],
+        ),
+    )
+    .await;
+    assert!(raw.contains("HTTP/1.1 200"), "{raw}");
+    let raw = ask(
+        running.addr,
+        &get(
+            "/log",
+            &["User-Agent: curl/8.0", "Referer: http://example.com/x"],
+        ),
+    )
+    .await;
+    assert!(raw.contains("HTTP/1.1 200"), "{raw}");
+    let path = std::path::PathBuf::from(log.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.lines().count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    running.stop().await;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], "M|-|1|1");
+    assert_eq!(lines[1], "-|A|-|-");
+}
+
+#[test]
+fn browser_and_referer_config_validation_and_inheritance() {
+    let base = |body: &str| {
+        format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; root /tmp; server_name t; {body} }} }}"
+        )
+    };
+    for bad in [
+        "location / { modern_browser; }",
+        "location / { modern_browser firefox 3.0; }",
+        "location / { modern_browser msie 7.x; }",
+        "location / { modern_browser msie; }",
+        "location / { modern_browser msie 7 extra; }",
+        "location / { ancient_browser; }",
+        "location / { modern_browser_value; }",
+        "location / { modern_browser_value one two; }",
+        "location / { ancient_browser_value; }",
+        "location / { empty_gif x; }",
+        "location / { valid_referers; }",
+        "location / { valid_referers none; }",
+        "location / { valid_referers blocked \"~foo\"; }",
+        "location / { valid_referers \"~\"; }",
+        "location / { valid_referers a.*.com; }",
+        "location / { valid_referers example..com; }",
+        "location / { valid_referers example.com example.com; }",
+        "location / { valid_referers .example.com example.com; }",
+        "location / { valid_referers *.example.com \"~\"; }",
+    ] {
+        let err = load_err(&base(bad));
+        assert!(!err.is_empty(), "{bad}");
+    }
+    let bad = "server { listen 127.0.0.1:9; root /tmp; empty_gif; }";
+    let err = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ {bad} }}"
+    ));
+    assert!(err.contains("не в этом блоке"), "{bad}: {err}");
+    let err = load_err(
+        "events { worker_connections 8; } http { valid_referers example.com; server { listen 127.0.0.1:9; root /tmp; } }",
+    );
+    assert!(
+        err.contains("valid_referers") && err.contains("не в этом блоке"),
+        "{err}"
+    );
+
+    let load = |text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        crate::config::load(&path).unwrap()
+    };
+    for good in [
+        "location / { valid_referers \"~foo\"; }",
+        "location / { valid_referers *.example.com example.com; }",
+        "location / { valid_referers *.example.com example.*; }",
+        "location / { valid_referers .example.com example.*; }",
+        "location / { valid_referers server_names; }",
+        "location / { valid_referers none server_names; }",
+        "location / { valid_referers none example.com; valid_referers blocked other.com; }",
+        "location / { modern_browser unlisted; }",
+        "location / { modern_browser MSIE 7.0; ancient_browser netscape4 MyOld; }",
+        "location / { modern_browser_value \"\"; ancient_browser_value off; }",
+        "location / { empty_gif; empty_gif; }",
+    ] {
+        load(&base(good));
+    }
+    load("events { worker_connections 8; } http { modern_browser msie 7.0; modern_browser_value httpm; server { listen 127.0.0.1:9; root /tmp; location / { } } }");
+    load("events { worker_connections 8; } http { server { listen 127.0.0.1:9; root /tmp; valid_referers example.com; location / { valid_referers other.com; } } }");
+
+    let cfg = load(
+        r#"
+        events { worker_connections 8; }
+        http {
+            modern_browser msie 7.0;
+            modern_browser_value httpm;
+            ancient_browser Old;
+            ancient_browser_value httpa;
+            server {
+                listen 127.0.0.1:9;
+                root /tmp;
+                modern_browser_value serverm;
+                valid_referers example.com;
+                location = /a { }
+                location = /b { modern_browser gecko 1.9; }
+                location = /c { modern_browser unlisted; }
+                location = /d { ancient_browser New; }
+                location = /own { valid_referers other.com; }
+            }
+        }
+        "#,
+    );
+    let location = |path: &str| {
+        cfg.sites[0]
+            .locations
+            .iter()
+            .find(|location| {
+                matches!(
+                    &location.kind,
+                    crate::config::LocationKind::Exact(found) if found == path
+                )
+            })
+            .unwrap()
+    };
+    let a = location("/a");
+    assert_eq!(a.extra.browser.modern_value, "serverm");
+    assert_eq!(a.extra.browser.ancient_value, "httpa");
+    assert_eq!(a.extra.browser.modern.len(), 2);
+    assert!(a
+        .extra
+        .browser
+        .modern
+        .iter()
+        .any(|entry| entry.browser == BrowserName::Msie && entry.version == 7_000_000));
+    assert!(a
+        .extra
+        .browser
+        .modern
+        .iter()
+        .any(|entry| entry.browser == BrowserName::Opera && entry.version == 4_001_000_000));
+    assert_eq!(a.extra.browser.ancient, vec!["Old".to_string()]);
+    let b = location("/b");
+    assert_eq!(b.extra.browser.modern.len(), 2);
+    assert!(b
+        .extra
+        .browser
+        .modern
+        .iter()
+        .any(|entry| entry.browser == BrowserName::Gecko && entry.version == 1_090_000));
+    assert!(!b
+        .extra
+        .browser
+        .modern
+        .iter()
+        .any(|entry| entry.browser == BrowserName::Msie));
+    assert_eq!(b.extra.browser.modern_value, "serverm");
+    assert_eq!(b.extra.browser.ancient, vec!["Old".to_string()]);
+    let c = location("/c");
+    assert!(c.extra.browser.modern.is_empty());
+    assert!(c.extra.browser.modern_unlisted);
+    assert_eq!(c.extra.browser.ancient, vec!["Old".to_string()]);
+    let d = location("/d");
+    assert!(d
+        .extra
+        .browser
+        .modern
+        .iter()
+        .any(|entry| entry.browser == BrowserName::Msie));
+    assert_eq!(d.extra.browser.ancient, vec!["New".to_string()]);
+    assert!(!d.extra.browser.netscape4);
+    let own = location("/own");
+    let rules = own.extra.referers.as_ref().unwrap();
+    assert_eq!(rules.hosts.len(), 1);
+    assert_eq!(rules.hosts[0].pattern, "other.com");
+    let inherited = a.extra.referers.as_ref().unwrap();
+    assert_eq!(inherited.hosts.len(), 1);
+    assert_eq!(inherited.hosts[0].pattern, "example.com");
+    assert!(!inherited.server_names);
 }
 
 fn slash(path: &Path) -> String {

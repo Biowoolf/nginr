@@ -2600,14 +2600,17 @@ fn finish_server(
         {
             return Err(ConfigError::Invalid("return вместе с файлами".into()));
         }
+        let mut server_extra = finish_extra(&server.extra);
+        seal_referer_server_names(&mut server_extra, &server.names)?;
         let mut script = Vec::new();
-        if let Some(policy) = finish_extra(&server.extra).secure_link {
+        if let Some(policy) = server_extra.secure_link.clone() {
             script.push(crate::vars::Op::SetSecureLink(policy));
         }
         return Ok(Site {
             names: server.names,
             default: server.default,
             locations: Vec::new(),
+            extra: server_extra,
             redirect: server.redirect,
             reply: finish_reply(&server.reply, &server.body),
             access: finish_access(&server.access, zones)?,
@@ -2658,21 +2661,22 @@ fn finish_server(
             if location.pass.is_some() && location.grpc.is_some() {
                 return Err(ConfigError::Invalid("grpc_pass вместе с proxy_pass".into()));
             }
-            if location.extra.stub_status {
+            if location.extra.stub_status || location.extra.empty_gif {
+                let which = if location.extra.empty_gif {
+                    "empty_gif"
+                } else {
+                    "stub_status"
+                };
                 if location.pass.is_some() {
-                    return Err(ConfigError::Invalid(
-                        "stub_status вместе с proxy_pass".into(),
-                    ));
+                    return Err(ConfigError::Invalid(format!("{which} вместе с proxy_pass")));
                 }
                 if location.grpc.is_some() {
-                    return Err(ConfigError::Invalid(
-                        "stub_status вместе с grpc_pass".into(),
-                    ));
+                    return Err(ConfigError::Invalid(format!("{which} вместе с grpc_pass")));
                 }
                 if location.app.is_some() {
-                    return Err(ConfigError::Invalid(
-                        "stub_status вместе с приложением".into(),
-                    ));
+                    return Err(ConfigError::Invalid(format!(
+                        "{which} вместе с приложением"
+                    )));
                 }
                 locations.push(Location {
                     kind: location.kind,
@@ -2862,14 +2866,21 @@ fn finish_server(
         }
         locations
     };
+    let mut locations = locations;
+    for location in &mut locations {
+        seal_referer_server_names(&mut location.extra, &server.names)?;
+    }
+    let mut server_extra = finish_extra(&server.extra);
+    seal_referer_server_names(&mut server_extra, &server.names)?;
     let mut script = server.script;
-    if let Some(policy) = finish_extra(&server.extra).secure_link {
+    if let Some(policy) = server_extra.secure_link.clone() {
         script.insert(0, crate::vars::Op::SetSecureLink(policy));
     }
     Ok(Site {
         names: server.names,
         default: server.default,
         locations,
+        extra: server_extra,
         redirect: None,
         reply: server_reply,
         access: server_access,
@@ -10822,7 +10833,11 @@ struct ExtraDraft {
     format_local: bool,
     random_index: Option<bool>,
     stub_status: bool,
+    empty_gif: bool,
+    browser: crate::extra::BrowserDraft,
+    browser_inherited: crate::extra::Browser,
     referers: Option<Referers>,
+    referers_local: bool,
     secure: Option<String>,
     secure_link: Option<vars::Template>,
     secure_link_md5: Option<vars::Template>,
@@ -10875,7 +10890,11 @@ fn fresh_extra() -> ExtraDraft {
         format_local: false,
         random_index: None,
         stub_status: false,
+        empty_gif: false,
+        browser: crate::extra::BrowserDraft::default(),
+        browser_inherited: crate::extra::Browser::default(),
         referers: None,
+        referers_local: false,
         secure: None,
         secure_link: None,
         secure_link_md5: None,
@@ -10912,6 +10931,9 @@ fn fresh_extra() -> ExtraDraft {
 
 fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     let mut child = parent.clone();
+    child.browser_inherited = parent.browser.resolve(&parent.browser_inherited);
+    child.browser = crate::extra::BrowserDraft::default();
+    child.referers_local = false;
     child.autoindex_local = false;
     child.exact_size_local = false;
     child.localtime_local = false;
@@ -10941,6 +10963,8 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
         format: draft.format.unwrap_or(IndexFormat::Html),
         random_index: draft.random_index.unwrap_or(false),
         stub_status: draft.stub_status,
+        empty_gif: draft.empty_gif,
+        browser: draft.browser.resolve(&draft.browser_inherited),
         referers: draft.referers.clone(),
         secure: draft.secure.clone(),
         secure_link,
@@ -10986,6 +11010,11 @@ fn is_extra_directive(name: &str) -> bool {
             | "autoindex_format"
             | "random_index"
             | "stub_status"
+            | "empty_gif"
+            | "modern_browser"
+            | "ancient_browser"
+            | "modern_browser_value"
+            | "ancient_browser_value"
             | "valid_referers"
             | "secure_link_secret"
             | "secure_link"
@@ -11050,10 +11079,19 @@ fn apply_extra(
     if !in_location
         && matches!(
             name,
-            "random_index" | "stub_status" | "secure_link_secret" | "flv" | "mp4" | "image_filter"
+            "random_index"
+                | "stub_status"
+                | "empty_gif"
+                | "secure_link_secret"
+                | "flv"
+                | "mp4"
+                | "image_filter"
         )
     {
         return Err(placed.invalid(format!("директива {name} не в этом блоке")));
+    }
+    if at_http && name == "valid_referers" {
+        return Err(placed.invalid("директива valid_referers не в этом блоке"));
     }
     if !at_http && http_only_extra(name) {
         if extra_unready(name) {
@@ -11097,7 +11135,62 @@ fn apply_extra(
             }
             draft.stub_status = true;
         }
-        "valid_referers" => draft.referers = Some(parse_referers(args, placed)?),
+        "empty_gif" => {
+            if !args.is_empty() {
+                return Err(placed.invalid("empty_gif"));
+            }
+            draft.empty_gif = true;
+        }
+        "modern_browser" => {
+            draft.browser.modern_set = true;
+            match args {
+                [one] if one == "unlisted" => {
+                    draft.browser.modern_unlisted = true;
+                }
+                [browser, version] => {
+                    let browser = crate::extra::BrowserName::parse(browser).ok_or_else(|| {
+                        placed.invalid(format!("modern_browser: неизвестный браузер {browser}"))
+                    })?;
+                    let version = crate::extra::parse_version_arg(version).ok_or_else(|| {
+                        placed.invalid(format!("modern_browser: версия {version}"))
+                    })?;
+                    draft
+                        .browser
+                        .modern
+                        .push(crate::extra::ModernBrowser { browser, version });
+                }
+                _ => return Err(placed.invalid("modern_browser: браузер и версия или unlisted")),
+            }
+        }
+        "ancient_browser" => {
+            if args.is_empty() {
+                return Err(placed.invalid("ancient_browser"));
+            }
+            draft.browser.ancient_set = true;
+            for arg in args {
+                if arg == "netscape4" {
+                    draft.browser.netscape4 = true;
+                } else {
+                    draft.browser.ancient.push(arg.clone());
+                }
+            }
+        }
+        "modern_browser_value" => {
+            draft.browser.modern_value = Some(one_string(args, placed)?);
+        }
+        "ancient_browser_value" => {
+            draft.browser.ancient_value = Some(one_string(args, placed)?);
+        }
+        "valid_referers" => {
+            if !draft.referers_local {
+                draft.referers = Some(Referers::default());
+                draft.referers_local = true;
+            }
+            let Some(rules) = draft.referers.as_mut() else {
+                return Err(placed.invalid("valid_referers"));
+            };
+            parse_referers(args, placed, rules)?;
+        }
         "secure_link_secret" => {
             if draft.secure_secret_local {
                 return Err(placed.invalid("secure_link_secret повторяется"));
@@ -11688,40 +11781,149 @@ fn parse_index_format(args: &[String], placed: &Placed) -> Result<IndexFormat, C
     }
 }
 
-fn parse_referers(args: &[String], placed: &Placed) -> Result<Referers, ConfigError> {
+fn parse_referers(
+    args: &[String],
+    placed: &Placed,
+    rules: &mut Referers,
+) -> Result<(), ConfigError> {
     if args.is_empty() {
         return Err(placed.invalid("valid_referers пуст"));
     }
-    let mut rules = Referers {
-        none: false,
-        blocked: false,
-        server_names: false,
-        exact: Vec::new(),
-        suffix: Vec::new(),
-    };
     for arg in args {
-        if arg.starts_with('~') || arg.contains('/') {
-            return Err(placed.invalid("valid_referers: ещё не принимается"));
+        if arg.is_empty() {
+            return Err(placed.invalid("valid_referers: пустой referer"));
         }
         match arg.as_str() {
             "none" => rules.none = true,
             "blocked" => rules.blocked = true,
             "server_names" => rules.server_names = true,
             _ => {
-                if let Some(suffix) = arg.strip_prefix("*.") {
-                    check_referer_host(suffix, placed)?;
-                    rules.suffix.push(suffix.to_ascii_lowercase());
-                } else if let Some(suffix) = arg.strip_prefix('.') {
-                    check_referer_host(suffix, placed)?;
-                    rules.suffix.push(suffix.to_ascii_lowercase());
-                } else {
-                    check_referer_host(arg, placed)?;
-                    rules.exact.push(arg.to_ascii_lowercase());
+                if let Some(pattern) = arg.strip_prefix('~') {
+                    if pattern.is_empty() {
+                        return Err(placed.invalid("valid_referers: пустой regex"));
+                    }
+                    let compiled = regex::bytes::RegexBuilder::new(pattern)
+                        .case_insensitive(true)
+                        .size_limit(1 << 20)
+                        .dfa_size_limit(1 << 20)
+                        .build()
+                        .map_err(|err| {
+                            placed.invalid(format!("valid_referers: regex не разобран ({err})"))
+                        })?;
+                    rules.regex.push(crate::extra::RefererRegex {
+                        pattern: pattern.to_string(),
+                        compiled,
+                    });
+                    continue;
                 }
+                let (host_part, path) = match arg.find('/') {
+                    Some(at) => (&arg[..at], Some(arg[at..].to_string())),
+                    None => (arg.as_str(), None),
+                };
+                let pattern = host_part.to_ascii_lowercase();
+                validate_referer_pattern(&pattern, placed)?;
+                if rules
+                    .hosts
+                    .iter()
+                    .any(|item| referer_patterns_conflict(&item.pattern, &pattern))
+                {
+                    return Err(placed.invalid(format!(
+                        "valid_referers: conflicting parameter \"{host_part}\""
+                    )));
+                }
+                rules
+                    .hosts
+                    .push(crate::extra::RefererHost { pattern, path });
             }
         }
     }
-    Ok(rules)
+    Ok(())
+}
+
+fn validate_referer_pattern(pattern: &str, placed: &Placed) -> Result<(), ConfigError> {
+    if pattern.is_empty() || pattern.contains('\0') || pattern.contains("..") {
+        return Err(placed.invalid("valid_referers: хост"));
+    }
+    let stars = pattern.bytes().filter(|byte| *byte == b'*').count();
+    if stars > 1 {
+        return Err(placed.invalid("valid_referers: хост"));
+    }
+    if stars == 1 {
+        let leading_dot = pattern.len() > 1 && pattern.starts_with('.');
+        let leading_star = pattern.len() > 2 && pattern.starts_with("*.");
+        let trailing_star = pattern.len() > 2 && pattern.ends_with(".*");
+        if !(leading_dot || leading_star || trailing_star) {
+            return Err(placed.invalid("valid_referers: хост"));
+        }
+    }
+    Ok(())
+}
+
+fn referer_pattern_side(pattern: &str) -> u8 {
+    if pattern.len() > 1 && (pattern.starts_with("*.") || pattern.starts_with('.')) {
+        1
+    } else if pattern.ends_with(".*") {
+        2
+    } else {
+        0
+    }
+}
+
+fn referer_head_key(pattern: &str) -> &str {
+    pattern
+        .strip_prefix("*.")
+        .or_else(|| pattern.strip_prefix('.'))
+        .unwrap_or(pattern)
+}
+
+fn referer_patterns_conflict(one: &str, two: &str) -> bool {
+    let one_side = referer_pattern_side(one);
+    let two_side = referer_pattern_side(two);
+    if one_side == 0 && two_side == 0 {
+        return one == two;
+    }
+    if one_side == 1 && two_side == 1 {
+        return referer_head_key(one) == referer_head_key(two);
+    }
+    if one_side == 2 && two_side == 2 {
+        return one.strip_suffix(".*") == two.strip_suffix(".*");
+    }
+    // Ведущая точка ".example.com" конфликтует с точным example.com (skip=1);
+    // "*.example.com" с точным example.com не конфликтует.
+    if (one_side == 0 && two_side == 1) || (one_side == 1 && two_side == 0) {
+        let (exact, head) = if one_side == 0 {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        return head.len() > 1 && head.starts_with('.') && &head[1..] == exact;
+    }
+    false
+}
+
+fn validate_referers(rules: &Referers) -> Result<(), ConfigError> {
+    if (rules.none || rules.blocked) && !rules.server_names && rules.hosts.is_empty() {
+        return Err(ConfigError::Invalid(
+            "the \"none\" or \"blocked\" referers are specified in the \"valid_referers\" directive without any valid referer".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// При финализации server подставить его имена в `server_names` и проверить
+/// требование nginx: none/blocked должны сопровождаться хотя бы одним хостом.
+fn seal_referer_server_names(extra: &mut Extra, names: &[String]) -> Result<(), ConfigError> {
+    if let Some(rules) = extra.referers.as_mut() {
+        if rules.server_names {
+            rules.server_names_values = if names.is_empty() {
+                vec![String::new()]
+            } else {
+                names.to_vec()
+            };
+        }
+        validate_referers(rules)?;
+    }
+    Ok(())
 }
 
 fn check_referer_host(host: &str, placed: &Placed) -> Result<(), ConfigError> {

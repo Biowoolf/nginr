@@ -184,6 +184,7 @@ impl AccessLogSink {
             req.set_access(access.clone());
             req.set_secure(log.secure.clone());
             req.set_fastcgi(log.fastcgi.clone());
+            req.set_extra(&log.extra);
             req.bind("upstream_cache_status", log.upstream_cache_status.clone());
             for (name, value) in &log.auth_vars {
                 req.bind(name, value.clone());

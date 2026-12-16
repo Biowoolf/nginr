@@ -188,6 +188,7 @@ where
     cfg.sites = vec![Site {
         names: Vec::new(),
         default: true,
+        extra: crate::extra::Extra::default(),
         redirect: None,
         reply: Reply::default(),
         locations: vec![Location {
@@ -335,6 +336,7 @@ async fn request_hits_specific_location_and_default_server() {
         Site {
             names: vec!["default.test".to_string()],
             default: true,
+            extra: crate::extra::Extra::default(),
             redirect: None,
             reply: Reply::default(),
             access: crate::access::Access::default(),
@@ -381,6 +383,7 @@ async fn request_hits_specific_location_and_default_server() {
         Site {
             names: vec!["app.test".to_string()],
             default: false,
+            extra: crate::extra::Extra::default(),
             redirect: None,
             reply: Reply::default(),
             access: crate::access::Access::default(),

@@ -35,6 +35,8 @@ pub struct LogSnapshot {
     pub(crate) proxy: Option<crate::server::proxy_protocol::ProxyInfo>,
     pub secure: Option<SecureLink>,
     pub fastcgi: Option<FastcgiPolicy>,
+    /// Extra (referer/browser-переменные) location'а на момент лог-фазы.
+    pub extra: crate::extra::Extra,
     /// `$upstream_cache_status` прокси-запроса, иначе пустая строка.
     pub upstream_cache_status: String,
     /// Значения, явно сохранённые `auth_request_set` (включая перекрытые

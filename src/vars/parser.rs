@@ -150,6 +150,10 @@ pub fn is_builtin(name: &str) -> bool {
             | "document_root"
             | "realpath_root"
             | "request_filename"
+            | "invalid_referer"
+            | "modern_browser"
+            | "ancient_browser"
+            | "msie"
     ) || name.starts_with("arg_")
         || name.starts_with("http_")
         || name.starts_with("cookie_")

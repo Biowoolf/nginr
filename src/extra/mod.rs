@@ -5,7 +5,9 @@
 //! путях `crate::extra::*` реэкспортами ниже.
 
 mod autoindex;
+mod browser;
 mod dav;
+mod empty_gif;
 mod image_filter;
 mod media;
 mod referer;
@@ -93,12 +95,45 @@ pub enum IndexFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefererHost {
+    /// Шаблон хоста в нижнем регистре: `example.com`, `*.example.com`,
+    /// `.example.com` или `example.*`.
+    pub pattern: String,
+    /// Необязательная URI-часть (начинается с `/`).
+    pub path: Option<String>,
+}
+
+/// Скомпилированное регистронезависимое регулярное выражение referer'а.
+#[derive(Debug, Clone)]
+pub struct RefererRegex {
+    pub pattern: String,
+    pub compiled: regex::bytes::Regex,
+}
+
+impl PartialEq for RefererRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
+}
+
+impl Eq for RefererRegex {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Referers {
     pub none: bool,
     pub blocked: bool,
     pub server_names: bool,
-    pub exact: Vec<String>,
-    pub suffix: Vec<String>,
+    /// Имена серверов enclosing-сервера (заполняются при финализации server).
+    pub server_names_values: Vec<String>,
+    pub hosts: Vec<RefererHost>,
+    pub regex: Vec<RefererRegex>,
+}
+
+impl Referers {
+    /// Пустой набор правил nginx считает «всё валидно» (переменная пустая).
+    pub fn has_rules(&self) -> bool {
+        self.server_names || !self.hosts.is_empty() || !self.regex.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +257,8 @@ pub struct Extra {
     pub format: IndexFormat,
     pub random_index: bool,
     pub stub_status: bool,
+    pub empty_gif: bool,
+    pub browser: Browser,
     pub referers: Option<Referers>,
     pub secure: Option<String>,
     pub secure_link: Option<SecureLink>,
@@ -249,6 +286,8 @@ impl Default for Extra {
             format: IndexFormat::Html,
             random_index: false,
             stub_status: false,
+            empty_gif: false,
+            browser: Browser::default(),
             referers: None,
             secure: None,
             secure_link: None,
@@ -286,6 +325,8 @@ impl std::fmt::Debug for Extra {
             .field("format", &self.format)
             .field("random_index", &self.random_index)
             .field("stub_status", &self.stub_status)
+            .field("empty_gif", &self.empty_gif)
+            .field("browser", &self.browser)
             .field("referers", &self.referers)
             .field("secure", &self.secure.as_ref().map(|_| "скрыт"))
             .field("secure_link", &self.secure_link.as_ref().map(|_| "задан"))
@@ -312,10 +353,14 @@ pub struct Listed {
 }
 
 pub use self::autoindex::{autoindex, random_regular};
+pub use self::browser::{
+    msie_browser, parse_version_arg, Browser, BrowserDraft, BrowserName, ModernBrowser,
+};
 pub use self::dav::{
     begin_put, copy_jailed, delete_jailed, destination_path, mkcol_jailed, move_jailed,
     propfind_depth, propfind_xml, PendingPut,
 };
+pub use self::empty_gif::{EMPTY_GIF, EMPTY_GIF_MODIFIED};
 pub use self::media::{
     mp4_offset, parse_byte_offset, query_start, valid_seconds, Mp4Fail, FLV_PREFIX, MP4_SCAN,
 };
@@ -326,6 +371,7 @@ pub use self::stub_status::stub_body;
 pub use self::userid::userid_cookie;
 
 pub(crate) use self::image_filter::{filter_image_blocking, ImageOut};
+pub(crate) use self::referer::referer_invalid;
 pub(crate) use self::secure_link::{base64url_decode, md5_digest};
 
 #[allow(unused_imports)]

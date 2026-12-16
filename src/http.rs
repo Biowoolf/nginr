@@ -1586,7 +1586,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
     let host = host_option.clone().unwrap_or_default();
     let site = select_site(sites, host_option.as_deref());
     let mut decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
-    let (server_name, remote_ip, remote_port, secure, fastcgi) = match site {
+    let (server_name, remote_ip, remote_port, secure, fastcgi, extra) = match site {
         Some(site) => {
             if site.reply.core.merge_slashes {
                 decoded = collapse_slashes(&decoded);
@@ -1606,15 +1606,26 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
             let fastcgi = location
                 .and_then(|location| location.app.as_ref())
                 .and_then(crate::apps::App::fastcgi_policy);
+            let extra = location
+                .map(|location| location.extra.clone())
+                .unwrap_or_else(|| site.extra.clone());
             (
                 server_name,
                 access::client_ip(peer.ip(), real_ip, headers),
                 access::client_port(peer, real_ip),
                 secure,
                 fastcgi,
+                extra,
             )
         }
-        None => (String::new(), peer.ip(), peer.port(), None, None),
+        None => (
+            String::new(),
+            peer.ip(),
+            peer.port(),
+            None,
+            None,
+            crate::extra::Extra::default(),
+        ),
     };
     let args = target
         .split_once('?')
@@ -1651,6 +1662,7 @@ fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
         proxy: crate::server::proxy_protocol::current(),
         secure,
         fastcgi,
+        extra,
         upstream_cache_status: cache_status
             .map(|status| status.as_str().to_string())
             .unwrap_or_default(),
@@ -2078,6 +2090,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         local,
         request_id,
     );
+    req.set_extra(&site.extra);
     // Server rewrite phase in nginx runs with the server-level loc_conf; для
     // `$document_root`/`$request_filename` это root/alias сервера (если он
     // задан). Внутри location ниже корень перепривязывается на каждом hop.
@@ -2202,6 +2215,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     .as_ref()
                     .and_then(crate::apps::App::fastcgi_policy),
             );
+            req.set_extra(&location.extra);
             let mut rewrite = (!location.script.is_empty())
                 .then(|| trace::start_child("vars.rewrite", trace::SpanKind::Internal));
             if let Some(span) = rewrite.as_mut() {
@@ -2700,6 +2714,14 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             return finish(response, reply, true, guard, &req);
         }
         let head = ask.method == Method::HEAD;
+        if location.extra.empty_gif {
+            let response = if head || ask.method == Method::GET {
+                empty_gif_response(head, &reply, &ask.headers)
+            } else {
+                text_response(StatusCode::METHOD_NOT_ALLOWED)
+            };
+            return finish(response, reply, false, guard, &req);
+        }
         if head || ask.method == Method::GET {
             let xslt_values = extra::xslt_values(&location.extra, Some(&mut req));
             let response = static_answer(
@@ -4077,7 +4099,7 @@ async fn static_answer(
         None => None,
         Some(value) => Some(value.to_str().unwrap_or("")),
     };
-    if extra::referer_blocked(&location.extra, referer, host_name(headers).as_deref()) {
+    if extra::referer_blocked(&location.extra, referer) {
         return text_response(StatusCode::FORBIDDEN);
     }
     if location.extra.stub_status {
@@ -4313,7 +4335,7 @@ fn opened_path(
         None => None,
         Some(value) => Some(value.to_str().unwrap_or("")),
     };
-    if extra::referer_blocked(&location.extra, referer, host_name(headers).as_deref()) {
+    if extra::referer_blocked(&location.extra, referer) {
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(secret) = &location.extra.secure {
@@ -5333,6 +5355,72 @@ fn not_modified_response(reply: &Reply, modified: i64, len: u64) -> Response<Res
         modified,
         len,
     );
+    response
+}
+
+/// Ответ `empty_gif`: точные 43 байта image/gif, Last-Modified из nginx и
+/// отсутствие ETag. Условные заголовки обрабатываются как
+/// `ngx_http_not_modified_filter_module` (у empty_gif он не отключён).
+fn empty_gif_response(
+    head: bool,
+    reply: &Reply,
+    request_headers: &HeaderMap,
+) -> Response<RespBody> {
+    let modified = extra::EMPTY_GIF_MODIFIED;
+    let parsed_date = |name: header::HeaderName| {
+        request_headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(reply::parse_http_date)
+    };
+    if request_headers.contains_key(header::IF_UNMODIFIED_SINCE) {
+        let iums = parsed_date(header::IF_UNMODIFIED_SINCE).unwrap_or(-1);
+        if iums < modified {
+            return text_response(StatusCode::PRECONDITION_FAILED);
+        }
+    }
+    if let Some(value) = request_headers.get(header::IF_MATCH) {
+        if value.as_bytes() != b"*" {
+            return text_response(StatusCode::PRECONDITION_FAILED);
+        }
+    }
+    let full = || {
+        let mut response =
+            bytes_response(StatusCode::OK, "image/gif", extra::EMPTY_GIF.to_vec(), head);
+        if let Ok(value) = header::HeaderValue::from_str(&reply::http_date(modified)) {
+            response.headers_mut().insert(header::LAST_MODIFIED, value);
+        }
+        response
+    };
+    let has_ims = request_headers.contains_key(header::IF_MODIFIED_SINCE);
+    let has_inm = request_headers.contains_key(header::IF_NONE_MATCH);
+    if !has_ims && !has_inm {
+        return full();
+    }
+    if has_ims {
+        let parsed = parsed_date(header::IF_MODIFIED_SINCE).unwrap_or(-1);
+        let changed = match reply.core.if_modified_since {
+            IfModifiedSince::Off => true,
+            IfModifiedSince::Exact => parsed != modified,
+            IfModifiedSince::Before => parsed < modified,
+        };
+        if changed {
+            return full();
+        }
+    }
+    if has_inm {
+        let star = request_headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|value| value.as_bytes() == b"*");
+        if !star {
+            return full();
+        }
+    }
+    let mut response = Response::new(empty_body());
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    if let Ok(value) = header::HeaderValue::from_str(&reply::http_date(modified)) {
+        response.headers_mut().insert(header::LAST_MODIFIED, value);
+    }
     response
 }
 
@@ -6451,6 +6539,7 @@ mod tests {
             Site {
                 names: vec!["app.test".to_string()],
                 default: false,
+                extra: crate::extra::Extra::default(),
                 redirect: None,
                 reply: Reply::default(),
                 access: crate::access::Access::default(),
@@ -6467,6 +6556,7 @@ mod tests {
             Site {
                 names: vec!["default.test".to_string()],
                 default: true,
+                extra: crate::extra::Extra::default(),
                 redirect: None,
                 reply: Reply::default(),
                 access: crate::access::Access::default(),
@@ -7514,6 +7604,7 @@ mod tests {
         let mut sites = vec![Site {
             names: vec!["app.test".to_string()],
             default: true,
+            extra: crate::extra::Extra::default(),
             redirect: None,
             reply: Reply::default(),
             access: crate::access::Access::default(),
@@ -9245,6 +9336,7 @@ mod tests {
             proxy: None,
             secure: None,
             fastcgi: None,
+            extra: crate::extra::Extra::default(),
             upstream_cache_status: String::new(),
             auth_vars: HashMap::new(),
         }

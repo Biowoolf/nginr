@@ -75,6 +75,8 @@ pub struct Site {
     pub names: Vec<String>,
     pub default: bool,
     pub locations: Vec<Location>,
+    /// Server-level extra-настройки (для rewrite-фазы до выбора location).
+    pub extra: crate::extra::Extra,
     pub redirect: Option<crate::vars::ReturnTo>,
     pub reply: Reply,
     pub access: crate::access::Access,

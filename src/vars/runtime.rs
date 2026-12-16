@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use hyper::HeaderMap;
+use hyper::{header, HeaderMap};
 use serde::Deserialize;
 
 use crate::config::{FileBase, LocationKind};
-use crate::extra::SecureLink;
+use crate::extra::{Browser, Extra, Referers, SecureLink};
 
 use super::eval::{Geo, Map, Split};
 use super::helpers::{arg_value, cookie_value, header_value};
@@ -297,6 +297,10 @@ pub struct Req<'a> {
     upstream_headers: Option<HeaderMap>,
     /// `$upstream_status` отвечает auth-подзапроса; только у подзапроса.
     upstream_status: Option<u16>,
+    /// Действующие правила referer-модуля текущего контекста.
+    referers: Option<Referers>,
+    /// Действующая конфигурация browser-модуля текущего контекста.
+    browser: Browser,
 }
 
 impl<'a> Req<'a> {
@@ -337,6 +341,18 @@ impl<'a> Req<'a> {
             access: None,
             upstream_headers: None,
             upstream_status: None,
+            referers: None,
+            browser: Browser::default(),
+        }
+    }
+
+    /// Применить конфигурацию location/server для переменных referer- и
+    /// browser-модулей (они читают loc_conf запроса, как в nginx).
+    pub fn set_extra(&mut self, extra: &Extra) {
+        if self.referers != extra.referers || self.browser != extra.browser {
+            self.referers = extra.referers.clone();
+            self.browser = extra.browser.clone();
+            self.computed.clear();
         }
     }
 
@@ -437,6 +453,8 @@ impl<'a> Req<'a> {
             }),
             upstream_headers: upstream.then(|| sent_headers.clone()),
             upstream_status: upstream.then_some(status),
+            referers: self.referers.clone(),
+            browser: self.browser.clone(),
         };
         for set in sets {
             let value = sub.expand(&set.value)?;
@@ -734,8 +752,34 @@ impl<'a> Req<'a> {
                 .as_ref()
                 .map(|(base, kind)| request_filename(base, kind, &self.uri))
                 .unwrap_or_default(),
+            "invalid_referer" => {
+                let raw = self
+                    .headers
+                    .get(header::REFERER)
+                    .map(|value| value.as_bytes());
+                if crate::extra::referer_invalid(self.referers.as_ref(), raw) {
+                    "1".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            "modern_browser" => self.browser.modern_browser(self.user_agent()).to_string(),
+            "ancient_browser" => self.browser.ancient_browser(self.user_agent()).to_string(),
+            "msie" => {
+                if crate::extra::msie_browser(self.user_agent()) {
+                    "1".to_string()
+                } else {
+                    String::new()
+                }
+            }
             _ => String::new(),
         }
+    }
+
+    fn user_agent(&self) -> Option<&[u8]> {
+        self.headers
+            .get(header::USER_AGENT)
+            .map(|value| value.as_bytes())
     }
 
     pub fn expand(&mut self, template: &Template) -> Result<String, ()> {
