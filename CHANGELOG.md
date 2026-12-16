@@ -72,6 +72,7 @@
 
 - `fail_timeout` upstream разбирается как nginx-время в миллисекундах (0/250ms, предел 365d, default10s), `max_fails` default1; удалён старый ослабленный all-failed retry.
 - Unix-only вызовы `std::os::unix::fs::symlink` в тестах HTTP-CORE/переменных передают явные `Path` (`as_path()`), устраняя clippy замечания на заимствование generic-аргументов, которые не видны в Windows-сборке.
+- Unix-only проверка длины `unix:` syslog path заменяет `path.as_bytes().len()` на `path.len()`, устраняя `clippy::needless_as_bytes`, который воспроизводился только в Linux CI.
 
 ## История — 2026-12-16
 

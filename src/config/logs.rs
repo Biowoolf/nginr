@@ -482,7 +482,7 @@ impl SyslogServer {
             #[cfg(unix)]
             {
                 // nginx сравнивает длину с sizeof(sun_path) уже с учётом NUL.
-                if path.as_bytes().len() >= 108 {
+                if path.len() >= 108 {
                     return Err("too long path in the unix domain socket".to_string());
                 }
                 return Ok(Self::Unix(PathBuf::from(path)));
