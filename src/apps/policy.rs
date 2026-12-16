@@ -28,7 +28,7 @@ pub(super) fn build_outgoing(
     match app.kind {
         Kind::Fastcgi => build_fastcgi(&pairs, body, app.keep_conn),
         Kind::Scgi => build_scgi(&pairs, body),
-        Kind::Uwsgi => build_uwsgi(&pairs, body),
+        Kind::Uwsgi => build_uwsgi(&pairs, body, app.modifier1, app.modifier2),
         Kind::Memcached => Err(()),
     }
 }
@@ -134,20 +134,47 @@ fn default_params(
             }
             params
         }
-        Kind::Scgi => vec![
-            ("CONTENT_LENGTH".to_string(), len),
-            ("SCGI".to_string(), "1".to_string()),
-            ("REQUEST_METHOD".to_string(), req.method.clone()),
-            ("REQUEST_URI".to_string(), req.request_uri.clone()),
-        ],
-        Kind::Uwsgi => vec![
-            ("REQUEST_METHOD".to_string(), req.method.clone()),
-            ("REQUEST_URI".to_string(), req.request_uri.clone()),
-            ("QUERY_STRING".to_string(), req.args.clone()),
-            ("CONTENT_LENGTH".to_string(), len),
-        ],
+        Kind::Scgi => {
+            let mut params = vec![
+                ("CONTENT_LENGTH".to_string(), len),
+                ("SCGI".to_string(), "1".to_string()),
+                ("REQUEST_METHOD".to_string(), req.method.clone()),
+                ("REQUEST_URI".to_string(), req.request_uri.clone()),
+            ];
+            params.extend(content_type(headers));
+            if app.pass_request_headers {
+                append_request_headers(&mut params, headers);
+            }
+            params
+        }
+        Kind::Uwsgi => {
+            let mut params = vec![
+                ("REQUEST_METHOD".to_string(), req.method.clone()),
+                ("REQUEST_URI".to_string(), req.request_uri.clone()),
+                ("QUERY_STRING".to_string(), req.args.clone()),
+                ("CONTENT_LENGTH".to_string(), len),
+            ];
+            params.extend(content_type(headers));
+            if app.pass_request_headers {
+                append_request_headers(&mut params, headers);
+            }
+            params
+        }
         Kind::Memcached => Vec::new(),
     }
+}
+
+/// CONTENT_TYPE is a CGI parameter, not an HTTP_* copy. It is always derived
+/// from the actual request when present (independently of
+/// pass_request_headers), exactly like the FastCGI defaults; an explicit
+/// `scgi_param` / `uwsgi_param CONTENT_TYPE` still overrides it in
+/// `merged_params`.
+fn content_type(headers: &HeaderMap) -> Option<(String, String)> {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(|value| ("CONTENT_TYPE".to_string(), value.to_string()))
 }
 
 /// Headers that are connection-specific and must never be copied into the CGI

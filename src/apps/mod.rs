@@ -112,6 +112,10 @@ pub struct App {
     pass_request_body: bool,
     /// `fastcgi_keep_conn on` для этого location (nginx default off).
     keep_conn: bool,
+    /// `uwsgi_modifier1` / `uwsgi_modifier2` (nginx defaults 0). They only
+    /// affect the uWSGI protocol packet; the other protocols ignore them.
+    modifier1: u8,
+    modifier2: u8,
     /// `upstream`-блок, на который смотрит `fastcgi_pass u`. Только он даёт
     /// пул: прямой `fastcgi_pass host:port` в nginx пула не имеет.
     group: Option<Arc<Group>>,
@@ -151,6 +155,8 @@ pub(crate) struct Spec {
     pub pass_request_headers: bool,
     pub pass_request_body: bool,
     pub keep_conn: bool,
+    pub modifier1: u8,
+    pub modifier2: u8,
     pub group: Option<Arc<Group>>,
 }
 
@@ -176,6 +182,8 @@ pub(crate) fn open(spec: Spec) -> App {
         pass_request_headers: spec.pass_request_headers,
         pass_request_body: spec.pass_request_body,
         keep_conn: spec.keep_conn,
+        modifier1: spec.modifier1,
+        modifier2: spec.modifier2,
         group: spec.group,
     }
 }
@@ -194,6 +202,10 @@ impl App {
     /// адрес, `fastcgi_keep_conn off` и upstream без `keepalive` дают None:
     /// соединение закрывается после ответа, как в nginx. Unix-сокет не входит
     /// в upstream-группу (её серверы — TCP), поэтому пул для него не ведётся.
+    /// Протоколы SCGI и uWSGI не определяют семантику постоянных соединений
+    /// (nginx docs, ngx_http_upstream_module), поэтому их ответы завершаются
+    /// EOF и соединение всегда закрывается: даже upstream `keepalive N` для
+    /// них пул не включает.
     pub(super) fn fastcgi_pool_group(&self, addr: &Endpoint) -> Option<&Arc<Group>> {
         if self.kind != Kind::Fastcgi || !self.keep_conn {
             return None;
@@ -210,9 +222,11 @@ impl App {
         self.keep_conn
     }
 
-    /// `fastcgi_intercept_errors on`: true only for the FastCGI family.
+    /// `fastcgi_intercept_errors` / `scgi_intercept_errors` /
+    /// `uwsgi_intercept_errors` (all default off). Memcached has no
+    /// error_page interception switch.
     pub(crate) fn intercept_errors(&self) -> bool {
-        self.kind == Kind::Fastcgi && self.intercept_errors
+        self.kind != Kind::Memcached && self.intercept_errors
     }
 
     #[cfg(test)]
@@ -237,6 +251,11 @@ impl App {
     pub(crate) fn test_endpoints(&self) -> &[Endpoint] {
         &self.addrs
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_modifiers(&self) -> (u8, u8) {
+        (self.modifier1, self.modifier2)
+    }
 }
 
 pub(crate) async fn forward(
@@ -260,7 +279,7 @@ pub(crate) async fn forward(
     // chunked-тело сверх `client_max_body_size` не дало бы 413. Объявленный
     // Content-Length проверен выше по заголовку, такое тело (как в nginx) не
     // ждём: его можно не отправлять и получить ответ.
-    let body = if app.kind == Kind::Fastcgi && !app.pass_request_body {
+    let body = if app.kind != Kind::Memcached && !app.pass_request_body {
         if !parts.headers.contains_key(hyper::header::CONTENT_LENGTH) {
             if let Err(fail) = drain_body(incoming, max_body, app.send_timeout).await {
                 return text_response(body_status(fail));

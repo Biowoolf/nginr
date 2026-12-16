@@ -27,6 +27,8 @@ VARS-01 remainder: include generic in map/geo/split_clients bodies (prefix-first
 
 BODY-01: new `client_body_buffer_size` (default16k 64-bit/8k32), `client_body_temp_path` (default OS temp/nginr-client-temp levels[1,2], relative config dir, levels1..3) in http/server/location with inherit/override/duplicate validation. new `Config.max_response_body_bytes` decoupled from request max_body bytes: nginx nonzero client_max_body_size sets both request/response=N; zero sets request u64MAX/response safe1MiB; legacy TOML max_body_bytes sets both N. compat rejected unknown fixture switched from client_body_buffer_size to unsupported client_body_in_file_only.
 
+APPS-01: parser model http/server/location inherit/override/duplicates for `scgi_`/`uwsgi_intercept_errors` (default off), `scgi_`/`uwsgi_next_upstream_timeout` (default0 disabled), `_tries` (default0 unlimited), `scgi_`/`uwsgi_pass_request_headers`/`body` (default on), `uwsgi_modifier1`/`modifier2` 0..255 default0, `scgi_pass`/`uwsgi_pass unix:/path`; memcached unix reject; fastcgi unchanged. next_upstream flags allowlist error|timeout|non_idempotent|off; invalid_header/http_*/updating/denied config errors (P2). No scgi_/uwsgi_keep_conn/socket_keepalive directives.
+
 ## Зависимости
 
 Собирает типы из доступа, прокси, TLS, ACME, переменных, gRPC и протоколов приложений. Сам сеть не слушает.

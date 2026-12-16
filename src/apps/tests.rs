@@ -496,6 +496,8 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         pass_request_headers: true,
         pass_request_body: true,
         keep_conn: true,
+        modifier1: 0,
+        modifier2: 0,
         group: Some(Arc::clone(&group)),
     });
     (app, group)
@@ -591,6 +593,8 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         pass_request_headers: true,
         pass_request_body: true,
         keep_conn: false,
+        modifier1: 0,
+        modifier2: 0,
         group: None,
     })
 }
@@ -742,12 +746,21 @@ fn scgi_netstring_puts_comma_after_the_counted_bytes() {
 
 #[test]
 fn uwsgi_packet_is_modifier_zero_little_endian() {
-    let outgoing = build_uwsgi(&[("A".into(), "B".into())], b"z").unwrap();
+    let outgoing = build_uwsgi(&[("A".into(), "B".into())], b"z", 0, 0).unwrap();
     assert_eq!(outgoing.prelude[0], 0);
     assert_eq!(outgoing.prelude[3], 0);
     let size = u16::from_le_bytes([outgoing.prelude[1], outgoing.prelude[2]]) as usize;
     assert_eq!(outgoing.prelude.len(), 4 + size);
     assert_eq!(&outgoing.body[..], b"z");
+}
+
+#[test]
+fn uwsgi_packet_carries_configured_modifiers() {
+    let outgoing = build_uwsgi(&[("REQUEST_METHOD".into(), "GET".into())], b"", 22, 17).unwrap();
+    assert_eq!(outgoing.prelude[0], 22);
+    assert_eq!(outgoing.prelude[3], 17);
+    let size = u16::from_le_bytes([outgoing.prelude[1], outgoing.prelude[2]]) as usize;
+    assert_eq!(outgoing.prelude.len(), 4 + size);
 }
 
 #[tokio::test]
@@ -800,6 +813,283 @@ async fn fastcgi_returns_one_stdout_body() {
     assert!(dump.contains("VIA"), "{dump}");
     assert!(dump.contains("GET"), "{dump}");
     assert!(dump.contains("ping"), "{dump}");
+    running.stop().await;
+    door.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// APPS-01: SCGI/uWSGI parity with FCGI-02/03 (headers/body request controls).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scgi_uwsgi_pass_request_headers_forwards_filtered_headers_and_explicit_overrides() {
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let door = adapter_door(kind, |_record| adapter_http("200 OK", "ok")).await;
+        let running = Running::boot(&conf(
+            "",
+            &format!(
+                "{pass} {};\n{family}_param HTTP_X_KEEP server-value;\n{family}_param HTTP_EXPLICIT explicit-value;\n{family}_param NOTE hello;",
+                door.addr
+            ),
+        ))
+        .await;
+        let request = concat!(
+            "POST /app?x=1 HTTP/1.1\r\n",
+            "Host: t\r\n",
+            "Connection: close, X-Hop\r\n",
+            "Keep-Alive: timeout=5\r\n",
+            "Proxy-Authorization: Basic cHJveHk=\r\n",
+            "Proxy-Connection: keep-alive\r\n",
+            "TE: trailers\r\n",
+            "Trailer: X-Trailer\r\n",
+            "Upgrade: websocket\r\n",
+            "Authorization: Basic dXNlcjpwYXNz\r\n",
+            "Cookie: first=1\r\n",
+            "Cookie: second=2\r\n",
+            "X-Forwarded-For: 203.0.113.7\r\n",
+            "X-Keep: client-value\r\n",
+            "X-Explicit: client-explicit\r\n",
+            "X-Hop: nominated\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Length: 4\r\n",
+            "\r\n",
+            "ping"
+        );
+        let response = ask(running.addr, request).await;
+        assert!(response.contains("200"), "{family}: {response}");
+        let dump = last_dump(&door);
+        assert_eq!(
+            dump_value(&dump, "REQUEST_METHOD"),
+            "POST",
+            "{family}: {dump}"
+        );
+        assert_eq!(
+            dump_value(&dump, "REQUEST_URI"),
+            "/app?x=1",
+            "{family}: {dump}"
+        );
+        assert_eq!(
+            dump_value(&dump, "HTTP_AUTHORIZATION"),
+            "Basic dXNlcjpwYXNz",
+            "{family}: {dump}"
+        );
+        assert_eq!(
+            dump_value(&dump, "HTTP_COOKIE"),
+            "first=1; second=2",
+            "{family}: {dump}"
+        );
+        assert_eq!(
+            dump_value(&dump, "HTTP_X_FORWARDED_FOR"),
+            "203.0.113.7",
+            "{family}: {dump}"
+        );
+        assert_eq!(dump_value(&dump, "HTTP_HOST"), "t", "{family}: {dump}");
+        // Explicit <family>_param HTTP_* wins over the derived client value
+        // and is emitted exactly once (merged_params skips the derived one).
+        assert_eq!(
+            dump_value(&dump, "HTTP_X_KEEP"),
+            "server-value",
+            "{family}: {dump}"
+        );
+        assert_eq!(
+            param_lines(&dump, "HTTP_X_KEEP"),
+            1,
+            "{family}: duplicate header param: {dump}"
+        );
+        assert_eq!(
+            dump_value(&dump, "HTTP_EXPLICIT"),
+            "explicit-value",
+            "{family}: {dump}"
+        );
+        // Content-Type/Length stay separate CGI parameters, never HTTP_*.
+        assert_eq!(
+            dump_value(&dump, "CONTENT_TYPE"),
+            "text/plain",
+            "{family}: {dump}"
+        );
+        assert_eq!(dump_value(&dump, "CONTENT_LENGTH"), "4", "{family}: {dump}");
+        assert_eq!(dump_value(&dump, "NOTE"), "hello", "{family}: {dump}");
+        assert_eq!(dump_value(&dump, "#BODY#"), "ping", "{family}: {dump}");
+        if kind == Kind::Uwsgi {
+            assert_eq!(dump_value(&dump, "#MOD1#"), "0", "{family}: {dump}");
+            assert_eq!(dump_value(&dump, "#MOD2#"), "0", "{family}: {dump}");
+        }
+        for absent in [
+            "HTTP_CONNECTION",
+            "HTTP_KEEP_ALIVE",
+            "HTTP_PROXY_AUTHORIZATION",
+            "HTTP_PROXY_CONNECTION",
+            "HTTP_TE",
+            "HTTP_TRAILER",
+            "HTTP_UPGRADE",
+            "HTTP_X_HOP",
+            "HTTP_CONTENT_TYPE",
+            "HTTP_CONTENT_LENGTH",
+        ] {
+            assert!(
+                !dump
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{absent}="))),
+                "{family}: {absent} must be stripped: {dump}"
+            );
+        }
+        assert_eq!(
+            door.accepts.load(Ordering::SeqCst),
+            1,
+            "{family}: one TCP accept for the single request"
+        );
+        assert_eq!(hit_count(&door), 1, "{family}");
+        running.stop().await;
+        door.stop().await;
+
+        // pass_request_headers off: only an explicit HTTP_* param remains,
+        // while CONTENT_TYPE/CONTENT_LENGTH stay separate CGI params.
+        let door = adapter_door(kind, |_record| adapter_http("200 OK", "ok")).await;
+        let running = Running::boot(&conf(
+            "",
+            &format!(
+                "{pass} {};\n{family}_pass_request_headers off;\n{family}_param HTTP_EXPLICIT kept;",
+                door.addr
+            ),
+        ))
+        .await;
+        let request = concat!(
+            "GET /app HTTP/1.1\r\n",
+            "Host: t\r\n",
+            "Authorization: Basic c2VjcmV0\r\n",
+            "Cookie: session=cookie-canary\r\n",
+            "X-Keep: client-value\r\n",
+            "Content-Type: text/plain\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+        );
+        let response = ask(running.addr, request).await;
+        assert!(response.contains("200"), "{family}: {response}");
+        let dump = last_dump(&door);
+        let http_names: Vec<&str> = dump
+            .lines()
+            .filter(|line| line.starts_with("HTTP_"))
+            .collect();
+        assert_eq!(
+            http_names,
+            vec!["HTTP_EXPLICIT=kept"],
+            "{family}: only an explicit HTTP_* param may remain: {dump}"
+        );
+        assert_eq!(
+            dump_value(&dump, "CONTENT_TYPE"),
+            "text/plain",
+            "{family}: {dump}"
+        );
+        assert_eq!(dump_value(&dump, "CONTENT_LENGTH"), "0", "{family}: {dump}");
+        assert!(
+            !dump.contains("cookie-canary") && !dump.contains("Basic c2VjcmV0"),
+            "{family}: request headers leaked into the app record: {dump}"
+        );
+        running.stop().await;
+        door.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn scgi_uwsgi_pass_request_body_off_sends_empty_body_and_does_not_hang() {
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let door = adapter_door(kind, |_record| adapter_http("200 OK", "ok")).await;
+        let running = Running::boot(&conf(
+            "",
+            &format!("{pass} {};\n{family}_pass_request_body off;", door.addr),
+        ))
+        .await;
+
+        // Declared Content-Length POST: body is not forwarded and the CGI
+        // CONTENT_LENGTH is synthesized from the actually sent (empty) body.
+        let post = ask(
+            running.addr,
+            "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 11\r\n\r\nhello=world",
+        )
+        .await;
+        assert!(post.contains("200"), "{family}: {post}");
+        let dump = last_dump(&door);
+        assert_eq!(
+            dump_value(&dump, "REQUEST_METHOD"),
+            "POST",
+            "{family}: {dump}"
+        );
+        assert_eq!(dump_value(&dump, "CONTENT_LENGTH"), "0", "{family}: {dump}");
+        assert_eq!(
+            dump_value(&dump, "CONTENT_TYPE"),
+            "application/x-www-form-urlencoded",
+            "{family}: {dump}"
+        );
+        assert_eq!(dump_value(&dump, "#BODY#"), "", "{family}: {dump}");
+
+        // Chunked POST with body off: the response must not wait for the
+        // client body, and the body must not be forwarded either.
+        let chunked = timeout(
+            Duration::from_secs(5),
+            ask(
+                running.addr,
+                "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nchunk!\r\n0\r\n\r\n",
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{family}: body-off chunked request must not hang"));
+        assert!(chunked.contains("200"), "{family}: {chunked}");
+        let dump = last_dump(&door);
+        assert_eq!(
+            dump_value(&dump, "REQUEST_METHOD"),
+            "POST",
+            "{family}: {dump}"
+        );
+        assert_eq!(dump_value(&dump, "CONTENT_LENGTH"), "0", "{family}: {dump}");
+        assert_eq!(dump_value(&dump, "#BODY#"), "", "{family}: {dump}");
+        assert_eq!(door.accepts.load(Ordering::SeqCst), 2, "{family}");
+        running.stop().await;
+        door.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn uwsgi_modifier_directives_reach_the_wire_with_inheritance() {
+    let door = adapter_door(Kind::Uwsgi, |_record| adapter_http("200 OK", "ok")).await;
+    let running = Running::boot(&conf(
+        "uwsgi_modifier1 22;\nuwsgi_modifier2 17;",
+        &format!("uwsgi_pass {};", door.addr),
+    ))
+    .await;
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.contains("200"), "{response}");
+    let dump = last_dump(&door);
+    assert_eq!(dump_value(&dump, "#MOD1#"), "22", "{dump}");
+    assert_eq!(dump_value(&dump, "#MOD2#"), "17", "{dump}");
+    running.stop().await;
+    door.stop().await;
+
+    // A location-level override affects only that location.
+    let door = adapter_door(Kind::Uwsgi, |_record| adapter_http("200 OK", "ok")).await;
+    let running = Running::boot(&conf_locations(
+        "uwsgi_modifier1 1;\nuwsgi_modifier2 2;",
+        &format!(
+            "location /inherit {{ uwsgi_pass {}; }}\nlocation /override {{ uwsgi_modifier1 10; uwsgi_modifier2 20; uwsgi_pass {}; }}",
+            door.addr, door.addr
+        ),
+    ))
+    .await;
+    let response = ask(running.addr, &get("/inherit")).await;
+    assert!(response.contains("200"), "{response}");
+    let dump = last_dump(&door);
+    assert_eq!(dump_value(&dump, "#MOD1#"), "1", "{dump}");
+    assert_eq!(dump_value(&dump, "#MOD2#"), "2", "{dump}");
+    let response = ask(running.addr, &get("/override")).await;
+    assert!(response.contains("200"), "{response}");
+    let dump = last_dump(&door);
+    assert_eq!(dump_value(&dump, "#MOD1#"), "10", "{dump}");
+    assert_eq!(dump_value(&dump, "#MOD2#"), "20", "{dump}");
     running.stop().await;
     door.stop().await;
 }
@@ -991,6 +1281,247 @@ async fn uwsgi_returns_one_http_body() {
     assert!(dump.contains("REQUEST_METHOD"), "{dump}");
     running.stop().await;
     door.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// APPS-01: real SCGI / uWSGI wire adapters for the shared app policy tests.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct AdapterRecord {
+    params: Vec<(String, String)>,
+    body: Vec<u8>,
+    modifier1: u8,
+    modifier2: u8,
+}
+
+impl AdapterRecord {
+    fn param(&self, name: &str) -> String {
+        self.params
+            .iter()
+            .find_map(|(key, value)| (key == name).then_some(value.clone()))
+            .unwrap_or_default()
+    }
+
+    fn dump(&self) -> String {
+        let mut text = self
+            .params
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str(&format!(
+            "\n#BODY#={}\n#MOD1#={}\n#MOD2#={}",
+            String::from_utf8_lossy(&self.body),
+            self.modifier1,
+            self.modifier2
+        ));
+        text
+    }
+}
+
+fn parse_scgi_payload(payload: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let end = payload[pos..].iter().position(|byte| *byte == 0)? + pos;
+        let name = String::from_utf8_lossy(&payload[pos..end]).into_owned();
+        pos = end + 1;
+        let end = payload[pos..].iter().position(|byte| *byte == 0)? + pos;
+        let value = String::from_utf8_lossy(&payload[pos..end]).into_owned();
+        pos = end + 1;
+        pairs.push((name, value));
+    }
+    Some(pairs)
+}
+
+fn parse_uwsgi_payload(payload: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        if pos + 2 > payload.len() {
+            return None;
+        }
+        let key_len = usize::from(u16::from_le_bytes([payload[pos], payload[pos + 1]]));
+        pos += 2;
+        if pos + key_len > payload.len() {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&payload[pos..pos + key_len]).into_owned();
+        pos += key_len;
+        if pos + 2 > payload.len() {
+            return None;
+        }
+        let val_len = usize::from(u16::from_le_bytes([payload[pos], payload[pos + 1]]));
+        pos += 2;
+        if pos + val_len > payload.len() {
+            return None;
+        }
+        let value = String::from_utf8_lossy(&payload[pos..pos + val_len]).into_owned();
+        pos += val_len;
+        pairs.push((name, value));
+    }
+    Some(pairs)
+}
+
+async fn read_scgi_request(socket: &mut TcpStream) -> Option<AdapterRecord> {
+    let mut digits = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        socket.read_exact(&mut byte).await.ok()?;
+        if byte[0] == b':' {
+            break;
+        }
+        if !byte[0].is_ascii_digit() || digits.len() >= 10 {
+            return None;
+        }
+        digits.push(byte[0]);
+    }
+    let len = std::str::from_utf8(&digits).ok()?.parse::<usize>().ok()?;
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut payload = vec![0u8; len];
+    socket.read_exact(&mut payload).await.ok()?;
+    let mut comma = [0u8; 1];
+    socket.read_exact(&mut comma).await.ok()?;
+    if comma[0] != b',' {
+        return None;
+    }
+    let params = parse_scgi_payload(&payload)?;
+    let content_length = params
+        .iter()
+        .find_map(|(name, value)| {
+            (name == "CONTENT_LENGTH")
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        socket.read_exact(&mut body).await.ok()?;
+    }
+    Some(AdapterRecord {
+        params,
+        body,
+        modifier1: 0,
+        modifier2: 0,
+    })
+}
+
+async fn read_uwsgi_request(socket: &mut TcpStream) -> Option<AdapterRecord> {
+    let mut header = [0u8; 4];
+    socket.read_exact(&mut header).await.ok()?;
+    let modifier1 = header[0];
+    let len = usize::from(u16::from_le_bytes([header[1], header[2]]));
+    let modifier2 = header[3];
+    let mut payload = vec![0u8; len];
+    socket.read_exact(&mut payload).await.ok()?;
+    let params = parse_uwsgi_payload(&payload)?;
+    let content_length = params
+        .iter()
+        .find_map(|(name, value)| {
+            (name == "CONTENT_LENGTH")
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        socket.read_exact(&mut body).await.ok()?;
+    }
+    Some(AdapterRecord {
+        params,
+        body,
+        modifier1,
+        modifier2,
+    })
+}
+
+async fn read_adapter_request(kind: Kind, socket: &mut TcpStream) -> Option<AdapterRecord> {
+    match kind {
+        Kind::Scgi => read_scgi_request(socket).await,
+        Kind::Uwsgi => read_uwsgi_request(socket).await,
+        _ => None,
+    }
+}
+
+/// Build an application stub that keeps accepting connections and decodes
+/// every SCGI netstring / uWSGI packet on each connection until EOF. Keeping
+/// the connection open after a response lets tests prove whether the gateway
+/// pools the connection or closes it (accepts vs decoded-request count).
+async fn adapter_door<F>(kind: Kind, reply: F) -> Door
+where
+    F: Fn(&AdapterRecord) -> Vec<u8> + Send + Sync + 'static,
+{
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen_hits = Arc::clone(&hits);
+    let reply = Arc::new(reply);
+    let mut door = accept_loop(move |mut socket: TcpStream| {
+        let hits = Arc::clone(&seen_hits);
+        let reply = Arc::clone(&reply);
+        tokio::spawn(async move {
+            while let Some(record) = read_adapter_request(kind, &mut socket).await {
+                push_hit(&hits, record.dump());
+                let response = reply(&record);
+                if socket.write_all(&response).await.is_err() {
+                    break;
+                }
+                let _ = socket.flush().await;
+            }
+        });
+    })
+    .await;
+    door.hits = hits;
+    door
+}
+
+fn adapter_http(status: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn hit_count(door: &Door) -> usize {
+    door.hits
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .len()
+}
+
+fn param_lines(dump: &str, name: &str) -> usize {
+    let prefix = format!("{name}=");
+    dump.lines()
+        .filter(|line| line.starts_with(&prefix))
+        .count()
+}
+
+/// One-shot SCGI/uWSGI responder for retry tests: reads one request and
+/// answers 200 with `body`, then closes the connection.
+async fn ok_adapter_door(kind: Kind, body: &'static str) -> Door {
+    adapter_door(kind, move |_record| adapter_http("200 OK", body)).await
+}
+
+/// SCGI/uWSGI mock that reads the request, waits `delay`, then closes without
+/// answering (a failing attempt that consumes the retry window).
+async fn slow_adapter_close_door(kind: Kind, delay: Duration) -> Door {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen_hits = Arc::clone(&hits);
+    let mut door = accept_loop(move |mut socket: TcpStream| {
+        let hits = Arc::clone(&seen_hits);
+        tokio::spawn(async move {
+            if let Some(record) = read_adapter_request(kind, &mut socket).await {
+                push_hit(&hits, record.dump());
+                tokio::time::sleep(delay).await;
+            }
+            drop(socket);
+        });
+    })
+    .await;
+    door.hits = hits;
+    door
 }
 
 #[tokio::test]
@@ -1281,7 +1812,7 @@ fn rejected_directive_names_itself_and_buffer_stays_unknown() {
         variable.contains("переменные в fastcgi_pass ещё не принимается"),
         "{variable}"
     );
-    let unix = load_err(&format!("{base}scgi_pass unix:/tmp/app.sock;{tail}"));
+    let unix = load_err(&format!("{base}memcached_pass unix:/tmp/app.sock;{tail}"));
     assert!(unix.contains("ещё не принимается"), "{unix}");
     let both = load_err(&format!(
         "{base}proxy_pass http://127.0.0.1:9; uwsgi_pass 127.0.0.1:9;{tail}"
@@ -2363,8 +2894,19 @@ fn fastcgi_pass_unix_socket_is_parsed_and_validated_cross_platform() {
             "{bad:?} must be rejected as an invalid unix path: {err}"
         );
     }
-    // SCGI/uwsgi/memcached сохраняют прежнее ограничение.
-    let err = load_err(&conf("", "scgi_pass unix:/tmp/app.sock;"));
+    // SCGI and uWSGI also support Unix sockets in nginx (same Endpoint and
+    // transport as FastCGI); memcached keeps the previous rejection.
+    for directive in ["scgi_pass", "uwsgi_pass"] {
+        let config = load_ok(&conf("", &format!("{directive} UNIX:/tmp/app.sock;")));
+        let app = config.sites[0].locations[0].app.as_ref().unwrap();
+        assert_eq!(
+            app.test_endpoints(),
+            &[Endpoint::Unix(std::path::PathBuf::from("/tmp/app.sock"))]
+        );
+        let err = load_err(&conf("", &format!("{directive} unix:relative.sock;")));
+        assert!(err.contains("unix:/путь"), "{directive}: {err}");
+    }
+    let err = load_err(&conf("", "memcached_pass unix:/tmp/app.sock;"));
     assert!(err.contains("ещё не принимается"), "{err}");
 }
 
@@ -3679,4 +4221,463 @@ async fn fastcgi_next_upstream_tries_caps_the_pooled_stale_retry() {
     assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
     running.stop().await;
     door.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// APPS-01: SCGI/uWSGI intercept_errors (FCGI-02 semantics).
+// ---------------------------------------------------------------------------
+
+async fn adapter_intercept_door(kind: Kind) -> Door {
+    adapter_door(kind, |record| {
+        let uri = record.param("REQUEST_URI");
+        let page = match uri.as_str() {
+            "/s404" | "/loc" => {
+                "Status: 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nX-Leak: leak-404\r\n\r\nupstream-body-404"
+            }
+            "/s500" => "Status: 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nX-Leak: leak-500\r\n\r\nupstream-body-500",
+            "/s502" => "Status: 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nX-Leak: leak-502\r\n\r\nupstream-body-502",
+            "/s301" => "Status: 301 Moved Permanently\r\nLocation: /moved\r\nContent-Length: 17\r\nX-Leak: leak-301\r\n\r\nupstream-body-301",
+            "/s401" => "Status: 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"app\"\r\nContent-Length: 17\r\nX-Leak: leak-401\r\n\r\nupstream-body-401",
+            "/s403" => "Status: 403 Forbidden\r\nContent-Length: 17\r\nX-Leak: leak-403\r\n\r\nupstream-body-403",
+            _ => "Status: 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nX-Leak: leak-200\r\n\r\nupstream-body-200",
+        };
+        page.as_bytes().to_vec()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn scgi_uwsgi_intercept_errors_serve_matching_error_page_without_upstream_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in [
+        ("e401.html", "custom-401-page"),
+        ("e404.html", "custom-404-page"),
+        ("e500.html", "custom-500-page"),
+        ("e502.html", "custom-502-page"),
+        ("loc404.html", "custom-loc-404-page"),
+    ] {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let door = adapter_intercept_door(kind).await;
+        let running = Running::boot(&conf_locations(
+            &format!(
+                "root {root};\nerror_page 401 /e401.html;\nerror_page 404 /e404.html;\nerror_page 500 /e500.html;\nerror_page 502 /e502.html;\nerror_page 403 /does-not-exist.html;"
+            ),
+            &format!(
+                "location / {{ {pass} {}; {family}_intercept_errors on; }}\nlocation /dead {{ {pass} 127.0.0.1:0; {family}_intercept_errors on; }}\nlocation /loc {{ root {root}; error_page 404 /loc404.html; {pass} {}; {family}_intercept_errors on; }}",
+                door.addr, door.addr
+            ),
+        ))
+        .await;
+
+        for (path, status, body) in [
+            ("/s404", "404", "custom-404-page"),
+            ("/s500", "500", "custom-500-page"),
+            ("/s502", "502", "custom-502-page"),
+        ] {
+            let response = ask(running.addr, &get(path)).await;
+            let lower = response.to_ascii_lowercase();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{family} {path}: {response}\naccepts={} hits={} record={:?}",
+                door.accepts.load(Ordering::SeqCst),
+                hit_count(&door),
+                door.hits.lock().unwrap_or_else(|err| err.into_inner())
+            );
+            assert!(response.contains(body), "{family} {path}: {response}");
+            assert!(
+                !response.contains("upstream-body"),
+                "{family} {path}: {response}"
+            );
+            assert!(!lower.contains("x-leak"), "{family} {path}: {response}");
+            assert!(!lower.contains("leak-"), "{family} {path}: {response}");
+        }
+
+        // Successful responses are never intercepted.
+        let ok = ask(running.addr, &get("/s200")).await;
+        assert!(ok.contains("upstream-body-200"), "{family}: {ok}");
+        assert!(
+            ok.to_ascii_lowercase().contains("x-leak: leak-200"),
+            "{family}: {ok}"
+        );
+
+        // 3xx without a matching error_page passes through unchanged.
+        let redirect = ask(running.addr, &get("/s301")).await;
+        assert!(redirect.starts_with("HTTP/1.1 301"), "{family}: {redirect}");
+        assert!(
+            redirect.contains("upstream-body-301"),
+            "{family}: {redirect}"
+        );
+        assert!(
+            redirect.to_ascii_lowercase().contains("location: /moved"),
+            "{family}: {redirect}"
+        );
+
+        // 401 keeps only WWW-Authenticate from the upstream response.
+        let unauthorized = ask(running.addr, &get("/s401")).await;
+        assert!(
+            unauthorized.starts_with("HTTP/1.1 401"),
+            "{family}: {unauthorized}"
+        );
+        assert!(
+            unauthorized.contains("custom-401-page"),
+            "{family}: {unauthorized}"
+        );
+        assert!(
+            !unauthorized.contains("upstream-body-401"),
+            "{family}: {unauthorized}"
+        );
+        assert!(
+            !unauthorized.to_ascii_lowercase().contains("x-leak"),
+            "{family}: {unauthorized}"
+        );
+        assert!(
+            unauthorized
+                .to_ascii_lowercase()
+                .contains("www-authenticate: basic realm=\"app\""),
+            "{family}: {unauthorized}"
+        );
+
+        // Matching error_page whose file is missing falls back to the
+        // standard status response without leaking the upstream response.
+        let forbidden = ask(running.addr, &get("/s403")).await;
+        assert!(
+            forbidden.starts_with("HTTP/1.1 403"),
+            "{family}: {forbidden}"
+        );
+        assert!(
+            !forbidden.contains("upstream-body-403"),
+            "{family}: {forbidden}"
+        );
+        assert!(
+            !forbidden.to_ascii_lowercase().contains("x-leak"),
+            "{family}: {forbidden}"
+        );
+
+        // A location-level error_page replaces the inherited map.
+        let loc = ask(running.addr, &get("/loc")).await;
+        assert!(loc.starts_with("HTTP/1.1 404"), "{family}: {loc}");
+        assert!(loc.contains("custom-loc-404-page"), "{family}: {loc}");
+        assert!(!loc.contains("custom-404-page"), "{family}: {loc}");
+        assert!(!loc.contains("upstream-body-404"), "{family}: {loc}");
+
+        // A 502 produced by the app layer itself (connection refused) is also
+        // intercepted when error_page 502 exists.
+        let dead = ask(running.addr, &get("/dead")).await;
+        assert!(dead.starts_with("HTTP/1.1 502"), "{family}: {dead}");
+        assert!(dead.contains("custom-502-page"), "{family}: {dead}");
+        running.stop().await;
+        door.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn scgi_uwsgi_intercept_errors_off_or_unmatched_passes_upstream_through() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("e404.html"), "custom-404-page").unwrap();
+    std::fs::write(dir.path().join("e500.html"), "custom-500-page").unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let door = adapter_door(kind, |_record| {
+            b"Status: 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nX-Leak: leak-404\r\n\r\nupstream-body-404"
+                .to_vec()
+        })
+        .await;
+
+        // Default off: error_page exists but the app response is untouched.
+        let running = Running::boot(&conf_locations(
+            &format!("root {root};\nerror_page 404 /e404.html;"),
+            &format!("location / {{ {pass} {}; }}", door.addr),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/s404")).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{family}: {response}");
+        assert!(
+            response.contains("upstream-body-404"),
+            "{family}: {response}"
+        );
+        assert!(
+            !response.contains("custom-404-page"),
+            "{family}: {response}"
+        );
+        assert!(
+            response.to_ascii_lowercase().contains("x-leak: leak-404"),
+            "{family}: {response}"
+        );
+        running.stop().await;
+
+        // On, but no error_page entry for the upstream status: nginx declines
+        // interception and passes the original response through.
+        let running = Running::boot(&conf_locations(
+            &format!("root {root};\nerror_page 500 /e500.html;"),
+            &format!(
+                "location / {{ {pass} {}; {family}_intercept_errors on; }}",
+                door.addr
+            ),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/s404")).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{family}: {response}");
+        assert!(
+            response.contains("upstream-body-404"),
+            "{family}: {response}"
+        );
+        assert!(
+            !response.contains("custom-500-page"),
+            "{family}: {response}"
+        );
+        assert!(
+            response.to_ascii_lowercase().contains("x-leak: leak-404"),
+            "{family}: {response}"
+        );
+        running.stop().await;
+        door.stop().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// APPS-01: SCGI/uWSGI next_upstream budget (FCGI-02 semantics).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scgi_uwsgi_next_upstream_tries_limit_total_attempts() {
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let live = ok_adapter_door(kind, "retry-ok").await;
+        let dead = dead_loopback();
+
+        // tries 1: only the first peer is attempted, no retry to the live one.
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {dead}; server {}; }}\n{family}_next_upstream error timeout;",
+                live.addr
+            ),
+            &format!("{pass} u;\n{family}_next_upstream_tries 1;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{family}: {response}");
+        assert!(!response.contains("retry-ok"), "{family}: {response}");
+        running.stop().await;
+        assert_eq!(live.accepts.load(Ordering::SeqCst), 0, "{family}");
+
+        // tries 2: the second peer is attempted and its response wins.
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {dead}; server {}; }}\n{family}_next_upstream error timeout;",
+                live.addr
+            ),
+            &format!("{pass} u;\n{family}_next_upstream_tries 2;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{family}: {response}");
+        assert!(response.contains("retry-ok"), "{family}: {response}");
+        running.stop().await;
+        assert_eq!(live.accepts.load(Ordering::SeqCst), 1, "{family}");
+
+        // tries 0 is the default/unlimited: the second peer is also tried.
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {dead}; server {}; }}\n{family}_next_upstream error timeout;",
+                live.addr
+            ),
+            &format!("{pass} u;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{family}: {response}");
+        assert!(response.contains("retry-ok"), "{family}: {response}");
+        running.stop().await;
+        assert_eq!(live.accepts.load(Ordering::SeqCst), 2, "{family}");
+
+        // <family>_next_upstream off still disables retries: the tries limit
+        // does not re-enable a forbidden retry.
+        let running = Running::boot(&conf(
+            &format!("upstream u {{ server {dead}; server {}; }}", live.addr),
+            &format!("{pass} u;\n{family}_next_upstream off;\n{family}_next_upstream_tries 3;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{family}: {response}");
+        assert!(!response.contains("retry-ok"), "{family}: {response}");
+        running.stop().await;
+        assert_eq!(live.accepts.load(Ordering::SeqCst), 2, "{family}");
+        live.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn scgi_uwsgi_next_upstream_timeout_limits_the_retry_window() {
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let slow = slow_adapter_close_door(kind, Duration::from_millis(120)).await;
+        let live = ok_adapter_door(kind, "timeout-ok").await;
+
+        // First attempt fails after ~120ms; a 20ms retry window is already
+        // exhausted, so the second peer must not be contacted.
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {}; server {}; }}\n{family}_next_upstream error timeout;",
+                slow.addr, live.addr
+            ),
+            &format!("{pass} u;\n{family}_next_upstream_timeout 20ms;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{family}: {response}");
+        assert!(!response.contains("timeout-ok"), "{family}: {response}");
+        running.stop().await;
+        assert_eq!(slow.accepts.load(Ordering::SeqCst), 1, "{family}");
+        assert_eq!(live.accepts.load(Ordering::SeqCst), 0, "{family}");
+
+        // A generous window allows the retry after the same slow failure.
+        let running = Running::boot(&conf(
+            &format!(
+                "upstream u {{ server {}; server {}; }}\n{family}_next_upstream error timeout;",
+                slow.addr, live.addr
+            ),
+            &format!("{pass} u;\n{family}_next_upstream_timeout 5s;"),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{family}: {response}");
+        assert!(response.contains("timeout-ok"), "{family}: {response}");
+        running.stop().await;
+        assert_eq!(live.accepts.load(Ordering::SeqCst), 1, "{family}");
+        slow.stop().await;
+        live.stop().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// APPS-01: SCGI/uWSGI have no keepalive semantics, even with upstream
+// `keepalive N` (nginx docs: "do not have a notion of keepalive connections").
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn scgi_uwsgi_close_after_each_response_even_with_upstream_keepalive() {
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let door = adapter_door(kind, |_record| adapter_http("200 OK", "pool-ok")).await;
+        let running = Running::boot(&conf(
+            &format!("upstream u {{ server {}; keepalive 4; }}", door.addr),
+            &format!("{pass} u;"),
+        ))
+        .await;
+        for attempt in 0..3 {
+            let response = ask(running.addr, &get("/app")).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "{family} request {attempt}: {response}"
+            );
+            assert!(
+                response.contains("pool-ok"),
+                "{family} request {attempt}: {response}"
+            );
+        }
+        assert_eq!(
+            door.accepts.load(Ordering::SeqCst),
+            3,
+            "{family}: every request must open a new connection (no protocol framing for EOF-delimited response)"
+        );
+        assert_eq!(
+            hit_count(&door),
+            3,
+            "{family}: three decoded requests, none reused on one connection"
+        );
+        running.stop().await;
+        door.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn scgi_uwsgi_incomplete_response_is_502_and_next_request_uses_new_connection() {
+    for (kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let seen_hits = Arc::clone(&hits);
+        let mut door = accept_loop(move |mut socket: TcpStream| {
+            let hits = Arc::clone(&seen_hits);
+            tokio::spawn(async move {
+                let Some(record) = read_adapter_request(kind, &mut socket).await else {
+                    return;
+                };
+                push_hit(&hits, record.dump());
+                if record.param("REQUEST_URI") == "/broken" {
+                    // Complete head, but body shorter than Content-Length:
+                    // the connection closes before the response is complete.
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\nabc",
+                        )
+                        .await;
+                } else {
+                    let _ = socket.write_all(&adapter_http("200 OK", "next-ok")).await;
+                }
+            });
+        })
+        .await;
+        door.hits = hits;
+        let running = Running::boot(&conf(
+            &format!("upstream u {{ server {}; keepalive 4; }}", door.addr),
+            &format!("{pass} u;"),
+        ))
+        .await;
+        let broken = ask(running.addr, &get("/broken")).await;
+        assert!(
+            broken.starts_with("HTTP/1.1 502"),
+            "{family}: incomplete response must be a 502: {broken}"
+        );
+        assert_eq!(door.accepts.load(Ordering::SeqCst), 1, "{family}");
+        let next = ask(running.addr, &get("/app")).await;
+        assert!(next.starts_with("HTTP/1.1 200"), "{family}: {next}");
+        assert!(next.contains("next-ok"), "{family}: {next}");
+        assert_eq!(
+            door.accepts.load(Ordering::SeqCst),
+            2,
+            "{family}: the incomplete connection must not be reused"
+        );
+        running.stop().await;
+        door.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn scgi_uwsgi_read_timeout_is_504() {
+    for (_kind, family, pass) in [
+        (Kind::Scgi, "scgi", "scgi_pass"),
+        (Kind::Uwsgi, "uwsgi", "uwsgi_pass"),
+    ] {
+        let door = stall_door().await;
+        let running = Running::boot(&conf(
+            "",
+            &format!("{pass} {};\n{family}_read_timeout 1s;", door.addr),
+        ))
+        .await;
+        let response = ask(running.addr, &get("/app")).await;
+        assert!(
+            response.starts_with("HTTP/1.1 504"),
+            "{family}: read timeout must be 504: {response}"
+        );
+        assert_eq!(door.accepts.load(Ordering::SeqCst), 1, "{family}");
+        running.stop().await;
+        door.stop().await;
+    }
 }

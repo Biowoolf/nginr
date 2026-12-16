@@ -2,7 +2,12 @@ use bytes::Bytes;
 
 use super::transport::Outgoing;
 
-pub(super) fn build_uwsgi(pairs: &[(String, String)], body: &[u8]) -> Result<Outgoing, ()> {
+pub(super) fn build_uwsgi(
+    pairs: &[(String, String)],
+    body: &[u8],
+    modifier1: u8,
+    modifier2: u8,
+) -> Result<Outgoing, ()> {
     let mut payload = Vec::new();
     for (name, value) in pairs {
         let key = name.as_bytes();
@@ -16,9 +21,9 @@ pub(super) fn build_uwsgi(pairs: &[(String, String)], body: &[u8]) -> Result<Out
     }
     let size = u16::try_from(payload.len()).map_err(|_| ())?;
     let mut prelude = Vec::new();
-    prelude.push(0);
+    prelude.push(modifier1);
     prelude.extend_from_slice(&size.to_le_bytes());
-    prelude.push(0);
+    prelude.push(modifier2);
     prelude.extend_from_slice(&payload);
     Ok(Outgoing {
         prelude,

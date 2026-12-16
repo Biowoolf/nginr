@@ -6533,6 +6533,11 @@ struct ProtoDraft {
     split_local: bool,
     keep_conn: Option<bool>,
     keep_conn_local: bool,
+    /// `uwsgi_modifier1` / `uwsgi_modifier2` (0..=255, default 0).
+    modifier1: Option<u8>,
+    modifier1_local: bool,
+    modifier2: Option<u8>,
+    modifier2_local: bool,
 }
 
 #[derive(Clone)]
@@ -6583,6 +6588,10 @@ fn fresh_proto() -> ProtoDraft {
         split_local: false,
         keep_conn: None,
         keep_conn_local: false,
+        modifier1: None,
+        modifier1_local: false,
+        modifier2: None,
+        modifier2_local: false,
     }
 }
 
@@ -6597,14 +6606,25 @@ fn fresh_apps() -> AppsDraft {
 
 fn child_apps(parent: &AppsDraft) -> AppsDraft {
     let mut child = parent.clone();
-    child.fastcgi.index_local = false;
-    child.fastcgi.split_local = false;
-    child.fastcgi.keep_conn_local = false;
-    child.fastcgi.intercept_errors_local = false;
-    child.fastcgi.next_upstream_timeout_local = false;
-    child.fastcgi.next_upstream_tries_local = false;
-    child.fastcgi.pass_request_headers_local = false;
-    child.fastcgi.pass_request_body_local = false;
+    for draft in [
+        &mut child.fastcgi,
+        &mut child.scgi,
+        &mut child.uwsgi,
+        &mut child.memcached,
+    ] {
+        // Values inherit from the parent; the "already set in this context"
+        // marks belong to the context only (nginx's duplicate detection).
+        draft.index_local = false;
+        draft.split_local = false;
+        draft.keep_conn_local = false;
+        draft.intercept_errors_local = false;
+        draft.next_upstream_timeout_local = false;
+        draft.next_upstream_tries_local = false;
+        draft.pass_request_headers_local = false;
+        draft.pass_request_body_local = false;
+        draft.modifier1_local = false;
+        draft.modifier2_local = false;
+    }
     child
 }
 
@@ -6679,28 +6699,28 @@ fn apply_app(
             Ok(())
         }
         "next_upstream" => parse_app_next(name, args, placed, draft),
-        "intercept_errors" if family == "fastcgi" => app_flag_once(
+        "intercept_errors" if is_app_http_proto(family) => app_flag_once(
             &mut draft.intercept_errors,
             &mut draft.intercept_errors_local,
             name,
             args,
             placed,
         ),
-        "pass_request_headers" if family == "fastcgi" => app_flag_once(
+        "pass_request_headers" if is_app_http_proto(family) => app_flag_once(
             &mut draft.pass_request_headers,
             &mut draft.pass_request_headers_local,
             name,
             args,
             placed,
         ),
-        "pass_request_body" if family == "fastcgi" => app_flag_once(
+        "pass_request_body" if is_app_http_proto(family) => app_flag_once(
             &mut draft.pass_request_body,
             &mut draft.pass_request_body_local,
             name,
             args,
             placed,
         ),
-        "next_upstream_timeout" if family == "fastcgi" => {
+        "next_upstream_timeout" if is_app_http_proto(family) => {
             if draft.next_upstream_timeout_local {
                 return Err(placed.invalid(format!("{name} повторяется")));
             }
@@ -6711,7 +6731,7 @@ fn apply_app(
             draft.next_upstream_timeout_local = true;
             Ok(())
         }
-        "next_upstream_tries" if family == "fastcgi" => {
+        "next_upstream_tries" if is_app_http_proto(family) => {
             if draft.next_upstream_tries_local {
                 return Err(placed.invalid(format!("{name} повторяется")));
             }
@@ -6792,8 +6812,41 @@ fn apply_app(
             draft.keep_conn_local = true;
             Ok(())
         }
+        "modifier1" | "modifier2" if family == "uwsgi" => {
+            let local = if tail == "modifier1" {
+                &mut draft.modifier1_local
+            } else {
+                &mut draft.modifier2_local
+            };
+            if *local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            let text = one_string(args, placed)?;
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(placed.invalid(format!("{name}: не число 0..255 ({text})")));
+            }
+            let value: u16 = text
+                .parse()
+                .map_err(|_| placed.invalid(format!("{name}: не число 0..255 ({text})")))?;
+            let value =
+                u8::try_from(value).map_err(|_| placed.invalid(format!("{name}: вне 0..255")))?;
+            if tail == "modifier1" {
+                draft.modifier1 = Some(value);
+            } else {
+                draft.modifier2 = Some(value);
+            }
+            *local = true;
+            Ok(())
+        }
         _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
     }
+}
+
+/// The app protocols that share the HTTP upstream request/error policy:
+/// FastCGI, SCGI and uWSGI. Memcached is a different protocol with its own
+/// (smaller) directive set.
+fn is_app_http_proto(family: &str) -> bool {
+    matches!(family, "fastcgi" | "scgi" | "uwsgi")
 }
 
 /// on|off directive that may appear only once per context level, inherited
@@ -6918,9 +6971,10 @@ fn parse_app_pass(name: &str, args: &[String], placed: &Placed) -> Result<Parsed
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("unix:"));
     let target = if unix_prefix {
-        // Unix-сокет обязателен для fastcgi_pass (типовой PHP-FPM-пул).
-        // SCGI/uwsgi/memcached пока сохраняют прежний отказ.
-        if kind != crate::apps::Kind::Fastcgi {
+        // Unix-сокет поддерживают все три HTTP-протокола приложений
+        // (ngx_http_{fastcgi,scgi,uwsgi}_module, like nginx); memcached
+        // сохраняет прежний отказ.
+        if kind == crate::apps::Kind::Memcached {
             return Err(placed.invalid(format!("{name}: unix ещё не принимается")));
         }
         let path = &raw[5..];
@@ -7035,6 +7089,8 @@ fn build_app(
         pass_request_headers: proto.pass_request_headers.unwrap_or(true),
         pass_request_body: proto.pass_request_body.unwrap_or(true),
         keep_conn: proto.keep_conn.unwrap_or(false),
+        modifier1: proto.modifier1.unwrap_or(0),
+        modifier2: proto.modifier2.unwrap_or(0),
         group,
     }))
 }
@@ -16030,18 +16086,325 @@ mod tests {
             (true, Duration::from_secs(2), 0, false, false)
         );
 
-        // Only the fastcgi family owns these directives, and not upstream.
+        // The FastCGI/SCGI/uWSGI request controls are module-scoped in nginx:
+        // another app module's directive is parsed (and simply not used by the
+        // active handler), not a syntax error. Memcached has no such controls
+        // and still rejects them; none of them belongs in an upstream block.
+        for text in [
+            "location /a { memcached_pass 127.0.0.1:9; memcached_intercept_errors on; }",
+            "location /a { memcached_pass 127.0.0.1:9; memcached_pass_request_body off; }",
+            "location /a { memcached_pass 127.0.0.1:9; memcached_next_upstream_tries 1; }",
+        ] {
+            assert!(config_with_location(text).is_err(), "{text}");
+        }
         for text in [
             "location /a { fastcgi_pass 127.0.0.1:9; scgi_intercept_errors on; }",
             "location /a { fastcgi_pass 127.0.0.1:9; uwsgi_pass_request_body off; }",
             "location /a { fastcgi_pass 127.0.0.1:9; scgi_next_upstream_tries 1; }",
         ] {
-            assert!(config_with_location(text).is_err(), "{text}");
+            assert!(config_with_location(text).is_ok(), "{text}");
         }
         assert!(text_config(
             "events {} http { upstream u { server 127.0.0.1:9; fastcgi_intercept_errors on; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
         )
         .is_err());
+    }
+
+    #[test]
+    fn scgi_uwsgi_error_and_request_policy_inherits_overrides_and_validates() {
+        for family in ["scgi", "uwsgi"] {
+            let pass = format!("{family}_pass 127.0.0.1:9;");
+            let default = config_with_location(&format!("location /a {{ {pass} }}")).unwrap();
+            let app = default.sites[0].locations[0].app.as_ref().unwrap();
+            assert_eq!(
+                app.test_fastcgi_policy(),
+                (false, Duration::ZERO, 0, true, true),
+                "{family}: nginx defaults (intercept off, no limits, headers/body on)"
+            );
+
+            let config = text_config(&format!(
+                r#"events {{}} http {{
+                    {family}_intercept_errors on;
+                    {family}_next_upstream_timeout 1500ms;
+                    {family}_next_upstream_tries 3;
+                    {family}_pass_request_headers off;
+                    {family}_pass_request_body off;
+                    server {{
+                        listen 127.0.0.1:9; root t;
+                        location /inherit {{ {pass} }}
+                        location /override {{
+                            {family}_intercept_errors off;
+                            {family}_next_upstream_timeout 2s;
+                            {family}_next_upstream_tries 0;
+                            {family}_pass_request_headers on;
+                            {family}_pass_request_body on;
+                            {pass}
+                        }}
+                    }}
+                    server {{
+                        listen 127.0.0.1:9; root t;
+                        {family}_intercept_errors off;
+                        {family}_next_upstream_timeout 0;
+                        {family}_next_upstream_tries 0;
+                        {family}_pass_request_headers on;
+                        {family}_pass_request_body on;
+                        location /server {{ {pass} }}
+                        location /back {{
+                            {family}_intercept_errors on;
+                            {family}_next_upstream_timeout 1m;
+                            {family}_next_upstream_tries 7;
+                            {family}_pass_request_headers off;
+                            {family}_pass_request_body off;
+                            {pass}
+                        }}
+                    }}
+                }}"#
+            ))
+            .unwrap();
+            let first = &config.sites[0].locations;
+            assert_eq!(
+                first[0].app.as_ref().unwrap().test_fastcgi_policy(),
+                (true, Duration::from_millis(1500), 3, false, false),
+                "{family} inherits http policy"
+            );
+            assert_eq!(
+                first[1].app.as_ref().unwrap().test_fastcgi_policy(),
+                (false, Duration::from_secs(2), 0, true, true),
+                "{family} location overrides http policy"
+            );
+            let second = &config.sites[1].locations;
+            assert_eq!(
+                second[0].app.as_ref().unwrap().test_fastcgi_policy(),
+                (false, Duration::ZERO, 0, true, true),
+                "{family} server overrides http policy"
+            );
+            assert_eq!(
+                second[1].app.as_ref().unwrap().test_fastcgi_policy(),
+                (true, Duration::from_secs(60), 7, false, false),
+                "{family} location overrides server policy"
+            );
+
+            // Per-context duplicate and syntax/arity validation, same rules as
+            // the fastcgi_* slots (ngx_conf_set_flag_slot / msec / num).
+            for directive in [
+                format!("{family}_intercept_errors;"),
+                format!("{family}_intercept_errors on off;"),
+                format!("{family}_intercept_errors maybe;"),
+                format!("{family}_intercept_errors on; {family}_intercept_errors off;"),
+                format!("{family}_pass_request_headers;"),
+                format!("{family}_pass_request_headers on off;"),
+                format!("{family}_pass_request_headers maybe;"),
+                format!("{family}_pass_request_headers on; {family}_pass_request_headers off;"),
+                format!("{family}_pass_request_body;"),
+                format!("{family}_pass_request_body on off;"),
+                format!("{family}_pass_request_body maybe;"),
+                format!("{family}_pass_request_body on; {family}_pass_request_body off;"),
+                format!("{family}_next_upstream_timeout;"),
+                format!("{family}_next_upstream_timeout abc;"),
+                format!("{family}_next_upstream_timeout -1;"),
+                format!("{family}_next_upstream_timeout 1x;"),
+                format!("{family}_next_upstream_timeout 10s 20s;"),
+                format!("{family}_next_upstream_timeout 1s; {family}_next_upstream_timeout 2s;"),
+                format!("{family}_next_upstream_tries;"),
+                format!("{family}_next_upstream_tries abc;"),
+                format!("{family}_next_upstream_tries -1;"),
+                format!("{family}_next_upstream_tries 1.5;"),
+                format!("{family}_next_upstream_tries 1 2;"),
+                format!("{family}_next_upstream_tries 1; {family}_next_upstream_tries 2;"),
+            ] {
+                let result = config_with_location(&format!("location /a {{ {pass} {directive} }}"));
+                let error = result.unwrap_err().to_string();
+                assert!(!error.is_empty(), "{directive}");
+                if directive.contains(&format!("; {family}_")) {
+                    assert!(error.contains("повторяется"), "{directive} -> {error}");
+                }
+            }
+
+            // Zero means disabled/unlimited and milliseconds are accepted.
+            let zero = config_with_location(&format!(
+                "location /a {{ {pass} {family}_next_upstream_timeout 0; {family}_next_upstream_tries 0; }}"
+            ))
+            .unwrap();
+            assert_eq!(
+                zero.sites[0].locations[0]
+                    .app
+                    .as_ref()
+                    .unwrap()
+                    .test_fastcgi_policy(),
+                (false, Duration::ZERO, 0, true, true)
+            );
+
+            // Same directive at http/server/location is inheritance, not a
+            // duplicate. Only upstream blocks remain invalid for these slots.
+            let nested = text_config(&format!(
+                "events {{}} http {{ {family}_intercept_errors on; {family}_pass_request_headers off; {family}_pass_request_body off; server {{ listen 127.0.0.1:9; root t; {family}_intercept_errors on; {family}_next_upstream_timeout 2s; location /a {{ {family}_next_upstream_timeout 2s; {family}_intercept_errors on; {family}_pass_request_headers off; {family}_pass_request_body off; {pass} }} }} }}"
+            ))
+            .unwrap();
+            assert_eq!(
+                nested.sites[0].locations[0]
+                    .app
+                    .as_ref()
+                    .unwrap()
+                    .test_fastcgi_policy(),
+                (true, Duration::from_secs(2), 0, false, false)
+            );
+            assert!(text_config(&format!(
+                "events {{}} http {{ upstream u {{ server 127.0.0.1:9; {family}_intercept_errors on; }} server {{ listen 127.0.0.1:9; root t; location /a {{ {family}_pass u; }} }} }}"
+            ))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn scgi_uwsgi_next_upstream_accepts_fcgi_subset_and_rejects_the_rest() {
+        for family in ["scgi", "uwsgi"] {
+            let pass = format!("{family}_pass 127.0.0.1:9;");
+            for flags in [
+                "error",
+                "timeout",
+                "non_idempotent",
+                "error timeout non_idempotent",
+                "off",
+            ] {
+                let result = config_with_location(&format!(
+                    "location /a {{ {pass} {family}_next_upstream {flags}; }}"
+                ));
+                assert!(result.is_ok(), "{family} {flags}: {:?}", result.err());
+            }
+            // FCGI-02 shipped error|timeout|non_idempotent|off. The remaining
+            // nginx bitmask values (including invalid_header and http_*) are
+            // still explicitly rejected, exactly like fastcgi_next_upstream.
+            for flags in [
+                "invalid_header",
+                "http_500",
+                "http_503",
+                "http_403",
+                "http_404",
+                "http_429",
+                "updating",
+                "denied",
+            ] {
+                let error = config_with_location(&format!(
+                    "location /a {{ {pass} {family}_next_upstream {flags}; }}"
+                ))
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("ещё не принимается"),
+                    "{family} {flags}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uwsgi_modifiers_inherit_override_and_validate() {
+        let default = config_with_location("location /a { uwsgi_pass 127.0.0.1:9; }").unwrap();
+        assert_eq!(
+            default.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_modifiers(),
+            (0, 0)
+        );
+
+        let config = text_config(
+            r#"events {} http {
+                uwsgi_modifier1 1;
+                uwsgi_modifier2 2;
+                server {
+                    listen 127.0.0.1:9; root t;
+                    location /inherit { uwsgi_pass 127.0.0.1:9; }
+                    location /override {
+                        uwsgi_modifier1 10;
+                        uwsgi_modifier2 20;
+                        uwsgi_pass 127.0.0.1:9;
+                    }
+                }
+                server {
+                    listen 127.0.0.1:9; root t;
+                    uwsgi_modifier1 3;
+                    uwsgi_modifier2 4;
+                    location /srv { uwsgi_pass 127.0.0.1:9; }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_modifiers(),
+            (1, 2)
+        );
+        assert_eq!(
+            config.sites[0].locations[1]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_modifiers(),
+            (10, 20)
+        );
+        assert_eq!(
+            config.sites[1].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_modifiers(),
+            (3, 4)
+        );
+
+        // 0..255 inclusive (ngx_conf_check_num_bounds), one argument, one
+        // occurrence per context level.
+        let edges = config_with_location(
+            "location /a { uwsgi_modifier1 255; uwsgi_modifier2 0; uwsgi_pass 127.0.0.1:9; }",
+        )
+        .unwrap();
+        assert_eq!(
+            edges.sites[0].locations[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .test_modifiers(),
+            (255, 0)
+        );
+        for directive in [
+            "uwsgi_modifier1;",
+            "uwsgi_modifier1 256;",
+            "uwsgi_modifier1 -1;",
+            "uwsgi_modifier1 abc;",
+            "uwsgi_modifier1 1.5;",
+            "uwsgi_modifier1 1 2;",
+            "uwsgi_modifier1 1; uwsgi_modifier1 2;",
+            "uwsgi_modifier2;",
+            "uwsgi_modifier2 256;",
+            "uwsgi_modifier2 -1;",
+            "uwsgi_modifier2 abc;",
+            "uwsgi_modifier2 1.5;",
+            "uwsgi_modifier2 1 2;",
+            "uwsgi_modifier2 1; uwsgi_modifier2 2;",
+        ] {
+            let error = config_with_location(&format!(
+                "location /a {{ uwsgi_pass 127.0.0.1:9; {directive} }}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(!error.is_empty(), "{directive}");
+        }
+        // The modifiers are uWSGI-only slots.
+        for directive in ["fastcgi_modifier1 1;", "scgi_modifier2 1;"] {
+            let pass = if directive.starts_with("fastcgi") {
+                "fastcgi_pass 127.0.0.1:9;"
+            } else {
+                "scgi_pass 127.0.0.1:9;"
+            };
+            let error = config_with_location(&format!("location /a {{ {pass} {directive} }}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("ещё не принимается"), "{directive}: {error}");
+        }
     }
 
     #[test]
