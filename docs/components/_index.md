@@ -12,6 +12,7 @@
 | дополнения | `src/extra/` | [extra.md](extra.md) |
 | ответ | `src/reply/` | [reply.md](reply.md) |
 | прокси | `src/proxy/` | [proxy.md](proxy.md) |
+| DNS | `src/dns/`, `src/proxy/upstream.rs` | [dns.md](dns.md) |
 | поток | `src/stream/` | [stream.md](stream.md) |
 | почта | `src/mail/` | [mail.md](mail.md) |
 | gRPC | `src/grpc/` | [grpc.md](grpc.md) |

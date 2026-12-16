@@ -22,7 +22,7 @@ pub use upstream::{
     Target, DEFAULT_HIDE_HEADERS, IGNORE_CACHE_CONTROL, IGNORE_EXPIRES, IGNORE_SET_COOKIE,
     IGNORE_VARY, IGNORE_X_ACCEL_BUFFERING, IGNORE_X_ACCEL_EXPIRES,
 };
-pub(crate) use upstream::{Balance, HashKey, RandomTwo, Sticky};
+pub(crate) use upstream::{Balance, DynamicPeer, HashKey, RandomTwo, Sticky};
 
 use buffer::*;
 use cache::*;
@@ -326,14 +326,14 @@ pub struct Ctx {
 
 enum Choice {
     Single(SocketAddr),
-    Peer { group: Arc<Group>, index: usize },
+    Peer { group: Arc<Group>, addr: SocketAddr },
 }
 
 impl Choice {
     fn addr(&self) -> SocketAddr {
         match self {
             Self::Single(addr) => *addr,
-            Self::Peer { group, index } => group.peers[*index].addr,
+            Self::Peer { addr, .. } => *addr,
         }
     }
 
@@ -858,6 +858,13 @@ async fn drive_inner(
             Err(error) => return text_response(resolve_error_status(&error)),
         }
     }
+    if let Target::Group(group) = &proxy.target {
+        if group.has_dynamic() {
+            if let Err(error) = group.refresh_dynamic().await {
+                return text_response(resolve_error_status(&error));
+            }
+        }
+    }
     let mut tried = Vec::new();
     let mut single_used = false;
     let mut last_status: Option<Delivered> = None;
@@ -896,11 +903,11 @@ async fn drive_inner(
                     cookie: cookie.as_deref(),
                 };
                 group.pick(&tried, &key).map(|guard| {
-                    tried.push(guard.index);
+                    tried.push((guard.index, guard.addr));
                     Held {
                         choice: Choice::Peer {
                             group: Arc::clone(group),
-                            index: guard.index,
+                            addr: guard.addr,
                         },
                         guard: Some(guard),
                     }
@@ -1377,7 +1384,7 @@ async fn host_target_addrs(
 /// Documented mapping of DNS failures: an exhausted resolver budget -> 504;
 /// NXDOMAIN/NODATA/SERVFAIL/malformed/transport failures -> 502. No other
 /// upstream attempt is made (in particular there is no plaintext fallback).
-fn resolve_error_status(error: &crate::dns::ResolveError) -> StatusCode {
+pub(crate) fn resolve_error_status(error: &crate::dns::ResolveError) -> StatusCode {
     if matches!(error, crate::dns::ResolveError::Timeout) {
         StatusCode::GATEWAY_TIMEOUT
     } else {

@@ -230,8 +230,11 @@ impl App {
         if self.kind != Kind::Fastcgi || !self.keep_conn {
             return None;
         }
+        let Endpoint::Tcp(addr) = addr else {
+            return None;
+        };
         let group = self.group.as_ref()?;
-        if group.keepalive == 0 || !self.addrs.contains(addr) {
+        if group.keepalive == 0 || !group.has_addr(*addr) {
             return None;
         }
         Some(group)
@@ -359,7 +362,21 @@ pub(crate) async fn forward(
         Ok(outgoing) => outgoing,
         Err(()) => return text_response(StatusCode::BAD_REQUEST),
     };
-    if app.addrs.is_empty() {
+    // An upstream block can contain `server ... resolve` slots. Refresh them
+    // through the async DNS core before building this request's endpoint list;
+    // static peers and non-group targets keep their configuration-time list.
+    let addrs: Vec<Endpoint> = match &app.group {
+        Some(group) => {
+            if group.has_dynamic() {
+                if let Err(error) = group.refresh_dynamic().await {
+                    return text_response(crate::proxy::resolve_error_status(&error));
+                }
+            }
+            group.live_addrs().into_iter().map(Endpoint::Tcp).collect()
+        }
+        None => app.addrs.clone(),
+    };
+    if addrs.is_empty() {
         let mut span = trace::start_child("app.forward", SpanKind::Client);
         if span.is_recording() {
             span.set_str("app.kind", app.kind.as_str());
@@ -387,7 +404,7 @@ pub(crate) async fn forward(
     let health_group = (app.kind == Kind::Fastcgi)
         .then_some(app.group.as_ref())
         .flatten();
-    for (index, addr) in app.addrs.iter().enumerate() {
+    for (index, addr) in addrs.iter().enumerate() {
         // The first attempt is always made; both limits only gate retries,
         // exactly like nginx's next_upstream checks.
         if started && !budget.retry_allowed() {
@@ -402,8 +419,7 @@ pub(crate) async fn forward(
         };
         budget.record();
         started = true;
-        let missed = match try_one(app, addr, &outgoing, index, app.addrs.len(), &mut budget).await
-        {
+        let missed = match try_one(app, addr, &outgoing, index, addrs.len(), &mut budget).await {
             Ok(response) => {
                 if let Some(guard) = health.as_mut() {
                     guard.ok();
@@ -418,7 +434,7 @@ pub(crate) async fn forward(
             }
         };
         last = missed.fail;
-        let more = index + 1 < app.addrs.len();
+        let more = index + 1 < addrs.len();
         if !more || !may_retry(&missed, app) {
             return text_response(status_of(missed.fail));
         }

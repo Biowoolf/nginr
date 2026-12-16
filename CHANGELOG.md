@@ -35,6 +35,7 @@
 
 - HTTP `listen ... proxy_protocol` для plain HTTP и HTTP/2 cleartext (H2c) с разбором PROXY v1/v2, строгой проверкой заголовков и доверенным `real_ip_header proxy_protocol`; добавлены `$proxy_protocol_addr`/`$proxy_protocol_port` и `$proxy_protocol_server_addr`/`$proxy_protocol_server_port`, а `real_ip_recursive` для заголовочного пути документирован. (3306fb2)
 - gRPC: `grpc_bind`, `grpc_socket_keepalive`, перехват ответов через `error_page`, управление hide/pass/ignore заголовками, шаблоны `grpc_set_header` после access-фазы, mTLS-сертификаты, CRL, TLS 1.2 ciphers, `grpc_ssl_session_reuse`, динамический `grpc_ssl_name` и SNI. Остаются ограничения: `grpc_ignore_headers` сохраняется, но X-Accel не обрабатывается; `grpc_ssl_verify_depth` и `grpc_ssl_password_file` отвергаются.
+- DNS-03-R: `resolver`/`resolver_timeout` в http `upstream` и `server ... resolve` включают TTL-динамическое переразрешение hostname без restart; адреса ротируются и перебираются по actual addr в `next_upstream`, keepalive-пул и passive health ключуются actual SocketAddr, приложения получают live addresses через upstream group. Ограничения: lazy refresh per request, без `zone`/SRV, last-known сохраняется при ошибках DNS, dynamic не подключён к gRPC/stream.
 
 ### Docs
 
@@ -48,6 +49,7 @@
 ### Changed
 
 - UPSTREAM-01a: upstream `keepalive_time` (по умолчанию 1h, 0 допустим), `keepalive_requests` (1000) и `keepalive_timeout` теперь реально ограничивают HTTP-пул и FastCGI; пул учитывает created-at/requests/idle, закрывает соединения по lifetime/request limit и сохраняет reject-new при заполнении. Пассивный health-check стал half-open с единственной пробой, учитывает fail_timeout/max_fails (включая 0 и single-primary исключение), считает только настроенные `next_status`; stale pooled retry не штрафует peer. Это только срез UPSTREAM-01: zone/resolver/sticky и passive health для SCGI/uWSGI/memcached остаются открытыми.
+- DNS-03-R: при ошибке refresh динамического upstream (включая NXDOMAIN/NODATA) сохраняется last-known набор адресов и удаляются только реально исчезнувшие адреса из health; это осознанное отличие от nginx 1.27.3 (там peers удаляются на NXDOMAIN). `resolve` принимается без `zone` — известное отклонение от nginx OSS.
 
 ### Fixed
 

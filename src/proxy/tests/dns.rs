@@ -516,3 +516,399 @@ async fn hostname_without_resolver_is_resolved_once_at_startup() {
     running.stop().await;
     backend.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// DNS-03-R: `upstream { server hostname:port ... resolve; }`
+// ---------------------------------------------------------------------------
+
+/// Loopback backend that keeps its HTTP/1.1 connections open for the keepalive
+/// pool tests, and counts accepted connections.
+struct KeepBackend {
+    addr: SocketAddr,
+    accepts: Arc<AtomicU32>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl KeepBackend {
+    async fn serve(listener: TcpListener, body: &'static str) -> Self {
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicU32::new(0));
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let opened = Arc::clone(&accepts);
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = stop.cancelled() => break,
+                    result = listener.accept() => result,
+                };
+                let Ok((mut socket, _)) = accepted else {
+                    break;
+                };
+                opened.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut buffer = [0u8; 2048];
+                    loop {
+                        let Ok(read) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&buffer[..read]);
+                        while let Some(pos) =
+                            pending.windows(4).position(|part| part == b"\r\n\r\n")
+                        {
+                            pending.drain(..pos + 4);
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            if socket.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            accepts,
+            shutdown,
+            task,
+        }
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_follows_dns_ttl_without_restart() {
+    let (first, second) = bind_pair().await;
+    let one = Backend::serve(first, "one").await;
+    let two = Backend::serve(second, "two").await;
+    let port = one.addr.port();
+    let dns = FakeDns::start(&["127.0.0.1"], 1).await;
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server rotate.test:{port} resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let (running, proxy, _metrics) = Running::boot_watched(&config).await;
+    match &proxy.target {
+        Target::Group(group) => {
+            assert!(group.has_dynamic());
+            assert!(
+                group.live_addrs().is_empty(),
+                "a resolve hostname must not be OS-resolved at config load"
+            );
+        }
+        other => panic!("expected upstream group, got {other:?}"),
+    }
+
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("200") && response.contains("one"), "{response}");
+    let queries_before = dns.queries();
+    assert_eq!(queries_before, 1);
+    assert_eq!(dns.qtypes(), vec![QTYPE_A], "ipv6=off suppresses AAAA");
+
+    dns.set_a(&["127.0.0.2"]);
+    let cached = http_get(running.addr, "/").await;
+    assert!(cached.contains("one"), "TTL has not expired yet: {cached}");
+    assert_eq!(dns.queries(), queries_before);
+
+    sleep(Duration::from_millis(1300)).await;
+    let refreshed = http_get(running.addr, "/").await;
+    assert!(
+        refreshed.contains("200") && refreshed.contains("two"),
+        "after TTL expiry the new resolved address is used: {refreshed}"
+    );
+    assert!(dns.queries() > queries_before);
+    assert!(dns.qtypes().iter().all(|qtype| *qtype == QTYPE_A));
+
+    running.stop().await;
+    one.stop().await;
+    two.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_rotates_all_resolved_addresses() {
+    let (first, second) = bind_pair().await;
+    let one = Backend::serve(first, "one").await;
+    let two = Backend::serve(second, "two").await;
+    let port = one.addr.port();
+    let dns = FakeDns::start(&["127.0.0.1", "127.0.0.2"], 30).await;
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server rotate.test:{port} resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+
+    let mut used_first = Vec::new();
+    for _ in 0..4 {
+        let response = http_get(running.addr, "/").await;
+        assert!(response.contains("200"), "{response}");
+        assert!(response.contains("one") ^ response.contains("two"), "{response}");
+        used_first.push(response.contains("one"));
+    }
+    assert_eq!(used_first, vec![true, false, true, false]);
+    assert_eq!(dns.queries(), 1, "the cached A answer serves all requests");
+
+    running.stop().await;
+    one.stop().await;
+    two.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_passive_health_is_per_resolved_address() {
+    let (first, second) = bind_pair().await;
+    // 127.0.0.1:port is refused, 127.0.0.2:port is alive. The default
+    // max_fails=1 must eject only the failed address, not the whole slot.
+    drop(first);
+    let two = Backend::serve(second, "two").await;
+    let port = two.addr.port();
+    let dns = FakeDns::start(&["127.0.0.1", "127.0.0.2"], 30).await;
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server failover.test:{port} resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+
+    for _ in 0..2 {
+        let response = http_get(running.addr, "/").await;
+        assert!(
+            response.contains("200") && response.contains("two"),
+            "the failed address must not eject the healthy resolved address: {response}"
+        );
+    }
+
+    running.stop().await;
+    two.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_keeps_last_known_address_on_refresh_failure() {
+    let (first, second) = bind_pair().await;
+    let one = Backend::serve(first, "one").await;
+    let _two = Backend::serve(second, "two").await;
+    let port = one.addr.port();
+    let dns = FakeDns::start(&["127.0.0.1"], 1).await;
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; resolver_timeout 200ms; server rotate.test:{port} resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("200") && response.contains("one"), "{response}");
+
+    // TTL expires; the refresh times out (non-NXDOMAIN). nginx keeps the
+    // existing peers in this case and so do we.
+    dns.set_drop(true);
+    sleep(Duration::from_millis(1300)).await;
+    let started = Instant::now();
+    let stale = http_get(running.addr, "/").await;
+    assert!(
+        stale.contains("200") && stale.contains("one"),
+        "last-known address survives a DNS timeout: {stale}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // NXDOMAIN is also a failed refresh. We deliberately keep the last-known
+    // address (a robustness divergence from nginx's NXDOMAIN peer removal).
+    dns.set_drop(false);
+    dns.set_nxdomain(true);
+    let nx = http_get(running.addr, "/").await;
+    assert!(
+        nx.contains("200") && nx.contains("one"),
+        "last-known address survives a negative refresh: {nx}"
+    );
+
+    running.stop().await;
+    one.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_first_resolution_failure_maps_to_504_or_502() {
+    let dns = FakeDns::start(&["127.0.0.1"], 30).await;
+    dns.set_drop(true);
+    let config = conf(
+        &format!(
+            "upstream slow {{ resolver 127.0.0.1:{} ipv6=off valid=0; \
+             resolver_timeout 200ms; server slow.test:80 resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://slow;",
+    );
+    let running = Running::boot(&config).await;
+    let started = Instant::now();
+    let response = http_get(running.addr, "/").await;
+    let elapsed = started.elapsed();
+    assert!(response.contains("504"), "resolver timeout maps to 504: {response}");
+    assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+    dns.set_drop(false);
+    dns.set_nxdomain(true);
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("502"), "NXDOMAIN maps to 502: {response}");
+
+    running.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_refresh_is_single_flight_for_concurrent_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = Backend::serve(listener, "one").await;
+    let port = backend.addr.port();
+    let dns = FakeDns::start(&["127.0.0.1"], 30).await;
+    dns.set_delay(Duration::from_millis(250));
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server rotate.test:{port} resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+    let client = running.addr;
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        tasks.push(tokio::spawn(async move { http_get(client, "/").await }));
+    }
+    for task in tasks {
+        let response = task.await.unwrap();
+        assert!(response.contains("200") && response.contains("one"), "{response}");
+    }
+    assert_eq!(
+        dns.queries(),
+        1,
+        "concurrent requests must coalesce into one upstream DNS query"
+    );
+
+    running.stop().await;
+    backend.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_honors_ipv4_off_family_filter() {
+    let dns = FakeDns::start(&["127.0.0.1"], 30).await;
+    let config = conf(
+        &format!(
+            "upstream v6only {{ resolver 127.0.0.1:{} ipv4=off; server v6only.test:80 resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://v6only;",
+    );
+    let running = Running::boot(&config).await;
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("502"), "NoData maps to 502: {response}");
+    assert_eq!(dns.qtypes(), vec![28u16], "only AAAA is queried with ipv4=off");
+
+    running.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_dynamic_never_checks_out_an_idle_connection_to_a_removed_address() {
+    let (first, second) = bind_pair().await;
+    let one = KeepBackend::serve(first, "one").await;
+    let two = KeepBackend::serve(second, "two").await;
+    let port = one.addr.port();
+    let dns = FakeDns::start(&["127.0.0.1"], 1).await;
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; \
+             server rotate.test:{port} resolve; keepalive 8; }}",
+            dns.addr.port()
+        ),
+        "proxy_http_version 1.1;\nproxy_set_header Connection \"\";\nproxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+
+    let first_response = http_get(running.addr, "/").await;
+    assert!(first_response.contains("200") && first_response.contains("one"), "{first_response}");
+    assert_eq!(one.accepts.load(Ordering::SeqCst), 1);
+
+    dns.set_a(&["127.0.0.2"]);
+    sleep(Duration::from_millis(1300)).await;
+    let moved = http_get(running.addr, "/").await;
+    assert!(moved.contains("200") && moved.contains("two"), "{moved}");
+    assert_eq!(two.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        one.accepts.load(Ordering::SeqCst),
+        1,
+        "the idle connection to the removed address must not be reused"
+    );
+
+    let again = http_get(running.addr, "/").await;
+    assert!(again.contains("200") && again.contains("two"), "{again}");
+    assert_eq!(
+        two.accepts.load(Ordering::SeqCst),
+        1,
+        "the new address has its own keepalive pool key and is reused"
+    );
+
+    running.stop().await;
+    one.stop().await;
+    two.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_hostname_without_resolve_still_uses_startup_os_resolution() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = Backend::serve(listener, "static-os").await;
+    let port = backend.addr.port();
+    let dns = FakeDns::start(&["127.0.0.2"], 30).await;
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server localhost.:{port}; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let (running, proxy, _metrics) = Running::boot_watched(&config).await;
+    let mut expected: Vec<SocketAddr> = ("localhost.", port).to_socket_addrs().unwrap().collect();
+    expected.sort_by_key(|addr| addr.is_ipv6());
+    expected.dedup();
+    match &proxy.target {
+        Target::Group(group) => {
+            assert!(!group.has_dynamic());
+            assert_eq!(group.live_addrs(), expected);
+        }
+        other => panic!("expected upstream group, got {other:?}"),
+    }
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("200") && response.contains("static-os"), "{response}");
+    assert_eq!(dns.queries(), 0, "without resolve the upstream resolver is unused");
+
+    running.stop().await;
+    backend.stop().await;
+    dns.stop().await;
+}

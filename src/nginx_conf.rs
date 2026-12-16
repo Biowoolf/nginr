@@ -727,6 +727,7 @@ impl SslDraft {
     }
 }
 
+#[derive(Clone)]
 struct Placed {
     file: String,
     line: usize,
@@ -1428,7 +1429,14 @@ fn parse_http(
         } = stmt
         {
             if name == "upstream" {
-                let (group_name, group) = parse_upstream(args, body, &placed)?;
+                let (group_name, group) = parse_upstream(
+                    args,
+                    body,
+                    &placed,
+                    inherit.proxy.resolver.as_ref(),
+                    inherit.proxy.resolver_timeout,
+                    true,
+                )?;
                 if upstreams.insert(group_name.clone(), group).is_some() {
                     return Err(placed.invalid(format!("upstream {group_name} повторяется")));
                 }
@@ -5408,6 +5416,9 @@ fn parse_upstream(
     args: &[String],
     body: &[Stmt],
     placed: &Placed,
+    inherited_resolver: Option<&Arc<crate::dns::Resolver>>,
+    inherited_resolver_timeout: Duration,
+    http_context: bool,
 ) -> Result<(String, Arc<Group>), ConfigError> {
     let name = one_string(args, placed)?;
     if !name
@@ -5417,7 +5428,9 @@ fn parse_upstream(
     {
         return Err(placed.invalid("имя upstream"));
     }
-    let mut peers = Vec::new();
+    let mut specs = Vec::new();
+    let mut resolver_spec: Option<ResolverSpec> = None;
+    let mut resolver_timeout: Option<Duration> = None;
     let mut keepalive = 0u32;
     let mut keepalive_set = false;
     let mut keepalive_timeout = None;
@@ -5429,7 +5442,25 @@ fn parse_upstream(
         let placed = place_of(stmt);
         match stmt {
             Stmt::Dir { name, args, .. } if name == "server" => {
-                peers.extend(parse_peer(args, &placed)?);
+                specs.push(parse_peer(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "resolver" => {
+                if !http_context {
+                    return Err(placed.invalid("resolver допустим только в http upstream"));
+                }
+                if resolver_spec.is_some() {
+                    return Err(placed.invalid("resolver повторяется"));
+                }
+                resolver_spec = Some(parse_resolver(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "resolver_timeout" => {
+                if !http_context {
+                    return Err(placed.invalid("resolver_timeout допустим только в http upstream"));
+                }
+                if resolver_timeout.is_some() {
+                    return Err(placed.invalid("resolver_timeout повторяется"));
+                }
+                resolver_timeout = Some(parse_resolver_timeout(args, &placed)?);
             }
             Stmt::Dir { name, args, .. } if name == "keepalive" => {
                 if keepalive_set {
@@ -5493,8 +5524,129 @@ fn parse_upstream(
             other => return Err(reject(other)),
         }
     }
-    if peers.is_empty() {
+    if specs.is_empty() {
         return Err(placed.invalid("upstream без серверов"));
+    }
+    // nginx 1.27.3: an upstream-local `resolver` creates its own resolver
+    // instance; without one the http-level resolver (and its timeout) is
+    // inherited. `resolver_timeout` inside the upstream overrides the timeout
+    // of the resolver used by this upstream's dynamic peers.
+    let resolver: Option<Arc<crate::dns::Resolver>> = if http_context {
+        match (&resolver_spec, resolver_timeout, inherited_resolver) {
+            (Some(spec), local_timeout, _) => Some(Arc::new(crate::dns::Resolver::new(
+                crate::dns::ResolverConfig {
+                    nameservers: spec.nameservers.clone(),
+                    timeout: local_timeout.unwrap_or(inherited_resolver_timeout),
+                    ipv6: spec.ipv6,
+                    ipv4: spec.ipv4,
+                    valid: spec.valid,
+                    cache_capacity: crate::dns::ResolverConfig::DEFAULT_CACHE_CAPACITY,
+                },
+            ))),
+            (None, Some(local_timeout), Some(inherited)) => {
+                let mut config = inherited.config().clone();
+                config.timeout = local_timeout;
+                Some(Arc::new(crate::dns::Resolver::new(config)))
+            }
+            (None, _, Some(inherited)) => Some(Arc::clone(inherited)),
+            (None, _, None) => None,
+        }
+    } else {
+        None
+    };
+    let mut peers = Vec::new();
+    for spec in specs {
+        let PeerSpec {
+            address,
+            weight,
+            max_fails,
+            fail_timeout,
+            backup,
+            down,
+            route,
+            resolve,
+            placed,
+        } = spec;
+        // `resolve` on a numeric address is ignored by nginx (the address is
+        // already known); it does not become a DNS-backed slot.
+        if !resolve {
+            if let Ok(addr) = socket_from_host(&address) {
+                peers.push(Peer {
+                    addr,
+                    weight,
+                    max_fails,
+                    fail_timeout,
+                    backup,
+                    down,
+                    route,
+                    dynamic: None,
+                });
+                continue;
+            }
+        } else if let Ok(addr) = numeric_socket_with_port(&address, 80) {
+            peers.push(Peer {
+                addr,
+                weight,
+                max_fails,
+                fail_timeout,
+                backup,
+                down,
+                route,
+                dynamic: None,
+            });
+            continue;
+        }
+        let Some((host, port)) = hostname_with_port(&address) else {
+            return Err(placed.invalid("адрес сервера"));
+        };
+        let port = port.unwrap_or(80);
+        if resolve {
+            if !http_context {
+                return Err(placed.invalid(format!(
+                    "server {address}: resolve допустим только в http upstream"
+                )));
+            }
+            let Some(resolver) = resolver.as_ref() else {
+                return Err(placed.invalid(format!(
+                    "server {address}: resolve требует resolver в http или upstream"
+                )));
+            };
+            peers.push(Peer {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                weight,
+                max_fails,
+                fail_timeout,
+                backup,
+                down,
+                route,
+                dynamic: Some(crate::proxy::DynamicPeer::new(
+                    host,
+                    port,
+                    Arc::clone(resolver),
+                )),
+            });
+        } else {
+            // Without `resolve` the hostname is still resolved once at
+            // configuration load with the OS resolver, even if the block (or
+            // http) has a `resolver` directive.
+            let addrs = os_resolve_host(&host, port)
+                .map_err(|err| placed.invalid(format!("адрес сервера {address}: {err}")))?;
+            if addrs.is_empty() {
+                return Err(placed.invalid(format!("адрес сервера {address}: нет адресов")));
+            }
+            for addr in addrs {
+                peers.push(Peer {
+                    addr,
+                    weight,
+                    max_fails,
+                    fail_timeout,
+                    backup,
+                    down,
+                    route: route.clone(),
+                    dynamic: None,
+                });
+            }
+        }
     }
     Ok((
         name,
@@ -5654,26 +5806,21 @@ fn bad_cookie_byte(byte: u8) -> bool {
     byte == b'\r' || byte == b'\n' || byte == b';' || byte == b' ' || byte == 0
 }
 
-fn parse_peer(args: &[String], placed: &Placed) -> Result<Vec<Peer>, ConfigError> {
+struct PeerSpec {
+    address: String,
+    weight: u32,
+    max_fails: u32,
+    fail_timeout: Duration,
+    backup: bool,
+    down: bool,
+    route: Option<String>,
+    resolve: bool,
+    placed: Placed,
+}
+
+fn parse_peer(args: &[String], placed: &Placed) -> Result<PeerSpec, ConfigError> {
     let Some(address) = args.first() else {
         return Err(placed.invalid("server без адреса"));
-    };
-    // An upstream server hostname is resolved once at configuration load with
-    // the system resolver, like nginx's plain `server name:port;`. Every
-    // returned A/AAAA address becomes a peer (IPv4 first). `localhost` and IP
-    // literals keep their previous single-address behaviour.
-    let addrs = if let Ok(addr) = socket_from_host(address) {
-        vec![addr]
-    } else if let Some((host, port)) = hostname_with_port(address) {
-        let port = port.unwrap_or(80);
-        let addrs = os_resolve_host(&host, port)
-            .map_err(|err| placed.invalid(format!("адрес сервера {address}: {err}")))?;
-        if addrs.is_empty() {
-            return Err(placed.invalid(format!("адрес сервера {address}: нет адресов")));
-        }
-        addrs
-    } else {
-        return Err(placed.invalid("адрес сервера"));
     };
     let mut weight = 1u32;
     let mut max_fails = 1u32;
@@ -5681,6 +5828,7 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<Vec<Peer>, ConfigError
     let mut backup = false;
     let mut down = false;
     let mut route = None;
+    let mut resolve = false;
     for arg in &args[1..] {
         if arg == "backup" {
             backup = true;
@@ -5688,6 +5836,10 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<Vec<Peer>, ConfigError
         }
         if arg == "down" {
             down = true;
+            continue;
+        }
+        if arg == "resolve" {
+            resolve = true;
             continue;
         }
         let Some((key, value)) = arg.split_once('=') else {
@@ -5726,18 +5878,17 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<Vec<Peer>, ConfigError
             _ => return Err(placed.invalid(format!("server: {key}"))),
         }
     }
-    Ok(addrs
-        .into_iter()
-        .map(|addr| Peer {
-            addr,
-            weight,
-            max_fails,
-            fail_timeout,
-            backup,
-            down,
-            route: route.clone(),
-        })
-        .collect())
+    Ok(PeerSpec {
+        address: address.clone(),
+        weight,
+        max_fails,
+        fail_timeout,
+        backup,
+        down,
+        route,
+        resolve,
+        placed: placed.clone(),
+    })
 }
 
 fn parse_proxy_pass(args: &[String], placed: &Placed) -> Result<ParsedPass, ConfigError> {
@@ -5848,6 +5999,25 @@ fn socket_from_host(text: &str) -> Result<SocketAddr, ()> {
 }
 
 fn socket_with_port(text: &str, default_port: u16) -> Result<SocketAddr, ()> {
+    if let Ok(addr) = numeric_socket_with_port(text, default_port) {
+        return Ok(addr);
+    }
+    // Legacy literal behaviour for the bare name `localhost`: without an
+    // explicit `resolve` it is a static loopback address, not a hostname.
+    let (host, port) = if let Some((host, port)) = text.rsplit_once(':') {
+        (host, port.parse::<u16>().map_err(|_| ())?)
+    } else {
+        (text, default_port)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    Err(())
+}
+
+/// Strict numeric `ip:port` / `[ipv6]:port` parser (no `localhost` special
+/// case) used to decide whether `server ... resolve` refers to a DNS name.
+fn numeric_socket_with_port(text: &str, default_port: u16) -> Result<SocketAddr, ()> {
     if let Ok(addr) = text.parse::<SocketAddr>() {
         return Ok(addr);
     }
@@ -5860,14 +6030,6 @@ fn socket_with_port(text: &str, default_port: u16) -> Result<SocketAddr, ()> {
     }
     if let Ok(ip) = text.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, default_port));
-    }
-    let (host, port) = if let Some((host, port)) = text.rsplit_once(':') {
-        (host, port.parse::<u16>().map_err(|_| ())?)
-    } else {
-        (text, default_port)
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
     Err(())
 }
@@ -9701,7 +9863,8 @@ fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
             Stmt::Block {
                 name, args, body, ..
             } if name == "upstream" => {
-                let (group_name, group) = parse_upstream(args, body, &placed)?;
+                let (group_name, group) =
+                    parse_upstream(args, body, &placed, None, Duration::from_secs(30), false)?;
                 if upstreams.insert(group_name.clone(), group).is_some() {
                     return Err(placed.invalid(format!("upstream {group_name} повторяется")));
                 }
@@ -16215,12 +16378,156 @@ mod tests {
                 "directive should be rejected: {directive}"
             );
         }
-        // resolver is an http/server/location directive, not an upstream or
-        // stream/main one.
+        // Since nginx 1.27.3 resolver/resolver_timeout also exist in an http
+        // upstream block. They remain invalid in a stream upstream.
+        text_config(
+            "events {} http { upstream u { resolver 127.0.0.1; resolver_timeout 2s; server 127.0.0.1:9; } server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .expect("upstream resolver is accepted in an http upstream");
         assert!(text_config(
-            "events {} http { upstream u { resolver 127.0.0.1; server 127.0.0.1:9; } server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }"
+            "events {} stream { upstream u { resolver 127.0.0.1; server 127.0.0.1:9; } server { listen 127.0.0.1:0; proxy_pass u; } }"
         )
         .is_err());
+    }
+
+    #[test]
+    fn upstream_resolver_and_server_resolve_parse_to_dynamic_slots() {
+        let config = text_config(
+            "events {} http { \
+             resolver 127.0.0.1:5300 valid=11s; resolver_timeout 4s; \
+             upstream u { \
+               resolver 127.0.0.1:5353 valid=5s ipv6=off; \
+               resolver_timeout 2s; \
+               server dynamic.invalid:8080 resolve weight=3 max_fails=2 fail_timeout=250ms backup route=r1; \
+               server localhost.:9; \
+             } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } \
+             }",
+        )
+        .unwrap();
+        let group = match &config.sites[0].locations[0].proxy.as_ref().unwrap().target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        assert!(group.has_dynamic());
+        let peer = group
+            .peers
+            .iter()
+            .find(|peer| peer.dynamic.is_some())
+            .expect("resolve slot is a peer");
+        assert_eq!(peer.weight, 3);
+        assert_eq!(peer.max_fails, 2);
+        assert_eq!(peer.fail_timeout, Duration::from_millis(250));
+        assert!(peer.backup);
+        assert_eq!(peer.route.as_deref(), Some("r1"));
+        let dynamic = peer.dynamic.as_ref().expect("resolve slot is dynamic");
+        assert_eq!(dynamic.host, "dynamic.invalid");
+        assert_eq!(dynamic.port, 8080);
+        let settings = dynamic.resolver.config();
+        assert_eq!(
+            settings.nameservers,
+            vec!["127.0.0.1:5353".parse().unwrap()]
+        );
+        assert_eq!(settings.timeout, Duration::from_secs(2));
+        assert_eq!(settings.valid, Some(Duration::from_secs(5)));
+        assert!(!settings.ipv6 && settings.ipv4);
+        assert!(
+            dynamic.state.lock().unwrap().addrs.is_empty(),
+            "dynamic host is not OS-resolved at load"
+        );
+        assert!(
+            !group
+                .live_addrs()
+                .contains(&"0.0.0.0:8080".parse().unwrap()),
+            "the placeholder address is never a live backend"
+        );
+
+        // Without an upstream `resolver`, an http-level resolver is inherited,
+        // and the upstream timeout (when set) overrides its timeout for this
+        // upstream only.
+        let config = text_config(
+            "events {} http { resolver 127.0.0.1:5300 valid=11s; resolver_timeout 4s; \
+             upstream u { resolver_timeout 2s; server dynamic.invalid:8080 resolve; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .unwrap();
+        let group = match &config.sites[0].locations[0].proxy.as_ref().unwrap().target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        let dynamic = group.peers[0].dynamic.as_ref().unwrap();
+        let settings = dynamic.resolver.config();
+        assert_eq!(
+            settings.nameservers,
+            vec!["127.0.0.1:5300".parse().unwrap()]
+        );
+        assert_eq!(settings.valid, Some(Duration::from_secs(11)));
+        assert_eq!(settings.timeout, Duration::from_secs(2));
+
+        // No inherited timeout override: the http-level resolver instance and
+        // its timeout (4s) are shared.
+        let config = text_config(
+            "events {} http { resolver 127.0.0.1:5300; resolver_timeout 4s; \
+             upstream u { server dynamic.invalid:8080 resolve; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .unwrap();
+        let http_proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        let group = match &http_proxy.target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(
+            &group.peers[0].dynamic.as_ref().unwrap().resolver,
+            http_proxy.resolver.as_ref().unwrap()
+        ));
+        assert_eq!(
+            group.peers[0]
+                .dynamic
+                .as_ref()
+                .unwrap()
+                .resolver
+                .config()
+                .timeout,
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn upstream_server_resolve_requires_resolver_and_is_http_only() {
+        let bad = [
+            "upstream u { server dynamic.invalid:8080 resolve; }",
+            "upstream u { server dynamic.invalid:8080 resolve; server 127.0.0.1:9; }",
+            "upstream u { resolver 127.0.0.1; resolver 127.0.0.2; server 127.0.0.1:9; }",
+            "upstream u { resolver_timeout 1s; resolver_timeout 2s; resolver 127.0.0.1; server 127.0.0.1:9; }",
+            "upstream u { resolver 127.0.0.1 valid=nope; server 127.0.0.1:9; }",
+            "upstream u { resolver 127.0.0.1 ipv4=off ipv6=off; server 127.0.0.1:9; }",
+            "upstream u { resolver; server 127.0.0.1:9; }",
+            "upstream u { resolver 127.0.0.1; resolver_timeout 0; server 127.0.0.1:9; }",
+            "upstream u { server 127.0.0.1:9 unknown; }",
+            "upstream u { server 127.0.0.1:9 service=http resolve; }",
+        ];
+        for extra in bad {
+            let text = format!(
+                "events {{}} http {{ {extra} server {{ listen 127.0.0.1:0; location / {{ proxy_pass http://u; }} }} }}"
+            );
+            assert!(text_config(&text).is_err(), "should be rejected: {extra}");
+        }
+        // `resolve` on a numeric address is accepted but stays a static peer.
+        let config = text_config(
+            "events {} http { upstream u { server 127.0.0.1:9 resolve; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .unwrap();
+        let group = match &config.sites[0].locations[0].proxy.as_ref().unwrap().target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        assert!(!group.has_dynamic());
+        assert_eq!(
+            group.live_addrs(),
+            vec!["127.0.0.1:9".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]

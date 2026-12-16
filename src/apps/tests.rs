@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use super::fastcgi::{fcgi_record, FCGI_END, FCGI_STDIN, FCGI_STDOUT};
@@ -476,6 +476,7 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
             backup: false,
             down: false,
             route: None,
+            dynamic: None,
         }],
         keepalive,
         Duration::from_secs(60),
@@ -5488,4 +5489,199 @@ async fn fastcgi_stale_pooled_retry_is_not_a_peer_failure() {
     running.stop().await;
     a.stop().await;
     b.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// DNS-03-R: FastCGI upstream group with `server hostname:port ... resolve`
+// ---------------------------------------------------------------------------
+
+struct AppDnsState {
+    a: Vec<Ipv4Addr>,
+    ttl: u32,
+    queries: u32,
+    qtypes: Vec<u16>,
+}
+
+struct AppFakeDns {
+    addr: SocketAddr,
+    state: Arc<Mutex<AppDnsState>>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl AppFakeDns {
+    async fn start(a: &[&str], ttl: u32) -> Self {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(AppDnsState {
+            a: a.iter().map(|text| text.parse().unwrap()).collect(),
+            ttl,
+            queries: 0,
+            qtypes: Vec::new(),
+        }));
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let received = tokio::select! {
+                    () = stop.cancelled() => break,
+                    result = socket.recv_from(&mut buffer) => result,
+                };
+                let Ok((len, peer)) = received else {
+                    break;
+                };
+                let reply = {
+                    let mut inner = task_state.lock().unwrap_or_else(|err| err.into_inner());
+                    inner.queries += 1;
+                    let Some((question_end, qtype)) = app_dns_question(&buffer[..len]) else {
+                        continue;
+                    };
+                    inner.qtypes.push(qtype);
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&buffer[..2]);
+                    reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                    reply.extend_from_slice(&1u16.to_be_bytes());
+                    let answers: &[Ipv4Addr] = if qtype == 1 { &inner.a } else { &[] };
+                    reply.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+                    reply.extend_from_slice(&0u16.to_be_bytes());
+                    reply.extend_from_slice(&0u16.to_be_bytes());
+                    reply.extend_from_slice(&buffer[12..question_end]);
+                    for ip in answers {
+                        reply.push(0xC0);
+                        reply.push(0x0C);
+                        reply.extend_from_slice(&1u16.to_be_bytes()); // A
+                        reply.extend_from_slice(&1u16.to_be_bytes()); // IN
+                        reply.extend_from_slice(&inner.ttl.to_be_bytes());
+                        reply.extend_from_slice(&4u16.to_be_bytes());
+                        reply.extend_from_slice(&ip.octets());
+                    }
+                    reply
+                };
+                let _ = socket.send_to(&reply, peer).await;
+            }
+        });
+        Self {
+            addr,
+            state,
+            shutdown,
+            task,
+        }
+    }
+
+    fn set_a(&self, a: &[&str]) {
+        let mut inner = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        inner.a = a.iter().map(|text| text.parse().unwrap()).collect();
+    }
+
+    fn queries(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .queries
+    }
+
+    fn qtypes(&self) -> Vec<u16> {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .qtypes
+            .clone()
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+fn app_dns_question(packet: &[u8]) -> Option<(usize, u16)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let mut pos = 12usize;
+    loop {
+        let len = usize::from(*packet.get(pos)?);
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            pos += 2;
+            break;
+        }
+        pos += 1 + len;
+    }
+    let qtype = u16::from_be_bytes([*packet.get(pos)?, *packet.get(pos + 1)?]);
+    Some((pos + 4, qtype))
+}
+
+async fn bind_pair_listeners() -> (TcpListener, TcpListener) {
+    for _ in 0..100 {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        if let Ok(second) = TcpListener::bind(("127.0.0.2", port)).await {
+            return (first, second);
+        }
+    }
+    panic!("could not bind one port on both 127.0.0.1 and 127.0.0.2");
+}
+
+async fn fcgi_door_on(listener: TcpListener, body: &'static str) -> Door {
+    accept_loop_on(listener, move |mut socket: TcpStream| {
+        tokio::spawn(async move {
+            if read_fcgi_request(&mut socket).await.is_some() {
+                let page = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(&fcgi_stdout(&page)).await;
+            }
+        });
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fastcgi_upstream_server_resolve_follows_dns_ttl() {
+    let (first, second) = bind_pair_listeners().await;
+    let one = fcgi_door_on(first, "one").await;
+    let two = fcgi_door_on(second, "two").await;
+    let port = one.addr.port();
+    let dns = AppFakeDns::start(&["127.0.0.1"], 1).await;
+    let config = conf(
+        &format!(
+            "upstream php {{ resolver 127.0.0.1:{} ipv6=off; server php.test:{port} resolve; }}",
+            dns.addr.port()
+        ),
+        "fastcgi_pass php;",
+    );
+    let running = Running::boot(&config).await;
+
+    let response = ask(running.addr, &get("/app")).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("one"), "{response}");
+    let queries_before = dns.queries();
+    assert_eq!(queries_before, 1);
+    assert_eq!(dns.qtypes(), vec![1u16]);
+
+    dns.set_a(&["127.0.0.2"]);
+    let cached = ask(running.addr, &get("/app")).await;
+    assert!(cached.contains("one"), "TTL has not expired yet: {cached}");
+    assert_eq!(dns.queries(), queries_before);
+
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let refreshed = ask(running.addr, &get("/app")).await;
+    assert!(
+        refreshed.starts_with("HTTP/1.1 200") && refreshed.contains("two"),
+        "after TTL expiry FastCGI uses the new resolved address: {refreshed}"
+    );
+    assert!(dns.queries() > queries_before);
+
+    running.stop().await;
+    one.stop().await;
+    two.stop().await;
+    dns.stop().await;
 }

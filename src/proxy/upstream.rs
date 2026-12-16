@@ -49,6 +49,43 @@ impl HostTarget {
     }
 }
 
+/// One `server hostname:port ... resolve` slot from an upstream block.
+///
+/// The configured slot (weight, passive-health settings, backup/down, route)
+/// never changes; only [`DynamicState::addrs`] is replaced when the async DNS
+/// core returns a new address set. The core owns the DNS TTL cache,
+/// negative caching and single-flight coalescing, so callers may refresh on
+/// every request: an unexpired record is a cheap cached lookup and concurrent
+/// refreshes after TTL expiry share one network query.
+#[derive(Debug)]
+pub(crate) struct DynamicPeer {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) resolver: Arc<crate::dns::Resolver>,
+    pub(crate) state: Mutex<DynamicState>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DynamicState {
+    /// Last successfully resolved addresses (`host` + configured port). Kept
+    /// when a later refresh fails, so a transient DNS outage does not remove a
+    /// working backend.
+    pub(crate) addrs: Vec<SocketAddr>,
+    /// Round-robin cursor for addresses of this slot.
+    pub(crate) cursor: usize,
+}
+
+impl DynamicPeer {
+    pub(crate) fn new(host: String, port: u16, resolver: Arc<crate::dns::Resolver>) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            port,
+            resolver,
+            state: Mutex::new(DynamicState::default()),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub addr: SocketAddr,
@@ -58,6 +95,9 @@ pub struct Peer {
     pub backup: bool,
     pub down: bool,
     pub route: Option<String>,
+    /// Present for `server hostname:port ... resolve`; `addr` is then only a
+    /// placeholder carrying the configured port and is never dialled.
+    pub(crate) dynamic: Option<Arc<DynamicPeer>>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +178,7 @@ pub const DEFAULT_HIDE_HEADERS: &[&str] = &[
 
 #[derive(Debug)]
 pub struct Group {
-    pub(super) peers: Vec<Peer>,
+    pub(crate) peers: Vec<Peer>,
     pub(crate) keepalive: u32,
     /// `keepalive_timeout` из upstream-блока (nginx default 60s, 0 — без
     /// таймаута). Используется HTTP- и FastCGI-пулами.
@@ -201,7 +241,11 @@ pub(crate) struct Sticky {
 #[derive(Debug)]
 pub(super) struct Inner {
     pub(super) weights: Vec<i32>,
-    pub(super) fails: Vec<Fail>,
+    /// Per configured server slot, passive health keyed by actual address.
+    /// Static peers have exactly one entry; a `resolve` slot gets one entry per
+    /// currently known resolved address (nginx treats each resolved address as
+    /// a separate peer for health accounting).
+    pub(super) fails: Vec<HashMap<SocketAddr, Fail>>,
     pub(super) conns: Vec<u32>,
     pub(super) header_us: Vec<u64>,
     pub(super) header_n: Vec<u32>,
@@ -220,6 +264,16 @@ pub(super) struct Fail {
     pub(super) probing: bool,
 }
 
+impl Fail {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            until: None,
+            probing: false,
+        }
+    }
+}
+
 impl Group {
     pub(crate) fn new(
         peers: Vec<Peer>,
@@ -231,12 +285,25 @@ impl Group {
         sticky: Option<Sticky>,
     ) -> Arc<Self> {
         let count = peers.len();
-        let single_primary = peers.iter().filter(|peer| !peer.backup).count() == 1;
+        // A dynamically resolved server can stand for several addresses; do
+        // not apply nginx's single-static-server exemption to it.
+        let single_primary = peers.iter().filter(|peer| !peer.backup).count() == 1
+            && peers.iter().all(|peer| peer.dynamic.is_none());
         let seed = peers.iter().fold(0x9E37_79B9_7F4A_7C15u64, |acc, peer| {
             acc.wrapping_mul(31)
                 .wrapping_add(u64::from(peer.addr.port()))
-                .wrapping_add(crc32(peer.addr.ip().to_string().as_bytes()) as u64)
+                .wrapping_add(crc32(peer_identity(peer).as_bytes()) as u64)
         });
+        let fails = peers
+            .iter()
+            .map(|peer| {
+                let mut map = HashMap::new();
+                if peer.dynamic.is_none() {
+                    map.insert(peer.addr, Fail::new());
+                }
+                map
+            })
+            .collect();
         Arc::new(Self {
             peers,
             keepalive,
@@ -248,13 +315,7 @@ impl Group {
             sticky,
             inner: Mutex::new(Inner {
                 weights: vec![0; count],
-                fails: (0..count)
-                    .map(|_| Fail {
-                        count: 0,
-                        until: None,
-                        probing: false,
-                    })
-                    .collect(),
+                fails,
                 conns: vec![0; count],
                 header_us: vec![0; count],
                 header_n: vec![0; count],
@@ -275,43 +336,159 @@ impl Group {
             if peer.down {
                 continue;
             }
-            if peer.backup {
-                backup.push(peer.addr);
+            let target = if peer.backup {
+                &mut backup
             } else {
-                primary.push(peer.addr);
+                &mut primary
+            };
+            if let Some(dynamic) = &peer.dynamic {
+                let state = lock(&dynamic.state);
+                target.extend(state.addrs.iter().copied());
+            } else {
+                target.push(peer.addr);
             }
         }
         primary.extend(backup);
         primary
     }
 
-    pub(super) fn pick(self: &Arc<Self>, tried: &[usize], key: &Pick<'_>) -> Option<ConnGuard> {
+    /// Whether this group has any `server ... resolve` slot.
+    pub(crate) fn has_dynamic(&self) -> bool {
+        self.peers.iter().any(|peer| peer.dynamic.is_some())
+    }
+
+    /// Whether `addr` belongs to a currently usable peer of this group
+    /// (including the last successfully resolved addresses).
+    pub(crate) fn has_addr(&self, addr: SocketAddr) -> bool {
+        self.peers.iter().any(|peer| {
+            if peer.down {
+                return false;
+            }
+            match &peer.dynamic {
+                Some(dynamic) => lock(&dynamic.state).addrs.contains(&addr),
+                None => peer.addr == addr,
+            }
+        })
+    }
+
+    /// Refresh every `resolve` slot through the async DNS core. A successful
+    /// answer replaces the slot's address set; on error the last known
+    /// addresses stay in place. `Err` is returned only when the group has no
+    /// usable address at all after the refresh (first lookup failed and there
+    /// are no static peers), so the caller can map the DNS error to 502/504.
+    pub(crate) async fn refresh_dynamic(&self) -> Result<(), crate::dns::ResolveError> {
+        let mut saw_dynamic = false;
+        let mut last_error: Option<crate::dns::ResolveError> = None;
+        for (index, peer) in self.peers.iter().enumerate() {
+            let Some(dynamic) = &peer.dynamic else {
+                continue;
+            };
+            saw_dynamic = true;
+            // Keep the DNS core's combined-family future off the caller's
+            // stack: it is ~10 KiB and proxy/app request futures are large.
+            let resolved = Box::pin(dynamic.resolver.resolve(&dynamic.host)).await;
+            match resolved {
+                Ok(addresses) if !addresses.is_empty() => {
+                    let mut next: Vec<SocketAddr> = addresses
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, dynamic.port))
+                        .collect();
+                    next.sort();
+                    next.dedup();
+                    {
+                        let mut state = lock(&dynamic.state);
+                        if state.addrs != next {
+                            state.addrs = next;
+                            state.cursor = 0;
+                        }
+                    }
+                    // Drop passive-health entries for addresses that are no
+                    // longer returned. Idle pool connections are keyed by the
+                    // actual address and simply stop being checkable out.
+                    let addrs = lock(&dynamic.state).addrs.clone();
+                    let mut inner = lock(&self.inner);
+                    if let Some(fails) = inner.fails.get_mut(index) {
+                        fails.retain(|addr, _| addrs.contains(addr));
+                    }
+                }
+                Ok(_) => {
+                    last_error.get_or_insert(crate::dns::ResolveError::NoData);
+                }
+                Err(error) => {
+                    last_error.get_or_insert(error);
+                }
+            }
+        }
+        if !saw_dynamic {
+            return Ok(());
+        }
+        if self.live_addrs().is_empty() {
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// `tried` holds the `(slot, actual address)` attempts already made in
+    /// this request. A static peer has one address; a `resolve` slot exposes
+    /// each currently resolved address as a separate tryable peer.
+    pub(super) fn pick(
+        self: &Arc<Self>,
+        tried: &[(usize, SocketAddr)],
+        key: &Pick<'_>,
+    ) -> Option<ConnGuard> {
         let mut inner = lock(&self.inner);
-        let index = select(self, &mut inner, tried, key)?;
-        let probe = reserve_probe(&mut inner.fails[index], Instant::now())?;
+        let now = Instant::now();
+        let mut blocked = Vec::new();
+        for (index, peer) in self.peers.iter().enumerate() {
+            if peer.down {
+                continue;
+            }
+            let any = match &peer.dynamic {
+                Some(dynamic) => {
+                    let state = lock(&dynamic.state);
+                    state.addrs.iter().any(|addr| {
+                        !tried.contains(&(index, *addr))
+                            && addr_available(&inner, index, *addr, now)
+                    })
+                }
+                None => {
+                    !tried.contains(&(index, peer.addr))
+                        && addr_available(&inner, index, peer.addr, now)
+                }
+            };
+            if !any {
+                blocked.push(index);
+            }
+        }
+        let index = select(self, &mut inner, &blocked, key)?;
+        let (addr, probe) = pick_peer_addr(self, &mut inner, index, tried, now)?;
         inner.conns[index] = inner.conns[index].saturating_add(1);
         drop(inner);
         Some(ConnGuard {
             group: Arc::clone(self),
             index,
+            addr,
             started: Instant::now(),
             headers_seen: false,
             health: HealthGuard {
                 group: Arc::clone(self),
                 index,
+                addr,
                 probe,
                 settled: false,
             },
         })
     }
 
-    pub(super) fn mark_fail(&self, index: usize) {
+    pub(super) fn mark_fail(&self, index: usize, addr: SocketAddr) {
         let peer = &self.peers[index];
         if peer.max_fails == 0 || (!peer.backup && self.single_primary) {
             return;
         }
         let mut inner = lock(&self.inner);
-        let fail = &mut inner.fails[index];
+        let fail = inner.fails[index].entry(addr).or_insert_with(Fail::new);
         fail.probing = false;
         fail.count = fail.count.saturating_add(1);
         if fail.count >= peer.max_fails {
@@ -319,17 +496,19 @@ impl Group {
         }
     }
 
-    pub(super) fn mark_ok(&self, index: usize) {
+    pub(super) fn mark_ok(&self, index: usize, addr: SocketAddr) {
         let mut inner = lock(&self.inner);
-        let fail = &mut inner.fails[index];
+        let fail = inner.fails[index].entry(addr).or_insert_with(Fail::new);
         fail.count = 0;
         fail.until = None;
         fail.probing = false;
     }
 
-    fn cancel_probe(&self, index: usize) {
+    fn cancel_probe(&self, index: usize, addr: SocketAddr) {
         let mut inner = lock(&self.inner);
-        inner.fails[index].probing = false;
+        if let Some(fail) = inner.fails[index].get_mut(&addr) {
+            fail.probing = false;
+        }
     }
 
     /// Reserve one attempt for an app endpoint that belongs to this upstream
@@ -344,7 +523,14 @@ impl Group {
         let now = Instant::now();
         let mut found = false;
         for (index, peer) in self.peers.iter().enumerate() {
-            if peer.addr != addr || peer.down {
+            if peer.down {
+                continue;
+            }
+            let matches = match &peer.dynamic {
+                Some(dynamic) => lock(&dynamic.state).addrs.contains(&addr),
+                None => peer.addr == addr,
+            };
+            if !matches {
                 continue;
             }
             found = true;
@@ -352,12 +538,16 @@ impl Group {
             let probe = if ignored {
                 Some(false)
             } else {
-                reserve_probe(&mut inner.fails[index], now)
+                reserve_probe(
+                    inner.fails[index].entry(addr).or_insert_with(Fail::new),
+                    now,
+                )
             };
             if let Some(probe) = probe {
                 return Ok(Some(HealthGuard {
                     group: Arc::clone(self),
                     index,
+                    addr,
                     probe,
                     settled: false,
                 }));
@@ -377,6 +567,7 @@ impl Group {
 pub(crate) struct HealthGuard {
     group: Arc<Group>,
     index: usize,
+    addr: SocketAddr,
     probe: bool,
     settled: bool,
 }
@@ -387,7 +578,7 @@ impl HealthGuard {
             return;
         }
         self.settled = true;
-        self.group.mark_ok(self.index);
+        self.group.mark_ok(self.index, self.addr);
     }
 
     pub(crate) fn fail(&mut self) {
@@ -395,14 +586,14 @@ impl HealthGuard {
             return;
         }
         self.settled = true;
-        self.group.mark_fail(self.index);
+        self.group.mark_fail(self.index, self.addr);
     }
 }
 
 impl Drop for HealthGuard {
     fn drop(&mut self) {
         if !self.settled && self.probe {
-            self.group.cancel_probe(self.index);
+            self.group.cancel_probe(self.index, self.addr);
         }
     }
 }
@@ -431,6 +622,75 @@ fn reserve_probe(fail: &mut Fail, now: Instant) -> Option<bool> {
     }
 }
 
+fn fail_entry(inner: &mut Inner, index: usize, addr: SocketAddr) -> &mut Fail {
+    inner.fails[index].entry(addr).or_insert_with(Fail::new)
+}
+
+/// Availability for one concrete upstream address (per-address passive health).
+fn addr_available(inner: &Inner, index: usize, addr: SocketAddr, now: Instant) -> bool {
+    inner
+        .fails
+        .get(index)
+        .and_then(|fails| fails.get(&addr))
+        .is_none_or(|fail| available(fail, now))
+}
+
+/// Whether the slot has at least one currently available address.
+fn peer_available(peers: &[Peer], inner: &Inner, index: usize, now: Instant) -> bool {
+    let peer = &peers[index];
+    if peer.down {
+        return false;
+    }
+    match &peer.dynamic {
+        Some(dynamic) => {
+            let state = lock(&dynamic.state);
+            state
+                .addrs
+                .iter()
+                .any(|addr| addr_available(inner, index, *addr, now))
+        }
+        None => addr_available(inner, index, peer.addr, now),
+    }
+}
+
+/// Pick one untried, available address for the selected slot and reserve its
+/// half-open probe when its `fail_timeout` has expired. For a dynamic slot the
+/// per-slot cursor rotates the first address tried between attempts.
+fn pick_peer_addr(
+    group: &Group,
+    inner: &mut Inner,
+    index: usize,
+    tried: &[(usize, SocketAddr)],
+    now: Instant,
+) -> Option<(SocketAddr, bool)> {
+    let peer = &group.peers[index];
+    if let Some(dynamic) = &peer.dynamic {
+        let mut state = lock(&dynamic.state);
+        let len = state.addrs.len();
+        if len == 0 {
+            return None;
+        }
+        let start = state.cursor % len;
+        for offset in 0..len {
+            let addr = state.addrs[(start + offset) % len];
+            if tried.contains(&(index, addr)) || !addr_available(inner, index, addr, now) {
+                continue;
+            }
+            let probe = reserve_probe(fail_entry(inner, index, addr), now)?;
+            state.cursor = (start + offset + 1) % len;
+            return Some((addr, probe));
+        }
+        None
+    } else {
+        let addr = peer.addr;
+        if tried.contains(&(index, addr)) || !addr_available(inner, index, addr, now) {
+            return None;
+        }
+        let probe = reserve_probe(fail_entry(inner, index, addr), now)?;
+        Some((addr, probe))
+    }
+}
+
 pub(super) fn choose(
     peers: &[Peer],
     inner: &mut Inner,
@@ -445,7 +705,7 @@ pub(super) fn choose(
         if tried.contains(&index) || peer.down || peer.backup != backup {
             continue;
         }
-        if !available(&inner.fails[index], now) {
+        if !peer_available(peers, inner, index, now) {
             continue;
         }
         let weight = i32::try_from(peer.weight).unwrap_or(i32::MAX);
@@ -472,6 +732,9 @@ pub(super) struct Pick<'a> {
 pub(super) struct ConnGuard {
     pub(super) group: Arc<Group>,
     pub(super) index: usize,
+    /// Actual address dialled for this attempt (chosen from the dynamic
+    /// slot's current address set or the static peer address).
+    pub(super) addr: SocketAddr,
     pub(super) started: Instant,
     pub(super) headers_seen: bool,
     health: HealthGuard,
@@ -583,7 +846,7 @@ pub(super) fn sticky_peer(
         if tried.contains(&index) || peer.down || peer.backup || peer_id(peer) != value {
             return None;
         }
-        if !available(&inner.fails[index], now) {
+        if !peer_available(&group.peers, inner, index, now) {
             return None;
         }
         Some(index)
@@ -604,7 +867,7 @@ pub(super) fn eligible(
             !tried.contains(index)
                 && !peer.down
                 && peer.backup == backup
-                && available(&inner.fails[*index], now)
+                && peer_available(peers, inner, *index, now)
         })
         .map(|(index, _)| index)
         .collect()
@@ -634,7 +897,7 @@ pub(super) fn consistent_peer(peers: &[Peer], eligible: &[usize], hash: u32) -> 
     for index in eligible {
         let count = (peers[*index].weight as usize).clamp(1, 32);
         for point in 0..count {
-            let mark = crc32(format!("{}#{point}", peers[*index].addr).as_bytes());
+            let mark = crc32(format!("{}#{point}", peer_identity(&peers[*index])).as_bytes());
             points.push((mark, *index));
         }
     }
@@ -797,7 +1060,15 @@ pub(super) fn peer_id(peer: &Peer) -> String {
     if let Some(route) = &peer.route {
         return route.clone();
     }
-    format!("{:08x}", crc32(peer.addr.to_string().as_bytes()))
+    format!("{:08x}", crc32(peer_identity(peer).as_bytes()))
+}
+
+/// Logical identity of a configured peer, stable across DNS address changes.
+fn peer_identity(peer: &Peer) -> String {
+    match &peer.dynamic {
+        Some(dynamic) => format!("{}:{}", dynamic.host, dynamic.port),
+        None => peer.addr.to_string(),
+    }
 }
 
 pub(super) fn crc32(data: &[u8]) -> u32 {
