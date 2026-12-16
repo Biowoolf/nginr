@@ -28,12 +28,14 @@ mod tcp;
 #[cfg(test)]
 mod tests;
 mod udp;
+mod variables;
 
 use self::preread::*;
 pub use self::reply::*;
 use self::route::*;
 pub use self::tcp::*;
 pub use self::udp::*;
+pub use self::variables::{StreamSet, StreamVarsCatalog};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindAddr {
@@ -46,6 +48,10 @@ pub enum Pass {
     Direct(SocketAddr),
     Group(Arc<Group>),
     Unix(PathBuf),
+    /// `proxy_pass` с переменными: раскрывается на каждое соединение (UDP —
+    /// на датаграмм) после выполнения `set`. Результат обязан быть
+    /// литеральным IP:port или `unix:/path`.
+    Dynamic(crate::vars::Template),
 }
 
 impl std::fmt::Debug for Pass {
@@ -54,6 +60,7 @@ impl std::fmt::Debug for Pass {
             Self::Direct(addr) => formatter.debug_tuple("Direct").field(addr).finish(),
             Self::Group(_) => formatter.write_str("Group"),
             Self::Unix(path) => formatter.debug_tuple("Unix").field(path).finish(),
+            Self::Dynamic(_) => formatter.write_str("Dynamic"),
         }
     }
 }
@@ -76,6 +83,10 @@ pub struct Virt {
     pub(crate) proxy_tls: Option<Arc<crate::tls::TlsClientProfile>>,
     /// `ssl_handshake_timeout`, действующий на этом server.
     pub handshake_timeout: Duration,
+    /// `set` этого server-а в порядке конфигурации.
+    pub sets: Vec<StreamSet>,
+    /// Общие определения `map`/`geo` блока `stream`.
+    pub var_catalog: Arc<StreamVarsCatalog>,
 }
 
 #[derive(Debug, Clone)]

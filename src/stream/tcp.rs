@@ -1,3 +1,4 @@
+use super::variables::{apply_sets, resolve_dynamic_pass};
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -348,20 +349,55 @@ where
     let Some(_guard) = admit(&virt, peer.ip(), &headers) else {
         return report(End::error("access"));
     };
+    let context = ReturnContext {
+        peer,
+        local,
+        server_name: virt.names.first().map(String::as_str).unwrap_or(""),
+        sni: sni.as_deref(),
+    };
+    // nginx stream rewrite: set выполняется до return/proxy_pass в порядке
+    // конфигурации. Каждое соединение получает собственный кэш map/geo.
+    let Ok(mut variables) = apply_sets(&virt.var_catalog, &virt.sets, &context) else {
+        return report(End::error("variables"));
+    };
     if let Some(reply) = &virt.reply {
-        let context = ReturnContext {
-            peer,
-            local,
-            server_name: virt.names.first().map(String::as_str).unwrap_or(""),
-            sni: sni.as_deref(),
-        };
-        let bytes = reply.expand(&context);
+        let bytes = reply.expand_with(&mut variables);
         let mut report = reply_to_client(&mut client, &bytes, &shutdown).await;
         report.bytes_rx = prefix.len() as u64;
         return report;
     }
-    let Some(pass) = &virt.pass else {
+    let Some(configured_pass) = &virt.pass else {
         return report(End::error("no_upstream"));
+    };
+    let dynamic_pass;
+    let pass = match configured_pass {
+        Pass::Dynamic(template) => {
+            let Ok(text) = variables.expand(template) else {
+                return report(End::error("variables"));
+            };
+            match resolve_dynamic_pass(&text) {
+                Ok(resolved) => {
+                    // Как и для литерального proxy_pass unix:, TLS к
+                    // unix-сокету не поддерживается.
+                    if matches!(&resolved, Pass::Unix(_)) && virt.proxy_tls.is_some() {
+                        tracing::debug!(
+                            "stream dynamic proxy_pass: proxy_ssl несовместим с unix:path"
+                        );
+                        return report(End::error("upstream"));
+                    }
+                    dynamic_pass = resolved;
+                    &dynamic_pass
+                }
+                Err(kind) => {
+                    tracing::debug!(
+                        upstream = %text,
+                        "stream dynamic proxy_pass: ожидается литеральный IP:port или unix:path"
+                    );
+                    return report(End::error(kind));
+                }
+            }
+        }
+        pass => pass,
     };
     let mut connect_span = trace::start_child("stream.connect", SpanKind::Client);
     match open_upstream(
@@ -521,6 +557,9 @@ pub(super) async fn open_upstream(
         Pass::Direct(addr) => open_peer(std::slice::from_ref(addr), limit, next, tls).await,
         Pass::Group(group) => open_peer(&group.live_addrs(), limit, next, tls).await,
         Pass::Unix(path) => open_unix_pass(path, limit).await,
+        // Динамический proxy_pass разрешается в drive_io/forward_udp до
+        // вызова open_upstream.
+        Pass::Dynamic(_) => Err("no_upstream"),
     }
 }
 

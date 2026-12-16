@@ -27,7 +27,7 @@ use crate::proxy::{
     Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, HostTarget, MirrorTo, Peer, Proxy,
     RandomTwo, SetHeader, Sticky, Target,
 };
-use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, Virt};
+use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, StreamSet, StreamVarsCatalog, Virt};
 use crate::vars::{
     self, Cond, Geo, GeoRange, HttpVars, LogEscape, Map, MapPrefixMask, MapRegex, Op, OtelAttr,
     OtelExport, OtelUrl, RewriteFlag, Split, SplitArm,
@@ -1472,14 +1472,14 @@ fn parse_http(
             Stmt::Block {
                 name, args, body, ..
             } if name == "map" => {
-                let map = parse_map(args, body, &placed, &known)?;
+                let map = parse_map(args, body, &placed, &known, VarScope::Http)?;
                 claim_var(&mut owners, &map.dest, "map", &placed)?;
                 http_vars.maps.push(map);
             }
             Stmt::Block {
                 name, args, body, ..
             } if name == "geo" => {
-                let geo = parse_geo(args, body, &placed, &known)?;
+                let geo = parse_geo(args, body, &placed, &known, VarScope::Http)?;
                 claim_var(&mut owners, &geo.dest, "geo", &placed)?;
                 http_vars.geos.push(geo);
             }
@@ -10216,8 +10216,6 @@ fn stream_unready(name: &str) -> bool {
                 | "proxy_requests"
                 | "resolver"
                 | "resolver_timeout"
-                | "geo"
-                | "map"
                 | "geoip_country"
                 | "geoip_city"
                 | "geoip_org"
@@ -10479,6 +10477,13 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
     let mut draft = fresh_stream();
     let mut zones = Zones::default();
     let mut upstreams = BTreeMap::new();
+    // Как и в HTTP: имена всех map/geo/set известны заранее (ленивое
+    // вычисление допускает ссылки на объявления ниже), а владение именем
+    // проверяется при разборе каждого объявления.
+    let mut known = HashSet::new();
+    collect_var_names(body, &mut known);
+    let mut owners: HashMap<String, &'static str> = HashMap::new();
+    let mut catalog = StreamVarsCatalog::default();
     for stmt in body {
         let placed = place_of(stmt);
         if let Some(err) = unready_stmt(stmt) {
@@ -10519,10 +10524,37 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
                     return Err(placed.invalid(format!("upstream {group_name} повторяется")));
                 }
             }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "map" => {
+                let map = parse_map(args, body, &placed, &known, VarScope::Stream)?;
+                if vars::is_stream_builtin(&map.dest) {
+                    return Err(placed.invalid(format!(
+                        "map: встроенная переменная {} повторяется",
+                        map.dest
+                    )));
+                }
+                claim_var(&mut owners, &map.dest, "map", &placed)?;
+                catalog.maps.push(map);
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "geo" => {
+                let geo = parse_geo(args, body, &placed, &known, VarScope::Stream)?;
+                if vars::is_stream_builtin(&geo.dest) {
+                    return Err(placed.invalid(format!(
+                        "geo: встроенная переменная {} повторяется",
+                        geo.dest
+                    )));
+                }
+                claim_var(&mut owners, &geo.dest, "geo", &placed)?;
+                catalog.geos.push(geo);
+            }
             Stmt::Block { name, .. } if name == "server" => {}
             other => return Err(reject(other)),
         }
     }
+    let catalog = Arc::new(catalog);
     let mut specs = Vec::new();
     let mut tls_drafts: Vec<Vec<StreamTlsServer>> = Vec::new();
     for stmt in body {
@@ -10535,8 +10567,18 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
                 if !args.is_empty() {
                     return Err(placed.invalid("у server нет аргументов"));
                 }
-                let built =
-                    parse_stream_server(body, &draft, &zones, &upstreams, base, limits, &placed)?;
+                let built = parse_stream_server(
+                    body,
+                    &draft,
+                    &zones,
+                    &upstreams,
+                    base,
+                    limits,
+                    &placed,
+                    &known,
+                    &mut owners,
+                    &catalog,
+                )?;
                 push_stream_server(&mut specs, &mut tls_drafts, built, &placed)?;
             }
         }
@@ -10549,6 +10591,7 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
     Ok(Runtime { specs })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_stream_server(
     body: &[Stmt],
     parent: &StreamDraft,
@@ -10557,6 +10600,9 @@ fn parse_stream_server(
     base: &Path,
     limits: &mut Limits,
     server_at: &Placed,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
+    catalog: &Arc<StreamVarsCatalog>,
 ) -> Result<StreamBuilt, ConfigError> {
     let mut draft = child_stream(parent);
     let mut listens = Vec::new();
@@ -10564,6 +10610,7 @@ fn parse_stream_server(
     let mut pass = None;
     let mut proxy_host: Option<String> = None;
     let mut reply: Option<crate::stream::ReturnText> = None;
+    let mut sets: Vec<StreamSet> = Vec::new();
     for stmt in body {
         let placed = place_of(stmt);
         if let Some(err) = unready_stmt(stmt) {
@@ -10580,7 +10627,7 @@ fn parse_stream_server(
                 if pass.is_some() {
                     return Err(placed.invalid("proxy_pass повторяется"));
                 }
-                let (value, host) = parse_stream_pass(args, &placed, upstreams)?;
+                let (value, host) = parse_stream_pass(args, &placed, upstreams, known)?;
                 pass = Some(value);
                 proxy_host = Some(host);
             }
@@ -10591,9 +10638,12 @@ fn parse_stream_server(
                 let [value] = args.as_slice() else {
                     return Err(placed.invalid("return: нужен один аргумент"));
                 };
-                let text = crate::stream::ReturnText::parse(value)
+                let text = vars::parse_stream_template(value, false, known)
                     .map_err(|err| placed.invalid(format!("return: {err}")))?;
-                reply = Some(text);
+                reply = Some(crate::stream::ReturnText::from_template(text));
+            }
+            Stmt::Dir { name, args, .. } if name == "set" => {
+                sets.push(parse_stream_set(args, &placed, known, owners)?);
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) || stream_unready(name) => {
                 apply_stream(name, args, &placed, base, limits, &mut draft)?;
@@ -10681,6 +10731,8 @@ fn parse_stream_server(
         handshake_timeout: draft
             .handshake_timeout
             .unwrap_or_else(|| Duration::from_secs(60)),
+        sets,
+        var_catalog: Arc::clone(catalog),
     };
     Ok(StreamBuilt {
         listens,
@@ -10761,10 +10813,15 @@ fn parse_stream_pass(
     args: &[String],
     placed: &Placed,
     upstreams: &BTreeMap<String, Arc<Group>>,
+    known: &HashSet<String>,
 ) -> Result<(Pass, String), ConfigError> {
     let raw = one_string(args, placed)?;
     if raw.contains('$') {
-        return Err(placed.invalid("переменные в proxy_pass ещё не принимается"));
+        let template = vars::parse_stream_template(&raw, false, known)
+            .map_err(|err| placed.invalid(format!("proxy_pass: {err}")))?;
+        // Имя для TLS-профиля у динамического адреса на этапе конфигурации
+        // неизвестно: без явного proxy_ssl_name он не строится.
+        return Ok((Pass::Dynamic(template), String::new()));
     }
     if let Some(path) = raw.strip_prefix("unix:") {
         return Ok((Pass::Unix(stream_unix_path(path, placed)?), String::new()));
@@ -10787,6 +10844,27 @@ fn parse_stream_pass(
         return Ok((Pass::Group(group), raw));
     }
     Err(placed.invalid("proxy_pass: адрес или upstream"))
+}
+
+fn parse_stream_set(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+    owners: &mut HashMap<String, &'static str>,
+) -> Result<StreamSet, ConfigError> {
+    let [raw_name, value] = args else {
+        return Err(placed.invalid("set: имя и значение"));
+    };
+    let Some(name) = vars::def_name(raw_name) else {
+        return Err(placed.invalid("set: имя"));
+    };
+    if vars::is_stream_builtin(&name) {
+        return Err(placed.invalid(format!("set: встроенная переменная {name} повторяется")));
+    }
+    claim_var(owners, &name, "set", placed)?;
+    let value = vars::parse_stream_template(value, false, known)
+        .map_err(|err| placed.invalid(format!("set: {err}")))?;
+    Ok(StreamSet { name, value })
 }
 
 fn stream_unix_path(path: &str, placed: &Placed) -> Result<PathBuf, ConfigError> {
@@ -13240,16 +13318,44 @@ fn parse_cond(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarScope {
+    Http,
+    Stream,
+}
+
+impl VarScope {
+    fn parse_template(
+        self,
+        raw: &str,
+        allow_captures: bool,
+        known: &HashSet<String>,
+    ) -> Result<vars::Template, String> {
+        match self {
+            Self::Http => vars::parse_template(raw, allow_captures, known),
+            Self::Stream => vars::parse_stream_template(raw, allow_captures, known),
+        }
+    }
+
+    fn known(self, name: &str, known: &HashSet<String>) -> bool {
+        match self {
+            Self::Http => vars::var_known(name, known),
+            Self::Stream => vars::stream_var_known(name, known),
+        }
+    }
+}
+
 fn parse_map(
     args: &[String],
     body: &[Stmt],
     placed: &Placed,
     known: &HashSet<String>,
+    scope: VarScope,
 ) -> Result<Map, ConfigError> {
     let [source, dest] = args else {
         return Err(placed.invalid("map: источник и переменная"));
     };
-    let source = source_var(source, placed, known)?;
+    let source = source_var(source, placed, known, scope)?;
     let dest = dest_var(dest, placed)?;
     let mut default = vars::Template::literal("");
     let mut saw_default = false;
@@ -13281,7 +13387,7 @@ fn parse_map(
                 return Err(placed.invalid("default повторяется"));
             }
             saw_default = true;
-            default = map_value(args, &placed, known)?;
+            default = map_value(args, &placed, known, scope)?;
             continue;
         }
         push_map_key(
@@ -13290,6 +13396,7 @@ fn parse_map(
             &placed,
             known,
             hostnames,
+            scope,
             &mut exact,
             &mut prefix_masks,
             &mut suffix_masks,
@@ -13316,6 +13423,7 @@ fn push_map_key(
     placed: &Placed,
     known: &HashSet<String>,
     hostnames: bool,
+    scope: VarScope,
     exact: &mut Vec<(String, vars::Template)>,
     prefix_masks: &mut Vec<MapPrefixMask>,
     suffix_masks: &mut Vec<(String, vars::Template)>,
@@ -13346,7 +13454,8 @@ fn push_map_key(
         if value_args.len() != 1 {
             return Err(placed.invalid("map: значение"));
         }
-        let value = vars::parse_template(&value_args[0], true, known)
+        let value = scope
+            .parse_template(&value_args[0], true, known)
             .map_err(|err| placed.invalid(format!("map: {err}")))?;
         let pattern = vars::compile_pattern(pattern, ignore_case)
             .map_err(|err| placed.invalid(format!("map: {err}")))?;
@@ -13369,7 +13478,7 @@ fn push_map_key(
         {
             return Err(conflict());
         }
-        let value = map_value(args, placed, known)?;
+        let value = map_value(args, placed, known, scope)?;
         exact.push((key, value));
         return Ok(());
     }
@@ -13387,7 +13496,7 @@ fn push_map_key(
         if prefix_masks.iter().any(|mask| mask.domain == domain) {
             return Err(conflict());
         }
-        let value = map_value(args, placed, known)?;
+        let value = map_value(args, placed, known, scope)?;
         prefix_masks.push(MapPrefixMask {
             domain: domain.to_string(),
             apex: false,
@@ -13407,7 +13516,7 @@ fn push_map_key(
         {
             return Err(conflict());
         }
-        let value = map_value(args, placed, known)?;
+        let value = map_value(args, placed, known, scope)?;
         prefix_masks.push(MapPrefixMask {
             domain: domain.to_string(),
             apex: true,
@@ -13422,7 +13531,7 @@ fn push_map_key(
         if suffix_masks.iter().any(|(exists, _)| exists == domain) {
             return Err(conflict());
         }
-        let value = map_value(args, placed, known)?;
+        let value = map_value(args, placed, known, scope)?;
         suffix_masks.push((domain.to_string(), value));
         return Ok(());
     }
@@ -13436,7 +13545,7 @@ fn push_map_key(
     {
         return Err(conflict());
     }
-    let value = map_value(args, placed, known)?;
+    let value = map_value(args, placed, known, scope)?;
     exact.push((key, value));
     Ok(())
 }
@@ -13445,11 +13554,14 @@ fn map_value(
     args: &[String],
     placed: &Placed,
     known: &HashSet<String>,
+    scope: VarScope,
 ) -> Result<vars::Template, ConfigError> {
     let [value] = args else {
         return Err(placed.invalid("map: значение"));
     };
-    vars::parse_template(value, true, known).map_err(|err| placed.invalid(format!("map: {err}")))
+    scope
+        .parse_template(value, true, known)
+        .map_err(|err| placed.invalid(format!("map: {err}")))
 }
 
 fn parse_geo(
@@ -13457,13 +13569,14 @@ fn parse_geo(
     body: &[Stmt],
     placed: &Placed,
     known: &HashSet<String>,
+    scope: VarScope,
 ) -> Result<Geo, ConfigError> {
     let (source, dest) = match args {
         [dest] => ("$remote_addr".to_string(), dest.as_str()),
         [source, dest] => (source.clone(), dest.as_str()),
         _ => return Err(placed.invalid("geo: переменная")),
     };
-    let source = source_var(&source, placed, known)?;
+    let source = source_var(&source, placed, known, scope)?;
     let dest = dest_var(dest, placed)?;
     let mut default = vars::Template::literal("");
     let mut rules: Vec<(crate::access::Net, vars::Template)> = Vec::new();
@@ -13504,7 +13617,7 @@ fn parse_geo(
             return Err(placed.invalid("geo: include не раскрыт"));
         }
         if name == "default" && args.len() == 1 {
-            let value = plain_value(args, &placed, known, "geo")?;
+            let value = plain_value(args, &placed, known, "geo", scope)?;
             default = value;
             if !ranges_mode {
                 cidr_seen = true;
@@ -13521,13 +13634,13 @@ fn parse_geo(
         if ranges_mode {
             let (start, end) =
                 parse_geo_range(name).map_err(|_| placed.invalid("geo: диапазон"))?;
-            let value = plain_value(args, &placed, known, "geo")?;
+            let value = plain_value(args, &placed, known, "geo", scope)?;
             add_geo_range(&mut ranges, start, end, value).map_err(|_| {
                 placed.invalid("geo: диапазон пересекается с уже заданным диапазоном")
             })?;
         } else {
             let net = parse_geo_net(name).map_err(|_| placed.invalid("geo: адрес"))?;
-            let value = plain_value(args, &placed, known, "geo")?;
+            let value = plain_value(args, &placed, known, "geo", scope)?;
             cidr_seen = true;
             rules.push((net, value));
         }
@@ -13654,7 +13767,7 @@ fn parse_split(
         if starred {
             return Err(placed.invalid("split_clients: *"));
         }
-        let value = plain_value(args, &placed, known, "split_clients")?;
+        let value = plain_value(args, &placed, known, "split_clients", VarScope::Http)?;
         if name == "*" {
             starred = true;
             arms.push(SplitArm { share: None, value });
@@ -13685,19 +13798,26 @@ fn plain_value(
     placed: &Placed,
     known: &HashSet<String>,
     what: &str,
+    scope: VarScope,
 ) -> Result<vars::Template, ConfigError> {
     let [value] = args else {
         return Err(placed.invalid(format!("{what}: значение")));
     };
-    vars::parse_template(value, false, known)
+    scope
+        .parse_template(value, false, known)
         .map_err(|err| placed.invalid(format!("{what}: {err}")))
 }
 
-fn source_var(raw: &str, placed: &Placed, known: &HashSet<String>) -> Result<String, ConfigError> {
+fn source_var(
+    raw: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+    scope: VarScope,
+) -> Result<String, ConfigError> {
     let Some(name) = raw.strip_prefix('$') else {
         return Err(placed.invalid("источник: ещё не принимается"));
     };
-    if !vars::var_known(name, known) || name.is_empty() {
+    if !scope.known(name, known) || name.is_empty() {
         return Err(placed.invalid(format!("${name}: ещё не принимается")));
     }
     Ok(name.to_string())

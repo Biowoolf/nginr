@@ -73,4 +73,28 @@ impl Template {
         }
         flat.starts_with("https://") || flat.starts_with("http://") || flat.starts_with('/')
     }
+
+    /// Раскрыть шаблон с произвольным источником значений. Общий предел
+    /// разворачивания (`MAX_EXPAND`) тот же, что у HTTP-запроса.
+    pub(crate) fn expand_with<F>(&self, mut lookup: F, captures: &[String; 9]) -> Result<String, ()>
+    where
+        F: FnMut(&str) -> String,
+    {
+        let mut out = String::new();
+        for piece in &self.pieces {
+            let part = match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::Var(name) => lookup(name),
+                Piece::Capture(index) => captures
+                    .get(usize::from(*index) - 1)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            if out.len().saturating_add(part.len()) > super::MAX_EXPAND {
+                return Err(());
+            }
+            out.push_str(&part);
+        }
+        Ok(out)
+    }
 }

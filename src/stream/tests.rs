@@ -438,14 +438,17 @@ fn buffer_directive_is_unknown() {
 }
 
 #[test]
-fn variable_in_proxy_pass_fails() {
+fn proxy_pass_variable_requires_known_stream_variable() {
     let err = load_err(&stream_conf(
         "server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:$port; }\n",
     ));
     assert!(
-        err.contains("переменные в proxy_pass ещё не принимается"),
+        err.contains("$port") && err.contains("ещё не принимается"),
         "{err}"
     );
+    let ok =
+        stream_conf("server { listen 127.0.0.1:9; set $port 9000; proxy_pass 127.0.0.1:$port; }\n");
+    assert!(load_err(&ok).is_empty(), "{}", load_err(&ok));
 }
 
 #[test]
@@ -1916,4 +1919,360 @@ async fn stream_proxy_ssl_group_retries_next_peer_after_handshake_failure() {
     running.stop().await;
     plain.shutdown().await;
     backend.shutdown().await;
+}
+
+#[test]
+fn stream_map_geo_set_parser_accepts_chains_and_rejects_conflicts() {
+    let ok = stream_conf(
+        r#"
+        map $ssl_preread_server_name $mapped {
+            hostnames;
+            volatile;
+            default fallback;
+            exact.test exact;
+            *.example.com wild;
+            prefix.* suffix;
+            ~^cap([0-9]+)[.]test$ capture$1;
+        }
+        geo $remote_addr $ranged {
+            ranges;
+            volatile;
+            default out;
+            127.0.0.0-127.0.0.127 low;
+        }
+        geo $remote_addr $cidr {
+            default out;
+            127.0.0.1/32 host;
+        }
+        server {
+            listen 127.0.0.1:9;
+            set $first $mapped;
+            set $first "$first/$ranged/$cidr";
+            set $first "$first/late";
+            set $backend 127.0.0.1:9000;
+            proxy_pass 127.0.0.1:$backend;
+        }
+        "#,
+    );
+    assert!(load_err(&ok).is_empty(), "{}", load_err(&ok));
+
+    // A repeated set is allowed (nginx rewrite creates a changeable variable),
+    // but map/geo/set share one ownership namespace and may not collide.
+    for bad in [
+        "map $remote_addr $dupe { default a; }\nmap $remote_addr $dupe { default b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "geo $remote_addr $dupe { default a; }\ngeo $remote_addr $dupe { default b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "map $remote_addr $dupe { default a; }\ngeo $remote_addr $dupe { default b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "map $remote_addr $dupe { default a; }\nserver { listen 127.0.0.1:9; set $dupe b; return ok; }",
+        "map $remote_addr $server_port { default a; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "geo $remote_addr $remote_addr { default a; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "server { listen 127.0.0.1:9; set $remote_addr b; return ok; }",
+        "server { listen 127.0.0.1:9; map $remote_addr $x { default a; } return ok; }",
+        "server { listen 127.0.0.1:9; geo $remote_addr $x { default a; } return ok; }",
+        "set $x a;\nserver { listen 127.0.0.1:9; return ok; }",
+        "map $nope $x { default a; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "map $remote_addr $x { default $nope; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "geo $remote_addr $x { default $nope; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "server { listen 127.0.0.1:9; set $x $nope; return ok; }",
+        "server { listen 127.0.0.1:9; return $nope; }",
+        "server { listen 127.0.0.1:9; set $x $host; return ok; }",
+        "map $host $x { default a; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "geo $remote_addr $x { 127.0.0.0/8 a; ranges; 127.0.0.0-127.0.0.1 b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "geo $remote_addr $x { proxy 127.0.0.1; }\nserver { listen 127.0.0.1:9; return ok; }",
+    ] {
+        let err = load_err(&stream_conf(bad));
+        assert!(!err.is_empty(), "accepted: {bad}");
+    }
+    for (body, needle) in [
+        (
+            "server { listen 127.0.0.1:9; set $remote_addr x; return ok; }",
+            "встроенная переменная remote_addr",
+        ),
+        (
+            "map $remote_addr $server_port { default a; }\nserver { listen 127.0.0.1:9; return ok; }",
+            "встроенная переменная server_port",
+        ),
+        (
+            "map $host $x { default a; }\nserver { listen 127.0.0.1:9; return ok; }",
+            "$host",
+        ),
+    ] {
+        let err = load_err(&stream_conf(body));
+        assert!(err.contains(needle), "{body}: {err}");
+    }
+}
+
+/// Отправить TLS ClientHello с заданным SNI, дочитать локальный ответ и
+/// закрыть соединение.
+async fn tcp_hello_reply(addr: SocketAddr, sni: &str) -> Vec<u8> {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&client_hello(sni)).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    got
+}
+
+#[tokio::test]
+async fn tcp_stream_map_matches_exact_wildcards_regex_hostnames_and_default() {
+    let running = Running::boot(&stream_conf(
+        r#"
+        map $ssl_preread_server_name $dest {
+            hostnames;
+            default "default:$ssl_preread_server_name";
+            exact.test exact;
+            *.example.com wild;
+            prefix.* suffix;
+            .dot.test dot;
+            ~^cap([0-9]+)[.]test$ capture$1;
+            .example.net both;
+        }
+        server { listen 127.0.0.1:0; ssl_preread on; return "$dest"; }
+        "#,
+    ))
+    .await;
+    for (sni, expected) in [
+        ("Exact.Test", "exact"),
+        // hostnames снимает ровно одну завершающую точку.
+        ("Exact.Test.", "exact"),
+        ("a.example.com", "wild"),
+        // `*.example.com` не совпадает с самим apex.
+        ("example.com", "default:example.com"),
+        ("prefix.thing", "suffix"),
+        // Префиксная маска имеет приоритет над суффиксной.
+        ("prefix.example.com", "wild"),
+        ("dot.test", "dot"),
+        ("x.dot.test", "dot"),
+        ("example.net", "both"),
+        ("x.example.net", "both"),
+        ("cap42.test", "capture42"),
+        ("other.test", "default:other.test"),
+    ] {
+        let got = tcp_hello_reply(running.addr, sni).await;
+        assert_eq!(String::from_utf8(got).unwrap(), expected, "SNI {sni}");
+    }
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_stream_geo_matches_cidr_ranges_and_default() {
+    let running = Running::boot(&stream_conf(
+        r#"
+        geo $remote_addr $cidr {
+            default out;
+            127.0.0.0/8 loop;
+            127.0.0.1/32 host;
+        }
+        geo $remote_addr $ranged {
+            ranges;
+            default out;
+            127.0.0.0-127.0.0.127 low;
+            127.0.0.1-127.0.0.1 host;
+        }
+        geo $server_name $by_name {
+            default out;
+            10.0.0.0/8 ten;
+        }
+        server {
+            listen 127.0.0.1:0;
+            server_name geo.example;
+            return "$cidr|$ranged|$by_name";
+        }
+        "#,
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"host|host|out");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_stream_set_order_chaining_and_volatile_map_geo_cache() {
+    let running = Running::boot(&stream_conf(
+        r#"
+        map $flag $cached_map { default miss; a "A:$flag"; b "B:$flag"; }
+        map $flag $volatile_map { volatile; default miss; a "A:$flag"; b "B:$flag"; }
+        geo $ip $cached_geo { default miss; 10.0.0.1 "A:$ip"; 10.0.0.2 "B:$ip"; }
+        geo $ip $volatile_geo { volatile; default miss; 10.0.0.1 "A:$ip"; 10.0.0.2 "B:$ip"; }
+        server {
+            listen 127.0.0.1:0;
+            set $flag a;
+            set $ip 10.0.0.1;
+            set $first "$cached_map:$volatile_map:$cached_geo:$volatile_geo";
+            set $prefix "$first";
+            set $flag b;
+            set $ip 10.0.0.2;
+            set $second "$cached_map:$volatile_map:$cached_geo:$volatile_geo";
+            set $chained "$prefix|$second";
+            return "order:$chained";
+        }
+        "#,
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(got).unwrap(),
+        "order:A:a:A:a:A:10.0.0.1:A:10.0.0.1|A:a:B:b:A:10.0.0.1:B:10.0.0.2"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn tcp_stream_dynamic_proxy_pass_uses_map_and_set_target() {
+    let echo = Echo::tcp(true).await;
+    let text = stream_conf(&format!(
+        r#"
+        map $server_name $mapped {{ default 127.0.0.1:1; dyn.test {addr}; }}
+        server {{
+            listen 127.0.0.1:0;
+            server_name dyn.test;
+            set $target $mapped;
+            set $copy $target;
+            proxy_pass $copy;
+        }}
+        "#,
+        addr = echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let payload = b"dynamic-tcp";
+    client.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, payload);
+    assert_eq!(echo.captured(), payload);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn tcp_stream_dynamic_proxy_pass_rejects_hostname_and_closes() {
+    let running = Running::boot(&stream_conf(
+        "server { listen 127.0.0.1:0; set $target example.com:9000; proxy_pass $target; }",
+    ))
+    .await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got.is_empty());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn udp_stream_return_uses_map_geo_and_set() {
+    let running = Running::boot(&stream_conf(
+        r#"
+        map $server_name $udp_map { default miss; udp.test udp; }
+        geo $remote_addr $udp_geo { default out; 127.0.0.0/8 local; }
+        server {
+            listen 127.0.0.1:0 udp;
+            server_name udp.test;
+            set $value "$udp_map/$udp_geo";
+            return "r:$value";
+        }
+        "#,
+    ))
+    .await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(b"ping", running.addr).await.unwrap();
+    let mut buf = [0u8; 128];
+    let (n, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"r:udp/local");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn udp_stream_dynamic_proxy_pass_uses_set_target() {
+    let echo = Echo::udp().await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; set $target {}; proxy_pass $target; }}",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let payload = b"dynamic-udp";
+    socket.send_to(payload, running.addr).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], payload);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[test]
+fn stream_map_geo_include_and_forward_variable_references_work() {
+    use super::variables::StreamVars;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("conf.d")).unwrap();
+    std::fs::write(
+        root.join("conf.d/map.conf"),
+        "hostnames;\ndefault \"inc-miss:$late\";\n*.example.com \"inc-wild:$late\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("conf.d/geo.conf"),
+        "volatile;\ndefault geo-miss;\n10.0.0.0/8 ten;\n",
+    )
+    .unwrap();
+    let conf = root.join("nginx.conf");
+    std::fs::write(
+        &conf,
+        r#"
+        events {}
+        stream {
+            map $ssl_preread_server_name $inc_map { include conf.d/map.conf; }
+            geo $remote_addr $inc_geo { include conf.d/geo.conf; }
+            server {
+                listen 127.0.0.1:9;
+                set $late LATE;
+                return "$inc_map|$inc_geo";
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let config = crate::config::load(&conf).unwrap();
+    let virt = &config.stream.specs[0].seats[0].virt;
+    let context = ReturnContext {
+        peer: "10.1.2.3:41234".parse().unwrap(),
+        local: Some("127.0.0.1:9".parse().unwrap()),
+        server_name: "include.test",
+        sni: Some("a.example.com"),
+    };
+    let mut vars = StreamVars::new(&virt.var_catalog, &context);
+    vars.bind("late", "LATE".to_string());
+    assert_eq!(vars.get("inc_map"), "inc-wild:LATE");
+    assert_eq!(vars.get("inc_geo"), "ten");
+    let other = ReturnContext {
+        sni: Some("other.test"),
+        ..context
+    };
+    let mut vars = StreamVars::new(&virt.var_catalog, &other);
+    vars.bind("late", "LATE".to_string());
+    assert_eq!(vars.get("inc_map"), "inc-miss:LATE");
 }

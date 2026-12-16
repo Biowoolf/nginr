@@ -9,14 +9,24 @@ pub fn parse_template(
     allow_captures: bool,
     known: &HashSet<String>,
 ) -> Result<Template, String> {
-    parse_template_mode(raw, allow_captures, known, false)
+    parse_template_mode(raw, allow_captures, known, false, false)
 }
 
 /// Шаблон значения `auth_request_set`. Дополнительно (и только здесь)
 /// принимает runtime-переменные upstream, которые вычисляются по
 /// auth-подзапросу. В остальных директивах они по-прежнему неизвестны.
 pub fn parse_auth_template(raw: &str, known: &HashSet<String>) -> Result<Template, String> {
-    parse_template_mode(raw, false, known, true)
+    parse_template_mode(raw, false, known, true, false)
+}
+
+/// Шаблон значения stream-директивы. Набор встроенных переменных у stream
+/// свой: HTTP-переменные (`$host`, `$uri`, `$http_*`, ...) здесь недоступны.
+pub fn parse_stream_template(
+    raw: &str,
+    allow_captures: bool,
+    known: &HashSet<String>,
+) -> Result<Template, String> {
+    parse_template_mode(raw, allow_captures, known, false, true)
 }
 
 fn parse_template_mode(
@@ -24,6 +34,7 @@ fn parse_template_mode(
     allow_captures: bool,
     known: &HashSet<String>,
     allow_auth_runtime: bool,
+    stream: bool,
 ) -> Result<Template, String> {
     let mut pieces = Vec::new();
     let mut rest = raw;
@@ -43,6 +54,7 @@ fn parse_template_mode(
                 false,
                 known,
                 allow_auth_runtime,
+                stream,
             )?;
             rest = &rest[end + 1..];
             continue;
@@ -63,6 +75,7 @@ fn parse_template_mode(
             allow_captures,
             known,
             allow_auth_runtime,
+            stream,
         )?;
         rest = &rest[end..];
     }
@@ -80,6 +93,7 @@ fn push_name(
     allow_captures: bool,
     known: &HashSet<String>,
     allow_auth_runtime: bool,
+    stream: bool,
 ) -> Result<(), String> {
     if !literal.is_empty() {
         pieces.push(Piece::Text(std::mem::take(literal)));
@@ -88,7 +102,9 @@ fn push_name(
         pieces.push(Piece::Capture(name.as_bytes()[0] - b'0'));
         return Ok(());
     }
-    if !var_known(name, known) && !(allow_auth_runtime && is_auth_runtime_var(name)) {
+    if !template_var_known(name, known, stream)
+        && !(allow_auth_runtime && is_auth_runtime_var(name))
+    {
         return Err(format!("${name}: ещё не принимается"));
     }
     pieces.push(Piece::Var(name.to_string()));
@@ -101,6 +117,33 @@ fn is_auth_runtime_var(name: &str) -> bool {
 
 pub fn var_known(name: &str, known: &HashSet<String>) -> bool {
     is_builtin(name) || known.contains(name)
+}
+
+/// Встроенные переменные stream-сессии (`ngx_stream_core_module`,
+/// `ngx_stream_ssl_preread_module`). Их ровно шесть; HTTP-каталог здесь
+/// намеренно не используется, чтобы `$host`/`$uri` не принимались в stream.
+pub fn is_stream_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "remote_addr"
+            | "remote_port"
+            | "server_addr"
+            | "server_port"
+            | "server_name"
+            | "ssl_preread_server_name"
+    )
+}
+
+pub fn stream_var_known(name: &str, known: &HashSet<String>) -> bool {
+    is_stream_builtin(name) || known.contains(name)
+}
+
+fn template_var_known(name: &str, known: &HashSet<String>, stream: bool) -> bool {
+    if stream {
+        stream_var_known(name, known)
+    } else {
+        var_known(name, known)
+    }
 }
 
 pub fn is_builtin(name: &str) -> bool {

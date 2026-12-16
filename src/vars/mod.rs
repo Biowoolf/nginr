@@ -20,11 +20,12 @@ const MAX_EXPAND: usize = 1024 * 1024;
 const MAX_URI: usize = 8 * 1024;
 const MAX_DEPTH: usize = 8;
 
+pub(crate) use eval::{select_geo, select_map};
 pub use eval::{Geo, GeoRange, Map, MapPrefixMask, MapRegex, Split, SplitArm};
 pub use log::{sanitize_log_path, AccessValues, LogEscape, LogSnapshot};
 pub use parser::{
-    compile_pattern, def_name, is_builtin, parse_auth_template, parse_share, parse_template,
-    var_known,
+    compile_pattern, def_name, is_builtin, is_stream_builtin, parse_auth_template, parse_share,
+    parse_stream_template, parse_template, stream_var_known, var_known,
 };
 pub use runtime::{FastcgiPolicy, HttpVars, OtelAttr, OtelExport, OtelUrl, Parts, Req};
 pub use script::{run_ops, Cond, Effect, FileTest, Op, ReturnTo, RewriteFlag};
