@@ -5222,6 +5222,7 @@ fn parse_cache_path(
     let mut inactive = None;
     let mut levels = Vec::new();
     let mut temp_seen = false;
+    let mut use_temp_path = true;
     for arg in &args[1..] {
         if let Some(rest) = arg.strip_prefix("keys_zone=") {
             if zone_name_text.is_some() {
@@ -5268,8 +5269,12 @@ fn parse_cache_path(
                 return Err(placed.invalid("use_temp_path повторяется"));
             }
             temp_seen = true;
-            if rest != "on" && rest != "off" {
-                return Err(placed.invalid(format!("{arg} ещё не принимается")));
+            if rest == "on" {
+                use_temp_path = true;
+            } else if rest == "off" {
+                use_temp_path = false;
+            } else {
+                return Err(placed.invalid("use_temp_path: on или off"));
             }
         } else {
             return Err(placed.invalid(format!("{arg} ещё не принимается")));
@@ -5277,9 +5282,9 @@ fn parse_cache_path(
     }
     let name = zone_name_text.ok_or_else(|| placed.invalid("proxy_cache_path: keys_zone"))?;
     let declared = declared.unwrap_or(0);
-    Ok(CacheZone::open(
-        name, declared, path, max_size, inactive, levels,
-    ))
+    let zone = CacheZone::open(name, declared, path, max_size, inactive, levels);
+    zone.set_use_temp_path(use_temp_path);
+    Ok(zone)
 }
 
 fn parse_levels(text: &str) -> Result<Vec<u8>, ()> {
@@ -6472,6 +6477,11 @@ fn build_proxy(
         .temp_path
         .clone()
         .unwrap_or_else(|| (defaults.temp_path.clone(), defaults.temp_levels.clone()));
+    // use_temp_path=on: кэш кладёт свои временные файлы записи в тот же
+    // temp-каталог, что и буферизация upstream-а.
+    if let Some(cache) = &cache {
+        cache.set_temp_dir(temp_path.clone(), temp_levels.clone());
+    }
     // ngx_http_upstream_hide_headers_hash: дефолтный nginx hide-список минус
     // proxy_pass_header, затем явные proxy_hide_header (явный hide сильнее).
     let mut hide: Vec<String> = crate::proxy::DEFAULT_HIDE_HEADERS

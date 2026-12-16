@@ -669,3 +669,71 @@ async fn stage10_large_cache_hit_streams_end_to_end() {
     let _ = dir;
 }
 
+#[tokio::test]
+async fn use_temp_path_on_publishes_streamed_entry_and_cleans_temp() {
+    let size = 2 * 1024 * 1024 + 123;
+    // Тело строго ASCII: `ask` читает ответ как String, не-ASCII байты
+    // потерялись бы при lossy-конвертации UTF-8.
+    let body: Vec<u8> = (0..size).map(|index| b'a' + (index % 26) as u8).collect();
+    let mut response =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
+            .into_bytes();
+    response.extend_from_slice(&body);
+    let mock = Mock::run(move |mut socket, hits| {
+        let response = response.clone();
+        async move {
+            if let Some((head, _)) = read_message(&mut socket).await {
+                hits.lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(head);
+                let _ = socket.write_all(&response).await;
+            }
+        }
+    })
+    .await;
+    let (dir, cache) = cache_root("cache");
+    let temp = dir.path().join("temp");
+    let temp_text = temp.display().to_string().replace('\\', "/");
+    // use_temp_path по умолчанию on: запись идёт через proxy_temp_path,
+    // в каталог кэша entry попадает одним rename по завершении записи.
+    let (running, zone) = boot_with_cache(&format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\nproxy_temp_path {temp_text} 1 2;\nproxy_cache_path {cache} keys_zone=one:2m max_size=4m;\nserver {{\nlisten 127.0.0.1:0;\nlocation / {{\nproxy_cache one;\nproxy_pass http://{};\n}}\n}}\n}}\n",
+        mock.addr
+    ))
+    .await;
+    for _ in 0..2 {
+        let response = ask(running.addr, &get_close("/use-temp")).await;
+        let split = response.find("\r\n\r\n").expect("нет заголовков ответа");
+        let head = &response[..split];
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(response.len() - split - 4, size);
+        assert_eq!(&response.as_bytes()[split + 4..], body.as_slice());
+    }
+    let hits = mock
+        .hits
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .len();
+    assert_eq!(hits, 1, "второй запрос должен был обслужить кэш");
+    let stats = zone.stats();
+    assert_eq!(stats.disk_hits, 1);
+    assert_eq!(stats.hot_inserted, 0);
+    {
+        let state = lock(&zone.state);
+        assert_eq!(state.pending, 0);
+        assert_eq!(state.entries.len(), 1);
+    }
+    let cache_dir = dir.path().join("cache");
+    let files = files_under(&cache_dir);
+    assert_eq!(files.len(), 1, "в кэше должна остаться только entry");
+    assert_hash_files(&cache_dir);
+    // temp-каталог создан proxy_temp_path и не содержит осевших tmp-файлов.
+    assert!(temp.is_dir(), "proxy_temp_path не использован");
+    assert!(
+        files_under(&temp).is_empty(),
+        "в temp-каталоге остались временные файлы"
+    );
+    running.stop().await;
+    mock.stop().await;
+}
+

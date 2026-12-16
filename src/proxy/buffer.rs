@@ -166,7 +166,7 @@ async fn ensure_dir(path: &Path) -> io::Result<()> {
 /// администратора: он может быть относительным/содержать `..`, это не
 /// пользовательский ввод. Подкаталоги уровней строятся только из случайного
 /// hex-имени, проверяются на симлинки и создаются по одному.
-async fn temp_dir(path: &Path, levels: &[usize], name: &str) -> io::Result<PathBuf> {
+pub(super) async fn temp_dir(path: &Path, levels: &[usize], name: &str) -> io::Result<PathBuf> {
     tokio::fs::create_dir_all(path).await?;
     let mut dir = tokio::fs::canonicalize(path).await?;
     let meta = tokio::fs::symlink_metadata(&dir).await?;

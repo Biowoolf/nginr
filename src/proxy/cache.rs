@@ -43,6 +43,15 @@ pub struct CacheZone {
     pub(super) max_size: Option<u64>,
     pub(super) inactive: Option<Duration>,
     pub(super) levels: Vec<u8>,
+    /// `use_temp_path`: временные файлы записи создаются в temp-каталоге
+    /// (поведение nginx, включено по умолчанию), а не рядом с cache-файлом.
+    /// Выставляется парсером `proxy_cache_path` до запуска сервера.
+    pub(super) use_temp_path: AtomicBool,
+    /// Temp-каталог и уровни для `use_temp_path=on`. Задаются из
+    /// `proxy_temp_path` в `build_proxy`; пока не заданы (или zone создана
+    /// напрямую в тестах), используется `default_temp_path()` с уровнями
+    /// `[1, 2]`.
+    pub(super) temp_dir: Mutex<Option<(PathBuf, Vec<usize>)>>,
     pub(super) state: Mutex<CacheState>,
     pub(super) ready: tokio::sync::OnceCell<()>,
     /// Поколение таблицы lock-ов и записей кэша. Ожидающие
@@ -330,6 +339,8 @@ impl CacheZone {
             max_size,
             inactive,
             levels,
+            use_temp_path: AtomicBool::new(true),
+            temp_dir: Mutex::new(None),
             state: Mutex::new(CacheState::default()),
             ready: tokio::sync::OnceCell::new(),
             lock_changed: tokio::sync::watch::channel(0u64).0,
@@ -338,6 +349,26 @@ impl CacheZone {
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Включить/выключить temp-каталог для записи (`use_temp_path` из
+    /// `proxy_cache_path`). Вызывается парсером до начала работы сервера.
+    pub(crate) fn set_use_temp_path(&self, on: bool) {
+        self.use_temp_path.store(on, Ordering::Relaxed);
+    }
+
+    /// Задать temp-каталог и уровни для `use_temp_path=on` — значения
+    /// `proxy_temp_path` из `build_proxy`.
+    pub(crate) fn set_temp_dir(&self, path: PathBuf, levels: Vec<usize>) {
+        *lock(&self.temp_dir) = Some((path, levels));
+    }
+
+    /// Temp-каталог для записи: настроенный или дефолтный
+    /// (`default_temp_path()`, уровни `[1, 2]`).
+    pub(super) fn temp_dir_config(&self) -> (PathBuf, Vec<usize>) {
+        lock(&self.temp_dir)
+            .clone()
+            .unwrap_or_else(|| (default_temp_path(), vec![1, 2]))
     }
 
     /// Разбудить ожидающих lock: изменился состав заполняющих или в кэше
@@ -1348,6 +1379,21 @@ pub(super) async fn prepare_stream_store(setup: StreamSetup) -> io::Result<Strea
         return Err(io::Error::other("у cache-файла нет родителя"));
     };
     tokio::fs::create_dir_all(parent).await?;
+    // use_temp_path=on: временный файл создаётся в temp-каталоге
+    // (поведение nginx), в каталог кэша он попадает одним rename по
+    // завершении записи. Уровни строятся из hex-имени cache-файла.
+    let tmp = if zone.use_temp_path.load(Ordering::Relaxed) {
+        let Some(hash) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(io::Error::other("имя cache-файла не разобрано"));
+        };
+        let Some(name) = tmp.file_name() else {
+            return Err(io::Error::other("имя tmp-файла не разобрано"));
+        };
+        let (base, levels) = zone.temp_dir_config();
+        temp_dir(&base, &levels, hash).await?.join(name)
+    } else {
+        tmp
+    };
     let mut file = match tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1511,7 +1557,7 @@ pub(super) async fn run_stream_store_inner(
         return (StreamStoreOutcome::Error("io"), Some(store.written));
     }
     store.file.take();
-    if rename_over(&store.tmp, &store.path).await.is_err() {
+    if publish_entry(&store.tmp, &store.path).await.is_err() {
         return (StreamStoreOutcome::Error("io"), Some(store.written));
     }
     store.tmp_active = false;
@@ -2237,15 +2283,26 @@ impl CacheZone {
         // Уникальный временный файл: два одновременных store одного ключа не
         // должны писать в один и тот же tmp и портить друг другу запись.
         let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = parent.join(format!(".{hash}.{}.{serial}.tmp", std::process::id()));
-        if !tmp.starts_with(&self.path) {
+        let name = format!(".{hash}.{}.{serial}.tmp", std::process::id());
+        // use_temp_path=on: tmp пишется в temp-каталог (поведение nginx),
+        // entry публикуется rename'ом в каталог кэша в конце записи.
+        let tmp = if self.use_temp_path.load(Ordering::Relaxed) {
+            let (base, levels) = self.temp_dir_config();
+            temp_dir(&base, &levels, &hash)
+                .await
+                .map_err(|_| "io")?
+                .join(&name)
+        } else {
+            parent.join(&name)
+        };
+        if !self.use_temp_path.load(Ordering::Relaxed) && !tmp.starts_with(&self.path) {
             return Err("encode");
         }
         if tokio::fs::write(&tmp, entry.as_ref()).await.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err("io");
         }
-        if rename_over(&tmp, &path).await.is_err() {
+        if publish_entry(&tmp, &path).await.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err("io");
         }
@@ -2567,6 +2624,53 @@ pub(super) async fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
             tokio::fs::rename(from, to).await
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Опубликовать временный файл как cache-entry: обычный rename, а если он
+/// не сработал из-за разных ФС (`use_temp_path=on` и temp-каталог на другом
+/// томе) — копирование в скрытый staging-файл рядом с записью и rename его
+/// на место. Entry становится видимой только после успешного rename внутри
+/// каталога кэша.
+pub(super) async fn publish_entry(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_over(from, to).await {
+        Ok(()) => Ok(()),
+        Err(error) if is_cross_device(&error) => {
+            let Some(parent) = to.parent() else {
+                return Err(error);
+            };
+            let Some(stem) = to.file_name().and_then(|name| name.to_str()) else {
+                return Err(error);
+            };
+            let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let staging = parent.join(format!(
+                ".{stem}.{}.{serial}.staging.tmp",
+                std::process::id()
+            ));
+            if let Err(error) = tokio::fs::copy(from, &staging).await {
+                let _ = tokio::fs::remove_file(&staging).await;
+                return Err(error);
+            }
+            if let Err(error) = rename_over(&staging, to).await {
+                let _ = tokio::fs::remove_file(&staging).await;
+                return Err(error);
+            }
+            let _ = tokio::fs::remove_file(from).await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Переименование не удалось из-за разных ФС: rename такой пары не починит,
+/// нужен fallback через копирование.
+fn is_cross_device(error: &io::Error) -> bool {
+    let code = error.raw_os_error();
+    // Windows: ERROR_NOT_SAME_DEVICE (17); Unix: EXDEV (18).
+    if cfg!(windows) {
+        matches!(code, Some(16) | Some(17))
+    } else {
+        code == Some(18)
     }
 }
 
