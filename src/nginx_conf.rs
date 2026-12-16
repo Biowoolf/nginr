@@ -22,8 +22,8 @@ use crate::extra::{
     XsltParam,
 };
 use crate::mail::{
-    AuthHttpHeader, Door as MailDoor, Protocol as MailProtocol, Runtime as MailRuntime, Session,
-    StartTls,
+    AuthEndpoint, AuthHttpHeader, Door as MailDoor, Protocol as MailProtocol,
+    Runtime as MailRuntime, Session, StartTls,
 };
 use crate::proxy::{
     Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, HostTarget, MirrorTo, Peer, Proxy,
@@ -5057,7 +5057,11 @@ fn apply_proxy(
             if draft.resolver_here {
                 return Err(placed.invalid("resolver: директива уже задана на этом уровне"));
             }
-            draft.resolver_spec = Some(parse_resolver(args, placed)?);
+            draft.resolver_spec = if resolver_is_off(args) {
+                None
+            } else {
+                Some(parse_resolver(args, placed)?)
+            };
             draft.resolver_here = true;
         }
         "resolver_timeout" => {
@@ -5847,6 +5851,7 @@ fn parse_upstream(
     let mut specs = Vec::new();
     let mut resolver_spec: Option<ResolverSpec> = None;
     let mut resolver_timeout: Option<Duration> = None;
+    let mut resolver_off = false;
     let mut keepalive = 0u32;
     let mut keepalive_set = false;
     let mut keepalive_timeout = None;
@@ -5864,10 +5869,14 @@ fn parse_upstream(
                 if !http_context {
                     return Err(placed.invalid("resolver допустим только в http upstream"));
                 }
-                if resolver_spec.is_some() {
+                if resolver_spec.is_some() || resolver_off {
                     return Err(placed.invalid("resolver повторяется"));
                 }
-                resolver_spec = Some(parse_resolver(args, &placed)?);
+                if resolver_is_off(args) {
+                    resolver_off = true;
+                } else {
+                    resolver_spec = Some(parse_resolver(args, &placed)?);
+                }
             }
             Stmt::Dir { name, args, .. } if name == "resolver_timeout" => {
                 if !http_context {
@@ -5949,6 +5958,7 @@ fn parse_upstream(
     // of the resolver used by this upstream's dynamic peers.
     let resolver: Option<Arc<crate::dns::Resolver>> = if http_context {
         match (&resolver_spec, resolver_timeout, inherited_resolver) {
+            _ if resolver_off => None,
             (Some(spec), local_timeout, _) => Some(Arc::new(crate::dns::Resolver::new(
                 crate::dns::ResolverConfig {
                     nameservers: spec.nameservers.clone(),
@@ -6487,6 +6497,11 @@ fn numeric_socket_with_port(text: &str, default_port: u16) -> Result<SocketAddr,
 }
 
 const RESOLVER_MAX_TIME_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// `resolver off;` disables an inherited resolver (nginx 1.27.3+).
+fn resolver_is_off(args: &[String]) -> bool {
+    args.len() == 1 && args[0] == "off"
+}
 
 fn parse_resolver(args: &[String], placed: &Placed) -> Result<ResolverSpec, ConfigError> {
     if args.is_empty() {
@@ -11543,8 +11558,13 @@ fn build_stream_tls(
 
 #[derive(Clone)]
 struct MailAuth {
-    addr: SocketAddr,
+    /// Authority for the `Host:` header, exactly as written in the URL.
     host: String,
+    port: u16,
+    /// Hostname when the authority is not an IP literal (or `localhost`).
+    name: Option<String>,
+    /// Numeric target, or the legacy loopback alias `localhost`.
+    ip: Option<IpAddr>,
     path: String,
 }
 
@@ -11577,6 +11597,15 @@ struct MailDraft {
     pop3_capabilities_here: bool,
     imap_capabilities: Option<Vec<String>>,
     imap_capabilities_here: bool,
+    /// Effective mail/server `resolver` settings and the committed async
+    /// resolver instance. As in the http contexts, a local `resolver` or
+    /// `resolver_timeout` rebuilds the instance; otherwise the parent's
+    /// instance (and its cache) is inherited.
+    resolver_spec: Option<ResolverSpec>,
+    resolver_timeout: Duration,
+    resolver_here: bool,
+    resolver_timeout_here: bool,
+    resolver: Option<Arc<crate::dns::Resolver>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -11629,6 +11658,11 @@ fn fresh_mail() -> MailDraft {
         pop3_capabilities_here: false,
         imap_capabilities: None,
         imap_capabilities_here: false,
+        resolver_spec: None,
+        resolver_timeout: Duration::from_secs(30),
+        resolver_here: false,
+        resolver_timeout_here: false,
+        resolver: None,
     }
 }
 
@@ -11646,8 +11680,31 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.smtp_capabilities_here = false;
     child.pop3_capabilities_here = false;
     child.imap_capabilities_here = false;
+    child.resolver_here = false;
+    child.resolver_timeout_here = false;
     child.proxy_tls.seen.clear();
     child
+}
+
+impl MailDraft {
+    /// Build the async resolver for this context when `resolver` or
+    /// `resolver_timeout` was set here. Without a local override the inherited
+    /// instance (and its shared cache) is kept.
+    fn commit_resolver(&mut self) {
+        if !(self.resolver_here || self.resolver_timeout_here) {
+            return;
+        }
+        self.resolver = self.resolver_spec.as_ref().map(|spec| {
+            Arc::new(crate::dns::Resolver::new(crate::dns::ResolverConfig {
+                nameservers: spec.nameservers.clone(),
+                timeout: self.resolver_timeout,
+                ipv6: spec.ipv6,
+                ipv4: spec.ipv4,
+                valid: spec.valid,
+                cache_capacity: crate::dns::ResolverConfig::DEFAULT_CACHE_CAPACITY,
+            }))
+        });
+    }
 }
 
 fn is_mail_directive(name: &str) -> bool {
@@ -11703,8 +11760,6 @@ fn mail_unready(name: &str) -> bool {
             | "proxy_protocol"
             | "proxy_smtp_auth"
             | "xclient"
-            | "resolver"
-            | "resolver_timeout"
             | "set_real_ip_from"
     )
 }
@@ -11859,6 +11914,8 @@ fn mail_setting(name: &str) -> bool {
             | "smtp_capabilities"
             | "pop3_capabilities"
             | "imap_capabilities"
+            | "resolver"
+            | "resolver_timeout"
     )
 }
 
@@ -11955,6 +12012,26 @@ fn apply_mail(
             placed,
             name,
         ),
+        "resolver" => {
+            if draft.resolver_here {
+                return Err(placed.invalid("resolver: директива уже задана на этом уровне"));
+            }
+            draft.resolver_spec = if resolver_is_off(args) {
+                None
+            } else {
+                Some(parse_resolver(args, placed)?)
+            };
+            draft.resolver_here = true;
+            Ok(())
+        }
+        "resolver_timeout" => {
+            if draft.resolver_timeout_here {
+                return Err(placed.invalid("resolver_timeout: директива уже задана на этом уровне"));
+            }
+            draft.resolver_timeout = parse_resolver_timeout(args, placed)?;
+            draft.resolver_timeout_here = true;
+            Ok(())
+        }
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
 }
@@ -12065,15 +12142,26 @@ fn parse_auth_http(args: &[String], placed: &Placed) -> Result<MailAuth, ConfigE
     {
         return Err(placed.invalid("auth_http: путь"));
     }
-    let (ip, port, host) = parse_auth_host(host_port, placed)?;
+    let (ip, name, port, host) = parse_auth_host(host_port, placed)?;
     Ok(MailAuth {
-        addr: SocketAddr::new(ip, port),
         host,
+        port,
+        name,
+        ip,
         path,
     })
 }
 
-fn parse_auth_host(host_port: &str, placed: &Placed) -> Result<(IpAddr, u16, String), ConfigError> {
+/// Split an `auth_http` authority into an optional numeric IP, an optional
+/// hostname, the port and the text used for the `Host:` header. A plain
+/// `localhost` keeps the project-wide legacy meaning of 127.0.0.1 (no DNS
+/// query); every other hostname is resolved later (through the async DNS core
+/// when a mail/server `resolver` is configured, otherwise once through the OS
+/// at configuration time). IPv6 literals require brackets.
+fn parse_auth_host(
+    host_port: &str,
+    placed: &Placed,
+) -> Result<(Option<IpAddr>, Option<String>, u16, String), ConfigError> {
     if let Some(rest) = host_port.strip_prefix('[') {
         let Some((ip_text, after)) = rest.split_once(']') else {
             return Err(placed.invalid("auth_http: адрес"));
@@ -12085,19 +12173,35 @@ fn parse_auth_host(host_port: &str, placed: &Placed) -> Result<(IpAddr, u16, Str
             return Err(placed.invalid("auth_http: порт"));
         };
         let port = auth_port(port_text, placed)?;
-        return Ok((ip, port, format!("[{ip}]:{port}")));
+        return Ok((Some(ip), None, port, format!("[{ip}]:{port}")));
     }
     if host_port.matches(':').count() != 1 {
         return Err(placed.invalid("auth_http: адрес"));
     }
-    let Some((ip_text, port_text)) = host_port.rsplit_once(':') else {
+    let Some((host_text, port_text)) = host_port.rsplit_once(':') else {
         return Err(placed.invalid("auth_http: порт"));
     };
-    let ip: IpAddr = ip_text
-        .parse()
-        .map_err(|_| placed.invalid("auth_http: адрес"))?;
     let port = auth_port(port_text, placed)?;
-    Ok((ip, port, format!("{ip}:{port}")))
+    if let Ok(ip) = host_text.parse::<IpAddr>() {
+        return Ok((Some(ip), None, port, format!("{ip}:{port}")));
+    }
+    if host_text.eq_ignore_ascii_case("localhost") {
+        return Ok((
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            None,
+            port,
+            format!("{host_text}:{port}"),
+        ));
+    }
+    if !valid_dns_host(host_text) {
+        return Err(placed.invalid("auth_http: адрес"));
+    }
+    Ok((
+        None,
+        Some(host_text.to_string()),
+        port,
+        format!("{host_text}:{port}"),
+    ))
 }
 
 fn auth_port(text: &str, placed: &Placed) -> Result<u16, ConfigError> {
@@ -12141,6 +12245,7 @@ fn parse_mail(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<MailRun
             other => return Err(reject(other)),
         }
     }
+    draft.commit_resolver();
     let mut doors = Vec::new();
     for stmt in body {
         if let Stmt::Block {
@@ -12224,6 +12329,7 @@ fn parse_mail_server(
             other => return Err(reject(other)),
         }
     }
+    draft.commit_resolver();
     if listens.is_empty() {
         return Err(server_at.invalid("нет listen"));
     }
@@ -12282,6 +12388,7 @@ fn finish_mail_session(
     let Some(auth) = &draft.auth else {
         return Err(placed.invalid("нет auth_http"));
     };
+    let auth_endpoint = finish_mail_auth(auth, draft.resolver.as_ref(), placed)?;
     let starttls = draft.starttls.unwrap_or(StartTls::Off);
     let configured_capabilities = match protocol {
         MailProtocol::Smtp => draft.smtp_capabilities.clone(),
@@ -12378,8 +12485,7 @@ fn finish_mail_session(
     };
     Ok(Session {
         protocol,
-        auth_addr: auth.addr,
-        auth_host: auth.host.clone(),
+        auth: auth_endpoint,
         auth_path: auth.path.clone(),
         auth_timeout: draft
             .auth_timeout
@@ -12400,6 +12506,47 @@ fn finish_mail_session(
         auth_http_headers: draft.auth_headers.clone(),
         auth_http_pass_client_cert: draft.auth_pass_client_cert.unwrap_or(false),
     })
+}
+
+/// Build the `auth_http` target for one mail server. Literal IPs and the
+/// legacy `localhost` alias never query DNS. A hostname uses the asynchronous
+/// resolver when one is effective for this server (no OS lookup happens at
+/// configuration time); without a `resolver` the startup OS resolution is
+/// kept, collecting every address (IPv4 first) for rotation/fallback.
+fn finish_mail_auth(
+    auth: &MailAuth,
+    resolver: Option<&Arc<crate::dns::Resolver>>,
+    placed: &Placed,
+) -> Result<AuthEndpoint, ConfigError> {
+    if let Some(ip) = auth.ip {
+        let mut endpoint = AuthEndpoint::literal(auth.host.clone(), auth.port, ip);
+        // Keep the effective configuration visible, even though a literal
+        // target never consults the resolver.
+        endpoint.resolver = resolver.cloned();
+        return Ok(endpoint);
+    }
+    let Some(name) = auth.name.as_ref() else {
+        return Err(placed.invalid("auth_http: адрес"));
+    };
+    if let Some(resolver) = resolver {
+        return Ok(AuthEndpoint::dynamic(
+            auth.host.clone(),
+            auth.port,
+            name.clone(),
+            Arc::clone(resolver),
+        ));
+    }
+    let addrs = os_resolve_host(name, auth.port)
+        .map_err(|err| placed.invalid(format!("auth_http: не удалось разрешить {name}: {err}")))?;
+    if addrs.is_empty() {
+        return Err(placed.invalid(format!("auth_http: имя {name} не разрешается в адрес")));
+    }
+    Ok(AuthEndpoint::static_host(
+        auth.host.clone(),
+        auth.port,
+        name.clone(),
+        addrs,
+    ))
 }
 
 fn parse_mail_server_name(args: &[String], placed: &Placed) -> Result<String, ConfigError> {
@@ -19645,6 +19792,36 @@ mod tests {
             server_own.resolver.as_ref().unwrap().config().timeout,
             Duration::from_secs(4)
         );
+    }
+
+    #[test]
+    fn resolver_off_disables_inherited_http_resolver_and_upstream_override() {
+        let config = text_config(
+            "events {} http { \
+             resolver 127.0.0.1:5301; resolver_timeout 4s; \
+             upstream u { server 127.0.0.1:9; } \
+             server { listen 127.0.0.1:0; \
+               location /inherit { proxy_pass http://127.0.0.1:9; } \
+               location /off { resolver off; proxy_pass http://127.0.0.1:9; } \
+             } \
+             }",
+        )
+        .unwrap();
+        let inherit = config.sites[0].locations[0].proxy.as_ref().unwrap();
+        let off = config.sites[0].locations[1].proxy.as_ref().unwrap();
+        assert!(inherit.resolver.is_some());
+        assert!(
+            off.resolver.is_none(),
+            "resolver off clears the inherited instance"
+        );
+
+        for text in [
+            "events {} http { resolver 127.0.0.1; server { listen 127.0.0.1:0; location / { resolver off; resolver 127.0.0.2; proxy_pass http://127.0.0.1:9; } } }",
+            "events {} http { resolver 127.0.0.1; upstream u { resolver off; server dynamic.invalid:8080 resolve; } server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+            "events {} http { resolver 127.0.0.1; upstream u { resolver off; resolver 127.0.0.2; server 127.0.0.1:9; } server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        ] {
+            assert!(text_config(text).is_err(), "{text}");
+        }
     }
 
     #[test]

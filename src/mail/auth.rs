@@ -44,6 +44,56 @@ pub(super) struct Attempt {
     pub(super) client_cert_pem: Option<Vec<u8>>,
 }
 
+enum LookupFailure {
+    Cancel,
+    Timeout,
+    Resolve,
+}
+
+impl AuthEndpoint {
+    /// Addresses to try for one authentication attempt. A hostname with a
+    /// configured mail `resolver` is looked up through the asynchronous DNS
+    /// core (which owns the TTL/negative cache and single-flight coalescing);
+    /// literal targets and the startup OS resolution never query DNS here.
+    async fn addresses(
+        &self,
+        deadline: tokio::time::Instant,
+        shutdown: &CancellationToken,
+    ) -> Result<Vec<SocketAddr>, LookupFailure> {
+        let (Some(name), Some(resolver)) = (&self.name, &self.resolver) else {
+            return Ok(self.static_addrs.clone());
+        };
+        let lookup = async {
+            // The combined A/AAAA lookup future is large; keep it behind a
+            // pointer so it does not enlarge every mail session future.
+            match Box::pin(resolver.resolve(name)).await {
+                Ok(ips) => Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, self.port))
+                    .collect()),
+                Err(crate::dns::ResolveError::Timeout) => Err(LookupFailure::Timeout),
+                Err(_) => Err(LookupFailure::Resolve),
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => Err(LookupFailure::Cancel),
+            result = timeout_at(deadline, lookup) => match result {
+                Err(_) => Err(LookupFailure::Timeout),
+                Ok(result) => result,
+            }
+        }
+    }
+
+    /// Starting index for a freshly resolved (or static) address set; rotates
+    /// the first address tried between authentication attempts.
+    fn next_start(&self, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        self.cursor.fetch_add(1, Ordering::Relaxed) % len
+    }
+}
+
 pub(super) async fn auth_exchange(
     session: &Session,
     peer: SocketAddr,
@@ -60,15 +110,32 @@ pub(super) async fn auth_exchange(
         return AuthOutcome::failure("invalid");
     };
     let deadline = tokio::time::Instant::now() + session.auth_timeout;
-    let mut stream = tokio::select! {
-        () = shutdown.cancelled() => return AuthOutcome::failure("cancel"),
-        result = timeout_at(deadline, TcpStream::connect(session.auth_addr)) => {
-            match result {
-                Err(_) => return AuthOutcome::failure("timeout"),
-                Ok(Err(_)) => return AuthOutcome::failure("connect"),
-                Ok(Ok(stream)) => stream,
+    let addrs = match session.auth.addresses(deadline, shutdown).await {
+        Ok(addrs) if !addrs.is_empty() => addrs,
+        Ok(_) => return AuthOutcome::failure("resolve"),
+        Err(LookupFailure::Cancel) => return AuthOutcome::failure("cancel"),
+        Err(LookupFailure::Timeout) => return AuthOutcome::failure("timeout"),
+        Err(LookupFailure::Resolve) => return AuthOutcome::failure("resolve"),
+    };
+    let start = session.auth.next_start(addrs.len());
+    let mut connected = None;
+    for offset in 0..addrs.len() {
+        let addr = addrs[(start + offset) % addrs.len()];
+        let stream = tokio::select! {
+            () = shutdown.cancelled() => return AuthOutcome::failure("cancel"),
+            result = timeout_at(deadline, TcpStream::connect(addr)) => {
+                match result {
+                    Err(_) => return AuthOutcome::failure("timeout"),
+                    Ok(Err(_)) => continue,
+                    Ok(Ok(stream)) => stream,
+                }
             }
-        }
+        };
+        connected = Some(stream);
+        break;
+    }
+    let Some(mut stream) = connected else {
+        return AuthOutcome::failure("connect");
     };
     crate::http::disable_nagle(&stream);
     match timeout_at(deadline, stream.write_all(&request)).await {
@@ -120,7 +187,7 @@ pub(super) fn auth_request(
     }
     let mut out = Vec::new();
     push_line(&mut out, &format!("GET {} HTTP/1.1", session.auth_path));
-    push_line(&mut out, &format!("Host: {}", session.auth_host));
+    push_line(&mut out, &format!("Host: {}", session.auth.host));
     push_line(&mut out, &format!("Auth-Method: {}", attempt.method));
     push_line(&mut out, &format!("Auth-User: {}", attempt.user));
     push_line(&mut out, &format!("Auth-Pass: {}", attempt.pass));

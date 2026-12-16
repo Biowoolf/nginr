@@ -1,6 +1,6 @@
 # nginr
 
-Сервер на Rust с поведением открытого nginx. Это не перенос кода nginx. HTTP, TLS и HTTP/2 берутся из библиотек. Своими остаются конфиг, маршруты, прокси, лимиты и проверки путей. Открытый набор этапов 1–18 реализован; оптимизации итераций 1–8 и финальный release `nginr-bench:iter53` описаны в [журнале оптимизаций](optimization-log.md). Трассировка критичных операций TRACE-001 реализована; полное покрытие открытого nginx не заявлено — см. [NGINX gap plan](nginx-gap-plan.md).
+Сервер на Rust с поведением открытого nginx. Это не перенос кода nginx. HTTP, TLS и HTTP/2 берутся из библиотек. Своими остаются конфиг, маршруты, прокси, лимиты и проверки путей. Открытый набор этапов 1–18 реализован; оптимизации итераций 1–8 и финальный release `nginr-bench:iter54` описаны в [журнале оптимизаций](optimization-log.md). Трассировка критичных операций TRACE-001 реализована; полное покрытие открытого nginx не заявлено — см. [NGINX gap plan](nginx-gap-plan.md).
 
 Две части описания продукта. [Руководство](user.md) — как запустить и какой конфиг уже работает. [Техническое описание](architecture.md) — схемы запуска, запроса и разбора, модули и функции.
 
@@ -32,6 +32,7 @@
 22. [Детерминированные архивы tar.gz/zip](../packaging/tar/README.md) — `scripts/build-archives.py`, раскладка, проверки и границы D1/D3
 23. [PHP-FPM: фактическая проверка совместимости](php-fpm-status.md) — реальный PHP 8.3.37, **ROUTE-03 исправлен; P1-блокеры (stock `fastcgi_params`, include, Unix, direct hostname) исправлены — SMOKE OK 71 PASS**; типовой PHP работает TCP+Unix, остаются только P2/особые ограничения; [harness tests/php_fpm/README.md](../tests/php_fpm/README.md)
 24. [TRACE-PERF-01: методология и phase1-отчёт](trace-perf-report.md) — prior clean numbers iter25, план 5×30s A/B, heap/soak, acceptance; smoke iter41 mechanics valid=false (host_not_quiet), числа не доказательство; [harness](trace-perf-report.md) — фаза 1, задача остаётся open
+25. [P2-04: оставшиеся mail-контракты — M1–M8](p2-04-remaining-contracts.md) — декомпозиция realip/XCLIENT/auth methods/backend-диалога; mail resolver P2-04i уже реализован отдельно, документ — планирование оставшегося объёма
 
 ## Компоненты
 

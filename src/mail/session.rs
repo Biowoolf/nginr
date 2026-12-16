@@ -95,10 +95,73 @@ pub struct AuthHttpHeader {
     pub value: String,
 }
 
+/// Effective `auth_http` target of one mail server.
+///
+/// `host` is the authority used in the `Host:` header (as written in the URL)
+/// and `port` is the TCP port. A non-literal hostname keeps its `name`:
+/// without a `resolver` directive `static_addrs` was resolved once through the
+/// OS at configuration time (like nginx's `auth_http` URL parsing); with a
+/// mail/server `resolver` every authentication attempt resolves `name` through
+/// the asynchronous DNS core (TTL, negative cache and single-flight coalescing
+/// live there), so no OS lookup happens at configuration time.
+pub struct AuthEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub name: Option<String>,
+    pub static_addrs: Vec<SocketAddr>,
+    pub(crate) resolver: Option<Arc<crate::dns::Resolver>>,
+    /// Round-robin start offset over the current address set.
+    pub(crate) cursor: AtomicUsize,
+}
+
+impl AuthEndpoint {
+    pub(crate) fn literal(host: String, port: u16, ip: IpAddr) -> Self {
+        Self {
+            host,
+            port,
+            name: None,
+            static_addrs: vec![SocketAddr::new(ip, port)],
+            resolver: None,
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn static_host(
+        host: String,
+        port: u16,
+        name: String,
+        static_addrs: Vec<SocketAddr>,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            name: Some(name),
+            static_addrs,
+            resolver: None,
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn dynamic(
+        host: String,
+        port: u16,
+        name: String,
+        resolver: Arc<crate::dns::Resolver>,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            name: Some(name),
+            static_addrs: Vec::new(),
+            resolver: Some(resolver),
+            cursor: AtomicUsize::new(0),
+        }
+    }
+}
+
 pub struct Session {
     pub protocol: Protocol,
-    pub auth_addr: SocketAddr,
-    pub auth_host: String,
+    pub auth: AuthEndpoint,
     pub auth_path: String,
     pub auth_timeout: Duration,
     pub command_timeout: Duration,
@@ -129,7 +192,9 @@ impl std::fmt::Debug for Session {
         formatter
             .debug_struct("Session")
             .field("protocol", &self.protocol)
-            .field("auth_addr", &self.auth_addr)
+            .field("auth_host", &self.auth.host)
+            .field("auth_port", &self.auth.port)
+            .field("auth_dynamic", &self.auth.resolver.is_some())
             .field("starttls", &self.starttls)
             .field("tls", &self.tls.is_some())
             .field("client_auth", &self.client_auth)

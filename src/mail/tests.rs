@@ -708,8 +708,11 @@ async fn trace_mail_session_children_are_safe() {
     let lab = Lab::open("OK").await;
     let session = Arc::new(Session {
         protocol: Protocol::Imap,
-        auth_addr: lab.auth_addr,
-        auth_host: "auth.local".into(),
+        auth: AuthEndpoint::literal(
+            "auth.local".into(),
+            lab.auth_addr.port(),
+            lab.auth_addr.ip(),
+        ),
         auth_path: "/auth".into(),
         auth_timeout: Duration::from_secs(2),
         command_timeout: Duration::from_secs(2),
@@ -3602,4 +3605,839 @@ async fn mail_auth_http_pass_client_cert_works_after_starttls_handshake() {
     assert_eq!(percent_decode(cert), expected_pem.into_bytes());
     running.stop().await;
     lab.shutdown().await;
+}
+
+// ---------- mail `resolver` / `resolver_timeout` and auth_http hostnames ----------
+
+fn mail_auth_url_conf(protocol: &str, url: &str, extra: &str) -> String {
+    format!(
+        "events {{ worker_connections 64; }}\n\
+         mail {{\n\
+           server {{\n\
+             listen 127.0.0.1:0;\n\
+             protocol {protocol};\n\
+             timeout 5s;\n\
+             proxy_timeout 5s;\n\
+             auth_http_timeout 5s;\n\
+             auth_http {url};\n\
+             {extra}\n\
+           }}\n\
+         }}\n"
+    )
+}
+
+#[test]
+fn mail_resolver_defaults_inherit_override_off_and_options() {
+    let text = "events { worker_connections 32; }\n\
+        mail {\n\
+          resolver 127.0.0.1:5301 valid=11s ipv6=off;\n\
+          resolver_timeout 4s;\n\
+          auth_http http://localhost.:8080/auth;\n\
+          server { listen 127.0.0.1:10; protocol imap; }\n\
+          server { listen 127.0.0.1:11; protocol imap; }\n\
+          server { listen 127.0.0.1:12; protocol imap; resolver_timeout 2s; }\n\
+          server { listen 127.0.0.1:13; protocol imap; resolver 127.0.0.2:5302; }\n\
+          server { listen 127.0.0.1:14; protocol imap; resolver off; }\n\
+        }\n";
+    let config = load_ok(text);
+    let doors = &config.mail.doors;
+    let first = &doors[0].session;
+    let second = &doors[1].session;
+    let timeout_only = &doors[2].session;
+    let replaced = &doors[3].session;
+    let disabled = &doors[4].session;
+
+    let base = first
+        .auth
+        .resolver
+        .as_ref()
+        .expect("mail-level resolver is inherited");
+    assert!(
+        Arc::ptr_eq(base, second.auth.resolver.as_ref().unwrap()),
+        "servers without local resolver/resolver_timeout share the parent instance and cache"
+    );
+    assert_eq!(
+        base.config().nameservers,
+        vec!["127.0.0.1:5301".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(base.config().timeout, Duration::from_secs(4));
+    assert_eq!(base.config().valid, Some(Duration::from_secs(11)));
+    assert!(base.config().ipv4);
+    assert!(!base.config().ipv6);
+    assert_eq!(first.auth.name.as_deref(), Some("localhost."));
+    assert!(
+        first.auth.static_addrs.is_empty(),
+        "with a resolver the hostname is not resolved by the OS at config load"
+    );
+    assert_eq!(first.auth.host, "localhost.:8080");
+    assert_eq!(first.auth.port, 8080);
+
+    let longer = timeout_only.auth.resolver.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(base, longer));
+    assert_eq!(longer.config().nameservers, base.config().nameservers);
+    assert_eq!(longer.config().timeout, Duration::from_secs(2));
+    assert_eq!(longer.config().valid, Some(Duration::from_secs(11)));
+    assert!(!longer.config().ipv6);
+    assert!(timeout_only.auth.static_addrs.is_empty());
+
+    let own = replaced.auth.resolver.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(base, own));
+    assert_eq!(
+        own.config().nameservers,
+        vec!["127.0.0.2:5302".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(
+        own.config().timeout,
+        Duration::from_secs(4),
+        "resolver replaces its whole option set but resolver_timeout is inherited separately"
+    );
+    assert_eq!(own.config().valid, None);
+    assert!(own.config().ipv4 && own.config().ipv6);
+    assert!(replaced.auth.static_addrs.is_empty());
+
+    assert!(disabled.auth.resolver.is_none(), "`resolver off` resets it");
+    assert_eq!(disabled.auth.name.as_deref(), Some("localhost."));
+    assert!(
+        !disabled.auth.static_addrs.is_empty(),
+        "without an effective resolver the legacy startup OS resolution is kept"
+    );
+    assert!(disabled
+        .auth
+        .static_addrs
+        .iter()
+        .all(|addr| addr.port() == 8080));
+}
+
+#[test]
+fn mail_resolver_rejects_invalid_duplicates_and_wrong_contexts() {
+    let invalid = [
+        ("resolver;", "resolver"),
+        ("resolver 300.1.1.1;", "resolver"),
+        ("resolver valid=30s;", "resolver"),
+        ("resolver 127.0.0.1 valid=nope;", "resolver"),
+        ("resolver 127.0.0.1 valid=1s valid=2s;", "resolver"),
+        ("resolver 127.0.0.1 ipv6=maybe;", "resolver"),
+        ("resolver 127.0.0.1 ipv4=off ipv6=off;", "resolver"),
+        ("resolver 127.0.0.1 status_zone=zone;", "status_zone"),
+        ("resolver 127.0.0.1 foo=bar;", "resolver"),
+        ("resolver off 127.0.0.1;", "resolver"),
+        ("resolver 127.0.0.1; resolver 127.0.0.2;", "resolver"),
+        ("resolver_timeout 0;", "resolver_timeout"),
+        ("resolver_timeout 0ms;", "resolver_timeout"),
+        ("resolver_timeout bogus;", "resolver_timeout"),
+        ("resolver_timeout;", "один аргумент"),
+        ("resolver_timeout 1s 2s;", "один аргумент"),
+        (
+            "resolver_timeout 1s; resolver_timeout 2s;",
+            "resolver_timeout",
+        ),
+    ];
+    for (body, expected) in invalid {
+        let at_mail = format!(
+            "events {{ worker_connections 8; }} mail {{ auth_http http://127.0.0.1:9/a; {body} server {{ listen 127.0.0.1:9; protocol imap; }} }}\n"
+        );
+        let error = load_err(&at_mail);
+        assert!(error.contains(expected), "mail {body} -> {error}");
+        assert!(
+            !error.contains("ещё не принимается"),
+            "mail {body} -> {error}"
+        );
+
+        let at_server = format!(
+            "events {{ worker_connections 8; }} mail {{ auth_http http://127.0.0.1:9/a; server {{ listen 127.0.0.1:9; protocol imap; {body} }} }}\n"
+        );
+        let error = load_err(&at_server);
+        assert!(error.contains(expected), "server {body} -> {error}");
+        assert!(
+            !error.contains("ещё не принимается"),
+            "server {body} -> {error}"
+        );
+    }
+
+    for text in [
+        "events { worker_connections 8; resolver 127.0.0.1; }",
+        "events { worker_connections 8; resolver_timeout 1s; }",
+        "events { worker_connections 8; } stream { resolver 127.0.0.1; }",
+        "events { worker_connections 8; } stream { resolver_timeout 1s; }",
+    ] {
+        let error = load_err(&format!("{text}\n"));
+        assert!(error.contains("resolver"), "{text} -> {error}");
+    }
+
+    // The http contexts keep accepting the same directives.
+    load_ok(
+        "events { worker_connections 8; } http { resolver 127.0.0.1; resolver_timeout 1s; server { listen 127.0.0.1:0; location / { proxy_pass http://127.0.0.1:9; } } }\n",
+    );
+}
+
+#[test]
+fn mail_auth_http_hostname_resolution_depends_on_effective_resolver() {
+    let dynamic = load_ok(
+        "events { worker_connections 8; } mail { resolver 127.0.0.1:5353; auth_http http://auth.test:8080/auth; server { listen 127.0.0.1:9; protocol imap; } }\n",
+    );
+    let session = &dynamic.mail.doors[0].session;
+    let resolver = session.auth.resolver.as_ref().unwrap();
+    assert_eq!(
+        resolver.config().nameservers,
+        vec!["127.0.0.1:5353".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(session.auth.name.as_deref(), Some("auth.test"));
+    assert_eq!(session.auth.host, "auth.test:8080");
+    assert_eq!(session.auth.port, 8080);
+    assert!(
+        session.auth.static_addrs.is_empty(),
+        "a hostname with a resolver must not be resolved by the OS at config load"
+    );
+    assert_eq!(session.auth_path, "/auth");
+
+    let literal = load_ok(
+        "events { worker_connections 8; } mail { resolver 127.0.0.1:5353 ipv6=off; auth_http http://127.0.0.1:8080/auth; server { listen 127.0.0.1:9; protocol imap; } }\n",
+    );
+    let literal = &literal.mail.doors[0].session;
+    assert_eq!(literal.auth.name, None);
+    assert_eq!(
+        literal.auth.static_addrs,
+        vec!["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]
+    );
+    assert!(literal.auth.resolver.is_some());
+
+    let legacy = load_ok(
+        "events { worker_connections 8; } mail { auth_http http://localhost:8080/auth; server { listen 127.0.0.1:9; protocol imap; } }\n",
+    );
+    let legacy = &legacy.mail.doors[0].session;
+    assert_eq!(legacy.auth.name, None);
+    assert_eq!(
+        legacy.auth.static_addrs,
+        vec!["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]
+    );
+
+    let error = load_err(
+        "events { worker_connections 8; } mail { auth_http http://auth.invalid:8080/auth; server { listen 127.0.0.1:9; protocol imap; } }\n",
+    );
+    assert!(error.contains("auth_http"), "{error}");
+    assert!(
+        error.contains("разрешить") || error.contains("разрешается"),
+        "{error}"
+    );
+
+    for authority in [
+        "-bad.test:80",
+        "bad..test:80",
+        "[::1]",
+        "[::1]:0",
+        "auth.test:0",
+        "a:b:80",
+    ] {
+        let error = load_err(&format!(
+            "events {{ worker_connections 8; }} mail {{ resolver 127.0.0.1; auth_http http://{authority}/auth; server {{ listen 127.0.0.1:9; protocol imap; }} }}\n"
+        ));
+        assert!(error.contains("auth_http"), "{authority} -> {error}");
+    }
+}
+
+struct FakeMailDnsState {
+    a: Vec<std::net::Ipv4Addr>,
+    ttl: u32,
+    delay: Duration,
+    nxdomain: bool,
+    drop_reply: bool,
+    queries: u32,
+    qtypes: Vec<u16>,
+}
+
+/// Minimal UDP DNS server for auth_http hostname tests: A records from mutable
+/// state, empty NOERROR for other types, optional NXDOMAIN/delay/drop-reply.
+struct FakeMailDns {
+    addr: SocketAddr,
+    state: Arc<Mutex<FakeMailDnsState>>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl FakeMailDns {
+    async fn start(a: &[&str], ttl: u32) -> Self {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(FakeMailDnsState {
+            a: a.iter()
+                .map(|text| text.parse::<std::net::Ipv4Addr>().unwrap())
+                .collect(),
+            ttl,
+            delay: Duration::ZERO,
+            nxdomain: false,
+            drop_reply: false,
+            queries: 0,
+            qtypes: Vec::new(),
+        }));
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let received = tokio::select! {
+                    () = stop.cancelled() => break,
+                    result = socket.recv_from(&mut buffer) => result,
+                };
+                let Ok((len, peer)) = received else {
+                    break;
+                };
+                let (reply, delay, drop_reply) = {
+                    let mut inner = task_state.lock().unwrap_or_else(|err| err.into_inner());
+                    inner.queries += 1;
+                    if let Some(qtype) = mail_dns_question(&buffer[..len]).map(|(_, qtype)| qtype) {
+                        inner.qtypes.push(qtype);
+                    }
+                    let reply = mail_dns_response(&buffer[..len], &inner);
+                    (reply, inner.delay, inner.drop_reply)
+                };
+                let socket = Arc::clone(&socket);
+                tokio::spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if drop_reply {
+                        return;
+                    }
+                    if let Some(reply) = reply {
+                        let _ = socket.send_to(&reply, peer).await;
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            state,
+            shutdown,
+            task,
+        }
+    }
+
+    fn set_a(&self, a: &[&str]) {
+        let mut inner = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        inner.a = a
+            .iter()
+            .map(|text| text.parse::<std::net::Ipv4Addr>().unwrap())
+            .collect();
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .delay = delay;
+    }
+
+    fn set_nxdomain(&self, value: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .nxdomain = value;
+    }
+
+    fn set_drop(&self, value: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .drop_reply = value;
+    }
+
+    fn queries(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .queries
+    }
+
+    fn qtypes(&self) -> Vec<u16> {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .qtypes
+            .clone()
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+fn mail_dns_question(packet: &[u8]) -> Option<(usize, u16)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let mut pos = 12usize;
+    loop {
+        let len = usize::from(*packet.get(pos)?);
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            pos += 2;
+            break;
+        }
+        pos += 1 + len;
+    }
+    let qtype = u16::from_be_bytes([*packet.get(pos)?, *packet.get(pos + 1)?]);
+    Some((pos + 4, qtype))
+}
+
+fn mail_dns_response(packet: &[u8], state: &FakeMailDnsState) -> Option<Vec<u8>> {
+    let (question_end, qtype) = mail_dns_question(packet)?;
+    let mut response = Vec::with_capacity(96);
+    response.extend_from_slice(&packet[..2]);
+    let flags: u16 = if state.nxdomain { 0x8183 } else { 0x8180 };
+    response.extend_from_slice(&flags.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    let answers: &[std::net::Ipv4Addr] = if state.nxdomain || qtype != 1 {
+        &[]
+    } else {
+        &state.a
+    };
+    response.extend_from_slice(&u16::try_from(answers.len()).ok()?.to_be_bytes());
+    response.extend_from_slice(&0u16.to_be_bytes());
+    response.extend_from_slice(&0u16.to_be_bytes());
+    response.extend_from_slice(packet.get(12..question_end)?);
+    for ip in answers {
+        response.push(0xC0);
+        response.push(0x0C);
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&state.ttl.to_be_bytes());
+        response.extend_from_slice(&4u16.to_be_bytes());
+        response.extend_from_slice(&ip.octets());
+    }
+    Some(response)
+}
+
+/// Auth HTTP mock bound to an explicit listener; counts every accepted
+/// connection and answers 200/OK with the shared backend address.
+fn spawn_counted_auth(
+    listener: TcpListener,
+    backend: SocketAddr,
+    hits: Arc<AtomicU32>,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let body = format!(
+        "HTTP/1.1 200 OK\r\nAuth-Status: OK\r\nAuth-Server: {}\r\nAuth-Port: {}\r\nConnection: close\r\n\r\n",
+        backend.ip(),
+        backend.port()
+    )
+    .into_bytes();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop.cancelled() => break,
+                result = listener.accept() => result,
+            };
+            let Ok((mut socket, _)) = accepted else {
+                break;
+            };
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while buf.len() < 8192 {
+                match timeout(Duration::from_secs(2), socket.read(&mut byte)).await {
+                    Ok(Ok(1)) => {
+                        buf.push(byte[0]);
+                        if buf.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let _ = socket.write_all(&body).await;
+        }
+    })
+}
+
+/// One ephemeral port bound on both 127.0.0.1 and 127.0.0.2.
+async fn bind_mail_loopback_pair() -> (TcpListener, TcpListener) {
+    for _ in 0..100 {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        if let Ok(second) = TcpListener::bind(("127.0.0.2", port)).await {
+            return (first, second);
+        }
+    }
+    panic!("could not bind one port on both 127.0.0.1 and 127.0.0.2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_auth_http_hostname_resolver_follows_ttl_and_switches_loopback_server() {
+    let (first_listener, second_listener) = bind_mail_loopback_pair().await;
+    let auth_port = first_listener.local_addr().unwrap().port();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let backend_task = spawn_backend(
+        backend,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        stop.clone(),
+    );
+    let first_hits = Arc::new(AtomicU32::new(0));
+    let second_hits = Arc::new(AtomicU32::new(0));
+    let first_task = spawn_counted_auth(
+        first_listener,
+        backend_addr,
+        Arc::clone(&first_hits),
+        stop.clone(),
+    );
+    let second_task = spawn_counted_auth(
+        second_listener,
+        backend_addr,
+        Arc::clone(&second_hits),
+        stop.clone(),
+    );
+    let dns = FakeMailDns::start(&["127.0.0.1"], 1).await;
+    let extra = format!(
+        "resolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 2s;\n",
+        dns.addr.port()
+    );
+    let url = format!("http://auth.test:{auth_port}/auth");
+    let running = Running::boot(&mail_auth_url_conf("imap", &url, &extra)).await;
+
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    drop(client);
+    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+    let first_queries = dns.queries();
+    assert_eq!(first_queries, 1, "one A query for the first login");
+    assert!(dns.qtypes().iter().all(|qtype| *qtype == 1));
+
+    // The record's TTL is 1s: after it expires the same hostname must be
+    // looked up again and now reach the server on 127.0.0.2.
+    dns.set_a(&["127.0.0.2"]);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    drop(client);
+    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        dns.queries() > first_queries,
+        "the expired positive entry is resolved again"
+    );
+
+    running.stop().await;
+    stop.cancel();
+    let _ = first_task.await;
+    let _ = second_task.await;
+    let _ = backend_task.await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_auth_http_hostname_resolver_rotates_and_falls_back_across_addresses() {
+    // Both addresses alive: consecutive auth attempts rotate the starting
+    // address and therefore reach both auth servers.
+    let (first_listener, second_listener) = bind_mail_loopback_pair().await;
+    let auth_port = first_listener.local_addr().unwrap().port();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let backend_task = spawn_backend(
+        backend,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        stop.clone(),
+    );
+    let first_hits = Arc::new(AtomicU32::new(0));
+    let second_hits = Arc::new(AtomicU32::new(0));
+    let first_task = spawn_counted_auth(
+        first_listener,
+        backend_addr,
+        Arc::clone(&first_hits),
+        stop.clone(),
+    );
+    let second_task = spawn_counted_auth(
+        second_listener,
+        backend_addr,
+        Arc::clone(&second_hits),
+        stop.clone(),
+    );
+    let dns = FakeMailDns::start(&["127.0.0.1", "127.0.0.2"], 30).await;
+    let extra = format!(
+        "resolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 2s;\n",
+        dns.addr.port()
+    );
+    let url = format!("http://auth.test:{auth_port}/auth");
+    let running = Running::boot(&mail_auth_url_conf("imap", &url, &extra)).await;
+
+    for _ in 0..4 {
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+        drop(client);
+    }
+    assert_eq!(first_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(dns.queries(), 1, "the TTL=30s entry is reused");
+
+    running.stop().await;
+    stop.cancel();
+    let _ = first_task.await;
+    let _ = second_task.await;
+    let _ = backend_task.await;
+    dns.stop().await;
+
+    // First resolved address is dead: the auth attempt must try 127.0.0.2
+    // before giving up.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    let live_listener = match TcpListener::bind(("127.0.0.2", dead_port)).await {
+        Ok(listener) => listener,
+        Err(_) => panic!("port {dead_port} on 127.0.0.2 is not available"),
+    };
+    drop(dead);
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let backend_task = spawn_backend(
+        backend,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        stop.clone(),
+    );
+    let live_hits = Arc::new(AtomicU32::new(0));
+    let live_task = spawn_counted_auth(
+        live_listener,
+        backend_addr,
+        Arc::clone(&live_hits),
+        stop.clone(),
+    );
+    let dns = FakeMailDns::start(&["127.0.0.1", "127.0.0.2"], 30).await;
+    let extra = format!(
+        "resolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 2s;\n",
+        dns.addr.port()
+    );
+    let url = format!("http://auth-fallback.test:{dead_port}/auth");
+    let running = Running::boot(&mail_auth_url_conf("imap", &url, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    drop(client);
+    assert_eq!(
+        live_hits.load(Ordering::SeqCst),
+        1,
+        "connection refused on 127.0.0.1 must fall back to 127.0.0.2"
+    );
+
+    running.stop().await;
+    stop.cancel();
+    let _ = live_task.await;
+    let _ = backend_task.await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_auth_http_dns_nxdomain_fails_login_and_negative_cache_expires() {
+    let lab = Lab::open("OK").await;
+    let auth_port = lab.auth_addr.port();
+    let dns = FakeMailDns::start(&["127.0.0.1"], 1).await;
+    dns.set_nxdomain(true);
+    let extra = format!(
+        "resolver 127.0.0.1:{} valid=1s ipv6=off;\nresolver_timeout 2s;\n",
+        dns.addr.port()
+    );
+    let url = format!("http://auth-nx.test:{auth_port}/auth");
+    let running = Running::boot(&mail_auth_url_conf("imap", &url, &extra)).await;
+
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client
+        .write_all(format!("a1 LOGIN alice {}\r\n", pass_sample()).as_bytes())
+        .await
+        .unwrap();
+    let denied = timeout(Duration::from_secs(3), read_line(&mut client))
+        .await
+        .expect("NXDOMAIN must fail the auth attempt instead of hanging");
+    assert!(
+        denied.starts_with("a1 NO"),
+        "expected auth denial: {denied}"
+    );
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+    let after_failure = dns.queries();
+    assert_eq!(after_failure, 1);
+    drop(client);
+
+    // The NXDOMAIN entry is negatively cached (valid=1s): fixing the zone
+    // must not immediately cause another query or a successful login.
+    dns.set_nxdomain(false);
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    client
+        .write_all(format!("a1 LOGIN alice {}\r\n", pass_sample()).as_bytes())
+        .await
+        .unwrap();
+    let denied = timeout(Duration::from_secs(3), read_line(&mut client))
+        .await
+        .expect("negative cache must answer without a new DNS query");
+    assert!(
+        denied.starts_with("a1 NO"),
+        "expected cached denial: {denied}"
+    );
+    assert_eq!(dns.queries(), after_failure, "negative cache is hit");
+    drop(client);
+
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    drop(client);
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
+    assert!(
+        dns.queries() > after_failure,
+        "expired negative entry re-queries"
+    );
+
+    running.stop().await;
+    lab.shutdown().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_auth_http_resolver_timeout_fails_login_without_hanging() {
+    let lab = Lab::open("OK").await;
+    let dns = FakeMailDns::start(&["127.0.0.1"], 30).await;
+    dns.set_drop(true);
+    let extra = format!(
+        "resolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 200ms;\n",
+        dns.addr.port()
+    );
+    let url = format!("http://auth-timeout.test:{}/auth", lab.auth_addr.port());
+    let running = Running::boot(&mail_auth_url_conf("imap", &url, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    let started = std::time::Instant::now();
+    client
+        .write_all(format!("a1 LOGIN alice {}\r\n", pass_sample()).as_bytes())
+        .await
+        .unwrap();
+    let denied = timeout(Duration::from_secs(3), read_line(&mut client))
+        .await
+        .expect("resolver_timeout must bound the auth failure");
+    assert!(
+        denied.starts_with("a1 NO"),
+        "expected auth denial: {denied}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "login hung for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+    drop(client);
+
+    running.stop().await;
+    lab.shutdown().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_auth_http_resolver_singleflights_concurrent_logins() {
+    let lab = Lab::open("OK").await;
+    let auth_port = lab.auth_addr.port();
+    let dns = FakeMailDns::start(&["127.0.0.1"], 30).await;
+    dns.set_delay(Duration::from_millis(300));
+    let extra = format!(
+        "resolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 2s;\n",
+        dns.addr.port()
+    );
+    let url = format!("http://auth-singleflight.test:{auth_port}/auth");
+    let running = Running::boot(&mail_auth_url_conf("imap", &url, &extra)).await;
+    let first = tokio::spawn(async move {
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+    });
+    let second = tokio::spawn(async move {
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, Protocol::Imap).await;
+    });
+    timeout(Duration::from_secs(4), first)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(4), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(dns.queries(), 1, "both logins share one in-flight A query");
+    assert!(dns.qtypes().iter().all(|qtype| *qtype == 1));
+    running.stop().await;
+    lab.shutdown().await;
+    dns.stop().await;
+}
+
+#[tokio::test]
+async fn mail_auth_http_literal_ip_ignores_configured_resolver() {
+    let lab = Lab::open("OK").await;
+    let dns = FakeMailDns::start(&["127.0.0.2"], 30).await;
+    let extra = format!(
+        "resolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 1s;\n",
+        dns.addr.port()
+    );
+    let running = Running::boot(&mail_conf("imap", lab.auth_addr, &extra)).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    drop(client);
+    assert!(lab.seen.reached.load(Ordering::SeqCst));
+    assert_eq!(dns.queries(), 0, "a literal auth IP must not query DNS");
+    running.stop().await;
+    lab.shutdown().await;
+    dns.stop().await;
+}
+
+#[tokio::test]
+async fn mail_auth_http_hostname_without_resolver_uses_startup_os_resolution() {
+    let lab = Lab::open("OK").await;
+    let url = format!("http://localhost.:{}/auth", lab.auth_addr.port());
+    let running = Running::boot(&mail_auth_url_conf("imap", &url, "")).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    login_via(&mut client, Protocol::Imap).await;
+    drop(client);
+    assert!(lab.seen.reached.load(Ordering::SeqCst));
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_auth_http_hostname_resolver_works_for_smtp_pop3_and_imap() {
+    for (name, protocol) in [
+        ("imap", Protocol::Imap),
+        ("pop3", Protocol::Pop3),
+        ("smtp", Protocol::Smtp),
+    ] {
+        let lab = Lab::open("OK").await;
+        let auth_port = lab.auth_addr.port();
+        let dns = FakeMailDns::start(&["127.0.0.1"], 30).await;
+        let extra = format!(
+            "resolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 2s;\n",
+            dns.addr.port()
+        );
+        let url = format!("http://auth-{name}.test:{auth_port}/auth");
+        let running = Running::boot(&mail_auth_url_conf(name, &url, &extra)).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        login_via(&mut client, protocol).await;
+        drop(client);
+        assert!(
+            lab.seen.reached.load(Ordering::SeqCst),
+            "{name}: auth did not reach backend"
+        );
+        assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1, "{name}");
+        let raw = lab.seen.text(&lab.seen.raw_request);
+        assert_eq!(
+            header_of(&raw, "Host"),
+            Some(format!("auth-{name}.test:{auth_port}").as_str()),
+            "{name}: Host header keeps the URL hostname and port"
+        );
+        assert_eq!(header_of(&raw, "Auth-Protocol"), Some(name), "{name}");
+        running.stop().await;
+        lab.shutdown().await;
+        dns.stop().await;
+    }
 }
