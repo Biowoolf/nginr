@@ -570,6 +570,56 @@ pub(crate) fn cache_methods(listed: &Option<Vec<String>>) -> Vec<Method> {
     out
 }
 
+/// `proxy_cache_max_range_offset` (nginx `ngx_http_upstream_cache_check_range`):
+/// можно ли ответ с заголовком `Range` сохранять в кэш. `None` — директива не
+/// задана (nginx `NGX_MAX_OFF_T_VALUE`), ограничения нет. Без заголовка `Range`
+/// или не в форме `bytes=` (префикс сверяется без учёта регистра) ответ
+/// сохраняется как обычно. Иначе:
+/// - порог 0 отвергает любой range;
+/// - суффиксный range (`bytes=-500`) с неизвестным началом — отвергается;
+/// - `bytes=N-M`: N >= порога — отвергается, иначе можно.
+///
+/// Пустые/неразбираемые цифры и числа вне диапазона `i64` (`bytes=abc`,
+/// `bytes=99999999999999999999`) — nginx `ngx_atoof` на них возвращает
+/// ошибку (-1), а `-1 >= порог` ложно, поэтому такие запросы остаются
+/// кэшируемыми; разбираем в `i64` (nginx `off_t`) и повторяем то же поведение.
+pub(crate) fn cache_max_range_offset_ok(
+    max_offset: Option<u64>,
+    range: Option<&HeaderValue>,
+) -> bool {
+    let Some(max_offset) = max_offset else {
+        return true;
+    };
+    let Some(range) = range else {
+        return true;
+    };
+    if max_offset == 0 {
+        return false;
+    }
+    let value = range.as_bytes();
+    if value.len() < 7 || !value[..6].eq_ignore_ascii_case(b"bytes=") {
+        return true;
+    }
+    let mut rest = &value[6..];
+    while rest.first() == Some(&b' ') {
+        rest = &rest[1..];
+    }
+    if rest.first() == Some(&b'-') {
+        return false;
+    }
+    let digits = rest
+        .iter()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let Ok(offset) = std::str::from_utf8(&rest[..digits])
+        .unwrap_or_default()
+        .parse::<i64>()
+    else {
+        return true;
+    };
+    i128::from(offset) < i128::from(max_offset)
+}
+
 /// Тела до этого размера читаются одним `Bytes`, как раньше. Для больших
 /// попаданий из файла читаются только заголовки entry, а тело уходит потоком
 /// чанками по 64 КиБ. Порог совпадает с размером чанка: на один hit в памяти

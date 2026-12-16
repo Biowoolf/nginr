@@ -150,6 +150,10 @@ pub struct Proxy {
     /// `proxy_cache_lock_age` (по умолчанию 5s): через сколько после
     /// захвата lock другой запрос может стать новым заполняющим.
     pub cache_lock_age: Duration,
+    /// `proxy_cache_max_range_offset` (не задана — без ограничения): range-
+    /// запрос с началом не меньше порога (а также суффиксный range и любой
+    /// range при пороге 0) уходит в upstream, и его ответ не сохраняется.
+    pub cache_max_range_offset: Option<u64>,
     pub stale_error: bool,
     pub stale_timeout: bool,
     pub stale_invalid_header: bool,
@@ -763,6 +767,21 @@ async fn drive_inner(
     // Как nginx: при `proxy_buffering off` ответ не сохраняется в кэш (но
     // чтение уже существующей записи кэша выше остаётся в силе).
     if !proxy.buffers.buffering {
+        cache_save_ok = false;
+    }
+    // `proxy_cache_max_range_offset` (nginx `check_range`): range-запрос,
+    // чьё начало не меньше порога (суффиксный range и любой range при пороге
+    // 0), уходит в upstream, и ответ не сохраняется. Чтение существующей
+    // записи не затрагивается; bypass, как и в nginx (ранний возврат до
+    // `check_range`), проверку пропускает. Фоновое обновление заголовки
+    // Range не несёт (они снимаются при клонировании).
+    if cache_applicable
+        && !ctx.cache_bypass
+        && !cache_max_range_offset_ok(
+            proxy.cache_max_range_offset,
+            input.headers.get(header::RANGE),
+        )
+    {
         cache_save_ok = false;
     }
     let upstream_method = if convert_head {

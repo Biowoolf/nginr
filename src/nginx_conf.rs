@@ -3699,6 +3699,9 @@ struct ProxyDraft {
     lock_timeout_here: bool,
     cache_lock_age: Option<Duration>,
     lock_age_here: bool,
+    /// `proxy_cache_max_range_offset` (None — не задана, без ограничения).
+    cache_max_range_offset: Option<u64>,
+    max_range_offset_here: bool,
     stale_error: bool,
     stale_timeout: bool,
     stale_invalid_header: bool,
@@ -3860,6 +3863,8 @@ fn fresh_draft() -> ProxyDraft {
         lock_timeout_here: false,
         cache_lock_age: None,
         lock_age_here: false,
+        cache_max_range_offset: None,
+        max_range_offset_here: false,
         stale_error: false,
         stale_timeout: false,
         stale_invalid_header: false,
@@ -3933,6 +3938,7 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.lock_here = false;
     draft.lock_timeout_here = false;
     draft.lock_age_here = false;
+    draft.max_range_offset_here = false;
     draft.stale_here = false;
     draft.stale_off_here = false;
     draft.revalidate_here = false;
@@ -4621,6 +4627,28 @@ fn apply_proxy(
             draft.cache_lock_age = Some(cache_lock_time(name, args, placed)?);
             draft.lock_age_here = true;
         }
+        "proxy_cache_max_range_offset" => {
+            if draft.max_range_offset_here {
+                return Err(placed.invalid("proxy_cache_max_range_offset: директива уже задана"));
+            }
+            let text = one_string(args, placed)?;
+            if text.contains('$') {
+                return Err(
+                    placed.invalid("proxy_cache_max_range_offset: переменные ещё не принимаются")
+                );
+            }
+            let offset = parse_size(&text).map_err(|_| {
+                placed.invalid(format!("proxy_cache_max_range_offset: не размер ({text})"))
+            })?;
+            // nginx хранит значение в off_t: больше NGX_MAX_OFF_T_VALUE не принимает.
+            if offset > i64::MAX as u64 {
+                return Err(placed.invalid(format!(
+                    "proxy_cache_max_range_offset: слишком большое значение ({text})"
+                )));
+            }
+            draft.cache_max_range_offset = Some(offset);
+            draft.max_range_offset_here = true;
+        }
         "proxy_cache_revalidate" => {
             if draft.revalidate_here {
                 return Err(placed.invalid("proxy_cache_revalidate: директива уже задана"));
@@ -4653,10 +4681,7 @@ fn apply_proxy(
             draft.resolver_timeout = parse_resolver_timeout(args, placed)?;
             draft.resolver_timeout_here = true;
         }
-        "proxy_cache_purge"
-        | "proxy_cache_max_range_offset"
-        | "proxy_store"
-        | "proxy_store_access" => {
+        "proxy_cache_purge" | "proxy_store" | "proxy_store_access" => {
             return Err(placed.invalid(format!("{name} ещё не принимается")));
         }
         "proxy_ssl_server_name" => {
@@ -6514,6 +6539,7 @@ fn build_proxy(
         cache_lock: draft.cache_lock.unwrap_or(false),
         cache_lock_timeout: draft.cache_lock_timeout.unwrap_or(Duration::from_secs(5)),
         cache_lock_age: draft.cache_lock_age.unwrap_or(Duration::from_secs(5)),
+        cache_max_range_offset: draft.cache_max_range_offset,
         stale_error: draft.stale_error,
         stale_timeout: draft.stale_timeout,
         stale_invalid_header: draft.stale_invalid_header,
@@ -13616,7 +13642,6 @@ mod tests {
             "http { proxy_cache_path c keys_zone=one:1m purger=on; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { proxy_cache_path c keys_zone=one:1m min_free=1g; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_purge on; proxy_pass http://127.0.0.1:1; } } }",
-            "http { server { listen 127.0.0.1:9; location / { proxy_cache_max_range_offset 1; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store_access user:rw; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_use_stale busy_lock; proxy_pass http://127.0.0.1:1; } } }",

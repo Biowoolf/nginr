@@ -694,3 +694,251 @@ async fn cache_status_variable_is_available_in_add_header_and_access_log() {
     mock.stop().await;
 }
 
+/// Юнит-семантика `cache_max_range_offset_ok`: точное повторение порядка
+/// проверок nginx `ngx_http_upstream_cache_check_range` (включая поведение
+/// `ngx_atoof` на неразбираемых числах).
+#[test]
+fn cache_max_range_offset_gate_unit_semantics() {
+    let range = |value: &str| HeaderValue::from_str(value).unwrap();
+    // Директива не задана — ограничений нет, любой range кэшируем.
+    assert!(cache_max_range_offset_ok(None, Some(&range("bytes=500-600"))));
+    // Без заголовка Range ответ сохраняется всегда.
+    assert!(cache_max_range_offset_ok(Some(100), None));
+    // Порог 0 отвергает любой range — проверка идёт до сверки префикса.
+    assert!(!cache_max_range_offset_ok(Some(0), Some(&range("bytes=0-9"))));
+    assert!(!cache_max_range_offset_ok(Some(0), Some(&range("BYTES=0-9"))));
+    assert!(!cache_max_range_offset_ok(Some(0), Some(&range("items=0-9"))));
+    // Не-`bytes=` range не затрагивается порогом (префикс сверяется без
+    // учёта регистра).
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("items=0-9"))));
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("BYTES=50-60"))));
+    // "bytes=" без цифр короче 7 байт — nginx возвращает OK.
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("bytes="))));
+    // Суффиксный range с неизвестным началом — DECLINED.
+    assert!(!cache_max_range_offset_ok(Some(100), Some(&range("bytes=-500"))));
+    assert!(!cache_max_range_offset_ok(Some(100), Some(&range("bytes=-"))));
+    // Пробелы после "bytes=" пропускаются.
+    assert!(!cache_max_range_offset_ok(Some(100), Some(&range("bytes=  500-600"))));
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("bytes=  99-600"))));
+    // Граница порога: offset >= порога — DECLINED, offset < порога — OK.
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("bytes=99-"))));
+    assert!(!cache_max_range_offset_ok(Some(100), Some(&range("bytes=100-"))));
+    assert!(!cache_max_range_offset_ok(Some(100), Some(&range("bytes=101-200"))));
+    // Ведущие нули разбираются как обычные цифры.
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("bytes=00099-"))));
+    // Multi-range: nginx смотрит только на первое начало.
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("bytes=0-1,150-200"))));
+    assert!(!cache_max_range_offset_ok(Some(100), Some(&range("bytes=150-200,0-1"))));
+    // Неразбираемые цифры: ngx_atoof возвращает ошибку (-1), а `-1 >= порог`
+    // ложно — запрос остаётся кэшируемым.
+    assert!(cache_max_range_offset_ok(Some(100), Some(&range("bytes=abc"))));
+    // Число вне диапазона i64 (off_t) — та же ошибка разбора.
+    assert!(cache_max_range_offset_ok(
+        Some(100),
+        Some(&range("bytes=99999999999999999999"))
+    ));
+    // Максимальный off_t при пороге 100 — конечно, больше порога.
+    assert!(!cache_max_range_offset_ok(
+        Some(100),
+        Some(&range("bytes=9223372036854775807"))
+    ));
+}
+
+#[test]
+fn proxy_cache_max_range_offset_parser_inheritance_and_validation() {
+    let config = load_config_text(
+        "events { worker_connections 16; }\n\
+         http {\n\
+         proxy_cache_path c keys_zone=one:1m;\n\
+         proxy_cache_max_range_offset 1k;\n\
+         server { listen 127.0.0.1:0;\n\
+         location /inherit { proxy_cache one; proxy_pass http://127.0.0.1:9; }\n\
+         location /zero {\n\
+         proxy_cache one;\n\
+         proxy_cache_max_range_offset 0;\n\
+         proxy_pass http://127.0.0.1:9;\n\
+         }\n\
+         location /mb {\n\
+         proxy_cache one;\n\
+         proxy_cache_max_range_offset 2m;\n\
+         proxy_pass http://127.0.0.1:9;\n\
+         }\n\
+         location /boundary {\n\
+         proxy_cache one;\n\
+         proxy_cache_max_range_offset 9223372036854775807;\n\
+         proxy_pass http://127.0.0.1:9;\n\
+         }\n\
+         location /unset { proxy_cache one; proxy_pass http://127.0.0.1:9; }\n\
+         }\n\
+         }\n",
+    )
+    .unwrap();
+    let inherit = location_proxy(&config, "/inherit");
+    assert_eq!(inherit.cache_max_range_offset, Some(1024), "1k = 1024");
+    let zero = location_proxy(&config, "/zero");
+    assert_eq!(zero.cache_max_range_offset, Some(0), "свой 0 перезаписывает");
+    let mb = location_proxy(&config, "/mb");
+    assert_eq!(mb.cache_max_range_offset, Some(2 * 1024 * 1024));
+    let boundary = location_proxy(&config, "/boundary");
+    assert_eq!(
+        boundary.cache_max_range_offset,
+        Some(i64::MAX as u64),
+        "максимальный off_t принимается"
+    );
+    let unset = location_proxy(&config, "/unset");
+    assert_eq!(
+        unset.cache_max_range_offset,
+        Some(1024),
+        "http-уровень наследуется location'ами"
+    );
+    // Без директивы ни на одном уровне — None (ограничение выключено).
+    let defaults = load_config_text(
+        "events { worker_connections 16; }\n\
+         http { proxy_cache_path c keys_zone=one:1m;\n\
+         server { listen 127.0.0.1:0;\n\
+         location /d { proxy_cache one; proxy_pass http://127.0.0.1:9; } } }\n",
+    )
+    .unwrap();
+    let default = location_proxy(&defaults, "/d");
+    assert_eq!(default.cache_max_range_offset, None);
+
+    let bad = [
+        "proxy_cache_max_range_offset;",
+        "proxy_cache_max_range_offset abc;",
+        "proxy_cache_max_range_offset -1;",
+        "proxy_cache_max_range_offset 1.5;",
+        // NGX_MAX_OFF_T_VALUE (i64::MAX) + 1: nginx хранит значение в off_t.
+        "proxy_cache_max_range_offset 9223372036854775808;",
+        "proxy_cache_max_range_offset 18446744073709551616;",
+        "proxy_cache_max_range_offset $arg_x;",
+        "proxy_cache_max_range_offset 1k 2k;",
+        "proxy_cache_max_range_offset 1;\nproxy_cache_max_range_offset 2;",
+    ];
+    for directive in bad {
+        let text = format!(
+            "events {{ worker_connections 16; }}\n\
+             http {{ server {{ listen 127.0.0.1:0; location / {{\n\
+             {directive}\nproxy_pass http://127.0.0.1:9; }} }} }}\n"
+        );
+        assert!(
+            load_config_text(&text).is_err(),
+            "должно быть ошибкой конфига: {directive}"
+        );
+    }
+}
+
+/// `proxy_cache_max_range_offset` отключает сохранение, а не чтение:
+/// свежий HIT отдаётся до проверки порога; range с началом >= порога уходит
+/// в upstream, но ответ не сохраняется; bypass проверку пропускает.
+#[tokio::test]
+async fn proxy_cache_max_range_offset_gates_saving_not_reading() {
+    let (mock, _counter) = counting_mock().await;
+    let (dir, cache) = cache_root("cache");
+    let running = Running::boot(&conf(
+        &format!("proxy_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "proxy_cache one;\n\
+             proxy_cache_key $uri;\n\
+             proxy_cache_bypass $arg_bypass;\n\
+             proxy_cache_max_range_offset 64;\n\
+             add_header X-Cache-Status $upstream_cache_status always;\n\
+             proxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+
+    // Обычный запрос: MISS, ответ сохраняется.
+    let plain = ask(running.addr, &get_close("/item")).await;
+    assert!(plain.ends_with("v1"), "{plain}");
+    assert_eq!(response_header_values(&plain, "x-cache-status"), vec!["MISS"]);
+    assert_eq!(hit_count(&mock), 1);
+
+    // Свежий HIT возвращается до порога: любой Range, включая за порогом,
+    // читается из кэша и до upstream не доходит.
+    for range in ["bytes=10-19", "bytes=64-73"] {
+        let resp = ask(running.addr, &request_with_range("/item", range)).await;
+        assert!(resp.ends_with("v1"), "{resp}");
+        assert_eq!(
+            response_header_values(&resp, "x-cache-status"),
+            vec!["HIT"],
+            "{resp}"
+        );
+    }
+    assert_eq!(hit_count(&mock), 1, "range-чтение не должно идти в upstream");
+
+    // Холодный ключ + range за порогом: ответ уходит клиенту, но не
+    // сохраняется — следующий обычный запрос снова MISS.
+    let cold = ask(running.addr, &request_with_range("/cold", "bytes=64-73")).await;
+    assert!(cold.ends_with("v2"), "{cold}");
+    assert_eq!(response_header_values(&cold, "x-cache-status"), vec!["MISS"]);
+    assert_eq!(hit_count(&mock), 2);
+    let heads = hit_heads(&mock);
+    assert!(
+        !heads[1].to_ascii_lowercase().contains("range:"),
+        "upstream не должен получать Range: {:?}",
+        heads[1]
+    );
+    let cold_plain = ask(running.addr, &get_close("/cold")).await;
+    assert!(
+        cold_plain.ends_with("v3"),
+        "запись не должна сохраниться: {cold_plain}"
+    );
+    assert_eq!(
+        response_header_values(&cold_plain, "x-cache-status"),
+        vec!["MISS"]
+    );
+    assert_eq!(hit_count(&mock), 3);
+
+    // Начало ниже порога: ответ сохраняется, последующий range его читает.
+    let low = ask(running.addr, &request_with_range("/low", "bytes=63-72")).await;
+    assert!(low.ends_with("v4"), "{low}");
+    assert_eq!(hit_count(&mock), 4);
+    let low_hit = ask(running.addr, &request_with_range("/low", "bytes=0-9")).await;
+    assert!(low_hit.ends_with("v4"), "{low_hit}");
+    assert_eq!(response_header_values(&low_hit, "x-cache-status"), vec!["HIT"]);
+    assert_eq!(hit_count(&mock), 4);
+
+    // Суффиксный range (bytes=-5): холодный ответ не сохраняется.
+    let suffix = ask(running.addr, &request_with_range("/suffix", "bytes=-5")).await;
+    assert!(suffix.ends_with("v5"), "{suffix}");
+    assert_eq!(hit_count(&mock), 5);
+    let suffix_plain = ask(running.addr, &get_close("/suffix")).await;
+    assert!(
+        suffix_plain.ends_with("v6"),
+        "суффиксный range не сохраняется: {suffix_plain}"
+    );
+    assert_eq!(hit_count(&mock), 6);
+
+    // Неразбираемое начало (`bytes=abc`): ngx_atoof ошибается, запрос
+    // остаётся кэшируемым — запись появляется.
+    let bad = ask(running.addr, &request_with_range("/bad", "bytes=abc")).await;
+    assert!(bad.ends_with("v7"), "{bad}");
+    assert_eq!(hit_count(&mock), 7);
+    let bad_hit = ask(running.addr, &get_close("/bad")).await;
+    assert!(bad_hit.ends_with("v7"), "{bad_hit}");
+    assert_eq!(response_header_values(&bad_hit, "x-cache-status"), vec!["HIT"]);
+    assert_eq!(hit_count(&mock), 7);
+
+    // Bypass пропускает проверку порога: range-ответ сохраняется, и обычный
+    // последующий запрос читает его как HIT ($uri не включает query).
+    let bypass = ask(
+        running.addr,
+        "GET /item?bypass=1 HTTP/1.1\r\nHost: t\r\nRange: bytes=64-73\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(bypass.ends_with("v8"), "{bypass}");
+    assert_eq!(
+        response_header_values(&bypass, "x-cache-status"),
+        vec!["BYPASS"]
+    );
+    assert_eq!(hit_count(&mock), 8);
+    let after = ask(running.addr, &get_close("/item")).await;
+    assert!(after.ends_with("v8"), "bypass-ответ должен сохраниться: {after}");
+    assert_eq!(response_header_values(&after, "x-cache-status"), vec!["HIT"]);
+    assert_eq!(hit_count(&mock), 8);
+
+    let _ = dir;
+    running.stop().await;
+    mock.stop().await;
+}
