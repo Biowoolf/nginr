@@ -264,6 +264,7 @@ pub struct Extra {
     pub secure_link: Option<SecureLink>,
     pub userid: Userid,
     pub dav: DavMethods,
+    pub dav_access: DavAccess,
     pub create_parents: bool,
     pub min_delete_depth: u32,
     pub flv: bool,
@@ -293,6 +294,7 @@ impl Default for Extra {
             secure_link: None,
             userid: Userid::default(),
             dav: DavMethods::default(),
+            dav_access: DavAccess::default(),
             create_parents: false,
             min_delete_depth: 0,
             flv: false,
@@ -332,6 +334,7 @@ impl std::fmt::Debug for Extra {
             .field("secure_link", &self.secure_link.as_ref().map(|_| "задан"))
             .field("userid", &self.userid)
             .field("dav", &self.dav)
+            .field("dav_access", &self.dav_access)
             .field("create_parents", &self.create_parents)
             .field("min_delete_depth", &self.min_delete_depth)
             .field("flv", &self.flv)
@@ -358,7 +361,7 @@ pub use self::browser::{
 };
 pub use self::dav::{
     begin_put, copy_jailed, delete_jailed, destination_path, mkcol_jailed, move_jailed,
-    propfind_depth, propfind_xml, PendingPut,
+    propfind_depth, propfind_xml, DavAccess, PendingPut,
 };
 pub use self::empty_gif::{EMPTY_GIF, EMPTY_GIF_MODIFIED};
 pub use self::media::{

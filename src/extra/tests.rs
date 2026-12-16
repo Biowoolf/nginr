@@ -1137,6 +1137,98 @@ fn call(method: &str, path: &str, extra: &str, body: &str) -> String {
     out
 }
 
+fn chunked_payload(body: &str, sizes: &[usize]) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::new();
+    let mut at = 0usize;
+    let mut turn = 0usize;
+    while at < bytes.len() {
+        let want = sizes[turn % sizes.len()].max(1);
+        let end = (at + want).min(bytes.len());
+        let piece = std::str::from_utf8(&bytes[at..end]).unwrap();
+        out.push_str(&format!("{:x}\r\n{piece}\r\n", piece.len()));
+        at = end;
+        turn += 1;
+    }
+    out.push_str("0\r\n\r\n");
+    out
+}
+
+fn chunked_put(path: &str, payload: &str, extra_headers: &str) -> String {
+    let extra = if extra_headers.is_empty() {
+        String::new()
+    } else {
+        format!("{extra_headers}\r\n")
+    };
+    format!(
+        "PUT {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n{extra}\r\n{payload}"
+    )
+}
+
+fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+async fn wait_no_files(dir: &Path) {
+    for _ in 0..100 {
+        if files_under(dir).is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "остались временные файлы в {}: {:?}",
+        dir.display(),
+        files_under(dir)
+    );
+}
+
+async fn wait_no_dav_parts(dir: &Path) {
+    for _ in 0..100 {
+        let leftovers: Vec<_> = files_under(dir)
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".nginr-"))
+            })
+            .collect();
+        if leftovers.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("остались .nginr-* временные файлы в {}", dir.display());
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 fn be_atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let size = u32::try_from(8 + payload.len()).unwrap();
     let mut out = size.to_be_bytes().to_vec();
@@ -2102,12 +2194,134 @@ fn mp4_offset_uses_the_keyframe_inside_the_scan() {
 }
 
 #[test]
-fn dav_access_is_not_accepted_and_mp4_buffer_is_unknown() {
-    let denied = load_err(
-        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { dav_access user:rw; } } }\n",
+fn dav_access_parses_nginx_permissions_and_is_inherited() {
+    let parse = |args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        DavAccess::parse(&owned)
+    };
+    assert_eq!(DavAccess::default().file_mode(), 0o600);
+    assert_eq!(DavAccess::default().dir_mode(), 0o700);
+    let cases: &[(&[&str], u32, u32)] = &[
+        (&["user:r"], 0o400, 0o500),
+        (&["user:rw"], 0o600, 0o700),
+        (&["group:r"], 0o640, 0o750),
+        (&["group:rw"], 0o660, 0o770),
+        (&["all:r"], 0o604, 0o705),
+        (&["all:rw"], 0o606, 0o707),
+        (&["group:rw", "all:r"], 0o664, 0o775),
+        (&["user:r", "group:rw", "all:r"], 0o464, 0o575),
+        (&["group:rw", "all:r", "user:r"], 0o464, 0o575),
+        (&["all:r", "group:r", "group:rw"], 0o664, 0o775),
+        (&["user:r", "user:rw", "all:r"], 0o604, 0o705),
+    ];
+    for (args, file_mode, dir_mode) in cases {
+        let parsed = parse(args).unwrap_or_else(|()| panic!("{args:?}"));
+        assert_eq!(parsed.file_mode(), *file_mode, "{args:?}");
+        assert_eq!(parsed.dir_mode(), *dir_mode, "{args:?}");
+    }
+    // nginx NGX_CONF_TAKE123: не более трёх классов; повтор класса и
+    // перестановка аргументов допустимы (два последних случая выше).
+    for args in [
+        &[][..],
+        &["user:rw", "group:rw", "all:r", "all:r"][..],
+        &["user:rwx"][..],
+        &["user:w"][..],
+        &["user:x"][..],
+        &["user:"][..],
+        &["user"][..],
+        &["owner:rw"][..],
+        &["User:rw"][..],
+        &["USER:rw"][..],
+        &["user:RW"][..],
+        &["group:r", "all:x"][..],
+    ] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
+
+    let load = |text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        crate::config::load(&path).unwrap()
+    };
+    let cfg = load(
+        r#"
+        events { worker_connections 8; }
+        http {
+            dav_access user:r group:rw all:r;
+            server {
+                listen 127.0.0.1:9;
+                root /tmp;
+                dav_access group:rw all:r;
+                location = /inherit { }
+                location = /own { dav_access user:r all:r; }
+            }
+            server {
+                listen 127.0.0.1:9;
+                root /tmp;
+                location = /httpinherit { }
+            }
+        }
+        "#,
     );
-    assert!(denied.contains("dav_access"), "{denied}");
-    assert!(denied.contains("ещё не принимается"), "{denied}");
+    let location = |path: &str| {
+        cfg.sites
+            .iter()
+            .flat_map(|site| site.locations.iter())
+            .find(|location| {
+                matches!(
+                    &location.kind,
+                    crate::config::LocationKind::Exact(found) if found == path
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(location("/inherit").extra.dav_access.file_mode(), 0o664);
+    assert_eq!(location("/inherit").extra.dav_access.dir_mode(), 0o775);
+    assert_eq!(location("/own").extra.dav_access.file_mode(), 0o404);
+    assert_eq!(location("/own").extra.dav_access.dir_mode(), 0o505);
+    assert_eq!(location("/httpinherit").extra.dav_access.file_mode(), 0o464);
+    assert_eq!(location("/httpinherit").extra.dav_access.dir_mode(), 0o575);
+    let defaults = load(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; root /tmp; location = /d { } } }",
+    );
+    assert_eq!(
+        defaults.sites[0].locations[0].extra.dav_access.file_mode(),
+        0o600
+    );
+    assert_eq!(
+        defaults.sites[0].locations[0].extra.dav_access.dir_mode(),
+        0o700
+    );
+
+    for value in [
+        "dav_access;",
+        "dav_access user:rwx;",
+        "dav_access user:r group:rw all:r all:r;",
+        "dav_access user:rw group:r all;",
+    ] {
+        let err = load_err(&format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; root /tmp; location / {{ {value} }} }} }}"
+        ));
+        assert!(err.contains("dav_access"), "{value}: {err}");
+    }
+    for dup in [
+        "http { dav_access user:r; dav_access group:r; server { listen 127.0.0.1:9; root /tmp; } }",
+        "http { server { listen 127.0.0.1:9; root /tmp; dav_access user:r; dav_access group:r; } }",
+        "http { server { listen 127.0.0.1:9; root /tmp; location / { dav_access user:r; dav_access group:r; } } }",
+    ] {
+        let err = load_err(&format!(
+            "events {{ worker_connections 8; }} {dup}"
+        ));
+        assert!(
+            err.contains("dav_access") && err.contains("повторяется"),
+            "{dup}: {err}"
+        );
+    }
+}
+
+#[test]
+fn mp4_rate_and_buffer_directives_are_still_unknown_or_unready() {
     let rate = load_err(
         "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { mp4_limit_rate on; } } }\n",
     );
@@ -2289,6 +2503,257 @@ async fn delete_copy_move_and_propfind_stay_in_the_jail() {
     assert!(xml.contains(">5<"), "{xml}");
     assert!(!xml.contains("UNIQUEBAIT"), "{xml}");
     assert!(!xml.contains("<script>"), "{xml}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn chunked_put_streams_small_and_spilled_large_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    let client_temp = dir.path().join("client-body");
+    let root = slash(&jail);
+    let temp = slash(&client_temp);
+    write_conf(
+        dir.path(),
+        &format!(
+            "client_body_buffer_size 256; client_body_temp_path \"{temp}\"; client_max_body_size 1m; server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ dav_methods PUT; dav_access group:rw all:r; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let addr = running.addr;
+
+    let small = chunked_payload("hello chunked", &[3, 7, 1]);
+    let raw = ask(addr, &chunked_put("/small.txt", &small, "")).await;
+    assert!(raw.contains("HTTP/1.1 201"), "{raw}");
+    assert_eq!(
+        std::fs::read(jail.join("small.txt")).unwrap(),
+        b"hello chunked"
+    );
+    #[cfg(unix)]
+    assert_eq!(mode_of(&jail.join("small.txt")), 0o664);
+
+    // 300000 байт с разными размерами чанков: тело больше
+    // client_body_buffer_size и должно переполниться во временный файл.
+    let large: String = (0..300_000u32)
+        .map(|index| char::from(b'a' + (index % 26) as u8))
+        .collect();
+    let payload = chunked_payload(&large, &[1, 2, 17, 4096, 8191]);
+    let raw = ask(addr, &chunked_put("/large.txt", &payload, "")).await;
+    assert!(raw.contains("HTTP/1.1 201"), "{raw}");
+    let saved = std::fs::read(jail.join("large.txt")).unwrap();
+    assert_eq!(saved.len(), large.len());
+    assert_eq!(saved, large.as_bytes());
+    #[cfg(unix)]
+    assert_eq!(mode_of(&jail.join("large.txt")), 0o664);
+    wait_no_files(&client_temp).await;
+    wait_no_dav_parts(&jail).await;
+
+    // Expect: 100-continue у chunked PUT: промежуточный 100 приходит только
+    // после опроса тела, затем можно отправлять чанки.
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    let head = "PUT /expect.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let mut interim = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        let n = timeout(Duration::from_secs(8), socket.read(&mut one))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(n, 0);
+        interim.push(one[0]);
+        if interim.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        assert!(interim.len() < 4096, "слишком длинный interim-ответ");
+    }
+    assert!(
+        String::from_utf8_lossy(&interim).starts_with("HTTP/1.1 100"),
+        "{:?}",
+        String::from_utf8_lossy(&interim)
+    );
+    let continued = chunked_payload("continued", &[4, 5]);
+    socket.write_all(continued.as_bytes()).await.unwrap();
+    let raw = timeout(
+        Duration::from_secs(8),
+        crate::http::read_response(&mut socket),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let raw = String::from_utf8_lossy(&raw);
+    assert!(raw.starts_with("HTTP/1.1 201"), "{raw}");
+    assert_eq!(
+        std::fs::read(jail.join("expect.txt")).unwrap(),
+        b"continued"
+    );
+    wait_no_files(&client_temp).await;
+    wait_no_dav_parts(&jail).await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn chunked_put_abort_and_limit_keep_the_target_and_clean_temps() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    std::fs::write(jail.join("old.txt"), b"keep").unwrap();
+    let client_temp = dir.path().join("client-body");
+    let root = slash(&jail);
+    let temp = slash(&client_temp);
+    write_conf(
+        dir.path(),
+        &format!(
+            "client_body_buffer_size 4; client_body_temp_path \"{temp}\"; client_max_body_size 64; server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ dav_methods PUT MKCOL; create_full_put_path on; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let addr = running.addr;
+
+    // Обрыв после полного первого чанка, но без завершающего 0-чанка.
+    // 16 байт уже вытесняют тело из памяти в client_body_temp_path.
+    let partial = "PUT /old.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n";
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(partial.as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
+    let mut reply = [0u8; 1024];
+    let read = timeout(Duration::from_secs(8), socket.read(&mut reply)).await;
+    if let Ok(Ok(n)) = read {
+        if n > 0 {
+            let text = String::from_utf8_lossy(&reply[..n]);
+            assert!(!text.contains("HTTP/1.1 201"), "{text}");
+        }
+    }
+    drop(socket);
+    wait_no_files(&client_temp).await;
+    wait_no_dav_parts(&jail).await;
+    assert_eq!(std::fs::read(jail.join("old.txt")).unwrap(), b"keep");
+
+    let too_large = chunked_payload(&"x".repeat(65), &[7, 13, 2]);
+    let raw = ask(addr, &chunked_put("/old.txt", &too_large, "")).await;
+    assert!(raw.contains("HTTP/1.1 413"), "{raw}");
+    assert_eq!(std::fs::read(jail.join("old.txt")).unwrap(), b"keep");
+    let raw = ask(addr, &chunked_put("/new.txt", &too_large, "")).await;
+    assert!(raw.contains("HTTP/1.1 413"), "{raw}");
+    assert!(!jail.join("new.txt").exists());
+    wait_no_files(&client_temp).await;
+    wait_no_dav_parts(&jail).await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn h2_put_data_without_content_length_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    let root = slash(&jail);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0 http2; root \"{root}\"; location / {{ dav_methods PUT; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let tcp = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    let (mut client, connection) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(connection);
+    let request = hyper::Request::builder()
+        .method(hyper::Method::PUT)
+        .uri("/h2.txt")
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(request, false).unwrap();
+    send.send_data(bytes::Bytes::from_static(b"h2 "), false)
+        .unwrap();
+    send.send_data(bytes::Bytes::from_static(b"data"), true)
+        .unwrap();
+    let response = timeout(Duration::from_secs(8), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        hyper::StatusCode::CREATED,
+        "{:?}",
+        response.status()
+    );
+    assert_eq!(std::fs::read(jail.join("h2.txt")).unwrap(), b"h2 data");
+    wait_no_dav_parts(&jail).await;
+    running.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dav_access_sets_exact_unix_modes_for_dav_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    for sub in ["default", "group", "read", "all"] {
+        std::fs::create_dir(jail.join(sub)).unwrap();
+        set_mode(&jail.join(sub), 0o755);
+    }
+    std::fs::write(jail.join("group").join("over.txt"), b"old").unwrap();
+    set_mode(&jail.join("group").join("over.txt"), 0o600);
+    std::fs::create_dir(jail.join("group").join("keepdir")).unwrap();
+    set_mode(&jail.join("group").join("keepdir"), 0o750);
+    let root = slash(&jail);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; \
+             location /default/ {{ dav_methods PUT MKCOL; }} \
+             location /group/ {{ dav_methods PUT MKCOL; dav_access group:rw all:r; }} \
+             location /read/ {{ dav_methods PUT MKCOL; dav_access user:r all:r; }} \
+             location /all/ {{ dav_methods PUT MKCOL; dav_access all:rw; }} \
+             location /full/ {{ dav_methods PUT; create_full_put_path on; dav_access group:rw all:r; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let addr = running.addr;
+    for (prefix, file_mode, dir_mode) in [
+        ("default", 0o600, 0o700),
+        ("group", 0o664, 0o775),
+        ("read", 0o404, 0o505),
+        ("all", 0o606, 0o707),
+    ] {
+        let file = format!("/{prefix}/file.txt");
+        let raw = ask(addr, &call("PUT", &file, "", "data")).await;
+        assert!(raw.contains("HTTP/1.1 201"), "{prefix}: {raw}");
+        let saved = jail.join(prefix).join("file.txt");
+        assert_eq!(mode_of(&saved), file_mode, "file {prefix}");
+        let dir_path = format!("/{prefix}/made");
+        let raw = ask(addr, &call("MKCOL", &dir_path, "", "")).await;
+        assert!(raw.contains("HTTP/1.1 201"), "{prefix}: {raw}");
+        assert_eq!(
+            mode_of(&jail.join(prefix).join("made")),
+            dir_mode,
+            "dir {prefix}"
+        );
+    }
+    // PUT заменяет назначение временным файлом (nginx chmod + rename):
+    // существующий файл получает режим dav_access, а существующий каталог
+    // не меняется.
+    let raw = ask(addr, &call("PUT", "/group/over.txt", "", "new")).await;
+    assert!(raw.contains("HTTP/1.1 204"), "{raw}");
+    assert_eq!(mode_of(&jail.join("group").join("over.txt")), 0o664);
+    assert_eq!(
+        std::fs::read(jail.join("group").join("over.txt")).unwrap(),
+        b"new"
+    );
+    let raw = ask(addr, &call("PUT", "/group/keepdir/in.txt", "", "in")).await;
+    assert!(raw.contains("HTTP/1.1 201"), "{raw}");
+    assert_eq!(mode_of(&jail.join("group").join("keepdir")), 0o750);
+    assert_eq!(
+        mode_of(&jail.join("group").join("keepdir").join("in.txt")),
+        0o664
+    );
+    // create_full_put_path создаёт недостающие каталоги с dir_access.
+    let raw = ask(addr, &call("PUT", "/full/sub/a.txt", "", "Z")).await;
+    assert!(raw.contains("HTTP/1.1 201"), "{raw}");
+    assert_eq!(mode_of(&jail.join("full")), 0o775);
+    assert_eq!(mode_of(&jail.join("full").join("sub")), 0o775);
+    assert_eq!(mode_of(&jail.join("full").join("sub").join("a.txt")), 0o664);
     running.stop().await;
 }
 

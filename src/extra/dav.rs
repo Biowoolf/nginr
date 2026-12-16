@@ -7,6 +7,66 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hyper::StatusCode;
 use ring::rand::{SecureRandom, SystemRandom};
 
+/// Права создаваемых WebDAV файлов и каталогов (`dav_access`).
+///
+/// Значение хранит только биты `rwxrwxrwx`. В nginx `dav_access` допускает
+/// лишь `r`/`rw` (для user/group/all); каталоги получают x для каждого
+/// класса, у которого есть r (`ngx_dir_access`: `a | (a & 0444) >> 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DavAccess(u16);
+
+impl Default for DavAccess {
+    fn default() -> Self {
+        Self(0o600)
+    }
+}
+
+impl DavAccess {
+    /// Режим новых обычных файлов (PUT).
+    pub const fn file_mode(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// Режим новых каталогов (MKCOL и create_full_put_path).
+    pub const fn dir_mode(self) -> u32 {
+        let mode = self.file_mode();
+        mode | ((mode & 0o444) >> 2)
+    }
+
+    /// Разбор `dav_access`: 1..3 аргумента `user:`, `group:`, `all:` с
+    /// правами ровно `r` или `rw`, как в `ngx_conf_set_access_slot`.
+    pub fn parse(args: &[String]) -> Result<Self, ()> {
+        if args.is_empty() || args.len() > 3 {
+            return Err(());
+        }
+        let mut access = 0u32;
+        // nginx стартует с 0600 и сбрасывает user в ноль только при явном
+        // аргументе user:...; group/all без user сохраняют user:rw.
+        let mut user = 0o600u32;
+        for arg in args {
+            let (shift, rights, is_user) = if let Some(rest) = arg.strip_prefix("user:") {
+                (6, rest, true)
+            } else if let Some(rest) = arg.strip_prefix("group:") {
+                (3, rest, false)
+            } else if let Some(rest) = arg.strip_prefix("all:") {
+                (0, rest, false)
+            } else {
+                return Err(());
+            };
+            let bits = match rights {
+                "rw" => 6u32,
+                "r" => 4u32,
+                _ => return Err(()),
+            };
+            if is_user {
+                user = 0;
+            }
+            access |= bits << shift;
+        }
+        Ok(Self((access | user) as u16))
+    }
+}
+
 pub fn propfind_depth(value: Option<&str>) -> Option<u8> {
     match value.map(str::trim) {
         Some("0") => Some(0),
@@ -59,6 +119,7 @@ pub struct PendingPut {
     dest: PathBuf,
     fresh: bool,
     done: bool,
+    access: DavAccess,
 }
 
 impl PendingPut {
@@ -67,6 +128,12 @@ impl PendingPut {
     }
 
     pub async fn commit(mut self) -> Result<bool, StatusCode> {
+        // nginx chmod-ит временный файл тела перед rename: mode применяется
+        // ко всем PUT (включая замену существующего файла), а сам временный
+        // файл до этого остаётся доступным для записи.
+        set_access(&self.temp, self.access.file_mode())
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         replace_file(&self.temp, &self.dest).await?;
         self.done = true;
         Ok(self.fresh)
@@ -85,9 +152,10 @@ pub async fn begin_put(
     root: &Path,
     relative: &str,
     create_parents: bool,
+    access: DavAccess,
 ) -> Result<PendingPut, StatusCode> {
     let base = canonical_root(root).await?;
-    let spot = walk(&base, relative, create_parents).await?;
+    let spot = walk(&base, relative, create_parents, access).await?;
     if let Ok(meta) = tokio::fs::symlink_metadata(&spot.full).await {
         if meta.is_dir() {
             return Err(StatusCode::CONFLICT);
@@ -95,14 +163,16 @@ pub async fn begin_put(
     }
     let fresh = tokio::fs::symlink_metadata(&spot.full).await.is_err();
     let temp = temp_path(&spot.parent);
-    tokio::fs::File::create(&temp)
+    let file = create_dav_file(&temp, 0o600)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(file);
     Ok(PendingPut {
         temp,
         dest: spot.full,
         fresh,
         done: false,
+        access,
     })
 }
 
@@ -130,15 +200,22 @@ pub async fn delete_jailed(root: &Path, relative: &str, min_depth: u32) -> Resul
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-pub async fn mkcol_jailed(root: &Path, relative: &str) -> Result<(), StatusCode> {
+pub async fn mkcol_jailed(
+    root: &Path,
+    relative: &str,
+    access: DavAccess,
+) -> Result<(), StatusCode> {
     let base = canonical_root(root).await?;
-    let spot = walk(&base, relative, false).await?;
+    let spot = walk(&base, relative, false, access).await?;
     if tokio::fs::symlink_metadata(&spot.full).await.is_ok() {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     tokio::fs::create_dir(&spot.full)
         .await
         .map_err(|_| StatusCode::CONFLICT)?;
+    set_access(&spot.full, access.dir_mode())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let real = tokio::fs::canonicalize(&spot.full)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -155,7 +232,7 @@ pub async fn copy_jailed(root: &Path, from_rel: &str, dest_rel: &str) -> Result<
     if src.dir {
         return Err(StatusCode::FORBIDDEN);
     }
-    let spot = walk(&base, dest_rel, false).await?;
+    let spot = walk(&base, dest_rel, false, DavAccess::default()).await?;
     if same_place(&src.real, &spot.full).await {
         return Ok(false);
     }
@@ -171,7 +248,7 @@ pub async fn move_jailed(root: &Path, from_rel: &str, dest_rel: &str) -> Result<
     let base = canonical_root(root).await?;
     let from_parts = segments(from_rel).map_err(|_| StatusCode::BAD_REQUEST)?;
     let src = real_inside(&base, &from_parts).await?;
-    let spot = walk(&base, dest_rel, false).await?;
+    let spot = walk(&base, dest_rel, false, DavAccess::default()).await?;
     if same_place(&src.real, &spot.full).await {
         return Ok(false);
     }
@@ -368,7 +445,12 @@ fn segments(relative: &str) -> Result<Vec<String>, ()> {
     Ok(out)
 }
 
-async fn walk(base: &Path, relative: &str, create_parents: bool) -> Result<Spot, StatusCode> {
+async fn walk(
+    base: &Path,
+    relative: &str,
+    create_parents: bool,
+    access: DavAccess,
+) -> Result<Spot, StatusCode> {
     let parts = segments(relative).map_err(|_| StatusCode::BAD_REQUEST)?;
     let Some((name, dirs)) = parts.split_last() else {
         return Err(StatusCode::CONFLICT);
@@ -399,6 +481,9 @@ async fn walk(base: &Path, relative: &str, create_parents: bool) -> Result<Spot,
                 tokio::fs::create_dir(&next)
                     .await
                     .map_err(|_| StatusCode::CONFLICT)?;
+                set_access(&next, access.dir_mode())
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 let real = tokio::fs::canonicalize(&next)
                     .await
                     .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -484,6 +569,34 @@ async fn stream_copy(src: &Path, parent: &Path, dest: &Path) -> Result<(), Statu
         let _ = tokio::fs::remove_file(&temp).await;
     }
     copied
+}
+
+async fn create_dav_file(path: &Path, mode: u32) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        options.mode(mode);
+    }
+    let file = options.open(path).await?;
+    // umask влияет на mode у open(2); chmod после создания фиксирует точный
+    // режим. Файлы тела создаются приватно (0600), а dav_access применяется
+    // к ним только в PendingPut::commit перед rename.
+    set_access(path, mode).await?;
+    Ok(file)
+}
+
+async fn set_access(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
 }
 
 async fn replace_file(temp: &Path, dest: &Path) -> Result<(), StatusCode> {

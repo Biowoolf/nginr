@@ -11077,6 +11077,8 @@ struct ExtraDraft {
     userid_expires: Option<UseridExpiry>,
     userid_service: Option<u64>,
     dav: Option<DavMethods>,
+    dav_access: Option<crate::extra::DavAccess>,
+    dav_access_local: bool,
     create_parents: Option<bool>,
     min_delete_depth: Option<u32>,
     flv: bool,
@@ -11134,6 +11136,8 @@ fn fresh_extra() -> ExtraDraft {
         userid_expires: None,
         userid_service: None,
         dav: None,
+        dav_access: None,
+        dav_access_local: false,
         create_parents: None,
         min_delete_depth: None,
         flv: false,
@@ -11167,6 +11171,7 @@ fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     child.secure_secret_local = false;
     child.secure_link_local = false;
     child.secure_link_md5_local = false;
+    child.dav_access_local = false;
     child
 }
 
@@ -11206,6 +11211,7 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
             service: draft.userid_service,
         },
         dav: draft.dav.unwrap_or_default(),
+        dav_access: draft.dav_access.unwrap_or_default(),
         create_parents: draft.create_parents.unwrap_or(false),
         min_delete_depth: draft.min_delete_depth.unwrap_or(0),
         flv: draft.flv,
@@ -11502,6 +11508,15 @@ fn apply_extra(
             return Err(placed.invalid(format!("{name}: ещё не принимается")));
         }
         "dav_methods" => draft.dav = Some(parse_dav_methods(args, placed)?),
+        "dav_access" => {
+            if draft.dav_access_local {
+                return Err(placed.invalid("dav_access повторяется"));
+            }
+            draft.dav_access = Some(
+                crate::extra::DavAccess::parse(args).map_err(|()| placed.invalid("dav_access"))?,
+            );
+            draft.dav_access_local = true;
+        }
         "create_full_put_path" => draft.create_parents = Some(on_off(args, placed, name)?),
         "min_delete_depth" => draft.min_delete_depth = Some(one_u32(args, placed)?),
         "flv" => {
@@ -11517,7 +11532,7 @@ fn apply_extra(
             draft.mp4 = true;
         }
         "mp4_start_key_frame" => draft.mp4_key_frame = Some(on_off(args, placed, name)?),
-        "dav_access" | "mp4_limit_rate" | "mp4_limit_rate_after" => {
+        "mp4_limit_rate" | "mp4_limit_rate_after" => {
             return Err(placed.invalid(format!("{name}: ещё не принимается")));
         }
         "image_filter" => draft.image = Some(parse_image_filter(args, placed)?),

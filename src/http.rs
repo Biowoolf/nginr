@@ -457,6 +457,7 @@ async fn answer_h3_inner(
                             max_body: config.max_body_bytes,
                             max_response_body: config.max_response_body_bytes,
                             max_header: config.max_header_bytes as usize,
+                            read_timeout: config.read_timeout,
                             https: true,
                             http_vars: &config.http_vars,
                             files_only: true,
@@ -1316,6 +1317,7 @@ async fn handle_inner(
                         max_body,
                         max_response_body,
                         max_header,
+                        read_timeout,
                         https,
                         http_vars,
                         files_only: false,
@@ -1988,6 +1990,7 @@ struct Scope<'a> {
     max_body: u64,
     max_response_body: u64,
     max_header: usize,
+    read_timeout: Duration,
     https: bool,
     http_vars: &'a HttpVars,
     files_only: bool,
@@ -2015,6 +2018,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         max_body,
         max_response_body,
         max_header,
+        read_timeout,
         https,
         http_vars,
         files_only,
@@ -2742,8 +2746,16 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             return finish(response, reply, false, guard, &req);
         }
         if location.extra.dav.allows(ask.method.as_str()) {
-            let response =
-                dav_answer(location, &target_uri, ask, carried.take(), max_body, https).await;
+            let response = dav_answer(
+                location,
+                &target_uri,
+                ask,
+                carried.take(),
+                max_body,
+                https,
+                read_timeout,
+            )
+            .await;
             return finish(response, reply, false, guard, &req);
         }
         return finish(method_denied(location.extra.dav), reply, false, guard, &req);
@@ -4322,13 +4334,24 @@ async fn dav_answer(
     carried: Option<Request<Incoming>>,
     max_body: u64,
     https: bool,
+    read_timeout: Duration,
 ) -> Response<RespBody> {
     let path = match opened_path(location, target_uri, &ask.headers) {
         Ok(path) => path,
         Err(status) => return text_response(status),
     };
     let response = match ask.method.as_str() {
-        "PUT" => dav_put(location, &path, &ask.headers, carried, max_body).await,
+        "PUT" => {
+            dav_put(
+                location,
+                &path,
+                &ask.headers,
+                carried,
+                max_body,
+                read_timeout,
+            )
+            .await
+        }
         "DELETE" => dav_delete(location, &path).await,
         "MKCOL" => dav_mkcol(location, &path, &ask.headers).await,
         "COPY" => dav_transfer(location, &path, &ask.headers, false).await,
@@ -4381,46 +4404,96 @@ fn one_text<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<Option<&'a
     first.to_str().map(Some).map_err(|_| ())
 }
 
-fn put_length(headers: &HeaderMap, max_body: u64) -> Result<u64, StatusCode> {
-    match content_length(headers) {
-        Ok(Some(len)) if len <= max_body => Ok(len),
-        Ok(_) => Err(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(()) => Err(StatusCode::BAD_REQUEST),
-    }
-}
-
 async fn dav_put(
     location: &Location,
     path: &str,
     headers: &HeaderMap,
     carried: Option<Request<Incoming>>,
     max_body: u64,
+    read_timeout: Duration,
 ) -> Response<RespBody> {
-    let len = match put_length(headers, max_body) {
-        Ok(len) => len,
-        Err(status) => return text_response(status),
+    let declared = match content_length(headers) {
+        Ok(Some(len)) if len <= max_body => Some(len),
+        Ok(Some(_)) => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(None) => None,
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
     };
-    if len > 0 && carried.is_none() {
+    if declared.is_some_and(|len| len > 0) && carried.is_none() {
         return text_response(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let (root, relative) = match relative_of(location, path) {
         Ok(pair) => pair,
         Err(status) => return text_response(status),
     };
-    let put = match extra::begin_put(&root, &relative, location.extra.create_parents).await {
+    let access = location.extra.dav_access;
+    if let Some(len) = declared {
+        // Content-Length: прежний потоковый путь без буферизации клиентского
+        // тела в client_body_temp_path.
+        let put =
+            match extra::begin_put(&root, &relative, location.extra.create_parents, access).await {
+                Ok(put) => put,
+                Err(status) => return text_response(status),
+            };
+        if len > 0 {
+            let Some(request) = carried else {
+                drop(put);
+                return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+            };
+            if let Err(status) = write_put(&put, request.into_body(), len).await {
+                drop(put);
+                return text_response(status);
+            }
+        }
+        return commit_put(put).await;
+    }
+    // Без Content-Length: HTTP/1.1 Transfer-Encoding: chunked или HTTP/2 DATA.
+    // В H3 тело сюда не передаётся; HTTP/1.1 без CL и TE, как и раньше,
+    // отвергается 413.
+    let Some(request) = carried else {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let framed = request.version() == Version::HTTP_2
+        || header_has_token(headers, header::TRANSFER_ENCODING, "chunked");
+    if !framed {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    // Сначала читаем тело общим client-body буфером: лимит действует по
+    // фактическим байтам, большие тела уходят в client_body_temp_path и
+    // удаляются при успехе, ошибке и обрыве. Назначение до конца чтения не
+    // создаётся/не меняется.
+    let stored = match crate::client_body::buffer_request(
+        request.into_body(),
+        max_body,
+        &location.reply.client_body,
+        read_timeout,
+    )
+    .await
+    {
+        Ok((stored, _)) => stored,
+        Err(crate::client_body::BodyError::Limit) => {
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Err(crate::client_body::BodyError::Timeout) => {
+            return text_response(StatusCode::REQUEST_TIMEOUT)
+        }
+        Err(crate::client_body::BodyError::Io) => return text_response(StatusCode::BAD_REQUEST),
+        Err(crate::client_body::BodyError::Storage) => {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    };
+    let put = match extra::begin_put(&root, &relative, location.extra.create_parents, access).await
+    {
         Ok(put) => put,
         Err(status) => return text_response(status),
     };
-    if len > 0 {
-        let Some(request) = carried else {
-            drop(put);
-            return text_response(StatusCode::PAYLOAD_TOO_LARGE);
-        };
-        if let Err(status) = write_put(&put, request.into_body(), len).await {
-            drop(put);
-            return text_response(status);
-        }
+    if let Err(status) = write_stored(&put, &stored).await {
+        drop(put);
+        return text_response(status);
     }
+    commit_put(put).await
+}
+
+async fn commit_put(put: extra::PendingPut) -> Response<RespBody> {
     match put.commit().await {
         Ok(fresh) => empty_status(if fresh {
             StatusCode::CREATED
@@ -4429,6 +4502,38 @@ async fn dav_put(
         }),
         Err(status) => text_response(status),
     }
+}
+
+async fn write_stored(
+    put: &extra::PendingPut,
+    stored: &crate::client_body::StoredBody,
+) -> Result<(), StatusCode> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(put.temp_path())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match stored {
+        crate::client_body::StoredBody::Memory(bytes) => file
+            .write_all(bytes)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        crate::client_body::StoredBody::Temp { file: source, len } => {
+            let mut input = tokio::fs::File::open(source.path())
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let copied = tokio::io::copy(&mut input, &mut file)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if copied != *len {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+    }
+    file.sync_all()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn write_put(put: &extra::PendingPut, body: Incoming, len: u64) -> Result<(), StatusCode> {
@@ -4495,7 +4600,7 @@ async fn dav_mkcol(location: &Location, path: &str, headers: &HeaderMap) -> Resp
         Ok(pair) => pair,
         Err(status) => return text_response(status),
     };
-    match extra::mkcol_jailed(&root, &relative).await {
+    match extra::mkcol_jailed(&root, &relative, location.extra.dav_access).await {
         Ok(()) => empty_status(StatusCode::CREATED),
         Err(status) => text_response(status),
     }
