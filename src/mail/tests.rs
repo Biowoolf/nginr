@@ -1,5 +1,9 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::version::{TLS12, TLS13};
 
 use super::*;
 use tokio::net::TcpStream;
@@ -187,6 +191,7 @@ fn header_of<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 
 struct Running {
     addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -199,6 +204,7 @@ impl Running {
         let config = crate::config::load(&path).unwrap();
         let server = crate::server::Server::bind(config).await.unwrap();
         let addr = server.local_addr();
+        let addrs = server.local_addrs();
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -206,6 +212,7 @@ impl Running {
         });
         Self {
             addr,
+            addrs,
             shutdown,
             task,
         }
@@ -218,8 +225,12 @@ impl Running {
 }
 
 fn mail_conf(protocol: &str, auth: SocketAddr, extra: &str) -> String {
+    mail_conf_listen(protocol, auth, "listen 127.0.0.1:0;", extra)
+}
+
+fn mail_conf_listen(protocol: &str, auth: SocketAddr, listen: &str, extra: &str) -> String {
     format!(
-        "events {{ worker_connections 32; }}\nmail {{\nauth_http http://{auth}/auth;\nserver {{\nlisten 127.0.0.1:0;\nprotocol {protocol};\ntimeout 5s;\nproxy_timeout 5s;\nauth_http_timeout 5s;\n{extra}}}\n}}\n"
+        "events {{ worker_connections 32; }}\nmail {{\nauth_http http://{auth}/auth;\nserver {{\n{listen}\nprotocol {protocol};\ntimeout 5s;\nproxy_timeout 5s;\nauth_http_timeout 5s;\n{extra}}}\n}}\n"
     )
 }
 
@@ -461,14 +472,136 @@ fn slash(path: &Path) -> String {
 }
 
 fn mail_connector(der: CertificateDer<'static>) -> tokio_rustls::TlsConnector {
+    mail_connector_with(der, None, &[&TLS12, &TLS13])
+}
+
+fn mail_connector_with(
+    der: CertificateDer<'static>,
+    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> tokio_rustls::TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(der).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
-        .with_protocol_versions(&[&TLS12, &TLS13])
+    let builder = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+        .with_protocol_versions(versions)
         .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let config = match identity {
+        Some((certs, key)) => builder.with_client_auth_cert(certs, key).unwrap(),
+        None => builder.with_no_client_auth(),
+    };
     tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+fn server_name() -> ServerName<'static> {
+    ServerName::try_from("localhost").unwrap()
+}
+
+fn tls_directives(cert: &Path, key: &Path) -> String {
+    format!(
+        "ssl_certificate \"{}\";\nssl_certificate_key \"{}\";\n",
+        slash(cert),
+        slash(key)
+    )
+}
+
+struct ImplicitServer {
+    running: Running,
+    _dir: tempfile::TempDir,
+    der: CertificateDer<'static>,
+}
+
+async fn boot_implicit(protocol: &str, auth: SocketAddr, extra: &str) -> ImplicitServer {
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!("{}\n{extra}", tls_directives(&cert, &key));
+    let text = mail_conf_listen(protocol, auth, "listen 127.0.0.1:0 ssl;", &extra);
+    let running = Running::boot(&text).await;
+    ImplicitServer {
+        running,
+        _dir: dir,
+        der: issued.der,
+    }
+}
+
+fn load_ok(text: &str) -> crate::config::Config {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    crate::config::load(&path).unwrap()
+}
+
+struct MtlsMaterial {
+    _dir: tempfile::TempDir,
+    ca_path: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    server_der: CertificateDer<'static>,
+    client_cert: CertificateDer<'static>,
+    client_key: PrivateKeyDer<'static>,
+}
+
+fn mtls_material() -> MtlsMaterial {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(vec!["mail test ca".to_string()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let mut server_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    server_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    let server_cert = server_params.self_signed(&server_key).unwrap();
+
+    let client_key = rcgen::KeyPair::generate().unwrap();
+    let mut client_params =
+        rcgen::CertificateParams::new(vec!["mail-client.invalid".to_string()]).unwrap();
+    client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    client_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let cert_path = dir.path().join("server.pem");
+    let key_path = dir.path().join("server.key");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, server_key.serialize_pem()).unwrap();
+    MtlsMaterial {
+        _dir: dir,
+        ca_path,
+        cert_path,
+        key_path,
+        server_der: CertificateDer::from(server_cert.der().to_vec()),
+        client_cert: CertificateDer::from(client_cert.der().to_vec()),
+        client_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der())),
+    }
+}
+
+fn untrusted_client() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params =
+        rcgen::CertificateParams::new(vec!["untrusted-client.invalid".to_string()]).unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    let cert = params.self_signed(&key).unwrap();
+    (
+        CertificateDer::from(cert.der().to_vec()),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
 }
 
 #[test]
@@ -499,7 +632,7 @@ fn buffer_directive_is_unknown() {
     let ssl = load_err(
         "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; ssl_conf_command Options x; } }\n",
     );
-    assert!(ssl.contains("неизвестная директива"), "{ssl}");
+    assert!(ssl.contains("не поддерживается"), "{ssl}");
     assert!(ssl.contains("ssl_conf_command"), "{ssl}");
 }
 
@@ -542,6 +675,7 @@ async fn trace_mail_session_children_are_safe() {
         max_errors: 3,
         starttls: StartTls::Off,
         tls: None,
+        client_auth: false,
         server_name: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -561,6 +695,7 @@ async fn trace_mail_session_children_are_safe() {
         socket,
         peer,
         session,
+        implicit_tls: false,
     };
     let shutdown = CancellationToken::new();
     let active = Arc::new(AtomicUsize::new(0));
@@ -623,4 +758,545 @@ async fn trace_mail_session_children_are_safe() {
                 crate::trace::AttributeValue::Int(bytes) if bytes >= 7
             )
     }));
+}
+
+#[test]
+fn mail_implicit_tls_requires_certificate_and_key() {
+    let missing = load_err(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9 ssl; protocol imap; auth_http http://127.0.0.1:9/auth; } }\n",
+    );
+    assert!(missing.contains("нет ssl_certificate"), "{missing}");
+
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    let only_cert = format!(
+        "events {{ worker_connections 8; }} mail {{ server {{ listen 127.0.0.1:9 ssl; protocol imap; auth_http http://127.0.0.1:9/auth; ssl_certificate \"{}\"; }} }}\n",
+        slash(&cert)
+    );
+    let missing_key = load_err(&only_cert);
+    assert!(
+        missing_key.contains("нет ssl_certificate_key"),
+        "{missing_key}"
+    );
+}
+
+#[test]
+fn mail_implicit_tls_profile_inherits_and_overrides() {
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let text = format!(
+        "events {{ worker_connections 8; }}\n\
+         mail {{\n\
+           ssl_certificate \"{}\";\n\
+           ssl_certificate_key \"{}\";\n\
+           ssl_protocols TLSv1.2 TLSv1.3;\n\
+           ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256;\n\
+           ssl_prefer_server_ciphers on;\n\
+           ssl_ecdh_curve X25519:prime256v1;\n\
+           ssl_session_cache shared:MAIL:64k;\n\
+           ssl_session_timeout 2m;\n\
+           ssl_session_tickets off;\n\
+           auth_http http://127.0.0.1:9/auth;\n\
+           server {{\n\
+             listen 127.0.0.1:9 ssl;\n\
+             protocol imap;\n\
+             ssl_protocols TLSv1.3;\n\
+           }}\n\
+           server {{\n\
+             listen 127.0.0.1:10 ssl;\n\
+             protocol pop3;\n\
+             ssl_prefer_server_ciphers off;\n\
+           }}\n\
+         }}\n",
+        slash(&cert),
+        slash(&key)
+    );
+    let config = load_ok(&text);
+    assert_eq!(config.mail.doors.len(), 2);
+    assert!(config.mail.doors.iter().all(|door| door.implicit_tls));
+
+    let first = config.mail.doors[0].session.tls.as_ref().unwrap();
+    assert!(first.ignore_client_order, "server унаследовал prefer on");
+    assert_eq!(first.send_tls13_tickets, 0, "tickets off унаследован");
+    assert!(first.alpn_protocols.is_empty(), "почтовый ALPN не навязан");
+    let second = config.mail.doors[1].session.tls.as_ref().unwrap();
+    assert!(
+        !second.ignore_client_order,
+        "server перекрыл prefer_server_ciphers"
+    );
+    assert!(
+        config
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("shared:MAIL")),
+        "WARN TLS-кэша не дошёл до Config: {:?}",
+        config.warnings
+    );
+}
+
+#[test]
+fn mail_listen_ssl_option_errors_are_explicit() {
+    let cases = [
+        ("listen 127.0.0.1:9 ssl ssl;", "ssl повторяется"),
+        (
+            "listen unix:/tmp/nginr-mail.sock ssl;",
+            "unix: ещё не принимается",
+        ),
+        (
+            "listen 127.0.0.1:9 ssl proxy_protocol;",
+            "proxy_protocol не принимается",
+        ),
+    ];
+    for (listen, expected) in cases {
+        let text = format!(
+            "events {{ worker_connections 8; }} mail {{ server {{ {listen} protocol imap; auth_http http://127.0.0.1:9/a; }} }}\n"
+        );
+        let err = load_err(&text);
+        assert!(err.contains(expected), "{listen} -> {err}");
+    }
+}
+
+#[test]
+fn mail_tls_profile_rejects_duplicates_and_unsupported_directives() {
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let base = tls_directives(&cert, &key).replace('\n', " ");
+
+    for directive in [
+        "ssl_verify_client optional_no_ca;",
+        "ssl_verify_depth 2;",
+        "ssl_dhparam dh.pem;",
+        "ssl_password_file passwords.txt;",
+        "ssl_conf_command Options x;",
+        "ssl_session_ticket_key ticket.key;",
+        "ssl_certificate_compression on;",
+    ] {
+        let text = format!(
+            "events {{ worker_connections 8; }} mail {{ auth_http http://127.0.0.1:9/a; server {{ listen 127.0.0.1:9 ssl; protocol imap; {base} {directive} }} }}\n"
+        );
+        let err = load_err(&text);
+        assert!(err.contains("не поддерживается"), "{directive} -> {err}");
+        assert!(
+            err.contains(directive.split_whitespace().next().unwrap()),
+            "{directive} -> {err}"
+        );
+    }
+
+    for duplicate in [
+        "ssl_protocols TLSv1.2; ssl_protocols TLSv1.3;",
+        "ssl_prefer_server_ciphers on; ssl_prefer_server_ciphers off;",
+        "ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384;",
+        "ssl_session_tickets on; ssl_session_tickets off;",
+        "ssl_session_cache builtin:8; ssl_session_cache none;",
+    ] {
+        let name = duplicate.split_whitespace().next().unwrap();
+        let text = format!(
+            "events {{ worker_connections 8; }} mail {{ auth_http http://127.0.0.1:9/a; server {{ listen 127.0.0.1:9 ssl; protocol imap; {base} {duplicate} }} }}\n"
+        );
+        let err = load_err(&text);
+        assert!(err.contains("повторяется"), "{duplicate} -> {err}");
+        assert!(err.contains(name), "{duplicate} -> {err}");
+    }
+
+    let cert_path = slash(&cert);
+    let duplicate_cert = format!(
+        "events {{ worker_connections 8; }} mail {{ auth_http http://127.0.0.1:9/a; server {{ listen 127.0.0.1:9 ssl; protocol imap; {base} ssl_certificate \"{cert_path}\"; }} }}\n"
+    );
+    let err = load_err(&duplicate_cert);
+    assert!(err.contains("ssl_certificate повторяется"), "{err}");
+}
+
+#[test]
+fn mail_listeners_are_not_merged_by_sni() {
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let base = tls_directives(&cert, &key);
+    let text = format!(
+        "events {{ worker_connections 8; }} mail {{\n\
+         server {{ listen 127.0.0.1:9 ssl; protocol imap; auth_http http://127.0.0.1:9/a; {base} }}\n\
+         server {{ listen 127.0.0.1:9 ssl; protocol pop3; auth_http http://127.0.0.1:9/a; {base} }}\n\
+         }}\n"
+    );
+    let err = load_err(&text);
+    assert!(err.contains("listen повторяется"), "{err}");
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_smtp_greeting_capabilities_and_auth() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit("smtp", lab.auth_addr, "").await;
+    let connector = mail_connector(server.der.clone());
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("SMTP TLS handshake завис")
+    .expect("SMTP TLS handshake не прошёл");
+
+    assert_eq!(read_line(&mut tls).await, "220 nginr");
+    tls.write_all(b"EHLO client\r\n").await.unwrap();
+    let first = read_line(&mut tls).await;
+    let last = read_line(&mut tls).await;
+    assert_eq!(first, "250-nginr");
+    assert_eq!(
+        last, "250 AUTH LOGIN PLAIN",
+        "после implicit TLS STARTTLS не предлагается"
+    );
+
+    tls.write_all(b"AUTH LOGIN\r\n").await.unwrap();
+    assert!(read_line(&mut tls).await.starts_with("334"));
+    let user = crate::access::base64_encode(b"alice");
+    tls.write_all(format!("{user}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(read_line(&mut tls).await.starts_with("334"));
+    let pass = crate::access::base64_encode(pass_sample().as_bytes());
+    tls.write_all(format!("{pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut tls).await, "READY");
+    assert!(lab.seen.reached.load(Ordering::SeqCst), "AUTH не дошёл");
+    assert_auth(&lab.seen, "login", "smtp");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
+
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_pop3_greeting_and_auth() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit("pop3", lab.auth_addr, "").await;
+    let connector = mail_connector(server.der.clone());
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("POP3 TLS handshake завис")
+    .expect("POP3 TLS handshake не прошёл");
+
+    assert_eq!(read_line(&mut tls).await, "+OK nginr");
+    tls.write_all(b"STLS\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut tls).await,
+        "-ERR",
+        "STLS недопустим внутри уже установленного TLS"
+    );
+    tls.write_all(b"USER alice\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "+OK");
+    let pass = pass_sample();
+    tls.write_all(format!("PASS {pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut tls).await, "READY");
+    assert!(
+        lab.seen.reached.load(Ordering::SeqCst),
+        "USER/PASS не дошёл"
+    );
+    assert_auth(&lab.seen, "plain", "pop3");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
+
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_imap_greeting_and_auth() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit("imap", lab.auth_addr, "").await;
+    let connector = mail_connector(server.der.clone());
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("IMAP TLS handshake завис")
+    .expect("IMAP TLS handshake не прошёл");
+
+    assert_eq!(read_line(&mut tls).await, "* OK nginr");
+    tls.write_all(b"a1 STARTTLS\r\n").await.unwrap();
+    assert_eq!(
+        read_line(&mut tls).await,
+        "a1 BAD",
+        "STARTTLS недопустим внутри уже установленного TLS"
+    );
+    let pass = pass_sample();
+    tls.write_all(format!("a2 LOGIN alice {pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut tls).await, "READY");
+    assert!(lab.seen.reached.load(Ordering::SeqCst), "LOGIN не дошёл");
+    assert_auth(&lab.seen, "plain", "imap");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
+
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_plaintext_gets_no_protocol_greeting() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit("smtp", lab.auth_addr, "").await;
+    let mut tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    tcp.write_all(b"EHLO plaintext\r\n").await.unwrap();
+    let received = timeout(Duration::from_secs(3), async {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 128];
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+            }
+        }
+        received
+    })
+    .await
+    .expect("открытый текст на implicit TLS порту не оборван");
+    let text = String::from_utf8_lossy(&received);
+    assert!(
+        !text.starts_with("220"),
+        "получено SMTP-приветствие: {text:?}"
+    );
+    assert!(!text.contains("250-"), "получен SMTP-ответ: {text:?}");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+
+    let connector = mail_connector(server.der.clone());
+    let after = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), after),
+    )
+    .await
+    .expect("TLS handshake после ошибки завис")
+    .expect("TLS handshake после ошибки не прошёл");
+    assert_eq!(read_line(&mut tls).await, "220 nginr");
+
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_applies_ssl_protocols_to_handshake() {
+    let lab = Lab::open("OK").await;
+    let server = boot_implicit("smtp", lab.auth_addr, "ssl_protocols TLSv1.3;").await;
+
+    let legacy = mail_connector_with(server.der.clone(), None, &[&TLS12]);
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let denied = timeout(Duration::from_secs(4), legacy.connect(server_name(), tcp))
+        .await
+        .expect("TLS1.2-клиент завис");
+    assert!(denied.is_err(), "ssl_protocols TLSv1.3 не применился");
+
+    let modern = mail_connector_with(server.der.clone(), None, &[&TLS13]);
+    let tcp = TcpStream::connect(server.running.addr).await.unwrap();
+    let mut tls = timeout(Duration::from_secs(4), modern.connect(server_name(), tcp))
+        .await
+        .expect("TLS1.3 handshake завис")
+        .expect("TLS1.3 handshake не прошёл");
+    assert_eq!(read_line(&mut tls).await, "220 nginr");
+
+    server.running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_verify_client_on_rejects_bad_clients() {
+    let lab = Lab::open("OK").await;
+    let material = mtls_material();
+    let extra = format!(
+        "{}\nssl_client_certificate \"{}\";\nssl_verify_client on;",
+        tls_directives(&material.cert_path, &material.key_path),
+        slash(&material.ca_path)
+    );
+    let text = mail_conf_listen("smtp", lab.auth_addr, "listen 127.0.0.1:0 ssl;", &extra);
+    let running = Running::boot(&text).await;
+
+    let without_cert = mail_connector_with(material.server_der.clone(), None, &[&TLS12, &TLS13]);
+    let tcp = TcpStream::connect(running.addr).await.unwrap();
+    let no_cert = timeout(
+        Duration::from_secs(4),
+        without_cert.connect(server_name(), tcp),
+    )
+    .await
+    .expect("handshake без сертификата завис");
+    let no_cert_greeting = match no_cert {
+        Ok(mut tls) => read_line(&mut tls).await,
+        Err(_) => String::new(),
+    };
+    assert!(
+        !no_cert_greeting.starts_with("220"),
+        "ssl_verify_client on принял клиента без сертификата: {no_cert_greeting:?}"
+    );
+
+    let (bad_cert, bad_key) = untrusted_client();
+    let untrusted = mail_connector_with(
+        material.server_der.clone(),
+        Some((vec![bad_cert], bad_key)),
+        &[&TLS12, &TLS13],
+    );
+    let tcp = TcpStream::connect(running.addr).await.unwrap();
+    let bad = timeout(
+        Duration::from_secs(4),
+        untrusted.connect(server_name(), tcp),
+    )
+    .await
+    .expect("handshake с чужим сертификатом завис");
+    let bad_greeting = match bad {
+        Ok(mut tls) => read_line(&mut tls).await,
+        Err(_) => String::new(),
+    };
+    assert!(
+        !bad_greeting.starts_with("220"),
+        "ssl_verify_client on принял сертификат чужого CA: {bad_greeting:?}"
+    );
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+
+    let client_cert = material.client_cert.clone();
+    let client_key = material.client_key;
+    let trusted = mail_connector_with(
+        material.server_der.clone(),
+        Some((vec![client_cert], client_key)),
+        &[&TLS12, &TLS13],
+    );
+    let tcp = TcpStream::connect(running.addr).await.unwrap();
+    let mut tls = timeout(Duration::from_secs(4), trusted.connect(server_name(), tcp))
+        .await
+        .expect("handshake с доверенным сертификатом завис")
+        .expect("ssl_verify_client on отверг доверенный сертификат");
+    assert_eq!(read_line(&mut tls).await, "220 nginr");
+    tls.write_all(b"QUIT\r\n").await.unwrap();
+    assert_eq!(read_line(&mut tls).await, "221 nginr");
+
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_verify_client_optional_allows_absent_certificate() {
+    let lab = Lab::open("OK").await;
+    let material = mtls_material();
+    let extra = format!(
+        "{}\nssl_client_certificate \"{}\";\nssl_verify_client optional;",
+        tls_directives(&material.cert_path, &material.key_path),
+        slash(&material.ca_path)
+    );
+    let text = mail_conf_listen("smtp", lab.auth_addr, "listen 127.0.0.1:0 ssl;", &extra);
+    let running = Running::boot(&text).await;
+    let connector = mail_connector(material.server_der.clone());
+    let tcp = TcpStream::connect(running.addr).await.unwrap();
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("optional handshake завис")
+    .expect("ssl_verify_client optional отверг отсутствие сертификата");
+    assert_eq!(read_line(&mut tls).await, "220 nginr");
+
+    running.stop().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn mail_implicit_tls_is_per_listener_and_keeps_starttls_flow() {
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    let lab = Lab::open("OK").await;
+    let issued = issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let implicit_port = free_port();
+    let mut plain_port = free_port();
+    while plain_port == implicit_port {
+        plain_port = free_port();
+    }
+    let text = format!(
+        "events {{ worker_connections 32; }}\n\
+         mail {{\n\
+           auth_http http://{}/auth;\n\
+           server {{\n\
+             listen 127.0.0.1:{implicit_port} ssl;\n\
+             listen 127.0.0.1:{plain_port};\n\
+             protocol imap;\n\
+             timeout 5s;\n\
+             proxy_timeout 5s;\n\
+             auth_http_timeout 5s;\n\
+             starttls only;\n\
+             {}\n\
+           }}\n\
+         }}\n",
+        lab.auth_addr,
+        tls_directives(&cert, &key)
+    );
+    let running = Running::boot(&text).await;
+    assert_eq!(running.addrs.len(), 2);
+
+    let connector = mail_connector(issued.der.clone());
+    let tcp = TcpStream::connect(running.addrs[0]).await.unwrap();
+    let mut implicit = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), tcp),
+    )
+    .await
+    .expect("implicit handshake завис")
+    .expect("implicit handshake не прошёл");
+    assert_eq!(read_line(&mut implicit).await, "* OK nginr");
+    drop(implicit);
+
+    let mut plain = TcpStream::connect(running.addrs[1]).await.unwrap();
+    assert_eq!(read_line(&mut plain).await, "* OK nginr");
+    let pass = pass_sample();
+    plain
+        .write_all(format!("a1 LOGIN alice {pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut plain).await, "a1 NO");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 0);
+    plain.write_all(b"a2 STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut plain).await, "a2 OK");
+    let mut tls = timeout(
+        Duration::from_secs(4),
+        connector.connect(server_name(), plain),
+    )
+    .await
+    .expect("STARTTLS handshake завис")
+    .expect("STARTTLS handshake не прошёл");
+    tls.write_all(format!("a3 LOGIN alice {pass}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut tls).await, "READY");
+    assert!(lab.seen.reached.load(Ordering::SeqCst));
+    assert_auth(&lab.seen, "plain", "imap");
+    assert_eq!(lab.seen.hits.load(Ordering::SeqCst), 1);
+
+    running.stop().await;
+    lab.shutdown().await;
 }

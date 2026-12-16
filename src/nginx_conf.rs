@@ -829,7 +829,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         Runtime::default()
     };
     let mail = if let Some(body) = &mail_body {
-        parse_mail(body, base)?
+        parse_mail(body, base, &mut limits)?
     } else {
         MailRuntime::default()
     };
@@ -11432,19 +11432,13 @@ struct MailDraft {
     max_errors_here: bool,
     starttls: Option<StartTls>,
     starttls_here: bool,
-    cert: Option<PathBuf>,
-    cert_here: bool,
-    key: Option<PathBuf>,
-    key_here: bool,
-    tls12: Option<bool>,
-    tls13: Option<bool>,
-    protocols_here: bool,
+    ssl: SslDraft,
     server_name: Option<String>,
     server_name_here: bool,
 }
 
 struct MailBuilt {
-    listens: Vec<SocketAddr>,
+    listens: Vec<(SocketAddr, bool)>,
     session: Arc<Session>,
 }
 
@@ -11462,13 +11456,7 @@ fn fresh_mail() -> MailDraft {
         max_errors_here: false,
         starttls: None,
         starttls_here: false,
-        cert: None,
-        cert_here: false,
-        key: None,
-        key_here: false,
-        tls12: None,
-        tls13: None,
-        protocols_here: false,
+        ssl: SslDraft::default(),
         server_name: None,
         server_name_here: false,
     }
@@ -11482,9 +11470,6 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.proxy_timeout_here = false;
     child.max_errors_here = false;
     child.starttls_here = false;
-    child.cert_here = false;
-    child.key_here = false;
-    child.protocols_here = false;
     child.server_name_here = false;
     child
 }
@@ -11500,7 +11485,8 @@ fn is_mail_directive(name: &str) -> bool {
             | "timeout"
             | "max_errors"
             | "starttls"
-    ) || mail_unready(name)
+    ) || is_mail_ssl_directive(name)
+        || mail_unready(name)
 }
 
 fn mail_unready(name: &str) -> bool {
@@ -11522,29 +11508,51 @@ fn mail_unready(name: &str) -> bool {
             | "resolver"
             | "resolver_timeout"
             | "set_real_ip_from"
-    ) || mail_ssl_unready(name)
+    )
 }
 
-fn mail_ssl_unready(name: &str) -> bool {
-    name.starts_with("ssl_")
-        && !matches!(
-            name,
-            "ssl_certificate" | "ssl_certificate_key" | "ssl_protocols" | "ssl_conf_command"
-        )
+fn is_mail_ssl_directive(name: &str) -> bool {
+    matches!(
+        name,
+        "ssl_certificate"
+            | "ssl_certificate_key"
+            | "ssl_protocols"
+            | "ssl_ciphers"
+            | "ssl_prefer_server_ciphers"
+            | "ssl_ecdh_curve"
+            | "ssl_session_cache"
+            | "ssl_session_timeout"
+            | "ssl_session_tickets"
+            | "ssl_session_ticket_key"
+            | "ssl_verify_client"
+            | "ssl_client_certificate"
+            | "ssl_trusted_certificate"
+            | "ssl_crl"
+            | "ssl_dhparam"
+            | "ssl_verify_depth"
+            | "ssl_password_file"
+            | "ssl_conf_command"
+            | "ssl_certificate_compression"
+    )
+}
+
+fn apply_mail_ssl(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+    draft: &mut SslDraft,
+) -> Result<(), ConfigError> {
+    if name == "ssl_certificate_compression" {
+        return Err(placed.invalid("ssl_certificate_compression не поддерживается"));
+    }
+    apply_ssl(name, args, placed, base, draft)
 }
 
 fn mail_setting(name: &str) -> bool {
     matches!(
         name,
-        "auth_http"
-            | "auth_http_timeout"
-            | "timeout"
-            | "proxy_timeout"
-            | "max_errors"
-            | "starttls"
-            | "ssl_certificate"
-            | "ssl_certificate_key"
-            | "ssl_protocols"
+        "auth_http" | "auth_http_timeout" | "timeout" | "proxy_timeout" | "max_errors" | "starttls"
     )
 }
 
@@ -11552,7 +11560,7 @@ fn apply_mail(
     name: &str,
     args: &[String],
     placed: &Placed,
-    base: &Path,
+    _base: &Path,
     draft: &mut MailDraft,
 ) -> Result<(), ConfigError> {
     if mail_unready(name) {
@@ -11607,38 +11615,6 @@ fn apply_mail(
             placed,
             name,
         ),
-        "ssl_certificate" => {
-            let text = one_string(args, placed)?;
-            reject_var_path(&text, placed, name)?;
-            set_once(
-                &mut draft.cert,
-                &mut draft.cert_here,
-                config_file(base, &text, placed, name)?,
-                placed,
-                name,
-            )
-        }
-        "ssl_certificate_key" => {
-            let text = one_string(args, placed)?;
-            reject_var_path(&text, placed, name)?;
-            set_once(
-                &mut draft.key,
-                &mut draft.key_here,
-                config_file(base, &text, placed, name)?,
-                placed,
-                name,
-            )
-        }
-        "ssl_protocols" => {
-            if draft.protocols_here {
-                return Err(placed.invalid("ssl_protocols повторяется"));
-            }
-            let (tls12, tls13) = parse_protocols(args, placed)?;
-            draft.protocols_here = true;
-            draft.tls12 = Some(tls12);
-            draft.tls13 = Some(tls13);
-            Ok(())
-        }
         _ => Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
 }
@@ -11721,7 +11697,7 @@ fn auth_port(text: &str, placed: &Placed) -> Result<u16, ConfigError> {
     Ok(port)
 }
 
-fn parse_mail(body: &[Stmt], base: &Path) -> Result<MailRuntime, ConfigError> {
+fn parse_mail(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<MailRuntime, ConfigError> {
     let mut draft = fresh_mail();
     for stmt in body {
         let placed = place_of(stmt);
@@ -11738,6 +11714,9 @@ fn parse_mail(body: &[Stmt], base: &Path) -> Result<MailRuntime, ConfigError> {
                     &placed,
                     name,
                 )?;
+            }
+            Stmt::Dir { name, args, .. } if is_mail_ssl_directive(name) => {
+                apply_mail_ssl(name, args, &placed, base, &mut draft.ssl)?;
             }
             Stmt::Dir { name, args, .. } if mail_setting(name) => {
                 apply_mail(name, args, &placed, base, &mut draft)?;
@@ -11757,14 +11736,15 @@ fn parse_mail(body: &[Stmt], base: &Path) -> Result<MailRuntime, ConfigError> {
                 if !args.is_empty() {
                     return Err(placed.invalid("у server нет аргументов"));
                 }
-                let built = parse_mail_server(body, &draft, base, &placed)?;
-                for listen in built.listens {
+                let built = parse_mail_server(body, &draft, base, &placed, limits)?;
+                for (listen, implicit_tls) in built.listens {
                     if doors.iter().any(|door: &MailDoor| door.listen == listen) {
                         return Err(placed.invalid("listen повторяется"));
                     }
                     doors.push(MailDoor {
                         listen,
                         session: Arc::clone(&built.session),
+                        implicit_tls,
                     });
                 }
             }
@@ -11781,8 +11761,10 @@ fn parse_mail_server(
     parent: &MailDraft,
     base: &Path,
     server_at: &Placed,
+    limits: &mut Limits,
 ) -> Result<MailBuilt, ConfigError> {
     let mut draft = child_mail(parent);
+    let mut local_ssl = SslDraft::default();
     let mut listens = Vec::new();
     let mut protocol = None;
     for stmt in body {
@@ -11792,11 +11774,11 @@ fn parse_mail_server(
                 return Err(placed.invalid(format!("{name}: ещё не принимается")));
             }
             Stmt::Dir { name, args, .. } if name == "listen" => {
-                let addr = parse_mail_listen(args, &placed)?;
-                if listens.contains(&addr) {
+                let (addr, implicit_tls) = parse_mail_listen(args, &placed)?;
+                if listens.iter().any(|(seen, _)| *seen == addr) {
                     return Err(placed.invalid("listen повторяется"));
                 }
-                listens.push(addr);
+                listens.push((addr, implicit_tls));
             }
             Stmt::Dir { name, args, .. } if name == "protocol" => {
                 if protocol.is_some() {
@@ -11814,6 +11796,9 @@ fn parse_mail_server(
                     name,
                 )?;
             }
+            Stmt::Dir { name, args, .. } if is_mail_ssl_directive(name) => {
+                apply_mail_ssl(name, args, &placed, base, &mut local_ssl)?;
+            }
             Stmt::Dir { name, args, .. } if mail_setting(name) => {
                 apply_mail(name, args, &placed, base, &mut draft)?;
             }
@@ -11826,7 +11811,9 @@ fn parse_mail_server(
     let Some(protocol) = protocol else {
         return Err(server_at.invalid("нет protocol"));
     };
-    let session = finish_mail_session(&draft, protocol, server_at)?;
+    draft.ssl = local_ssl.over(&parent.ssl);
+    let implicit_tls = listens.iter().any(|(_, ssl)| *ssl);
+    let session = finish_mail_session(&draft, protocol, server_at, implicit_tls, limits)?;
     Ok(MailBuilt {
         listens,
         session: Arc::new(session),
@@ -11842,49 +11829,84 @@ fn parse_mail_protocol(args: &[String], placed: &Placed) -> Result<MailProtocol,
     }
 }
 
-fn parse_mail_listen(args: &[String], placed: &Placed) -> Result<SocketAddr, ConfigError> {
+fn parse_mail_listen(args: &[String], placed: &Placed) -> Result<(SocketAddr, bool), ConfigError> {
     let Some(spec) = args.first() else {
         return Err(placed.invalid("listen без адреса"));
     };
     if spec.starts_with("unix:") {
         return Err(placed.invalid("unix: ещё не принимается"));
     }
-    if let Some(flag) = args.get(1) {
-        if flag == "ssl" {
-            return Err(placed.invalid("ssl: ещё не принимается"));
+    let mut ssl = false;
+    for flag in &args[1..] {
+        match flag.as_str() {
+            "ssl" => {
+                if ssl {
+                    return Err(placed.invalid("listen: параметр ssl повторяется"));
+                }
+                ssl = true;
+            }
+            other => {
+                return Err(placed.invalid(format!("listen: параметр {other} не принимается")));
+            }
         }
-        return Err(placed.invalid(format!("listen: параметр {flag} не принимается")));
     }
-    parse_socket(spec).map_err(|err| placed.wrap(err))
+    Ok((parse_socket(spec).map_err(|err| placed.wrap(err))?, ssl))
 }
 
 fn finish_mail_session(
     draft: &MailDraft,
     protocol: MailProtocol,
     placed: &Placed,
+    implicit_tls: bool,
+    limits: &mut Limits,
 ) -> Result<Session, ConfigError> {
     let Some(auth) = &draft.auth else {
         return Err(placed.invalid("нет auth_http"));
     };
     let starttls = draft.starttls.unwrap_or(StartTls::Off);
-    let tls = match starttls {
-        StartTls::Off => None,
-        StartTls::On | StartTls::Only => {
-            let cert = draft
-                .cert
-                .as_ref()
-                .ok_or_else(|| placed.invalid("нет ssl_certificate"))?;
-            let key = draft
-                .key
-                .as_ref()
-                .ok_or_else(|| placed.invalid("нет ssl_certificate_key"))?;
-            let tls12 = draft.tls12.unwrap_or(true);
-            let tls13 = draft.tls13.unwrap_or(true);
-            Some(
-                crate::mail::server_tls(cert, key, tls12, tls13)
-                    .map_err(|message| placed.invalid(message))?,
-            )
+    let verify_client = draft
+        .ssl
+        .verify_client
+        .unwrap_or(crate::tls::ClientVerify::Off);
+    let tls = if implicit_tls || starttls != StartTls::Off {
+        let cert = draft
+            .ssl
+            .certificate
+            .as_ref()
+            .ok_or_else(|| placed.invalid("нет ssl_certificate"))?;
+        let key = draft
+            .ssl
+            .key
+            .as_ref()
+            .ok_or_else(|| placed.invalid("нет ssl_certificate_key"))?;
+        let (tls12, tls13) = draft.ssl.protocols.unwrap_or((true, true));
+        let setup = crate::tls::build(crate::tls::TlsRequest {
+            identities: vec![crate::tls::Identity {
+                names: draft.server_name.iter().cloned().collect(),
+                default: true,
+                cert: cert.clone(),
+                key: key.clone(),
+            }],
+            tls12,
+            tls13,
+            client_ca: draft.ssl.client_ca.clone(),
+            trusted_ca: draft.ssl.trusted_ca.clone(),
+            verify_client,
+            crl: draft.ssl.crl.clone(),
+            http2: false,
+            alpn: Some(Vec::new()),
+            ciphers: draft.ssl.ciphers.clone(),
+            prefer_server_ciphers: draft.ssl.prefer_server_ciphers.unwrap_or(false),
+            curves: draft.ssl.curves.clone().unwrap_or_default(),
+            sessions: draft.ssl.sessions.clone(),
+        })
+        .map_err(|message| placed.invalid(message))?;
+        for warning in &setup.warnings {
+            limits.warnings.insert(warning.clone());
         }
+        Some(setup.config)
+    } else {
+        None
     };
     Ok(Session {
         protocol,
@@ -11903,6 +11925,7 @@ fn finish_mail_session(
         max_errors: draft.max_errors.unwrap_or(5),
         starttls,
         tls,
+        client_auth: verify_client != crate::tls::ClientVerify::Off,
         server_name: draft.server_name.clone(),
     })
 }

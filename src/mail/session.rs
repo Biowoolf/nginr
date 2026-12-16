@@ -88,6 +88,8 @@ pub struct Session {
     pub max_errors: u32,
     pub starttls: StartTls,
     pub tls: Option<Arc<ServerConfig>>,
+    /// Для TLS-профиля включена проверка клиентского сертификата.
+    pub client_auth: bool,
     /// Имя из `server_name`. Без него SMTP остаётся `220 nginr`.
     pub server_name: Option<String>,
 }
@@ -100,6 +102,7 @@ impl std::fmt::Debug for Session {
             .field("auth_addr", &self.auth_addr)
             .field("starttls", &self.starttls)
             .field("tls", &self.tls.is_some())
+            .field("client_auth", &self.client_auth)
             .field("max_errors", &self.max_errors)
             .finish_non_exhaustive()
     }
@@ -109,6 +112,8 @@ impl std::fmt::Debug for Session {
 pub struct Door {
     pub listen: SocketAddr,
     pub session: Arc<Session>,
+    /// Рукопожатие TLS выполняется до приветствия протокола.
+    pub implicit_tls: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,6 +124,7 @@ pub struct Runtime {
 pub struct Bound {
     listener: TcpListener,
     session: Arc<Session>,
+    implicit_tls: bool,
 }
 
 pub enum BindFail {
@@ -132,6 +138,7 @@ pub struct Incoming {
     pub(super) socket: TcpStream,
     pub(super) peer: SocketAddr,
     pub(super) session: Arc<Session>,
+    pub(super) implicit_tls: bool,
 }
 
 pub(super) struct Busy(Arc<AtomicUsize>);
@@ -161,6 +168,7 @@ pub async fn bind_doors(runtime: &Runtime) -> Result<Vec<Bound>, BindFail> {
         doors.push(Bound {
             listener,
             session: Arc::clone(&door.session),
+            implicit_tls: door.implicit_tls,
         });
     }
     Ok(doors)
@@ -184,6 +192,7 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
                     socket,
                     peer,
                     session,
+                    implicit_tls: door.implicit_tls,
                 })
             }
             .boxed(),

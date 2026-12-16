@@ -1,54 +1,57 @@
 use super::*;
 
-pub(super) const MAX_PEM: u64 = 1024 * 1024;
-
-pub(crate) fn server_tls(
-    cert_path: &Path,
-    key_path: &Path,
-    tls12: bool,
-    tls13: bool,
-) -> Result<Arc<ServerConfig>, String> {
-    let versions: &[&rustls::SupportedProtocolVersion] = match (tls12, tls13) {
-        (true, true) => &[&TLS12, &TLS13],
-        (true, false) => &[&TLS12],
-        (false, true) => &[&TLS13],
-        (false, false) => return Err("ssl_protocols пуст".into()),
+async fn accept_tls(
+    socket: TcpStream,
+    config: Option<Arc<ServerConfig>>,
+    limit: Duration,
+    shutdown: &CancellationToken,
+    mut handshake: trace::Span,
+) -> Result<tokio_rustls::server::TlsStream<TcpStream>, End> {
+    let Some(config) = config else {
+        if handshake.is_recording() {
+            handshake.record_error("tls");
+        }
+        handshake.finish_with("error");
+        return Err(End::error("tls"));
     };
-    let certs = load_certs(cert_path)?;
-    let key = load_key(key_path)?;
-    let config = ServerConfig::builder_with_provider(crate::tls::ring_provider())
-        .with_protocol_versions(versions)
-        .map_err(|_| "ssl_protocols не поддерживаются".to_string())?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|_| format!("ssl_certificate_key не принят: {}", key_path.display()))?;
-    Ok(Arc::new(config))
-}
-
-pub(super) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let bytes = read_pem(path, "ssl_certificate")?;
-    let certs = CertificateDer::pem_slice_iter(&bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| format!("ssl_certificate не разобран: {}", path.display()))?;
-    if certs.is_empty() {
-        return Err(format!("ssl_certificate пуст: {}", path.display()));
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let accepted = tokio::select! {
+        () = shutdown.cancelled() => {
+            if handshake.is_recording() {
+                handshake.set_str("error.kind", "cancel");
+            }
+            handshake.finish_with("aborted");
+            return Err(End::aborted("cancel"));
+        }
+        result = timeout(limit, acceptor.accept(socket)) => result,
+    };
+    let tls = match accepted {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(_)) => {
+            if handshake.is_recording() {
+                handshake.record_error("tls");
+            }
+            handshake.finish_with("error");
+            return Err(End::error("tls"));
+        }
+        Err(_) => {
+            if handshake.is_recording() {
+                handshake.record_error("timeout");
+            }
+            handshake.finish_with("error");
+            return Err(End::error("timeout"));
+        }
+    };
+    if handshake.is_recording() {
+        let connection = tls.get_ref().1;
+        handshake.set_str(
+            "version",
+            crate::tls::version_name(connection.protocol_version()),
+        );
+        handshake.set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
     }
-    Ok(certs)
-}
-
-pub(super) fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    let bytes = read_pem(path, "ssl_certificate_key")?;
-    PrivateKeyDer::from_pem_slice(&bytes)
-        .map_err(|_| format!("ssl_certificate_key не разобран: {}", path.display()))
-}
-
-pub(super) fn read_pem(path: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let meta =
-        std::fs::metadata(path).map_err(|_| format!("{name}: нет файла {}", path.display()))?;
-    if meta.len() > MAX_PEM {
-        return Err(format!("{name}: файл больше 1 МиБ"));
-    }
-    std::fs::read(path).map_err(|_| format!("{name}: нет файла {}", path.display()))
+    handshake.finish_with("complete");
+    Ok(tls)
 }
 
 pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<AtomicUsize>) {
@@ -57,6 +60,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
         mut socket,
         peer,
         session,
+        implicit_tls,
     } = incoming;
     let mut span = trace::start_root("mail.session", 0);
     if span.is_recording() {
@@ -65,75 +69,69 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
         span.set_str("client.addr", peer.to_string());
     }
     let context = span.context();
-    let (end, starttls) = trace::in_context(context, async {
+    let (end, starttls, tls_used) = trace::in_context(context, async {
         tracing::debug!(%peer, protocol = session.protocol.as_str(), "почта");
         let mut starttls = false;
-        let end = match talk(&mut socket, false, true, &session, peer, &shutdown).await {
-            Talk::Upgrade => {
-                let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
-                if handshake.is_recording() {
-                    handshake.set_bool("mtls", false);
-                }
-                let Some(config) = session.tls.clone() else {
-                    if handshake.is_recording() {
-                        handshake.record_error("tls");
-                    }
-                    handshake.finish_with("error");
-                    return (End::error("tls"), false);
-                };
-                let acceptor = tokio_rustls::TlsAcceptor::from(config);
-                let accepted = tokio::select! {
-                    () = shutdown.cancelled() => {
-                        if handshake.is_recording() {
-                            handshake.set_str("error.kind", "cancel");
-                        }
-                        handshake.finish_with("aborted");
-                        return (End::aborted("cancel"), false);
-                    }
-                    result = timeout(session.command_timeout, acceptor.accept(socket)) => result,
-                };
-                let mut tls = match accepted {
-                    Ok(Ok(tls)) => tls,
-                    Ok(Err(_)) => {
-                        if handshake.is_recording() {
-                            handshake.record_error("tls");
-                        }
-                        handshake.finish_with("error");
-                        tracing::debug!(%peer, "starttls");
-                        return (End::error("tls"), false);
-                    }
-                    Err(_) => {
-                        if handshake.is_recording() {
-                            handshake.record_error("timeout");
-                        }
-                        handshake.finish_with("error");
-                        tracing::debug!(%peer, "starttls");
-                        return (End::error("timeout"), false);
-                    }
-                };
-                if handshake.is_recording() {
-                    let connection = tls.get_ref().1;
-                    handshake.set_str(
-                        "version",
-                        crate::tls::version_name(connection.protocol_version()),
-                    );
-                    handshake.set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
-                }
-                handshake.finish_with("complete");
-                starttls = true;
-                match talk(&mut tls, true, false, &session, peer, &shutdown).await {
-                    Talk::Stop(end) => end,
-                    Talk::Upgrade => End::aborted("protocol"),
-                }
+        let mut tls_used = false;
+        let end = if implicit_tls {
+            let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
+            if handshake.is_recording() {
+                handshake.set_bool("mtls", session.client_auth);
             }
-            Talk::Stop(end) => end,
+            match accept_tls(
+                socket,
+                session.tls.clone(),
+                session.command_timeout,
+                &shutdown,
+                handshake,
+            )
+            .await
+            {
+                Ok(mut tls) => {
+                    tls_used = true;
+                    match talk(&mut tls, true, true, &session, peer, &shutdown).await {
+                        Talk::Stop(end) => end,
+                        Talk::Upgrade => End::aborted("protocol"),
+                    }
+                }
+                Err(end) => end,
+            }
+        } else {
+            match talk(&mut socket, false, true, &session, peer, &shutdown).await {
+                Talk::Upgrade => {
+                    let mut handshake = trace::start_child("tls.handshake", SpanKind::Server);
+                    if handshake.is_recording() {
+                        handshake.set_bool("mtls", session.client_auth);
+                    }
+                    match accept_tls(
+                        socket,
+                        session.tls.clone(),
+                        session.command_timeout,
+                        &shutdown,
+                        handshake,
+                    )
+                    .await
+                    {
+                        Ok(mut tls) => {
+                            starttls = true;
+                            tls_used = true;
+                            match talk(&mut tls, true, false, &session, peer, &shutdown).await {
+                                Talk::Stop(end) => end,
+                                Talk::Upgrade => End::aborted("protocol"),
+                            }
+                        }
+                        Err(end) => end,
+                    }
+                }
+                Talk::Stop(end) => end,
+            }
         };
-        (end, starttls)
+        (end, starttls, tls_used)
     })
     .await;
     if span.is_recording() {
         span.set_bool("starttls", starttls);
-        span.set_bool("tls", starttls);
+        span.set_bool("tls", tls_used);
     }
     apply_end(&mut span, end);
     span.finish_with(end.outcome);
