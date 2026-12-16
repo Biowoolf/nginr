@@ -1,6 +1,6 @@
 # nginr
 
-Сервер на Rust с поведением открытого nginx. Это не перенос кода nginx. HTTP, TLS и HTTP/2 берутся из библиотек. Своими остаются конфиг, маршруты, прокси, лимиты и проверки путей. Открытый набор этапов 1–18 реализован; оптимизации итераций 1–8 и финальный release `nginr-bench:iter41` описаны в [журнале оптимизаций](optimization-log.md). Трассировка критичных операций TRACE-001 реализована; полное покрытие открытого nginx не заявлено — см. [NGINX gap plan](nginx-gap-plan.md).
+Сервер на Rust с поведением открытого nginx. Это не перенос кода nginx. HTTP, TLS и HTTP/2 берутся из библиотек. Своими остаются конфиг, маршруты, прокси, лимиты и проверки путей. Открытый набор этапов 1–18 реализован; оптимизации итераций 1–8 и финальный release `nginr-bench:iter42` описаны в [журнале оптимизаций](optimization-log.md). Трассировка критичных операций TRACE-001 реализована; полное покрытие открытого nginx не заявлено — см. [NGINX gap plan](nginx-gap-plan.md).
 
 Две части описания продукта. [Руководство](user.md) — как запустить и какой конфиг уже работает. [Техническое описание](architecture.md) — схемы запуска, запроса и разбора, модули и функции.
 
@@ -23,7 +23,7 @@
 13. [NGINX gap plan](nginx-gap-plan.md) — что ещё не реализовано из открытого nginx, приоритеты и следующий спринт
 14. [TLS compatibility ADR: P0-05/P0-06](nginx-tls-compat-plan.md) — P0-05 и P0-06 реализованы для поддержанных директив
 15. [Карта кода src](code-layout.md) — фактическая раскладка модулей и каталогов, правила и кандидаты на декомпозицию
-16. [Операционная доска backlog](completion-board.md) — 29 открытых пакетов, 59 закрытых, 10 `[!]`; актуальная доска после аудита, волны, владельцы и DoD
+16. [Операционная доска backlog](completion-board.md) — 28 открытых пакетов, 60 закрытых, 10 `[!]`; актуальная доска после аудита, волны, владельцы и DoD
 17. [План распространения и упаковки](distribution-plan.md) — deb/rpm, архивы, OCI, Windows/macOS, подписи и релизный CI
 18. [Справочные man-страницы](man/nginr.8) — `nginr(8)` CLI и `nginr(5)` формат конфигурации
 19. [Сборка пакетов nginr (deb/rpm/tar.gz/zip)](../packaging/README.md) — шаблоны, tooling, SBOM/checksums, release verification, sign-скрипты, tar/zip tooling и границы D1/D3 (частично)
@@ -31,6 +31,7 @@
 21. [COMPAT-01: stock-конфиги и fail-closed gate](../tests/compat/README.md) — 6 принятых/12 отвергнутых шаблонов, 183 строки/102 имени
 22. [Детерминированные архивы tar.gz/zip](../packaging/tar/README.md) — `scripts/build-archives.py`, раскладка, проверки и границы D1/D3
 23. [PHP-FPM: фактическая проверка совместимости](php-fpm-status.md) — реальный PHP 8.3.37, **ROUTE-03 исправлен; P1-блокеры (stock `fastcgi_params`, include, Unix, direct hostname) исправлены — SMOKE OK 71 PASS**; типовой PHP работает TCP+Unix, остаются только P2/особые ограничения; [harness tests/php_fpm/README.md](../tests/php_fpm/README.md)
+24. [TRACE-PERF-01: методология и phase1-отчёт](trace-perf-report.md) — prior clean numbers iter25, план 5×30s A/B, heap/soak, acceptance; smoke iter41 mechanics valid=false (host_not_quiet), числа не доказательство; [harness](trace-perf-report.md) — фаза 1, задача остаётся open
 
 ## Компоненты
 
@@ -67,7 +68,7 @@ cargo run -- config.example.conf
 
 `load()` читает только текст nginx. `config.example.toml` этим путём не запускается. В PowerShell нет `&&`: команды разделяют `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.
 
-Python-тесты стенда запускаются без Docker и серверов: `python -m unittest scripts.test_compare_backends scripts.test_locust_common`.
+Python-тесты стенда запускаются без Docker и серверов: `python -m unittest scripts.test_compare_backends scripts.test_locust_common`. Trace-perf harness: `python -m unittest scripts.test_trace_perf` (18 tests, без нагрузки); release-tools — 28.
 
 ## Ссылки
 

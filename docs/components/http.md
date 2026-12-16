@@ -26,6 +26,8 @@ HTTP-CORE-01: finalizer after polish rewrites Location starting `/` from rewrite
 
 - BODY-01: new shared `src/client_body.rs` memory→temp ring (client_body_buffer_size/client_body_temp_path defaults and config validation); used by proxy request buffering (not response) and all apps. Chunked limit drained even on ignored paths: static/return/error/404/ACME/access deny/method denied unknown-length drain → limit413/timeout408/io400/storage500; declared too-large CL413 before read; declared CL within limit ignored not drained (deny-all403 no-wait); body-off proxy/FastCGI chunked drains checks413 no upstream; max0 disables; Expect100 too-large CL413 no100, actual read/drain sends100, ignored CL within limit no100. proxy_request_buffering off streams. Quality: client_max_body_size0 sets shared max_body u64MAX but response cap safe1MiB (`Config.max_response_body_bytes`); nonzero both N; H1/H2/H3 response filters/FileRead/SSI/auth sub_file use response cap, request paths max_body.
 
+LIMITS-01: per-zone connection/request limiting uses generic key templates (text/vars/map/geo/set/header), evaluated after realip/location rewrite/set; streaming keys remain peer IP; limit_req burst/delay semantics (delay0 all excess, nodelay none, delayN first N not delayed; conflict error; no 1s cap), multi-zone waits=max, mutex not held during await/cancellation; dry_run counts/updates/logs without reject/delay; status default503, log levels info/notice/warn/error default error, delayed one level lower, one event; key_kind/trace `limit.dry_run`; MAX_ZONE_KEYS=100k no eviction. +12 access/parser/runtime tests.
+
 ## Зависимости
 
 `config`, `reply`, `proxy`, `grpc`, `apps`, `acme`, `access`, `vars`.

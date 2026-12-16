@@ -26,5 +26,8 @@ pub(super) fn admit(virt: &Virt, peer: IpAddr, headers: &HeaderMap) -> Option<ac
     if access::rules_allow(&virt.access.rules, ip) == Some(false) {
         return None;
     }
-    access::acquire_conn(&virt.access, ip).ok()
+    // В stream ключевые шаблоны ограничены переменными адреса, а адрес
+    // клиента уже вычислен, поэтому ключи строятся напрямую из него.
+    let keys = vec![ip.to_string(); virt.access.conn.len()];
+    access::acquire_conn(&virt.access, ip, &keys).ok()
 }

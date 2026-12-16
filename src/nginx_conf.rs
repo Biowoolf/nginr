@@ -13,8 +13,8 @@ use super::{
     MIN_HEADER_BYTES, MIN_TIMEOUT_SECS,
 };
 use crate::access::{
-    self, Access, AuthSet, BasicAuth, ConnLimit, KeyKind, LimitExcept, RealHeader, RealIp,
-    ReqLimit, Rule, Satisfy, Target as AccessTarget, Zones,
+    self, Access, AuthSet, BasicAuth, ConnLimit, LimitExcept, RealHeader, RealIp, ReqLimit, Rule,
+    Satisfy, Target as AccessTarget, Zones,
 };
 use crate::extra::{
     DavMethods, Extra, ImageFilter, IndexFormat, Referers, Trace, Userid, UseridExpiry, UseridMode,
@@ -1332,18 +1332,18 @@ fn parse_http(
                 http_vars.splits.push(split);
             }
             Stmt::Dir { name, args, .. } if name == "limit_conn_zone" => {
-                let (kind, zone, size) = conn_zone(args, &placed)?;
+                let (key, zone, size) = conn_zone(args, &placed, &known)?;
                 if zones.conn(&zone).is_some() {
                     return Err(placed.invalid(format!("zone {zone} повторяется")));
                 }
-                zones.insert_conn(zone, kind, size);
+                zones.insert_conn(zone, key, size);
             }
             Stmt::Dir { name, args, .. } if name == "limit_req_zone" => {
-                let (kind, zone, size, rate) = req_zone(args, &placed)?;
+                let (key, zone, size, rate) = req_zone(args, &placed, &known)?;
                 if zones.req(&zone).is_some() {
                     return Err(placed.invalid(format!("zone {zone} повторяется")));
                 }
-                zones.insert_req(zone, kind, size, rate);
+                zones.insert_req(zone, key, size, rate);
             }
             Stmt::Dir { name, args, .. } if is_access_directive(name) => {
                 apply_access(
@@ -8142,7 +8142,13 @@ struct AccessDraft {
     req_here: bool,
     conn_status: Option<u16>,
     conn_dry: Option<bool>,
+    conn_log: Option<access::LogLevel>,
     req_status: Option<u16>,
+    req_dry: Option<bool>,
+    req_log: Option<access::LogLevel>,
+    /// Скалярные limit-директивы, уже заданные на этом уровне (nginx
+    /// отвергает их повтор как duplicate). Сбрасывается в дочернем блоке.
+    seen_limit_scalars: Vec<String>,
     limit_except: Option<LimitExceptDraft>,
     internal: bool,
 }
@@ -8179,6 +8185,7 @@ struct DraftReq {
     name: String,
     burst: u32,
     nodelay: bool,
+    delay: u32,
 }
 
 fn fresh_access() -> AccessDraft {
@@ -8201,7 +8208,11 @@ fn fresh_access() -> AccessDraft {
         req_here: false,
         conn_status: None,
         conn_dry: None,
+        conn_log: None,
         req_status: None,
+        req_dry: None,
+        req_log: None,
+        seen_limit_scalars: Vec::new(),
         limit_except: None,
         internal: false,
     }
@@ -8213,6 +8224,7 @@ fn child_access(parent: &AccessDraft) -> AccessDraft {
     child.trusted_here = false;
     child.conn_here = false;
     child.req_here = false;
+    child.seen_limit_scalars.clear();
     // Собственный список auth_request_set начинает новую область: первая
     // директива на уровне очистит унаследованный список, а без неё он
     // останется прежним (merge_ptr_value в nginx).
@@ -8315,6 +8327,7 @@ fn finish_access(draft: &AccessDraft, zones: &Zones) -> Result<Access, ConfigErr
             zone,
             burst: item.burst,
             nodelay: item.nodelay,
+            delay: item.delay,
         });
     }
     Ok(Access {
@@ -8332,7 +8345,10 @@ fn finish_access(draft: &AccessDraft, zones: &Zones) -> Result<Access, ConfigErr
         req,
         conn_status: draft.conn_status.unwrap_or(503),
         conn_dry_run: draft.conn_dry.unwrap_or(false),
+        conn_log_level: draft.conn_log.unwrap_or_default(),
         req_status: draft.req_status.unwrap_or(503),
+        req_dry_run: draft.req_dry.unwrap_or(false),
+        req_log_level: draft.req_log.unwrap_or_default(),
         limit_except,
         internal: draft.internal,
     })
@@ -8354,8 +8370,11 @@ fn is_access_directive(name: &str) -> bool {
             | "limit_conn"
             | "limit_conn_status"
             | "limit_conn_dry_run"
+            | "limit_conn_log_level"
             | "limit_req"
             | "limit_req_status"
+            | "limit_req_dry_run"
+            | "limit_req_log_level"
             | "proxy_protocol"
     )
 }
@@ -8489,12 +8508,47 @@ fn apply_access(
         "real_ip_recursive" => draft.real_recursive = Some(on_off(args, placed, name)?),
         "set_real_ip_from" => push_trusted(args, placed, draft)?,
         "limit_conn" => push_conn(args, placed, draft)?,
-        "limit_conn_status" => draft.conn_status = Some(limit_status(args, placed, name)?),
-        "limit_conn_dry_run" => draft.conn_dry = Some(on_off(args, placed, name)?),
+        "limit_conn_status" => {
+            access_scalar_once(draft, name, placed)?;
+            draft.conn_status = Some(limit_status(args, placed, name)?);
+        }
+        "limit_conn_dry_run" => {
+            access_scalar_once(draft, name, placed)?;
+            draft.conn_dry = Some(on_off(args, placed, name)?);
+        }
+        "limit_conn_log_level" => {
+            access_scalar_once(draft, name, placed)?;
+            draft.conn_log = Some(limit_log_level(args, placed, name)?);
+        }
         "limit_req" => push_req(args, placed, draft)?,
-        "limit_req_status" => draft.req_status = Some(limit_status(args, placed, name)?),
+        "limit_req_status" => {
+            access_scalar_once(draft, name, placed)?;
+            draft.req_status = Some(limit_status(args, placed, name)?);
+        }
+        "limit_req_dry_run" => {
+            access_scalar_once(draft, name, placed)?;
+            draft.req_dry = Some(on_off(args, placed, name)?);
+        }
+        "limit_req_log_level" => {
+            access_scalar_once(draft, name, placed)?;
+            draft.req_log = Some(limit_log_level(args, placed, name)?);
+        }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
+    Ok(())
+}
+
+/// Отметить скалярную limit-директиву на текущем уровне; повтор в том же
+/// блоке — duplicate, в дочернем контексте — обычное наследование/override.
+fn access_scalar_once(
+    draft: &mut AccessDraft,
+    name: &str,
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if draft.seen_limit_scalars.iter().any(|seen| seen == name) {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    draft.seen_limit_scalars.push(name.to_string());
     Ok(())
 }
 
@@ -8567,10 +8621,8 @@ fn push_req(args: &[String], placed: &Placed, draft: &mut AccessDraft) -> Result
     let mut name = None;
     let mut burst = 0u32;
     let mut nodelay = false;
+    let mut delay = None;
     for arg in args {
-        if arg.starts_with("delay=") {
-            return Err(placed.invalid("delay=: ещё не принимается"));
-        }
         if let Some(zone) = arg.strip_prefix("zone=") {
             if name.is_some() || !zone_name(zone) {
                 return Err(placed.invalid("limit_req: zone"));
@@ -8579,6 +8631,9 @@ fn push_req(args: &[String], placed: &Placed, draft: &mut AccessDraft) -> Result
         } else if let Some(number) = arg.strip_prefix("burst=") {
             let value = parse_u32(number).map_err(|_| placed.invalid("limit_req: burst"))?;
             burst = value;
+        } else if let Some(number) = arg.strip_prefix("delay=") {
+            let value = parse_u32(number).map_err(|_| placed.invalid("limit_req: delay"))?;
+            delay = Some(value);
         } else if arg == "nodelay" {
             nodelay = true;
         } else {
@@ -8588,6 +8643,9 @@ fn push_req(args: &[String], placed: &Placed, draft: &mut AccessDraft) -> Result
     let Some(name) = name else {
         return Err(placed.invalid("limit_req: zone"));
     };
+    if nodelay && delay.is_some() {
+        return Err(placed.invalid("limit_req: nodelay и delay= несовместимы"));
+    }
     if !draft.req_here {
         draft.req.clear();
         draft.req_here = true;
@@ -8596,6 +8654,7 @@ fn push_req(args: &[String], placed: &Placed, draft: &mut AccessDraft) -> Result
         name,
         burst,
         nodelay,
+        delay: delay.unwrap_or(0),
     });
     Ok(())
 }
@@ -8617,13 +8676,12 @@ fn zone_name(text: &str) -> bool {
     chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn zone_key(text: &str, placed: &Placed) -> Result<KeyKind, ConfigError> {
-    match text {
-        "$binary_remote_addr" => Ok(KeyKind::Binary),
-        "$remote_addr" => Ok(KeyKind::Text),
-        other if other.contains('$') => Err(placed.invalid(format!("{other}: ещё не принимается"))),
-        _ => Err(placed.invalid("ключ: ещё не принимается")),
-    }
+fn zone_key(
+    text: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<vars::Template, ConfigError> {
+    vars::parse_template(text, false, known).map_err(|err| placed.invalid(err))
 }
 
 fn zone_spec(text: &str, placed: &Placed) -> Result<(String, u64), ConfigError> {
@@ -8643,26 +8701,51 @@ fn zone_spec(text: &str, placed: &Placed) -> Result<(String, u64), ConfigError> 
     Ok((name.to_string(), size))
 }
 
-fn conn_zone(args: &[String], placed: &Placed) -> Result<(KeyKind, String, u64), ConfigError> {
+fn conn_zone(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<(vars::Template, String, u64), ConfigError> {
     if args.len() != 2 {
         return Err(placed.invalid("limit_conn_zone: ещё не принимается"));
     }
-    let kind = zone_key(&args[0], placed)?;
+    let key = zone_key(&args[0], placed, known)?;
     let (name, size) = zone_spec(&args[1], placed)?;
-    Ok((kind, name, size))
+    Ok((key, name, size))
 }
 
-fn req_zone(args: &[String], placed: &Placed) -> Result<(KeyKind, String, u64, i64), ConfigError> {
+fn req_zone(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<(vars::Template, String, u64, i64), ConfigError> {
     if args.len() != 3 {
         return Err(placed.invalid("limit_req_zone: ещё не принимается"));
     }
-    let kind = zone_key(&args[0], placed)?;
+    let key = zone_key(&args[0], placed, known)?;
     let (name, size) = zone_spec(&args[1], placed)?;
     let Some(rate) = args[2].strip_prefix("rate=") else {
         return Err(placed.invalid("limit_req_zone: rate"));
     };
     let rate = access::parse_rate(rate).map_err(|_| placed.invalid("limit_req_zone: rate"))?;
-    Ok((kind, name, size, rate))
+    Ok((key, name, size, rate))
+}
+
+/// Уровень журнала `limit_conn_log_level`/`limit_req_log_level`: набор
+/// уровней nginx от debug до emerg.
+fn limit_log_level(
+    args: &[String],
+    placed: &Placed,
+    name: &str,
+) -> Result<access::LogLevel, ConfigError> {
+    let value = one_string(args, placed)?;
+    match value.as_str() {
+        "info" => Ok(access::LogLevel::Info),
+        "notice" => Ok(access::LogLevel::Notice),
+        "warn" => Ok(access::LogLevel::Warn),
+        "error" => Ok(access::LogLevel::Error),
+        _ => Err(placed.invalid(format!("{name}: info, notice, warn или error"))),
+    }
 }
 
 #[derive(Clone)]
@@ -9060,11 +9143,13 @@ fn parse_stream(body: &[Stmt], base: &Path) -> Result<Runtime, ConfigError> {
         }
         match stmt {
             Stmt::Dir { name, args, .. } if name == "limit_conn_zone" => {
-                let (kind, zone, size) = conn_zone(args, &placed)?;
+                // В stream переменных-http нет: ключ проверяется только по
+                // встроенным переменным адреса.
+                let (key, zone, size) = conn_zone(args, &placed, &HashSet::new())?;
                 if zones.conn(&zone).is_some() {
                     return Err(placed.invalid(format!("zone {zone} повторяется")));
                 }
-                zones.insert_conn(zone, kind, size);
+                zones.insert_conn(zone, key, size);
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) => {
                 apply_stream(name, args, &placed, &mut draft)?;
@@ -12062,13 +12147,14 @@ mod tests {
         let delay = text_config(
             "http { limit_req_zone $binary_remote_addr zone=one:1m rate=1r/s; server { listen 127.0.0.1:9; root t; limit_req zone=one delay=8; } }",
         )
-        .unwrap_err();
-        assert!(delay.to_string().contains("ещё не принимается"), "{delay}");
-        let key = text_config(
+        .unwrap();
+        assert_eq!(delay.sites[0].access.req[0].delay, 8);
+        assert!(!delay.sites[0].access.req[0].nodelay);
+        let keyed = text_config(
             "http { limit_conn_zone $uri zone=one:1m; server { listen 127.0.0.1:9; root t; } }",
         )
-        .unwrap_err();
-        assert!(key.to_string().contains("ещё не принимается"), "{key}");
+        .unwrap();
+        assert!(keyed.zones.conn("one").is_some());
         let zero = text_config(
             "http { limit_conn_zone $remote_addr zone=one:0; server { listen 127.0.0.1:9; root t; } }",
         )
@@ -12119,6 +12205,159 @@ mod tests {
             .rules
             .iter()
             .any(|rule| matches!(rule.target, crate::access::Target::All)));
+    }
+
+    #[test]
+    fn limit_req_options_validate_duplicate_contexts_and_inheritance() {
+        let zone = "limit_req_zone $remote_addr zone=one:1m rate=1r/s;";
+        let parse = |inside: &str| {
+            text_config(&format!(
+                "http {{ {zone} server {{ listen 127.0.0.1:9; root t; {inside} }} }}"
+            ))
+        };
+        let parsed = parse("limit_req zone=one burst=8 delay=3;").unwrap();
+        let request = &parsed.sites[0].access.req[0];
+        assert_eq!(request.burst, 8);
+        assert_eq!(request.delay, 3);
+        assert!(!request.nodelay);
+        assert!(!parsed.sites[0].access.req_dry_run);
+        // delay=0 — это обычное поведение nginx: задерживаются все
+        // избыточные запросы; nodelay остаётся отдельным флагом.
+        let zero = parse("limit_req zone=one delay=0;").unwrap();
+        assert_eq!(zero.sites[0].access.req[0].delay, 0);
+        assert!(!zero.sites[0].access.req[0].nodelay);
+        // Максимум u32 принимается, выход за диапазон — ошибка.
+        assert!(parse("limit_req zone=one delay=4294967295;").is_ok());
+        for bad in [
+            "limit_req zone=one delay=4294967296;",
+            "limit_req zone=one delay=-1;",
+            "limit_req zone=one delay=x;",
+            "limit_req zone=one delay=;",
+            "limit_req zone=one delay=1s;",
+        ] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(err.contains("delay"), "{bad}: {err}");
+        }
+        for bad in [
+            "limit_req zone=one nodelay delay=3;",
+            "limit_req zone=one delay=0 nodelay;",
+            "limit_req zone=one delay=3 nodelay burst=2;",
+        ] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(err.contains("несовместимы"), "{bad}: {err}");
+        }
+
+        for level in ["info", "notice", "warn", "error"] {
+            let parsed =
+                parse(&format!("limit_req_log_level {level}; limit_req zone=one;")).unwrap();
+            assert_eq!(
+                parsed.sites[0].access.req_log_level,
+                match level {
+                    "info" => access::LogLevel::Info,
+                    "notice" => access::LogLevel::Notice,
+                    "warn" => access::LogLevel::Warn,
+                    _ => access::LogLevel::Error,
+                }
+            );
+        }
+        for bad in ["debug", "crit", "alert", "emerg", "verbose"] {
+            let err = parse(&format!("limit_req_log_level {bad}; limit_req zone=one;"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("info, notice, warn"), "{bad}: {err}");
+        }
+        let conn = text_config(
+            "http { limit_conn_zone $binary_remote_addr zone=c:1m; limit_conn_log_level warn; server { listen 127.0.0.1:9; root t; location / { limit_conn c 1; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.sites[0].locations[0].access.conn_log_level,
+            access::LogLevel::Warn
+        );
+
+        // Контексты http/server/location и наследование с локальным
+        // override; одинаковые директивы на разных уровнях — не duplicate.
+        let inherited = text_config(
+            "http { limit_req_zone $remote_addr zone=one:1m rate=1r/s; limit_req_dry_run on; limit_req_log_level warn; limit_conn_zone $binary_remote_addr zone=c:1m; limit_conn_dry_run on; limit_conn_log_level notice; server { listen 127.0.0.1:9; root t; location /a { limit_req zone=one; limit_conn c 1; } location /b { limit_req_dry_run off; limit_req_log_level info; limit_conn_dry_run off; limit_conn_log_level error; limit_req zone=one; limit_conn c 1; } } }",
+        )
+        .unwrap();
+        let server = &inherited.sites[0].access;
+        assert!(server.req_dry_run);
+        assert_eq!(server.req_log_level, access::LogLevel::Warn);
+        assert!(server.conn_dry_run);
+        assert_eq!(server.conn_log_level, access::LogLevel::Notice);
+        let inherited_a = &inherited.sites[0].locations[0].access;
+        assert!(inherited_a.req_dry_run);
+        assert_eq!(inherited_a.req_log_level, access::LogLevel::Warn);
+        assert!(inherited_a.conn_dry_run);
+        assert_eq!(inherited_a.conn_log_level, access::LogLevel::Notice);
+        let overridden = &inherited.sites[0].locations[1].access;
+        assert!(!overridden.req_dry_run);
+        assert_eq!(overridden.req_log_level, access::LogLevel::Info);
+        assert!(!overridden.conn_dry_run);
+        assert_eq!(overridden.conn_log_level, access::LogLevel::Error);
+
+        let at_server = text_config(
+            "http { limit_req_zone $remote_addr zone=one:1m rate=1r/s; server { listen 127.0.0.1:9; root t; limit_req_dry_run on; limit_req_log_level notice; location / { limit_req zone=one; } } }",
+        )
+        .unwrap();
+        assert!(at_server.sites[0].access.req_dry_run);
+        assert_eq!(
+            at_server.sites[0].access.req_log_level,
+            access::LogLevel::Notice
+        );
+        assert!(at_server.sites[0].locations[0].access.req_dry_run);
+        let at_location = text_config(
+            "http { limit_req_zone $remote_addr zone=one:1m rate=1r/s; server { listen 127.0.0.1:9; root t; location / { limit_req_dry_run on; limit_req_log_level warn; limit_req zone=one; } } }",
+        )
+        .unwrap();
+        assert!(!at_location.sites[0].access.req_dry_run);
+        assert_eq!(
+            at_location.sites[0].access.req_log_level,
+            access::LogLevel::Error
+        );
+        assert!(at_location.sites[0].locations[0].access.req_dry_run);
+        assert_eq!(
+            at_location.sites[0].locations[0].access.req_log_level,
+            access::LogLevel::Warn
+        );
+
+        // Булев синтаксис и duplicate в пределах одного уровня.
+        for bad in [
+            "limit_req_dry_run maybe;",
+            "limit_req_dry_run;",
+            "limit_req_dry_run on off;",
+            "limit_req_log_level;",
+            "limit_req_log_level warn error;",
+            "limit_req_dry_run on; limit_req_dry_run off;",
+            "limit_req_log_level warn; limit_req_log_level error;",
+            "limit_conn_dry_run on; limit_conn_dry_run off;",
+            "limit_conn_log_level warn; limit_conn_log_level error;",
+        ] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("повторяется") || err.contains("on или off") || err.contains("нужен"),
+                "{bad}: {err}"
+            );
+        }
+        let duplicate_location = text_config(
+            "http { limit_req_zone $remote_addr zone=one:1m rate=1r/s; server { listen 127.0.0.1:9; root t; location / { limit_req zone=one; limit_req_dry_run on; limit_req_dry_run off; } } }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            duplicate_location.contains("повторяется"),
+            "{duplicate_location}"
+        );
+        let duplicate_server = text_config(
+            "http { limit_req_zone $remote_addr zone=one:1m rate=1r/s; server { listen 127.0.0.1:9; root t; limit_req_dry_run on; limit_req_dry_run off; location / { limit_req zone=one; } } }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            duplicate_server.contains("повторяется"),
+            "{duplicate_server}"
+        );
     }
 
     #[test]

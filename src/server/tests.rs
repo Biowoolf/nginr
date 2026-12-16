@@ -1321,7 +1321,7 @@ async fn limit_conn_releases_after_the_response_and_dry_run_allows() {
 }
 
 #[tokio::test]
-async fn limit_req_delays_up_to_a_second_then_rejects() {
+async fn limit_req_delays_and_still_rejects_beyond_burst() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("index.html"), "OK").unwrap();
     let live = Live::boot(&format!(
@@ -1343,8 +1343,11 @@ async fn limit_req_delays_up_to_a_second_then_rejects() {
     assert!(waited < Duration::from_secs(3), "{waited:?}");
     live.stop().await;
 
+    // При burst=0 второй запрос отвергается сразу, без паузы: rate=1r/m
+    // не превращается в ожидание минуты. (Длинные паузы >1s без капа
+    // проверяются unit-тестом charge_req.)
     let fast = Live::boot(&format!(
-        "events {{ worker_connections 16; }} http {{ limit_req_zone $remote_addr zone=minute:1m rate=1r/m; server {{ listen 127.0.0.1:0; root {}; location / {{ limit_req zone=minute burst=5; }} }} }}",
+        "events {{ worker_connections 16; }} http {{ limit_req_zone $remote_addr zone=minute:1m rate=1r/m; server {{ listen 127.0.0.1:0; root {}; location / {{ limit_req zone=minute burst=0; }} }} }}",
         slash(root.path())
     ))
     .await;
@@ -1427,6 +1430,292 @@ async fn limit_conn_dry_run_lets_both_requests_through() {
         split_message(&second).0
     );
     live.stop().await;
+}
+
+#[tokio::test]
+async fn limit_req_combined_template_key_and_empty_key_skip() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    std::fs::write(root.path().join("combo"), "OK").unwrap();
+    std::fs::write(root.path().join("optional"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 32; }} http {{ limit_req_zone $http_x_key:$arg_shard zone=combo:1m rate=1r/s; limit_req_zone $http_x_optional zone=optional:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; location /combo {{ limit_req zone=combo burst=0 nodelay; }} location /optional {{ limit_req zone=optional burst=0 nodelay; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+
+    // Ключ зоны — составной шаблон из заголовка и query-аргумента.
+    let first = raw(live.addr, &ask("/combo?shard=1", "X-Key: alpha\r\n")).await;
+    assert!(split_message(&first).0.contains("200"));
+    let repeated = raw(live.addr, &ask("/combo?shard=1", "X-Key: alpha\r\n")).await;
+    assert!(
+        split_message(&repeated).0.contains("503"),
+        "{}",
+        split_message(&repeated).0
+    );
+    let other_header = raw(live.addr, &ask("/combo?shard=1", "X-Key: beta\r\n")).await;
+    assert!(
+        split_message(&other_header).0.contains("200"),
+        "{}",
+        split_message(&other_header).0
+    );
+    let other_arg = raw(live.addr, &ask("/combo?shard=2", "X-Key: alpha\r\n")).await;
+    assert!(
+        split_message(&other_arg).0.contains("200"),
+        "{}",
+        split_message(&other_arg).0
+    );
+    let no_header = raw(live.addr, &ask("/combo?shard=1", "")).await;
+    assert!(
+        split_message(&no_header).0.contains("200"),
+        "{}",
+        split_message(&no_header).0
+    );
+    let no_header_again = raw(live.addr, &ask("/combo?shard=1", "")).await;
+    assert!(
+        split_message(&no_header_again).0.contains("503"),
+        "{}",
+        split_message(&no_header_again).0
+    );
+
+    // Пустой ключ целиком (незаданный заголовок) — зона пропускается.
+    for _ in 0..3 {
+        let skipped = raw(live.addr, &ask("/optional", "")).await;
+        assert!(
+            split_message(&skipped).0.contains("200"),
+            "пустой ключ не должен накапливаться: {}",
+            split_message(&skipped).0
+        );
+    }
+    let keyed = raw(live.addr, &ask("/optional", "X-Optional: yes\r\n")).await;
+    assert!(split_message(&keyed).0.contains("200"));
+    let keyed_again = raw(live.addr, &ask("/optional", "X-Optional: yes\r\n")).await;
+    assert!(
+        split_message(&keyed_again).0.contains("503"),
+        "непустой ключ должен считаться: {}",
+        split_message(&keyed_again).0
+    );
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn limit_req_text_and_binary_keys_follow_realip() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    std::fs::write(root.path().join("text"), "OK").unwrap();
+    std::fs::write(root.path().join("binary"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 32; }} http {{ limit_req_zone $remote_addr zone=text:1m rate=1r/s; limit_req_zone $binary_remote_addr zone=binary:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; location /text {{ limit_req zone=text burst=0 nodelay; }} location /binary {{ limit_req zone=binary burst=0 nodelay; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    for path in ["/text", "/binary"] {
+        let first = raw(live.addr, &ask(path, "X-Real-IP: 1.2.3.4\r\n")).await;
+        assert!(
+            split_message(&first).0.contains("200"),
+            "{path}: {}",
+            split_message(&first).0
+        );
+        let repeated = raw(live.addr, &ask(path, "X-Real-IP: 1.2.3.4\r\n")).await;
+        assert!(
+            split_message(&repeated).0.contains("503"),
+            "{path} должен считать effective realip: {}",
+            split_message(&repeated).0
+        );
+        let other = raw(live.addr, &ask(path, "X-Real-IP: 5.6.7.8\r\n")).await;
+        assert!(
+            split_message(&other).0.contains("200"),
+            "{path}: {}",
+            split_message(&other).0
+        );
+        let other_again = raw(live.addr, &ask(path, "X-Real-IP: 5.6.7.8\r\n")).await;
+        assert!(
+            split_message(&other_again).0.contains("503"),
+            "{path}: {}",
+            split_message(&other_again).0
+        );
+    }
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn limit_req_template_key_sees_rewrite_set_and_unset_value() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    std::fs::write(root.path().join("target"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 32; }} http {{ limit_req_zone $key zone=rw:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; location /go {{ set $key $arg_k; rewrite ^/go$ /target last; }} location /target {{ limit_req zone=rw burst=0 nodelay; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let alpha = raw(live.addr, &ask("/go?k=alpha", "")).await;
+    assert!(
+        split_message(&alpha).0.contains("200"),
+        "{}",
+        split_message(&alpha).0
+    );
+    let alpha_again = raw(live.addr, &ask("/go?k=alpha", "")).await;
+    assert!(
+        split_message(&alpha_again).0.contains("503"),
+        "ключ, присвоенный rewrite-фазой, должен участвовать: {}",
+        split_message(&alpha_again).0
+    );
+    let beta = raw(live.addr, &ask("/go?k=beta", "")).await;
+    assert!(
+        split_message(&beta).0.contains("200"),
+        "{}",
+        split_message(&beta).0
+    );
+    // Прямой заход в /target не выполняет set, ключ пуст — запросы идут.
+    for _ in 0..2 {
+        let unset = raw(live.addr, &ask("/target", "")).await;
+        assert!(
+            split_message(&unset).0.contains("200"),
+            "{}",
+            split_message(&unset).0
+        );
+    }
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn limit_req_delay_threshold_delays_only_excess_above_delay() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 32; }} http {{ limit_req_zone $remote_addr zone=r:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; location / {{ limit_req zone=r burst=2 delay=1; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let first = raw(live.addr, &ask("/", "")).await;
+    assert!(split_message(&first).0.contains("200"));
+    let second = raw(live.addr, &ask("/", "")).await;
+    assert!(split_message(&second).0.contains("200"));
+
+    // rate=1r/s: burst=2, delay=1 — третий запрос (excess=2) ждёт около
+    // (2-1)/1 = 1s. Нижняя граница с большим запасом на планировщик.
+    let started = Instant::now();
+    let third = raw(live.addr, &ask("/", "")).await;
+    let waited = started.elapsed();
+    assert!(
+        split_message(&third).0.contains("200"),
+        "{}",
+        split_message(&third).0
+    );
+    assert!(
+        waited >= Duration::from_millis(200),
+        "третий запрос должен быть задержан: {waited:?}"
+    );
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn limit_req_allows_delays_longer_than_one_second() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 32; }} http {{ limit_req_zone $remote_addr zone=r:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; location / {{ limit_req zone=r burst=2; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    // Три одновременных запроса при burst=2: первый создаёт слот, второй
+    // ждёт ~1s (excess=1), третий ~2s (excess=2). Старый искусственный
+    // потолок 1s отверг бы третий; nginx-ведро обязано его задержать.
+    let addr = live.addr;
+    let started = Instant::now();
+    let handles: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(async move { raw(addr, &ask("/", "")).await }))
+        .collect();
+    let mut longest = Duration::ZERO;
+    for handle in handles {
+        let response = handle.await.unwrap();
+        let head = split_message(&response).0;
+        assert!(head.contains("200"), "{head}");
+        assert!(!head.contains("503"), "{head}");
+    }
+    longest = longest.max(started.elapsed());
+    assert!(
+        longest >= Duration::from_millis(1500),
+        "третий запрос должен ждать около 2s без капа: {longest:?}"
+    );
+    assert!(longest < Duration::from_secs(4), "{longest:?}");
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn limit_req_dry_run_allows_counts_and_logs_once() {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<String>>>);
+    struct Message(String);
+    impl tracing::field::Visit for Message {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+    impl tracing::Subscriber for Logs {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "nginr::access" {
+                return;
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(message.0);
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(logs.clone());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "OK").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 32; }} http {{ limit_req_zone $remote_addr zone=requests:1m rate=1r/s; limit_req_dry_run on; server {{ listen 127.0.0.1:0; root {}; limit_req_status 429; location / {{ limit_req zone=requests burst=0 nodelay; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    for index in 0..4 {
+        let response = raw(live.addr, &ask("/", "")).await;
+        let head = split_message(&response).0;
+        assert!(head.contains("200"), "dry run #{index}: {head}");
+        assert!(!head.contains("429"), "dry run #{index}: {head}");
+    }
+    let events = logs.0.lock().unwrap().clone();
+    assert_eq!(events.len(), 3, "три превышения burst=0: {events:?}");
+    for event in &events {
+        assert!(event.contains("(dry run)"), "{event}");
+        assert!(event.contains("requests"), "{event}");
+    }
+    live.stop().await;
+
+    // Контроль: без dry_run второй запрос реально отклоняется.
+    let strict = Live::boot(&format!(
+        "events {{ worker_connections 32; }} http {{ limit_req_zone $remote_addr zone=requests:1m rate=1r/s; server {{ listen 127.0.0.1:0; root {}; limit_req_status 429; location / {{ limit_req zone=requests burst=0 nodelay; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let first = raw(strict.addr, &ask("/", "")).await;
+    assert!(split_message(&first).0.contains("200"));
+    let second = raw(strict.addr, &ask("/", "")).await;
+    assert!(
+        split_message(&second).0.contains("429"),
+        "{}",
+        split_message(&second).0
+    );
+    strict.stop().await;
 }
 
 async fn h2_body(addr: SocketAddr, path: &str) -> Result<Vec<u8>, String> {

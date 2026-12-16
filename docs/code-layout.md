@@ -28,7 +28,7 @@
 | [mail/mod.rs](../src/mail/mod.rs) | Почтовый прокси IMAP/POP3/SMTP и STARTTLS; каталог уже разбит на подмодули, подробности ниже. | ~2,0 тыс. строк в каталоге |
 | [stream/mod.rs](../src/stream/mod.rs) | Потоковый TCP/UDP-прокси и `ssl_preread` без HTTP-разбора; каталог уже разбит на подмодули, подробности ниже. | ~1,7 тыс. строк в каталоге |
 | [vars/mod.rs](../src/vars/mod.rs) | Переменные запроса: подстановка в шаблоны, rewrite/if, runtime `Req`/builtins, `map`/`geo`/`split_clients`, access log, `secure_link` и FastCGI; каталог уже разбит на подмодули, подробности ниже. | ~2,9 тыс. строк в каталоге (18 тестов) |
-| [access.rs](../src/access.rs) | Доступ: адреса, Basic (`src/access/{bcrypt,blowfish,password}.rs` — хэши и pure-Rust bcrypt), лимиты соединений/частоты, подмена адреса клиента. | ~1,0 тыс. строк |
+| [access.rs](../src/access.rs) | Доступ: адреса, Basic (`src/access/{bcrypt,blowfish,password}.rs`), лимиты соединений/частоты (LIMITS-01 generic key templates, burst/nodelay/delayN, multi-zone max, dry-run/log levels, limit.key_kind/limit.dry_run spans), подмена адреса клиента. | 1 662 |
 | [hist.rs](../src/hist.rs) | Лёгкие атомарные гистограммы длительностей и их снимки. | ~280 строк |
 | [trace/mod.rs](../src/trace/mod.rs) | Трассировка: W3C Context, спаны, OTLP-экспорт; подробности ниже. | 4 439 строк в каталоге |
 | [metrics/mod.rs](../src/metrics/mod.rs) | Снимок счётчиков, Prometheus-рендер и HTTP-эндпоинт; подробности ниже. | 2 923 строки в каталоге |
@@ -61,7 +61,7 @@
 | Файл | Ответственность | Строк |
 |---|---|---:|
 | [mod.rs](../src/vars/mod.rs) | Документация, объявления приватных подмодулей, реэкспорты прежних путей `crate::vars::*`, `mod tests`; общие лимиты `MAX_EXPAND`/`MAX_URI`/`MAX_DEPTH`. | 40 |
-| [template.rs](../src/vars/template.rs) | `Template`/`Piece`: литералы, `$var`, `${var}` и захваты `$1..$9`; статическое значение, проверка упоминаний и формы redirect. | 65 |
+| [template.rs](../src/vars/template.rs) | `Template`/`Piece`: литералы, `$var`, `${var}`, `$1..$9`; generic `parse_template` для LIMITS-01 ключей (text/vars/map/geo/set/header); static value/redirect validation. | 76 |
 | [parser.rs](../src/vars/parser.rs) | Разбор шаблонов `parse_template`/`parse_auth_template`, известные имена (`var_known`, `is_builtin`), `def_name`, компиляция regex (`compile_pattern`, отказ от PCRE backrefs) и доли `split_clients` (`parse_share`). | 240 |
 | [runtime.rs](../src/vars/runtime.rs) | Runtime запроса: `HttpVars`, `GeoIp`, `OtelExport`/`OtelAttr`/`OtelUrl`, `Parts`, `FastcgiPolicy`, `Req`, `from_parts`, `bind`/`auth_request_set`, `secure_link`, `get` и request/response builtins, `expand`, `$document_root`/`$request_filename`. | 763 |
 | [eval.rs](../src/vars/eval.rs) | Правила `map`/`geo`/`split_clients`: Map/MapRegex/Geo/Split; VARS-01 hostnames (case-insensitive exact/wildcards, dot suffix), volatile cache/phase, geo ranges/nested split/longest-prefix, include generic; lazy eval_map/eval_geo/eval_split+crc32. | 223 |

@@ -19,6 +19,8 @@
 - `set_real_ip_from` — единственные соседи, чей заголовок меняет адрес. Битый заголовок оставляет адрес соседа.
 - Лимит частоты режет ключ `$remote_addr` или `$binary_remote_addr`, не весь сервер. Размер зоны в память заранее не берётся. Разных ключей не больше 100 000.
 
+LIMITS-01: `limit_conn_zone`/`limit_req_zone` generic key templates via vars::parse_template (text/vars/map/geo/set/header; sync reject; empty key skipped), evaluated per zone after realip/location rewrite/set; stream keys peer IP. limit_req burst=nodelay|delay=N: delay default0 all excess delayed, nodelay none, delay=N first N not delayed then proportional; nodelay+delay conflict; no artificial1s cap; burst exceed limit_req_status default503/dryrun allows; multi-zone waits=max, not sum; mutex not held during await/cancellation semantics. limit_req_dry_run default off counts/updates/logs without reject/delay; limit_conn_dry_run single log. log_level info|notice|warn|error default error (debug/crit/emerg reject); delayed one level lower error→warn→notice→info→info; exactly one event, message dry run if dry. Duplicates/validation/context/inheritance for status/dryrun/log_level; MAX_ZONE_KEYS=100k no eviction; delay/burst u32; waits until client/read timeout. +12 access/parser/runtime tests.
+
 ## Зависимости
 
 `ring` для SHA-1 пароля. Адрес после real_ip видят переменные и geo.

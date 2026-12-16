@@ -2902,7 +2902,7 @@ async fn screen_scoped(
     headers: &HeaderMap,
     gate: Gate<'_>,
     run_auth: bool,
-    req: Option<&mut vars::Req<'_>>,
+    mut req: Option<&mut vars::Req<'_>>,
     charge_limits: bool,
 ) -> ScreenOutcome {
     let client = access::client_ip(peer.ip(), &access.real_ip, headers);
@@ -2927,7 +2927,18 @@ async fn screen_scoped(
 
     let mut limit_conn = (!access.conn.is_empty())
         .then(|| trace::start_child("access.limit_conn", trace::SpanKind::Internal));
-    let acquired = access::acquire_conn(access, client);
+    // Ключи зон вычисляются по шаблону для каждого соединения; пустой
+    // ключ (например, переменная ещё не установлена) пропускается внутри
+    // acquire_conn.
+    let mut conn_keys = Vec::with_capacity(access.conn.len());
+    for limit in &access.conn {
+        let key = match req.as_mut() {
+            Some(req) => req.expand(&limit.zone.key).unwrap_or_default(),
+            None => client.to_string(),
+        };
+        conn_keys.push(key);
+    }
+    let acquired = access::acquire_conn(access, client, &conn_keys);
     if let Some(mut span) = limit_conn.take() {
         if span.is_recording() {
             span.set_bool("acquired", acquired.is_ok());
@@ -2943,10 +2954,10 @@ async fn screen_scoped(
                     i64::try_from(only.zone.declared()).unwrap_or(i64::MAX),
                 );
                 // Снимок после acquire_conn: allow включает слот этого запроса,
-                // deny — сколько слотов уже занято. Ключ/IP не пишутся.
+                // deny — сколько слотов уже занято. Ключ не пишется.
                 span.set_i64(
                     "limit.active",
-                    i64::try_from(only.zone.active(client)).unwrap_or(i64::MAX),
+                    i64::try_from(only.zone.active(&conn_keys[0])).unwrap_or(i64::MAX),
                 );
                 span.set_str("limit.key_kind", only.zone.key_kind());
             }
@@ -2977,7 +2988,15 @@ async fn screen_scoped(
 
     let mut limit_req = (!access.req.is_empty())
         .then(|| trace::start_child("access.limit_req", trace::SpanKind::Internal));
-    let charged = access::charge_req(access, client);
+    let mut req_keys = Vec::with_capacity(access.req.len());
+    for limit in &access.req {
+        let key = match req.as_mut() {
+            Some(req) => req.expand(&limit.zone.key).unwrap_or_default(),
+            None => client.to_string(),
+        };
+        req_keys.push(key);
+    }
+    let charged = access::charge_req(access, client, &req_keys);
     if let Some(span) = limit_req.as_mut() {
         if span.is_recording() {
             span.set_i64(
@@ -2994,6 +3013,7 @@ async fn screen_scoped(
                 span.set_i64("limit.rate", only.zone.rate());
                 span.set_str("limit.key_kind", only.zone.key_kind());
             }
+            span.set_bool("limit.dry_run", access.req_dry_run);
         }
     }
     let waits = match charged {
@@ -3023,9 +3043,11 @@ async fn screen_scoped(
             };
         }
     };
-    let wait_ms = waits.iter().fold(0i64, |total, pause| {
-        total.saturating_add(i64::try_from(pause.as_millis()).unwrap_or(i64::MAX))
-    });
+    // nginx при нескольких зонах ждёт наибольшую паузу, а не их сумму.
+    let longest = waits.iter().copied().max();
+    let wait_ms = longest
+        .map(|pause| i64::try_from(pause.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
     let delayed = !waits.is_empty();
     if let Some(span) = limit_req.as_mut() {
         if span.is_recording() {
@@ -3035,7 +3057,7 @@ async fn screen_scoped(
             span.set_i64("wait_ms", wait_ms);
         }
     }
-    for pause in waits {
+    if let Some(pause) = longest {
         tokio::time::sleep(pause).await;
     }
     if let Some(span) = limit_req.take() {
@@ -8022,18 +8044,17 @@ mod tests {
         status: u16,
     ) -> crate::access::Access {
         let mut zones = crate::access::Zones::default();
-        zones.insert_req(
-            "requests".to_string(),
-            crate::access::KeyKind::Binary,
-            1024,
-            rate,
-        );
+        let key =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        zones.insert_req("requests".to_string(), key, 1024, rate);
         let zone = zones.req("requests").unwrap();
         crate::access::Access {
             req: vec![crate::access::ReqLimit {
                 zone,
                 burst,
                 nodelay,
+                delay: 0,
             }],
             req_status: status,
             ..crate::access::Access::default()
@@ -8233,12 +8254,12 @@ mod tests {
         let peer: SocketAddr = "192.0.2.10:1234".parse().unwrap();
         let headers = HeaderMap::new();
         let mut zones = crate::access::Zones::default();
-        zones.insert_conn(
-            "conn_zone".to_string(),
-            crate::access::KeyKind::Binary,
-            1024,
-        );
+        let key =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        zones.insert_conn("conn_zone".to_string(), key, 1024);
         let zone = zones.conn("conn_zone").unwrap();
+        let client_key = peer.ip().to_string();
         let access = crate::access::Access {
             conn: vec![crate::access::ConnLimit {
                 zone: zone.clone(),
@@ -8246,10 +8267,12 @@ mod tests {
             }],
             ..crate::access::Access::default()
         };
-        assert_eq!(zone.active(peer.ip()), 0);
-        let held = crate::access::acquire_conn(&access, peer.ip()).unwrap();
+        assert_eq!(zone.active(&client_key), 0);
+        let held =
+            crate::access::acquire_conn(&access, peer.ip(), std::slice::from_ref(&client_key))
+                .unwrap();
         assert!(!held.is_empty());
-        assert_eq!(zone.active(peer.ip()), 1);
+        assert_eq!(zone.active(&client_key), 1);
 
         let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
         let (status, realm) = stop.expect("лимит соединений должен остановить");
@@ -8271,7 +8294,7 @@ mod tests {
         assert_eq!(trace_i64(limit, "limit.zones"), Some(1));
         assert_eq!(trace_i64(limit, "limit.max"), Some(1));
         assert_eq!(trace_i64(limit, "limit.active"), Some(1));
-        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
         assert_eq!(limit.outcome, "error");
         assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
         assert_eq!(trace_i64(limit, "http.response.status_code"), Some(503));
@@ -8280,7 +8303,7 @@ mod tests {
         assert!(!span_text_contains(&spans, "conn_zone"));
 
         drop(held);
-        assert_eq!(zone.active(peer.ip()), 0);
+        assert_eq!(zone.active(&client_key), 0);
         let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
         assert!(
             stop.is_none(),
@@ -8294,11 +8317,11 @@ mod tests {
         let limit = span_by_name(&spans, "access.limit_conn").unwrap();
         assert_eq!(trace_flag(limit, "acquired"), Some(true));
         assert_eq!(trace_i64(limit, "limit.active"), Some(1));
-        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
         assert_eq!(limit.outcome, "complete");
         assert_eq!(trace_text(limit, "error.kind"), None);
         assert_eq!(
-            zone.active(peer.ip()),
+            zone.active(&client_key),
             0,
             "trace_screen отпускает SlotGuard после проверки"
         );
@@ -8309,12 +8332,12 @@ mod tests {
         let peer: SocketAddr = "192.0.2.11:1234".parse().unwrap();
         let headers = HeaderMap::new();
         let mut zones = crate::access::Zones::default();
-        zones.insert_conn(
-            "conn_text_zone".to_string(),
-            crate::access::KeyKind::Text,
-            1024,
-        );
+        let key =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        zones.insert_conn("conn_text_zone".to_string(), key, 1024);
         let zone = zones.conn("conn_text_zone").unwrap();
+        let client_key = peer.ip().to_string();
         let access = crate::access::Access {
             conn: vec![crate::access::ConnLimit {
                 zone: zone.clone(),
@@ -8322,10 +8345,14 @@ mod tests {
             }],
             ..crate::access::Access::default()
         };
-        let first = crate::access::acquire_conn(&access, peer.ip()).unwrap();
-        assert_eq!(zone.active(peer.ip()), 1);
-        let second = crate::access::acquire_conn(&access, peer.ip()).unwrap();
-        assert_eq!(zone.active(peer.ip()), 2);
+        let first =
+            crate::access::acquire_conn(&access, peer.ip(), std::slice::from_ref(&client_key))
+                .unwrap();
+        assert_eq!(zone.active(&client_key), 1);
+        let second =
+            crate::access::acquire_conn(&access, peer.ip(), std::slice::from_ref(&client_key))
+                .unwrap();
+        assert_eq!(zone.active(&client_key), 2);
 
         let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
         assert!(stop.is_some(), "оба слота заняты — отказ");
@@ -8336,20 +8363,20 @@ mod tests {
         assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
         assert_eq!(limit.outcome, "error");
         assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
-        assert_eq!(zone.active(peer.ip()), 2, "отказ не меняет счётчик");
+        assert_eq!(zone.active(&client_key), 2, "отказ не меняет счётчик");
 
         drop(second);
-        assert_eq!(zone.active(peer.ip()), 1);
+        assert_eq!(zone.active(&client_key), 1);
         let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
         assert!(stop.is_none(), "один слот свободен");
         let limit = span_by_name(&spans, "access.limit_conn").unwrap();
         assert_eq!(trace_flag(limit, "acquired"), Some(true));
         assert_eq!(trace_i64(limit, "limit.active"), Some(2));
         assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
-        assert_eq!(zone.active(peer.ip()), 1, "guard отпущен после проверки");
+        assert_eq!(zone.active(&client_key), 1, "guard отпущен после проверки");
 
         drop(first);
-        assert_eq!(zone.active(peer.ip()), 0);
+        assert_eq!(zone.active(&client_key), 0);
         assert!(!span_text_contains(&spans, "192.0.2.11"));
         assert!(!span_text_contains(&spans, "conn_text_zone"));
     }
@@ -8377,11 +8404,12 @@ mod tests {
         assert_eq!(trace_i64(limit, "limit.burst"), Some(1));
         assert_eq!(trace_i64(limit, "limit.zones"), Some(1));
         assert_eq!(trace_i64(limit, "limit.rate"), Some(10_000));
-        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
+        assert_eq!(trace_flag(limit, "limit.dry_run"), Some(false));
 
         // charge_req планирует паузу; screen обязан дождаться её и только потом allow.
         let access = req_limit_access(10_000, 1, false, 429);
-        let charged = crate::access::charge_req(&access, client).unwrap();
+        let charged = crate::access::charge_req(&access, client, &[client.to_string()]).unwrap();
         assert!(charged.is_empty(), "первый вызов создаёт слот без паузы");
         let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
         assert!(stop.is_none());
@@ -8395,7 +8423,7 @@ mod tests {
         assert_eq!(trace_flag(limit, "excess"), Some(false));
         assert_eq!(trace_i64(limit, "wait_ms"), Some(waited));
         assert_eq!(trace_i64(limit, "limit.rate"), Some(10_000));
-        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
         assert_eq!(limit.outcome, "complete");
         assert!(limit.duration_ms >= u64::try_from(waited).unwrap());
 
@@ -8423,7 +8451,7 @@ mod tests {
         assert_eq!(trace_text(limit, "error.kind"), Some("limit"));
         assert_eq!(trace_i64(limit, "http.response.status_code"), Some(429));
         assert_eq!(trace_i64(limit, "limit.rate"), Some(1_000));
-        assert_eq!(trace_text(limit, "limit.key_kind"), Some("binary"));
+        assert_eq!(trace_text(limit, "limit.key_kind"), Some("text"));
         assert!(span_by_name(&spans, "access.limit_conn").is_none());
         assert!(!span_text_contains(&spans, "192.0.2.20"));
     }
@@ -8433,7 +8461,8 @@ mod tests {
         let peer: SocketAddr = "192.0.2.40:1234".parse().unwrap();
         let headers = HeaderMap::new();
         let access = req_limit_access(1_000, 1, false, 429);
-        let charged = crate::access::charge_req(&access, peer.ip()).unwrap();
+        let charged =
+            crate::access::charge_req(&access, peer.ip(), &[peer.ip().to_string()]).unwrap();
         assert!(charged.is_empty());
 
         let (root, capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 64);

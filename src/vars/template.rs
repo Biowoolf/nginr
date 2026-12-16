@@ -32,6 +32,17 @@ impl Template {
         }
     }
 
+    /// Вид ключа для `limit.key_kind`: ровно одиночные встроенные
+    /// переменные адреса имеют прежний вид binary/text, любой другой
+    /// шаблон (в том числе составной с этими переменными) — template.
+    pub fn limit_key_kind(&self) -> &'static str {
+        match self.pieces.as_slice() {
+            [Piece::Var(name)] if name == "binary_remote_addr" => "binary",
+            [Piece::Var(name)] if name == "remote_addr" => "text",
+            _ => "template",
+        }
+    }
+
     /// Черновик адреса для `return` с перенаправлением: переменные заменены заглушками.
     pub fn mentions(&self, name: &str) -> bool {
         self.pieces

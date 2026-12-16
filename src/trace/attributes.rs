@@ -173,8 +173,7 @@ pub fn is_allowed_attribute(key: &str) -> bool {
 ///
 /// Нужно только как дополнительная защита и для тестов: сам allowlist уже не
 /// содержит таких имён. Нормализуем регистр и разделители, затем проверяем
-/// смысловые токены; `limit.key_kind` не является ложным срабатыванием, потому
-/// что голый `key` запрещённым токеном не считается.
+/// смысловые токены.
 pub(crate) fn is_sensitive_attribute_name(key: &str) -> bool {
     const SENSITIVE_TOKENS: &[&str] = &[
         "authorization",

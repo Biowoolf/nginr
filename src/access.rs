@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use hyper::header::{self, HeaderMap, HeaderValue};
 
+use crate::vars;
+
 mod bcrypt;
 mod blowfish;
 mod password;
@@ -20,7 +22,6 @@ const MAX_ZONE_KEYS: usize = 100_000;
 const MAX_USER_FILE: u64 = 1024 * 1024;
 const MAX_BASIC_TOKEN: usize = 16 * 1024;
 const MAX_USER_LINE: usize = 4096;
-const MAX_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Satisfy {
@@ -28,19 +29,35 @@ pub enum Satisfy {
     Any,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyKind {
-    Binary,
-    Text,
+/// Уровень записи в журнал для `limit_conn_log_level`/`limit_req_log_level`.
+/// Набор уровней как в nginx: info, notice, warn, error. В `tracing`
+/// notice сводится к INFO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogLevel {
+    Info,
+    Notice,
+    Warn,
+    #[default]
+    Error,
 }
 
-impl KeyKind {
-    /// Безопасное статическое имя вида ключа для атрибутов трассировки.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Binary => "binary",
-            Self::Text => "text",
-        }
+/// Записывает сообщение о превышении лимита на заданном уровне.
+fn log_limit(level: LogLevel, message: String) {
+    match level {
+        LogLevel::Info | LogLevel::Notice => tracing::info!("{message}"),
+        LogLevel::Warn => tracing::warn!("{message}"),
+        LogLevel::Error => tracing::error!("{message}"),
+    }
+}
+
+/// Задержанные запросы nginx пишет на уровень ниже отказов
+/// (info остаётся info).
+fn delayed_log_level(level: LogLevel) -> LogLevel {
+    match level {
+        LogLevel::Info => LogLevel::Info,
+        LogLevel::Notice => LogLevel::Info,
+        LogLevel::Warn => LogLevel::Notice,
+        LogLevel::Error => LogLevel::Warn,
     }
 }
 
@@ -247,6 +264,9 @@ pub struct ReqLimit {
     pub zone: Arc<ReqZone>,
     pub burst: u32,
     pub nodelay: bool,
+    /// `delay=N`: первые N избыточных запросов (в пределах burst) не
+    /// задерживаются; последующие ждут (excess - delay) / rate.
+    pub delay: u32,
 }
 
 /// Одно присваивание `auth_request_set`: значение вычисляется по ответу
@@ -279,7 +299,16 @@ pub struct Access {
     pub req: Vec<ReqLimit>,
     pub conn_status: u16,
     pub conn_dry_run: bool,
+    /// Уровень журнала превышения `limit_conn` (директива
+    /// `limit_conn_log_level`, по умолчанию error).
+    pub conn_log_level: LogLevel,
     pub req_status: u16,
+    /// `limit_req_dry_run`: считать превышение и писать журнал, но не
+    /// отклонять запрос и не спать.
+    pub req_dry_run: bool,
+    /// Уровень журнала превышения `limit_req` (директива
+    /// `limit_req_log_level`, по умолчанию error).
+    pub req_log_level: LogLevel,
     /// `limit_except` этого location; location-only, не наследуется.
     pub limit_except: Option<LimitExcept>,
     /// `internal;` этого location; location-only, не наследуется и не может
@@ -297,6 +326,9 @@ impl std::fmt::Debug for Access {
             .field("auth_request_sets", &self.auth_request_sets.len())
             .field("conn", &self.conn.len())
             .field("req", &self.req.len())
+            .field("conn_log_level", &self.conn_log_level)
+            .field("req_log_level", &self.req_log_level)
+            .field("req_dry_run", &self.req_dry_run)
             .field("limit_except", &self.limit_except.is_some())
             .field("internal", &self.internal)
             .finish()
@@ -316,7 +348,10 @@ impl Default for Access {
             req: Vec::new(),
             conn_status: 503,
             conn_dry_run: false,
+            conn_log_level: LogLevel::default(),
             req_status: 503,
+            req_dry_run: false,
+            req_log_level: LogLevel::default(),
             limit_except: None,
             internal: false,
         }
@@ -348,14 +383,16 @@ pub struct Zones {
 }
 
 impl Zones {
-    pub fn insert_conn(&mut self, name: String, kind: KeyKind, declared: u64) {
+    pub fn insert_conn(&mut self, name: String, key: vars::Template, declared: u64) {
         self.conn
-            .insert(name, Arc::new(ConnZone::new(kind, declared)));
+            .insert(name.clone(), Arc::new(ConnZone::new(name, key, declared)));
     }
 
-    pub fn insert_req(&mut self, name: String, kind: KeyKind, declared: u64, rate: i64) {
-        self.req
-            .insert(name, Arc::new(ReqZone::new(kind, declared, rate)));
+    pub fn insert_req(&mut self, name: String, key: vars::Template, declared: u64, rate: i64) {
+        self.req.insert(
+            name.clone(),
+            Arc::new(ReqZone::new(name, key, declared, rate)),
+        );
     }
 
     pub fn conn(&self, name: &str) -> Option<Arc<ConnZone>> {
@@ -368,7 +405,8 @@ impl Zones {
 }
 
 pub struct ConnZone {
-    kind: KeyKind,
+    name: String,
+    pub(crate) key: vars::Template,
     declared: u64,
     slots: Mutex<HashMap<String, u64>>,
 }
@@ -376,16 +414,18 @@ pub struct ConnZone {
 impl std::fmt::Debug for ConnZone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnZone")
-            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("key", &self.key)
             .field("declared", &self.declared)
             .finish()
     }
 }
 
 impl ConnZone {
-    fn new(kind: KeyKind, declared: u64) -> Self {
+    fn new(name: String, key: vars::Template, declared: u64) -> Self {
         Self {
-            kind,
+            name,
+            key,
             declared,
             slots: Mutex::new(HashMap::new()),
         }
@@ -396,23 +436,19 @@ impl ConnZone {
     }
 
     pub(crate) fn key_kind(&self) -> &'static str {
-        self.kind.name()
+        self.key.limit_key_kind()
     }
 
-    /// Сколько слотов сейчас занято для этого клиента. Сам ключ/IP не
+    /// Сколько слотов сейчас занято для этого ключа. Сам ключ не
     /// возвращается и не логируется.
-    pub(crate) fn active(&self, ip: IpAddr) -> u64 {
-        let key = self.key(ip);
-        lock(&self.slots).get(&key).copied().unwrap_or(0)
-    }
-
-    fn key(&self, ip: IpAddr) -> String {
-        address_key(self.kind, ip)
+    pub(crate) fn active(&self, key: &str) -> u64 {
+        lock(&self.slots).get(key).copied().unwrap_or(0)
     }
 }
 
 pub struct ReqZone {
-    kind: KeyKind,
+    name: String,
+    pub(crate) key: vars::Template,
     declared: u64,
     rate: i64,
     slots: Mutex<HashMap<String, ReqSlot>>,
@@ -426,7 +462,8 @@ struct ReqSlot {
 impl std::fmt::Debug for ReqZone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReqZone")
-            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("key", &self.key)
             .field("declared", &self.declared)
             .field("rate", &self.rate)
             .finish()
@@ -434,9 +471,10 @@ impl std::fmt::Debug for ReqZone {
 }
 
 impl ReqZone {
-    fn new(kind: KeyKind, declared: u64, rate: i64) -> Self {
+    fn new(name: String, key: vars::Template, declared: u64, rate: i64) -> Self {
         Self {
-            kind,
+            name,
+            key,
             declared,
             rate,
             slots: Mutex::new(HashMap::new()),
@@ -448,7 +486,7 @@ impl ReqZone {
     }
 
     pub(crate) fn key_kind(&self) -> &'static str {
-        self.kind.name()
+        self.key.limit_key_kind()
     }
 
     pub(crate) fn rate(&self) -> i64 {
@@ -456,9 +494,11 @@ impl ReqZone {
     }
 }
 
-pub enum ReqPause {
+enum ReqOutcome {
     Go,
     Wait(Duration),
+    /// Запрос не прошёл бы лимит burst.
+    Over,
 }
 
 struct ConnLease {
@@ -494,94 +534,137 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn address_key(kind: KeyKind, ip: IpAddr) -> String {
-    match kind {
-        KeyKind::Text => ip.to_string(),
-        KeyKind::Binary => match ip {
-            IpAddr::V4(addr) => format!("4:{:08x}", u32::from(addr)),
-            IpAddr::V6(addr) => format!("6:{:032x}", u128::from(addr)),
-        },
-    }
-}
-
-/// Берёт слот в каждой зоне. При отказе уже взятые слоты отпускаются вместе с guard.
-pub fn acquire_conn(access: &Access, ip: IpAddr) -> Result<SlotGuard, ()> {
+/// Берёт слот в каждой зоне. `keys` — вычисленные по шаблону ключи зон в
+/// порядке объявления (пустой ключ — зона пропускается, nginx-семантика:
+/// ключ не вычислился, учёт не ведётся). При отказе уже взятые слоты
+/// отпускаются вместе с guard. Превышение пишется в журнал на уровне
+/// `limit_conn_log_level`; `limit_conn_dry_run` учитывает превышение, но
+/// разрешает запрос.
+pub fn acquire_conn(access: &Access, client: IpAddr, keys: &[String]) -> Result<SlotGuard, ()> {
     let mut guard = SlotGuard::default();
-    for limit in &access.conn {
-        let key = limit.zone.key(ip);
-        let mut slots = lock(&limit.zone.slots);
-        let count = slots.get(&key).copied().unwrap_or(0);
-        let over = count >= limit.limit;
-        if over && !access.conn_dry_run {
-            return Err(());
+    for (limit, key) in access.conn.iter().zip(keys) {
+        if key.is_empty() {
+            continue;
         }
-        if !slots.contains_key(&key) && slots.len() >= MAX_ZONE_KEYS {
+        let mut slots = lock(&limit.zone.slots);
+        let count = slots.get(key).copied().unwrap_or(0);
+        let over = count >= limit.limit;
+        if over {
+            let mut message = format!(
+                "превышен лимит соединений, зона: {}, клиент: {client}",
+                limit.zone.name
+            );
+            if access.conn_dry_run {
+                message.push_str(" (dry run)");
+            }
+            log_limit(access.conn_log_level, message);
+            if !access.conn_dry_run {
+                return Err(());
+            }
+        }
+        if !slots.contains_key(key) && slots.len() >= MAX_ZONE_KEYS {
             return Err(());
         }
         *slots.entry(key.clone()).or_insert(0) = count.saturating_add(1);
         drop(slots);
         guard.leases.push(ConnLease {
             zone: Arc::clone(&limit.zone),
-            key,
+            key: key.clone(),
         });
     }
     Ok(guard)
 }
 
-/// Дырявое ведро. `Err` — отказ без учёта этого запроса. Пауза не длиннее секунды.
-pub fn charge_req(access: &Access, ip: IpAddr) -> Result<Vec<Duration>, ()> {
+/// Дырявое ведро. `keys` — вычисленные ключи зон в порядке объявления
+/// (пустой ключ — зона пропускается). `Err` — отказ без учёта этого
+/// запроса; превышение пишется в журнал на уровне `limit_req_log_level`.
+/// Пауза не ограничивается искусственным потолком: как в nginx, она
+/// вычисляется из excess/rate и может быть больше секунды.
+pub fn charge_req(access: &Access, client: IpAddr, keys: &[String]) -> Result<Vec<Duration>, ()> {
     let mut waits = Vec::new();
-    for limit in &access.req {
-        match charge_one(limit, ip)? {
-            ReqPause::Go => {}
-            ReqPause::Wait(pause) => waits.push(pause),
+    for (limit, key) in access.req.iter().zip(keys) {
+        if key.is_empty() {
+            continue;
+        }
+        match charge_one(limit, key, access.req_dry_run) {
+            ReqOutcome::Go => {}
+            ReqOutcome::Wait(pause) => {
+                let mut message = format!(
+                    "задержка запроса, зона: {}, клиент: {client}",
+                    limit.zone.name
+                );
+                if access.req_dry_run {
+                    message.push_str(" (dry run)");
+                }
+                log_limit(delayed_log_level(access.req_log_level), message);
+                if !access.req_dry_run {
+                    waits.push(pause);
+                }
+            }
+            ReqOutcome::Over => {
+                let mut message = format!(
+                    "превышен лимит запросов, зона: {}, клиент: {client}",
+                    limit.zone.name
+                );
+                if access.req_dry_run {
+                    message.push_str(" (dry run)");
+                }
+                log_limit(access.req_log_level, message);
+                if !access.req_dry_run {
+                    return Err(());
+                }
+            }
         }
     }
     Ok(waits)
 }
 
-fn charge_one(limit: &ReqLimit, ip: IpAddr) -> Result<ReqPause, ()> {
-    let key = address_key(limit.zone.kind, ip);
+fn charge_one(limit: &ReqLimit, key: &str, dry_run: bool) -> ReqOutcome {
     let burst = i64::from(limit.burst).saturating_mul(1000);
+    let delay = i64::from(limit.delay).saturating_mul(1000);
     let now = Instant::now();
     let mut slots = lock(&limit.zone.slots);
-    if let Some(slot) = slots.get_mut(&key) {
+    if let Some(slot) = slots.get_mut(key) {
         let elapsed =
             i64::try_from(now.saturating_duration_since(slot.last).as_millis()).unwrap_or(i64::MAX);
         let leaked = limit.zone.rate.saturating_mul(elapsed) / 1000;
         let excess = slot.excess.saturating_sub(leaked).saturating_add(1000);
         if excess > burst {
-            return Err(());
+            if dry_run {
+                // Сухой прогон учитывает превышение, чтобы состояние зоны
+                // обновлялось так же, как при реальном отказе (mirror
+                // limit_conn_dry_run).
+                slot.excess = excess;
+                slot.last = now;
+            }
+            return ReqOutcome::Over;
         }
-        let delay_ms = if excess == 0 || limit.nodelay {
+        let delay_ms = if limit.nodelay || excess <= delay {
             0
         } else if limit.zone.rate <= 0 {
-            return Err(());
+            return ReqOutcome::Over;
         } else {
-            excess.saturating_mul(1000) / limit.zone.rate
+            (excess - delay).saturating_mul(1000) / limit.zone.rate
         };
-        if delay_ms > i64::try_from(MAX_DELAY.as_millis()).unwrap_or(1000) {
-            return Err(());
-        }
         slot.excess = excess;
         slot.last = now;
         if delay_ms == 0 {
-            Ok(ReqPause::Go)
+            ReqOutcome::Go
         } else {
-            Ok(ReqPause::Wait(Duration::from_millis(delay_ms as u64)))
+            ReqOutcome::Wait(Duration::from_millis(delay_ms as u64))
         }
     } else {
         if slots.len() >= MAX_ZONE_KEYS {
-            return Err(());
+            return ReqOutcome::Over;
         }
         slots.insert(
-            key,
+            key.to_string(),
             ReqSlot {
                 excess: 0,
                 last: now,
             },
         );
-        Ok(ReqPause::Go)
+        ReqOutcome::Go
     }
 }
 
@@ -1052,7 +1135,10 @@ mod tests {
 
     #[test]
     fn conn_slot_drops_when_the_guard_is_dropped() {
-        let zone = Arc::new(ConnZone::new(KeyKind::Binary, 1024));
+        let template =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        let zone = Arc::new(ConnZone::new("conn".to_string(), template, 1024));
         let access = Access {
             conn: vec![ConnLimit {
                 zone: Arc::clone(&zone),
@@ -1061,63 +1147,354 @@ mod tests {
             ..Access::default()
         };
         let client = ip("1.2.3.4");
-        assert_eq!(zone.key_kind(), "binary");
-        assert_eq!(zone.active(client), 0);
-        let held = acquire_conn(&access, client).unwrap();
-        assert_eq!(zone.active(client), 1);
-        assert!(acquire_conn(&access, client).is_err());
-        assert_eq!(zone.active(client), 1);
+        let client_key = client.to_string();
+        assert_eq!(zone.active(&client_key), 0);
+        let held = acquire_conn(&access, client, std::slice::from_ref(&client_key)).unwrap();
+        assert_eq!(zone.active(&client_key), 1);
+        assert!(acquire_conn(&access, client, std::slice::from_ref(&client_key)).is_err());
+        assert_eq!(zone.active(&client_key), 1);
         let other = ip("5.6.7.8");
-        let other_guard = acquire_conn(&access, other).unwrap();
-        assert_eq!(zone.active(other), 1);
-        assert_eq!(zone.active(client), 1);
+        let other_key = other.to_string();
+        let other_guard = acquire_conn(&access, other, std::slice::from_ref(&other_key)).unwrap();
+        assert_eq!(zone.active(&other_key), 1);
+        assert_eq!(zone.active(&client_key), 1);
         drop(other_guard);
-        assert_eq!(zone.active(other), 0);
+        assert_eq!(zone.active(&other_key), 0);
         drop(held);
-        assert_eq!(zone.active(client), 0);
-        let held = acquire_conn(&access, client).unwrap();
-        assert_eq!(zone.active(client), 1);
+        assert_eq!(zone.active(&client_key), 0);
+        let held = acquire_conn(&access, client, std::slice::from_ref(&client_key)).unwrap();
+        assert_eq!(zone.active(&client_key), 1);
         drop(held);
-        assert_eq!(zone.active(client), 0);
+        assert_eq!(zone.active(&client_key), 0);
     }
 
     #[test]
-    fn req_limits_one_key_and_rejects_a_long_delay() {
-        let zone = Arc::new(ReqZone::new(KeyKind::Binary, 1024, 1000));
+    fn req_limits_one_key_and_returns_a_long_nginx_delay() {
+        let template =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        let zone = Arc::new(ReqZone::new(
+            "requests".to_string(),
+            template.clone(),
+            1024,
+            1000,
+        ));
         let access = Access {
             req: vec![ReqLimit {
                 zone: Arc::clone(&zone),
                 burst: 0,
                 nodelay: true,
+                delay: 0,
             }],
             ..Access::default()
         };
         let a = ip("1.2.3.4");
         let b = ip("5.6.7.8");
-        assert_eq!(zone.key_kind(), "binary");
+        let a_key = a.to_string();
+        let b_key = b.to_string();
         assert_eq!(zone.rate(), 1000);
-        assert!(charge_req(&access, a).is_ok());
-        assert!(charge_req(&access, a).is_err());
-        assert!(charge_req(&access, b).is_ok());
+        assert!(charge_req(&access, a, std::slice::from_ref(&a_key)).is_ok());
+        assert!(charge_req(&access, a, std::slice::from_ref(&a_key)).is_err());
+        assert!(charge_req(&access, b, &[b_key]).is_ok());
 
-        let slow = Arc::new(ReqZone::new(KeyKind::Text, 1024, 16));
-        assert_eq!(slow.key_kind(), "text");
+        let slow = Arc::new(ReqZone::new("slow".to_string(), template, 1024, 16));
         assert_eq!(slow.rate(), 16);
         let delayed = Access {
             req: vec![ReqLimit {
                 zone: slow,
                 burst: 5,
                 nodelay: false,
+                delay: 0,
             }],
             ..Access::default()
         };
-        assert!(charge_req(&delayed, a).is_ok());
-        assert!(charge_req(&delayed, a).is_err());
+        assert!(charge_req(&delayed, a, std::slice::from_ref(&a_key)).is_ok());
+        let waits = charge_req(&delayed, a, &[a_key]).unwrap();
+        assert_eq!(waits.len(), 1);
+        assert!(
+            waits[0] >= Duration::from_secs(60),
+            "rate=16/1000r/s, excess=1000 -> ~62.5s, получено {:?}",
+            waits[0]
+        );
+        assert!(waits[0] <= Duration::from_millis(62_500), "{:?}", waits[0]);
+    }
+
+    fn template(text: &str) -> vars::Template {
+        vars::parse_template(text, false, &std::collections::HashSet::new()).unwrap()
+    }
+
+    fn req_access(
+        rate: i64,
+        burst: u32,
+        nodelay: bool,
+        delay: u32,
+        dry_run: bool,
+    ) -> (Access, Arc<ReqZone>) {
+        let zone = Arc::new(ReqZone::new(
+            "requests".to_string(),
+            template("$remote_addr"),
+            1024,
+            rate,
+        ));
+        let access = Access {
+            req: vec![ReqLimit {
+                zone: Arc::clone(&zone),
+                burst,
+                nodelay,
+                delay,
+            }],
+            req_dry_run: dry_run,
+            ..Access::default()
+        };
+        (access, zone)
+    }
+
+    #[test]
+    fn limit_key_kind_is_binary_or_text_only_for_plain_address_variables() {
+        assert_eq!(template("$binary_remote_addr").limit_key_kind(), "binary");
+        assert_eq!(template("$remote_addr").limit_key_kind(), "text");
+        assert_eq!(
+            template("$remote_addr:$http_x_key").limit_key_kind(),
+            "template"
+        );
+        assert_eq!(template("${http_x_key}").limit_key_kind(), "template");
+        assert_eq!(template("literal").limit_key_kind(), "template");
+        let mut zones = Zones::default();
+        zones.insert_req("r".into(), template("$http_x_key"), 1024, 1000);
+        zones.insert_conn("c".into(), template("$remote_addr"), 1024);
+        assert_eq!(zones.req("r").unwrap().key_kind(), "template");
+        assert_eq!(zones.conn("c").unwrap().key_kind(), "text");
+    }
+
+    #[test]
+    fn req_delay_threshold_and_nodelay_follow_the_leaky_bucket() {
+        let client = ip("1.2.3.4");
+        let key = client.to_string();
+        // delay=1: первые два запроса (новый слот и excess=1) без паузы,
+        // третий (excess=2) ждёт (excess - delay) / rate ~= 1s.
+        let (delayed, _) = req_access(1000, 2, false, 1, false);
+        assert!(charge_req(&delayed, client, std::slice::from_ref(&key))
+            .unwrap()
+            .is_empty());
+        assert!(charge_req(&delayed, client, std::slice::from_ref(&key))
+            .unwrap()
+            .is_empty());
+        let waits = charge_req(&delayed, client, std::slice::from_ref(&key)).unwrap();
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0] >= Duration::from_millis(300), "{:?}", waits);
+        assert!(waits[0] <= Duration::from_millis(1000), "{:?}", waits);
+
+        // delay=0 — это не nodelay: пауза начисляется уже второму запросу.
+        let (default_delay, _) = req_access(1000, 2, false, 0, false);
+        assert!(
+            charge_req(&default_delay, client, std::slice::from_ref(&key))
+                .unwrap()
+                .is_empty()
+        );
+        let waits = charge_req(&default_delay, client, std::slice::from_ref(&key)).unwrap();
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0] >= Duration::from_millis(400), "{:?}", waits);
+        assert!(waits[0] <= Duration::from_millis(1000), "{:?}", waits);
+
+        // nodelay не ждёт, но burst всё ещё ограничивает число запросов.
+        let (instant, _) = req_access(1000, 2, true, 0, false);
+        for _ in 0..3 {
+            assert!(charge_req(&instant, client, std::slice::from_ref(&key))
+                .unwrap()
+                .is_empty());
+        }
+        assert!(charge_req(&instant, client, &[key]).is_err());
+    }
+
+    #[test]
+    fn req_dry_run_updates_state_logs_once_and_never_rejects() {
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl tracing::Subscriber for Logs {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != "nginr::access" {
+                    return;
+                }
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push((*event.metadata().level(), message.0));
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let client = ip("1.2.3.4");
+        let key = client.to_string();
+        let (dry, zone) = req_access(1000, 0, true, 0, true);
+        assert!(charge_req(&dry, client, std::slice::from_ref(&key))
+            .unwrap()
+            .is_empty());
+        // Второй запрос превысил бы burst=0, но dry run его пропускает,
+        // обновляя excess зоны.
+        assert!(charge_req(&dry, client, std::slice::from_ref(&key))
+            .unwrap()
+            .is_empty());
+        let excess = lock(&zone.slots).get(&key).map(|slot| slot.excess);
+        assert!(excess.unwrap_or(0) >= 900, "{excess:?}");
+        assert!(charge_req(&dry, client, std::slice::from_ref(&key))
+            .unwrap()
+            .is_empty());
+
+        let events = logs.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 2, "{events:?}");
+        for (level, message) in &events {
+            assert_eq!(*level, tracing::Level::ERROR);
+            assert!(message.contains("(dry run)"), "{message}");
+            assert!(message.contains("requests"), "{message}");
+        }
+
+        // Обычный отказ логируется один раз и без пометки dry run.
+        let (strict, _) = req_access(1000, 0, true, 0, false);
+        assert!(charge_req(&strict, client, std::slice::from_ref(&key)).is_ok());
+        assert!(charge_req(&strict, client, std::slice::from_ref(&key)).is_err());
+        let events = logs.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[2].0, tracing::Level::ERROR);
+        assert!(!events[2].1.contains("dry run"), "{:?}", events[2]);
+
+        // dry run не спит даже тогда, когда обычный запрос был бы задержан;
+        // сообщение о задержке пишется на уровень ниже отказа.
+        logs.0.lock().unwrap().clear();
+        let (slow, _) = req_access(1000, 1, false, 0, true);
+        assert!(charge_req(&slow, client, std::slice::from_ref(&key))
+            .unwrap()
+            .is_empty());
+        assert!(charge_req(&slow, client, &[key]).unwrap().is_empty());
+        let events = logs.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, tracing::Level::WARN);
+        assert!(events[0].1.contains("задержка"), "{:?}", events[0]);
+        assert!(events[0].1.contains("(dry run)"), "{:?}", events[0]);
+    }
+
+    #[test]
+    fn delayed_req_limit_logs_one_level_below_refusals() {
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl tracing::Subscriber for Logs {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != "nginr::access" {
+                    return;
+                }
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push((*event.metadata().level(), message.0));
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let client = ip("1.2.3.4");
+        let key = client.to_string();
+        for (level, refuse, delayed) in [
+            (LogLevel::Error, tracing::Level::ERROR, tracing::Level::WARN),
+            (LogLevel::Warn, tracing::Level::WARN, tracing::Level::INFO),
+            (LogLevel::Notice, tracing::Level::INFO, tracing::Level::INFO),
+            (LogLevel::Info, tracing::Level::INFO, tracing::Level::INFO),
+        ] {
+            let (mut strict, _) = req_access(1000, 0, true, 0, false);
+            strict.req_log_level = level;
+            assert!(charge_req(&strict, client, std::slice::from_ref(&key)).is_ok());
+            assert!(charge_req(&strict, client, std::slice::from_ref(&key)).is_err());
+            let (mut wait, _) = req_access(1000, 1, false, 0, false);
+            wait.req_log_level = level;
+            assert!(charge_req(&wait, client, std::slice::from_ref(&key)).is_ok());
+            assert_eq!(
+                charge_req(&wait, client, std::slice::from_ref(&key))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let events = logs.0.lock().unwrap().clone();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[0].0, refuse, "{events:?}");
+            assert!(events[0].1.contains("превышен"), "{events:?}");
+            assert_eq!(events[1].0, delayed, "{events:?}");
+            assert!(events[1].1.contains("задержка"), "{events:?}");
+            logs.0.lock().unwrap().clear();
+        }
+    }
+
+    #[test]
+    fn empty_keys_skip_req_and_conn_accounting() {
+        let client = ip("1.2.3.4");
+        let (requests, req_zone) = req_access(1000, 0, true, 0, false);
+        for _ in 0..3 {
+            assert!(charge_req(&requests, client, &[String::new()])
+                .unwrap()
+                .is_empty());
+        }
+        assert!(lock(&req_zone.slots).is_empty());
+        let mut zones = Zones::default();
+        zones.insert_conn("c".into(), template("$http_x_key"), 1024);
+        let zone = zones.conn("c").unwrap();
+        let access = Access {
+            conn: vec![ConnLimit {
+                zone: Arc::clone(&zone),
+                limit: 1,
+            }],
+            ..Access::default()
+        };
+        for _ in 0..3 {
+            let guard = acquire_conn(&access, client, &[String::new()]).unwrap();
+            assert!(guard.is_empty());
+        }
+        assert!(lock(&zone.slots).is_empty());
     }
 
     #[test]
     fn dry_run_does_not_reject_the_extra_connection() {
-        let zone = Arc::new(ConnZone::new(KeyKind::Binary, 1024));
+        let template =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        let zone = Arc::new(ConnZone::new("conn".to_string(), template, 1024));
         let access = Access {
             conn: vec![ConnLimit {
                 zone: Arc::clone(&zone),
@@ -1127,15 +1504,16 @@ mod tests {
             ..Access::default()
         };
         let client = ip("1.2.3.4");
-        let held = acquire_conn(&access, client).unwrap();
-        assert!(acquire_conn(&access, client).is_ok());
+        let client_key = client.to_string();
+        let held = acquire_conn(&access, client, std::slice::from_ref(&client_key)).unwrap();
+        assert!(acquire_conn(&access, client, std::slice::from_ref(&client_key)).is_ok());
         drop(held);
         let strict = Access {
             conn_dry_run: false,
             ..access
         };
-        let held = acquire_conn(&strict, client).unwrap();
-        assert!(acquire_conn(&strict, client).is_err());
+        let held = acquire_conn(&strict, client, std::slice::from_ref(&client_key)).unwrap();
+        assert!(acquire_conn(&strict, client, &[client_key]).is_err());
         drop(held);
     }
 
@@ -1273,7 +1651,10 @@ mod tests {
     #[test]
     fn one_gibibyte_zone_stores_the_size_not_a_buffer() {
         let mut zones = Zones::default();
-        zones.insert_conn("big".into(), KeyKind::Binary, 1024 * 1024 * 1024);
+        let template =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        zones.insert_conn("big".into(), template, 1024 * 1024 * 1024);
         let zone = zones.conn("big").unwrap();
         assert_eq!(zone.declared(), 1024 * 1024 * 1024);
         assert!(lock(&zone.slots).is_empty());
