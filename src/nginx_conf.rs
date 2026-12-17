@@ -12974,7 +12974,12 @@ struct ExtraDraft {
     mp4: bool,
     mp4_key_frame: Option<bool>,
     image: Option<ImageFilter>,
+    image_sharpen: Option<u32>,
+    image_sharpen_local: bool,
+    image_interlace_local: bool,
+    image_transparency_local: bool,
     jpeg_quality: Option<u8>,
+    jpeg_quality_local: bool,
     xslt: Option<PathBuf>,
     xslt_params: Vec<XsltParam>,
     xslt_types: Option<Vec<String>>,
@@ -13033,7 +13038,12 @@ fn fresh_extra() -> ExtraDraft {
         mp4: false,
         mp4_key_frame: None,
         image: None,
+        image_sharpen: None,
+        image_sharpen_local: false,
+        image_interlace_local: false,
+        image_transparency_local: false,
         jpeg_quality: None,
+        jpeg_quality_local: false,
         xslt: None,
         xslt_params: Vec::new(),
         xslt_types: None,
@@ -13061,6 +13071,10 @@ fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     child.secure_link_local = false;
     child.secure_link_md5_local = false;
     child.dav_access_local = false;
+    child.image_sharpen_local = false;
+    child.image_interlace_local = false;
+    child.image_transparency_local = false;
+    child.jpeg_quality_local = false;
     child
 }
 
@@ -13075,6 +13089,10 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
             }),
             _ => None,
         }
+    };
+    let image_sharpen = draft.image_sharpen.unwrap_or(0);
+    let image_options = crate::extra::ImageOptions {
+        sharpen: image_sharpen,
     };
     Extra {
         autoindex: draft.autoindex.unwrap_or(false),
@@ -13106,7 +13124,11 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
         flv: draft.flv,
         mp4: draft.mp4,
         mp4_key_frame: draft.mp4_key_frame.unwrap_or(false),
-        image: draft.image.unwrap_or(ImageFilter::Off),
+        image: draft
+            .image
+            .unwrap_or(ImageFilter::Off)
+            .with_options(image_options),
+        image_sharpen,
         jpeg_quality: draft.jpeg_quality.unwrap_or(75),
         xslt: draft.xslt.clone(),
         xslt_params: draft.xslt_params.clone(),
@@ -13426,17 +13448,58 @@ fn apply_extra(
         }
         "image_filter" => draft.image = Some(parse_image_filter(args, placed)?),
         "image_filter_jpeg_quality" => {
+            if draft.jpeg_quality_local {
+                return Err(placed.invalid("image_filter_jpeg_quality повторяется"));
+            }
             let quality = one_u32(args, placed)?;
             if !(1..=100).contains(&quality) {
                 return Err(placed.invalid("image_filter_jpeg_quality"));
             }
             draft.jpeg_quality = Some(u8::try_from(quality).map_err(|_| placed.invalid(name))?);
+            draft.jpeg_quality_local = true;
         }
-        "image_filter_interlace"
-        | "image_filter_sharpen"
-        | "image_filter_transparency"
-        | "image_filter_webp_quality" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        "image_filter_interlace" => {
+            if draft.image_interlace_local {
+                return Err(placed.invalid("image_filter_interlace повторяется"));
+            }
+            if on_off(args, placed, name)? {
+                return Err(placed.invalid(
+                    "image_filter_interlace on не поддерживается: итоговый формат — baseline JPEG, progressive-энкодера нет",
+                ));
+            }
+            draft.image_interlace_local = true;
+        }
+        "image_filter_sharpen" => {
+            if draft.image_sharpen_local {
+                return Err(placed.invalid("image_filter_sharpen повторяется"));
+            }
+            let text = match args {
+                [text] => text,
+                _ => return Err(placed.invalid("image_filter_sharpen: нужен один аргумент")),
+            };
+            let sharp = parse_image_sharpen(text).map_err(|()| {
+                placed.invalid(format!(
+                    "image_filter_sharpen: процент 0..=4294967295 ({text})"
+                ))
+            })?;
+            draft.image_sharpen = Some(sharp);
+            draft.image_sharpen_local = true;
+        }
+        "image_filter_transparency" => {
+            if draft.image_transparency_local {
+                return Err(placed.invalid("image_filter_transparency повторяется"));
+            }
+            if on_off(args, placed, name)? {
+                return Err(placed.invalid(
+                    "image_filter_transparency on не поддерживается: JPEG-выход не хранит альфа-канал; допустимо только off",
+                ));
+            }
+            draft.image_transparency_local = true;
+        }
+        "image_filter_webp_quality" => {
+            return Err(placed.invalid(
+                "image_filter_webp_quality не поддерживается: WebP-кодека в сборке image нет",
+            ));
         }
         "xslt_stylesheet" => {
             draft.xslt = Some(stylesheet_file(base, &one_string(args, placed)?, placed)?);
@@ -13804,6 +13867,16 @@ fn parse_image_filter(args: &[String], placed: &Placed) -> Result<ImageFilter, C
         }
         _ => Err(placed.invalid("image_filter")),
     }
+}
+
+/// `image_filter_sharpen percent`: как в nginx — неотрицательное целое без
+/// верхней границы 1000 (документация nginx допускает > 100). Ограничение
+/// только по ширине счётчика; знак и мусор отвергаются.
+fn parse_image_sharpen(text: &str) -> Result<u32, ()> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    text.parse::<u32>().map_err(|_| ())
 }
 
 fn side_px(text: &str, placed: &Placed) -> Result<u32, ConfigError> {

@@ -1,11 +1,16 @@
-//! Фильтры изображений (`image_filter`): размер, поворот, resize, crop и JPEG.
+//! Фильтры изображений (`image_filter`): размер, поворот, resize, crop, sharpen и JPEG.
+//!
+//! Итоговый формат — всегда baseline JPEG. Поэтому `image_filter_interlace on`
+//! (progressive JPEG/GIF/PNG), `image_filter_transparency on` (альфа-канал в
+//! выходе) и `image_filter_webp_quality` отвергаются парсером, а не выдают
+//! себя за поддержанные.
 
 use image::{DynamicImage, ImageDecoder, ImageEncoder};
 
 use crate::trace;
 
 use super::span::trace_len;
-use super::ImageFilter;
+use super::{ImageFilter, ImageOptions, ImageProcess};
 
 const MAX_PIXELS: u64 = 25_000_000;
 
@@ -103,23 +108,46 @@ fn filter_image_core(bytes: &[u8], mode: ImageFilter, quality: u8) -> Result<Ima
                 body: body.into_bytes(),
             })
         }
-        ImageFilter::Rotate(degrees) => {
-            let image = turn(decode_image(bytes)?, degrees);
-            jpeg_bytes(image, quality)
-        }
-        ImageFilter::Resize { width, height } => {
-            let image = decode_image(bytes)?.resize_exact(
-                width,
-                height,
-                image::imageops::FilterType::Triangle,
-            );
-            jpeg_bytes(image, quality)
-        }
-        ImageFilter::Crop { width, height } => {
-            let image = crop_box(decode_image(bytes)?, width, height);
-            jpeg_bytes(image, quality)
+        ImageFilter::Rotate(degrees) => render_image(
+            decode_image(bytes)?,
+            ImageProcess::Rotate(degrees),
+            ImageOptions::default(),
+            quality,
+        ),
+        ImageFilter::Resize { width, height } => render_image(
+            decode_image(bytes)?,
+            ImageProcess::Resize { width, height },
+            ImageOptions::default(),
+            quality,
+        ),
+        ImageFilter::Crop { width, height } => render_image(
+            decode_image(bytes)?,
+            ImageProcess::Crop { width, height },
+            ImageOptions::default(),
+            quality,
+        ),
+        ImageFilter::Processed(process, options) => {
+            render_image(decode_image(bytes)?, process, options, quality)
         }
     }
+}
+
+/// Геометрическая операция, затем sharpen по итоговой картинке (как в nginx:
+/// `gdImageSharpen` вызывается уже после resize/crop/rotate) и JPEG-кодирование.
+fn render_image(
+    image: DynamicImage,
+    process: ImageProcess,
+    options: ImageOptions,
+    quality: u8,
+) -> Result<ImageOut, ImageFail> {
+    let image = match process {
+        ImageProcess::Rotate(degrees) => turn(image, degrees),
+        ImageProcess::Resize { width, height } => {
+            image.resize_exact(width, height, image::imageops::FilterType::Triangle)
+        }
+        ImageProcess::Crop { width, height } => crop_box(image, width, height),
+    };
+    jpeg_bytes(image, quality, options.sharpen)
 }
 
 fn image_operation(mode: ImageFilter) -> &'static str {
@@ -130,6 +158,11 @@ fn image_operation(mode: ImageFilter) -> &'static str {
         ImageFilter::Rotate(_) => "rotate",
         ImageFilter::Resize { .. } => "resize",
         ImageFilter::Crop { .. } => "crop",
+        ImageFilter::Processed(process, _) => match process {
+            ImageProcess::Rotate(_) => "rotate",
+            ImageProcess::Resize { .. } => "resize",
+            ImageProcess::Crop { .. } => "crop",
+        },
     }
 }
 
@@ -286,8 +319,11 @@ fn fit_u32(value: f64, limit: u32) -> u32 {
     value.round() as u32
 }
 
-fn jpeg_bytes(image: DynamicImage, quality: u8) -> Result<ImageOut, ImageFail> {
-    let rgb = image.to_rgb8();
+fn jpeg_bytes(image: DynamicImage, quality: u8, sharpen: u32) -> Result<ImageOut, ImageFail> {
+    let mut rgb = image.to_rgb8();
+    if sharpen > 0 {
+        sharpen_rgb(&mut rgb, sharpen);
+    }
     let mut body = Vec::new();
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut body, quality);
     encoder
@@ -302,4 +338,197 @@ fn jpeg_bytes(image: DynamicImage, quality: u8) -> Result<ImageOut, ImageFail> {
         content_type: "image/jpeg",
         body,
     })
+}
+
+/// Unsharp mask по восьми соседям: `out = center + amount * (center - avg)`.
+/// `percent` — проценты nginx (`image_filter_sharpen`), `100` = amount 1.0.
+/// Края кадра не трогаем (нет полного окрестного окружения); для кадров
+/// меньше 3x3 обработка ничего не меняет. Значения насыщаются в 0..=255.
+fn sharpen_rgb(image: &mut image::RgbImage, percent: u32) {
+    let (width, height) = image.dimensions();
+    if width < 3 || height < 3 {
+        return;
+    }
+    let amount = f64::from(percent) / 100.0;
+    let source = image.as_raw().clone();
+    let stride = width as usize * 3;
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let center = (y as usize) * stride + (x as usize) * 3;
+            let mut neighbor_sum = [0u32; 3];
+            for dy in 0..3 {
+                let row = (y as usize + dy - 1) * stride;
+                for dx in 0..3 {
+                    if dx == 1 && dy == 1 {
+                        continue;
+                    }
+                    let index = row + (x as usize + dx - 1) * 3;
+                    for channel in 0..3 {
+                        neighbor_sum[channel] += u32::from(source[index + channel]);
+                    }
+                }
+            }
+            let mut pixel = [0u8; 3];
+            for channel in 0..3 {
+                let base = f64::from(source[center + channel]);
+                let average = f64::from(neighbor_sum[channel]) / 8.0;
+                let sharpened = base + amount * (base - average);
+                pixel[channel] = sharpened.round().clamp(0.0, 255.0) as u8;
+            }
+            // Пишем поверх исходного буфера: края и углы остаются нетронутыми
+            // без отдельного копирования, а лишней полной копии кадра нет.
+            image.put_pixel(x, y, image::Rgb(pixel));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ExtendedColorType, Rgb, RgbImage};
+
+    fn png_of(image: &RgbImage) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        bytes
+    }
+
+    /// Тёмный фон и светлая вертикальная полоса — высокочастотная деталь,
+    /// на которой unsharp mask обязан дать заметно другой результат.
+    fn striped(width: u32, height: u32) -> RgbImage {
+        let mut image = RgbImage::from_pixel(width, height, Rgb([20, 20, 20]));
+        let stripe = width / 2;
+        for y in 0..height {
+            for x in stripe.saturating_sub(1)..=(stripe + 1).min(width - 1) {
+                image.put_pixel(x, y, Rgb([230, 230, 230]));
+            }
+        }
+        image
+    }
+
+    fn jpeg_body(out: Result<ImageOut, ImageFail>) -> Vec<u8> {
+        let ImageOut::Bytes { content_type, body } = out.unwrap() else {
+            panic!("ожидался JPEG");
+        };
+        assert_eq!(content_type, "image/jpeg");
+        assert!(body.starts_with(&[0xFF, 0xD8]));
+        body
+    }
+
+    #[test]
+    fn sharpen_rgb_enhances_a_bright_pixel_and_leaves_borders() {
+        let mut image = RgbImage::from_pixel(5, 5, Rgb([100, 100, 100]));
+        image.put_pixel(2, 2, Rgb([200, 200, 200]));
+
+        let mut untouched = image.clone();
+        sharpen_rgb(&mut untouched, 0);
+        assert_eq!(untouched, image, "0 процентов — строго без изменений");
+
+        let mut sharpened = image.clone();
+        sharpen_rgb(&mut sharpened, 100);
+        for channel in 0..3 {
+            let center = sharpened.get_pixel(2, 2).0[channel];
+            let neighbor = sharpened.get_pixel(1, 2).0[channel];
+            assert!(center > 200, "центр яркой точки усилился: {center}");
+            assert!(neighbor < 100, "сосед яркой точки затемнился: {neighbor}");
+        }
+        assert_eq!(sharpened.get_pixel(0, 0), image.get_pixel(0, 0));
+        assert_eq!(sharpened.get_pixel(4, 2), image.get_pixel(4, 2));
+
+        // Огромный процент насыщает к 0/255 и не паникует.
+        let mut extreme = image.clone();
+        sharpen_rgb(&mut extreme, u32::MAX);
+        assert_eq!(extreme.get_pixel(2, 2).0[0], 255);
+        assert_eq!(extreme.get_pixel(1, 2).0[0], 0);
+
+        // Кадр меньше 3x3 не имеет внутренних пикселей — остаётся как был.
+        let mut tiny = RgbImage::from_pixel(2, 2, Rgb([10, 20, 30]));
+        let before = tiny.clone();
+        sharpen_rgb(&mut tiny, 500);
+        assert_eq!(tiny, before);
+    }
+
+    #[test]
+    fn sharpen_changes_jpeg_output_for_every_geometry_operation() {
+        let png = png_of(&striped(24, 24));
+        let options = ImageOptions { sharpen: 150 };
+        let cases = [
+            (
+                ImageFilter::Rotate(90),
+                ImageFilter::Rotate(90).with_options(options),
+            ),
+            (
+                ImageFilter::Resize {
+                    width: 16,
+                    height: 16,
+                },
+                ImageFilter::Resize {
+                    width: 16,
+                    height: 16,
+                }
+                .with_options(options),
+            ),
+            (
+                ImageFilter::Crop {
+                    width: 16,
+                    height: 16,
+                },
+                ImageFilter::Crop {
+                    width: 16,
+                    height: 16,
+                }
+                .with_options(options),
+            ),
+        ];
+        for (plain, sharpened) in cases {
+            assert!(!matches!(plain, ImageFilter::Processed(..)));
+            assert!(matches!(sharpened, ImageFilter::Processed(..)));
+            let plain_body = jpeg_body(filter_image(&png, plain, 90));
+            let sharp_body = jpeg_body(filter_image(&png, sharpened, 90));
+            assert_ne!(plain_body, sharp_body, "{plain:?}");
+            let decoded = image::load_from_memory(&sharp_body).unwrap();
+            assert!(decoded.width() > 0 && decoded.height() > 0);
+        }
+    }
+
+    #[test]
+    fn sharpen_zero_keeps_legacy_bytes_and_options_do_not_affect_test_or_size() {
+        let png = png_of(&striped(16, 16));
+        let legacy = ImageFilter::Resize {
+            width: 8,
+            height: 8,
+        };
+        let explicit_zero = legacy.with_options(ImageOptions { sharpen: 0 });
+        assert_eq!(legacy, explicit_zero);
+        assert_eq!(
+            jpeg_body(filter_image(&png, legacy, 80)),
+            jpeg_body(filter_image(&png, explicit_zero, 80))
+        );
+
+        let options = ImageOptions { sharpen: 300 };
+        for mode in [ImageFilter::Off, ImageFilter::Test, ImageFilter::Size] {
+            assert_eq!(mode.with_options(options), mode);
+        }
+        assert!(matches!(
+            filter_image(&png, ImageFilter::Test, 75),
+            Ok(ImageOut::Empty)
+        ));
+        let ImageOut::Bytes { body, .. } = filter_image(&png, ImageFilter::Size, 75).unwrap()
+        else {
+            panic!("size должен вернуть JSON");
+        };
+        assert_eq!(body.as_slice(), &br#"{"width":16,"height":16}"#[..]);
+
+        // >1000 тоже допустим (nginx не ограничивает сверху) и не ломает вывод.
+        let strong = legacy.with_options(ImageOptions { sharpen: 1001 });
+        let body = jpeg_body(filter_image(&png, strong, 80));
+        assert!(image::load_from_memory(&body).is_ok());
+    }
 }

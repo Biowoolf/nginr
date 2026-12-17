@@ -4356,7 +4356,17 @@ async fn dav_answer(
         "MKCOL" => dav_mkcol(location, &path, &ask.headers).await,
         "COPY" => dav_transfer(location, &path, &ask.headers, false).await,
         "MOVE" => dav_transfer(location, &path, &ask.headers, true).await,
-        "PROPFIND" => dav_propfind(location, &path, &ask.headers).await,
+        "PROPFIND" => {
+            dav_propfind(
+                location,
+                &path,
+                &ask.headers,
+                carried,
+                max_body,
+                read_timeout,
+            )
+            .await
+        }
         _ => method_denied(location.extra.dav),
     };
     stamp_userid(response, &location.extra, https, &ask.headers)
@@ -4647,7 +4657,14 @@ async fn dav_transfer(
     }
 }
 
-async fn dav_propfind(location: &Location, path: &str, headers: &HeaderMap) -> Response<RespBody> {
+async fn dav_propfind(
+    location: &Location,
+    path: &str,
+    headers: &HeaderMap,
+    carried: Option<Request<Incoming>>,
+    max_body: u64,
+    read_timeout: Duration,
+) -> Response<RespBody> {
     let depth_raw = match one_text(headers, "depth") {
         Ok(value) => value,
         Err(()) => return text_response(StatusCode::BAD_REQUEST),
@@ -4655,11 +4672,53 @@ async fn dav_propfind(location: &Location, path: &str, headers: &HeaderMap) -> R
     let Some(depth) = extra::propfind_depth(depth_raw) else {
         return text_response(StatusCode::FORBIDDEN);
     };
+    // Тело PROPFIND (allprop/propname/prop) маленькое; читаем его не больше
+    // чем на байт сверх лимита dav.rs, чтобы отличить «ровно лимит» от
+    // «больше лимита» и ответить 413, не разбирая XML.
+    const PROPFIND_BODY_CAP: u64 = 64 * 1024 + 1;
+    match content_length(headers) {
+        Ok(Some(len)) if len >= PROPFIND_BODY_CAP => {
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
+        _ => {}
+    }
     let (root, relative) = match relative_of(location, path) {
         Ok(pair) => pair,
         Err(status) => return text_response(status),
     };
-    match extra::propfind_xml(&root, &relative, depth).await {
+    let body = match carried {
+        Some(request) => {
+            let limit = max_body.min(PROPFIND_BODY_CAP);
+            match crate::client_body::buffer_request(
+                request.into_body(),
+                limit,
+                &location.reply.client_body,
+                read_timeout,
+            )
+            .await
+            {
+                Ok((stored, _)) => match stored.into_bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(_) => return text_response(StatusCode::BAD_REQUEST),
+                },
+                Err(crate::client_body::BodyError::Limit) => {
+                    return text_response(StatusCode::PAYLOAD_TOO_LARGE)
+                }
+                Err(crate::client_body::BodyError::Timeout) => {
+                    return text_response(StatusCode::REQUEST_TIMEOUT)
+                }
+                Err(crate::client_body::BodyError::Io) => {
+                    return text_response(StatusCode::BAD_REQUEST)
+                }
+                Err(crate::client_body::BodyError::Storage) => {
+                    return text_response(StatusCode::INTERNAL_SERVER_ERROR)
+                }
+            }
+        }
+        None => Bytes::new(),
+    };
+    match extra::propfind_xml_body(&root, &relative, depth, &body).await {
         Ok(body) => page_response(
             StatusCode::MULTI_STATUS,
             "application/xml; charset=utf-8",

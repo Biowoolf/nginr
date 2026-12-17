@@ -2947,16 +2947,39 @@ fn image_and_xslt_directives_fail_closed() {
     );
     assert!(buffer.contains("неизвестная директива"), "{buffer}");
     assert!(buffer.contains("image_filter_buffer"), "{buffer}");
-    for name in [
-        "image_filter_interlace on",
-        "image_filter_sharpen 10",
-        "image_filter_transparency off",
-        "image_filter_webp_quality 80",
+    for (name, reason) in [
+        ("image_filter_interlace on", "progressive"),
+        ("image_filter_transparency on", "альфа-канал"),
+        ("image_filter_webp_quality 80", "WebP"),
     ] {
         let err = load_err(&format!(
             "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ {name}; }} }} }}\n"
         ));
-        assert!(err.contains("ещё не принимается"), "{name}: {err}");
+        assert!(
+            err.contains(name.split_whitespace().next().unwrap()),
+            "{name}: {err}"
+        );
+        assert!(err.contains("не поддерживается"), "{name}: {err}");
+        assert!(err.contains(reason), "{name}: {err}");
+    }
+    // `image_filter_sharpen` и явные `off` у interlace/transparency теперь
+    // принимаются; их разбор проверяется отдельным тестом.
+    for name in [
+        "image_filter_sharpen 10",
+        "image_filter_sharpen 0",
+        "image_filter_interlace off",
+        "image_filter_transparency off",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("nginx.conf"),
+            format!(
+                "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; root /tmp; location / {{ {name}; }} }} }}\n"
+            ),
+        )
+        .unwrap();
+        crate::config::load(dir.path().join("nginx.conf"))
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
     }
     let entities = load_err(
         "events { worker_connections 8; } http { xml_external_entities on; server { listen 127.0.0.1:9; } }\n",
@@ -3001,6 +3024,247 @@ fn image_and_xslt_directives_fail_closed() {
     );
     std::fs::write(dir.path().join("nginx.conf"), text).unwrap();
     crate::config::load(dir.path().join("nginx.conf")).unwrap();
+}
+
+#[test]
+fn image_filter_sharpen_parses_inherits_overrides_and_rejects_bad_values() {
+    let parse = |text: &str| -> crate::config::Config {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        crate::config::load(path).unwrap()
+    };
+    let extra_at = |config: &crate::config::Config, path: &str| -> Extra {
+        config
+            .sites
+            .iter()
+            .flat_map(|site| site.locations.iter())
+            .find(|location| {
+                matches!(
+                    &location.kind,
+                    crate::config::LocationKind::Prefix { path: prefix, .. }
+                        if prefix == path
+                )
+            })
+            .unwrap_or_else(|| panic!("нет location {path}"))
+            .extra
+            .clone()
+    };
+    let options = |sharpen: u32| ImageOptions { sharpen };
+
+    let config = parse(concat!(
+        "events { worker_connections 8; } http {",
+        "image_filter_sharpen 50;",
+        "server { listen 127.0.0.1:9; server_name first; root /tmp;",
+        " location /inherited/ { image_filter resize 16 16; }",
+        " location /zero/ { image_filter rotate 90; image_filter_sharpen 0; }",
+        " location /order/ { image_filter_sharpen 30; image_filter resize 8 8; }",
+        " location /off-mode/ { image_filter_sharpen 25; }",
+        " location /explicit-off/ { image_filter resize 8 8;",
+        "   image_filter_interlace off; image_filter_transparency off; }",
+        "}",
+        "server { listen 127.0.0.1:9; server_name second; root /tmp; image_filter_sharpen 20;",
+        " location /server-inherited/ { image_filter crop 8 8; }",
+        " location /server-off/ { image_filter crop 8 8; image_filter_sharpen 0; }",
+        " location /big/ { image_filter resize 8 8; image_filter_sharpen 1001; }",
+        "}",
+        "}",
+    ));
+    let inherited = extra_at(&config, "/inherited/");
+    assert_eq!(inherited.image_sharpen, 50);
+    assert_eq!(
+        inherited.image,
+        ImageFilter::Processed(
+            ImageProcess::Resize {
+                width: 16,
+                height: 16,
+            },
+            options(50),
+        )
+    );
+    let zero = extra_at(&config, "/zero/");
+    assert_eq!(zero.image_sharpen, 0);
+    assert_eq!(zero.image, ImageFilter::Rotate(90));
+    let order = extra_at(&config, "/order/");
+    assert_eq!(order.image_sharpen, 30);
+    assert_eq!(
+        order.image,
+        ImageFilter::Processed(
+            ImageProcess::Resize {
+                width: 8,
+                height: 8,
+            },
+            options(30),
+        )
+    );
+    let off_mode = extra_at(&config, "/off-mode/");
+    assert_eq!(off_mode.image_sharpen, 25);
+    assert_eq!(off_mode.image, ImageFilter::Off);
+    let explicit_off = extra_at(&config, "/explicit-off/");
+    assert_eq!(explicit_off.image_sharpen, 50);
+    assert_eq!(
+        explicit_off.image,
+        ImageFilter::Processed(
+            ImageProcess::Resize {
+                width: 8,
+                height: 8,
+            },
+            options(50),
+        )
+    );
+    let server_inherited = extra_at(&config, "/server-inherited/");
+    assert_eq!(server_inherited.image_sharpen, 20);
+    assert_eq!(
+        server_inherited.image,
+        ImageFilter::Processed(
+            ImageProcess::Crop {
+                width: 8,
+                height: 8,
+            },
+            options(20),
+        )
+    );
+    let server_off = extra_at(&config, "/server-off/");
+    assert_eq!(server_off.image_sharpen, 0);
+    assert_eq!(
+        server_off.image,
+        ImageFilter::Crop {
+            width: 8,
+            height: 8,
+        }
+    );
+    // nginx не ограничивает sharpen сверху (документация: процент может
+    // превышать 100), поэтому 1001 — валидное значение.
+    let big = extra_at(&config, "/big/");
+    assert_eq!(big.image_sharpen, 1001);
+
+    let inner = |directive: &str| {
+        format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ {directive}; }} }} }}\n"
+        )
+    };
+    for (directive, name) in [
+        (
+            "image_filter_sharpen 10; image_filter_sharpen 20",
+            "image_filter_sharpen",
+        ),
+        (
+            "image_filter_sharpen 0; image_filter_sharpen 0",
+            "image_filter_sharpen",
+        ),
+        (
+            "image_filter_interlace off; image_filter_interlace off",
+            "image_filter_interlace",
+        ),
+        (
+            "image_filter_transparency off; image_filter_transparency off",
+            "image_filter_transparency",
+        ),
+        (
+            "image_filter_jpeg_quality 80; image_filter_jpeg_quality 81",
+            "image_filter_jpeg_quality",
+        ),
+    ] {
+        let err = load_err(&inner(directive));
+        assert!(err.contains(name), "{directive}: {err}");
+        assert!(err.contains("повторяется"), "{directive}: {err}");
+    }
+    for directive in [
+        "image_filter_sharpen -1",
+        "image_filter_sharpen abc",
+        "image_filter_sharpen 1.5",
+        "image_filter_sharpen +5",
+        "image_filter_sharpen 4294967296",
+        "image_filter_sharpen",
+        "image_filter_sharpen 10 20",
+        "image_filter_interlace maybe",
+        "image_filter_transparency maybe",
+        "image_filter_transparency 1",
+    ] {
+        let err = load_err(&inner(directive));
+        let name = directive.split_whitespace().next().unwrap();
+        assert!(err.contains(name), "{directive}: {err}");
+    }
+    for directive in [
+        "image_filter_webp_quality 80",
+        "image_filter_webp_quality 0",
+        "image_filter_webp_quality garbage",
+        "image_filter_interlace on",
+        "image_filter_transparency on",
+    ] {
+        let err = load_err(&inner(directive));
+        let name = directive.split_whitespace().next().unwrap();
+        assert!(err.contains(name), "{directive}: {err}");
+        assert!(err.contains("не поддерживается"), "{directive}: {err}");
+    }
+    // Эти директивы, как и в nginx, допустимы в http/server/location.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nginx.conf"),
+        "events { worker_connections 8; } http { image_filter_sharpen 10; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 85; server { listen 127.0.0.1:9; root /tmp; image_filter_sharpen 20; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 80; location / { image_filter resize 8 8; image_filter_sharpen 30; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 70; } } }\n",
+    )
+    .unwrap();
+    crate::config::load(dir.path().join("nginx.conf")).unwrap();
+}
+
+#[tokio::test]
+async fn image_filter_sharpen_reaches_http_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    for name in ["plain", "zero", "sharp", "huge"] {
+        std::fs::create_dir_all(jail.join(name)).unwrap();
+    }
+    let png = noisy_png(48, 48);
+    for name in ["plain", "zero", "sharp", "huge"] {
+        std::fs::write(jail.join(name).join("dot.png"), &png).unwrap();
+    }
+    let root = slash(&jail);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; \
+             location /plain/ {{ image_filter resize 24 24; }} \
+             location /zero/ {{ image_filter resize 24 24; image_filter_sharpen 0; image_filter_interlace off; image_filter_transparency off; }} \
+             location /sharp/ {{ image_filter resize 24 24; image_filter_sharpen 150; }} \
+             location /huge/ {{ image_filter resize 24 24; image_filter_sharpen 1001; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let plain = ask_bytes(running.addr, &get("/plain/dot.png", &[])).await;
+    let zero = ask_bytes(running.addr, &get("/zero/dot.png", &[])).await;
+    let sharp = ask_bytes(running.addr, &get("/sharp/dot.png", &[])).await;
+    let huge = ask_bytes(running.addr, &get("/huge/dot.png", &[])).await;
+    running.stop().await;
+    for (name, raw) in [
+        ("plain", &plain),
+        ("zero", &zero),
+        ("sharp", &sharp),
+        ("huge", &huge),
+    ] {
+        assert!(
+            status_has(raw, "200"),
+            "{name}: {:?}",
+            &raw[..raw.len().min(80)]
+        );
+        let (head, body) = split_raw(raw);
+        let head = String::from_utf8_lossy(head);
+        assert!(
+            head.to_ascii_lowercase().contains("image/jpeg"),
+            "{name}: {head}"
+        );
+        assert!(body.starts_with(&[0xFF, 0xD8]), "{name}");
+        assert!(image::load_from_memory(body).is_ok(), "{name}: не JPEG");
+    }
+    assert_eq!(
+        split_raw(&plain).1,
+        split_raw(&zero).1,
+        "sharpen 0 = без sharpen"
+    );
+    assert_ne!(
+        split_raw(&plain).1,
+        split_raw(&sharp).1,
+        "image_filter_sharpen 150 обязан изменить тело ответа"
+    );
 }
 
 #[tokio::test]

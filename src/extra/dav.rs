@@ -3,8 +3,10 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use hyper::StatusCode;
+use oxixml_infoset::{NodeKind, NodeRef, Tree, XdmNode};
 use ring::rand::{SecureRandom, SystemRandom};
 
 /// Права создаваемых WebDAV файлов и каталогов (`dav_access`).
@@ -277,7 +279,297 @@ pub async fn move_jailed(root: &Path, from_rel: &str, dest_rel: &str) -> Result<
     Ok(fresh)
 }
 
+/// Тело PROPFIND, которое мы готовы разобрать. Больше — 413: запрос
+/// маленький по стандартным клиентам, а разбор XML не должен становиться
+/// дешёвым способом занять память/CPU.
+const PROPFIND_MAX_BODY: usize = 64 * 1024;
+/// Предел числа запрошенных свойств в одном `prop`/`include`.
+const PROPFIND_MAX_PROPERTIES: usize = 64;
+/// Предел вложенности тегов до вызова XML-парсера.
+const PROPFIND_MAX_XML_DEPTH: usize = 16;
+const DAV_NAMESPACE: &str = "DAV:";
+
+/// Живые свойства, которые мы реально можем отдать из метаданных файла.
+/// Пользовательских (`dead`) свойств и блокировок нет: supportedlock и
+/// lockdiscovery всегда пусты, что честно говорит клиенту об их отсутствии.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveProperty {
+    DisplayName,
+    ResourceType,
+    ContentLength,
+    LastModified,
+    ContentType,
+    CreationDate,
+    SupportedLock,
+    LockDiscovery,
+}
+
+impl LiveProperty {
+    const ALL: [Self; 8] = [
+        Self::DisplayName,
+        Self::ResourceType,
+        Self::ContentLength,
+        Self::LastModified,
+        Self::ContentType,
+        Self::CreationDate,
+        Self::SupportedLock,
+        Self::LockDiscovery,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::DisplayName => "displayname",
+            Self::ResourceType => "resourcetype",
+            Self::ContentLength => "getcontentlength",
+            Self::LastModified => "getlastmodified",
+            Self::ContentType => "getcontenttype",
+            Self::CreationDate => "creationdate",
+            Self::SupportedLock => "supportedlock",
+            Self::LockDiscovery => "lockdiscovery",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|prop| prop.name() == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PropName {
+    namespace: Option<String>,
+    local: String,
+}
+
+impl PropName {
+    fn dav(local: &str) -> Self {
+        Self {
+            namespace: Some(DAV_NAMESPACE.to_string()),
+            local: local.to_string(),
+        }
+    }
+
+    fn live(&self) -> Option<LiveProperty> {
+        if self.namespace.as_deref() != Some(DAV_NAMESPACE) {
+            return None;
+        }
+        LiveProperty::from_name(&self.local)
+    }
+}
+
+fn node_prop_name(node: &NodeRef) -> Option<PropName> {
+    let name = node.node_name()?;
+    Some(PropName {
+        namespace: name
+            .namespace()
+            .filter(|namespace| !namespace.is_empty())
+            .map(str::to_string),
+        local: name.local_name().to_string(),
+    })
+}
+
+fn element_children(node: &NodeRef) -> Vec<NodeRef> {
+    node.children()
+        .into_iter()
+        .filter(|child| child.node_kind() == NodeKind::Element)
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PropertyRequest {
+    /// allprop: все живые свойства; `include` — дополнительные имена.
+    AllProp(Vec<PropName>),
+    /// propname: только имена свойств, без значений.
+    PropName,
+    /// prop: ровно запрошенные свойства; неизвестные получат 404-propstat.
+    Props(Vec<PropName>),
+}
+
+/// Разбор тела PROPFIND по RFC 4918: пустое тело — allprop, иначе ровно один
+/// из allprop (с необязательным include), propname или prop. Всё остальное —
+/// 400: мы не угадываем намерения повреждённого запроса.
+fn parse_propfind_request(body: &[u8]) -> Result<PropertyRequest, StatusCode> {
+    if body.len() > PROPFIND_MAX_BODY {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if text.trim().is_empty() {
+        return Ok(PropertyRequest::AllProp(Vec::new()));
+    }
+    if xml_too_deep_or_has_doctype(text) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let tree = Tree::parse_str(text).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let root = tree.document_element().ok_or(StatusCode::BAD_REQUEST)?;
+    if node_prop_name(&root) != Some(PropName::dav("propfind")) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let selectors = element_children(&root);
+    let Some(first) = selectors.first() else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(first_name) = node_prop_name(first) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if first_name.namespace.as_deref() != Some(DAV_NAMESPACE) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    match first_name.local.as_str() {
+        "allprop" => {
+            // RFC 4918: include — сосед allprop внутри propfind, а не его
+            // дочерний элемент.
+            if !element_children(first).is_empty() || selectors.len() > 2 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let mut include = Vec::new();
+            if let Some(second) = selectors.get(1) {
+                if node_prop_name(second) != Some(PropName::dav("include")) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                collect_prop_names(second, &mut include)?;
+            }
+            dedup(&mut include);
+            Ok(PropertyRequest::AllProp(include))
+        }
+        "propname" => {
+            if selectors.len() != 1 || !element_children(first).is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Ok(PropertyRequest::PropName)
+        }
+        "prop" => {
+            if selectors.len() != 1 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let mut props = Vec::new();
+            collect_prop_names(first, &mut props)?;
+            dedup(&mut props);
+            Ok(PropertyRequest::Props(props))
+        }
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+fn collect_prop_names(container: &NodeRef, out: &mut Vec<PropName>) -> Result<(), StatusCode> {
+    for child in element_children(container) {
+        if out.len() >= PROPFIND_MAX_PROPERTIES {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        out.push(node_prop_name(&child).ok_or(StatusCode::BAD_REQUEST)?);
+    }
+    Ok(())
+}
+
+fn dedup(names: &mut Vec<PropName>) {
+    let mut unique = Vec::with_capacity(names.len());
+    for name in names.drain(..) {
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    *names = unique;
+}
+
+/// Дешёвая проверка до полного XML-парсера: глубокая вложенность не должна
+/// ронять стек, а DOCTYPE/сущности в PROPFIND не нужны и только расширяют
+/// поверхность разбора. Комментарии, CDATA и processing instructions
+/// пропускаются как обычный текст.
+fn xml_too_deep_or_has_doctype(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        let rest = &text[index..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            match after.find("-->") {
+                Some(end) => index += 4 + end + 3,
+                None => return true,
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            match after.find("]]>") {
+                Some(end) => index += 9 + end + 3,
+                None => return true,
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<?") {
+            match after.find("?>") {
+                Some(end) => index += 2 + end + 2,
+                None => return true,
+            }
+            continue;
+        }
+        if rest.starts_with("<!") {
+            return true;
+        }
+        let mut cursor = index + 1;
+        let mut quote = None;
+        while cursor < bytes.len() {
+            let byte = bytes[cursor];
+            if let Some(expected) = quote {
+                if byte == expected {
+                    quote = None;
+                }
+            } else if byte == b'"' || byte == b'\'' {
+                quote = Some(byte);
+            } else if byte == b'>' {
+                break;
+            }
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            return true;
+        }
+        if bytes.get(index + 1) == Some(&b'/') {
+            depth = depth.saturating_sub(1);
+        } else {
+            let mut tail = cursor;
+            while tail > index + 1 && bytes[tail - 1].is_ascii_whitespace() {
+                tail -= 1;
+            }
+            if tail <= index + 1 || bytes[tail - 1] != b'/' {
+                depth += 1;
+                if depth > PROPFIND_MAX_XML_DEPTH {
+                    return true;
+                }
+            }
+        }
+        index = cursor + 1;
+    }
+    false
+}
+
+#[cfg(test)]
 pub async fn propfind_xml(root: &Path, relative: &str, depth: u8) -> Result<String, StatusCode> {
+    propfind_xml_inner(root, relative, depth, &PropertyRequest::AllProp(Vec::new())).await
+}
+
+/// PROPFIND с телом запроса: allprop (в том числе пустое тело), propname или
+/// prop. Разбор ограничен [`PROPFIND_MAX_BODY`] и числом имён свойств.
+pub async fn propfind_xml_body(
+    root: &Path,
+    relative: &str,
+    depth: u8,
+    body: &[u8],
+) -> Result<String, StatusCode> {
+    if depth > 1 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let request = parse_propfind_request(body)?;
+    propfind_xml_inner(root, relative, depth, &request).await
+}
+
+async fn propfind_xml_inner(
+    root: &Path,
+    relative: &str,
+    depth: u8,
+    request: &PropertyRequest,
+) -> Result<String, StatusCode> {
     if depth > 1 {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -305,7 +597,10 @@ pub async fn propfind_xml(root: &Path, relative: &str, depth: u8) -> Result<Stri
         } else {
             leaf
         },
+        dir: src.dir,
         size: if src.dir { 0 } else { src.len },
+        modified: src.modified,
+        created: src.created,
     }];
     if depth == 1 && src.dir {
         let mut dir = tokio::fs::read_dir(&src.real)
@@ -337,36 +632,259 @@ pub async fn propfind_xml(root: &Path, relative: &str, depth: u8) -> Result<Stri
             rows.push(PropRow {
                 href: encode_href(&parts, &name),
                 name,
+                dir: meta.is_dir(),
                 size,
+                modified: meta.modified().ok(),
+                created: meta.created().ok(),
             });
         }
     }
-    Ok(render_propfind(&rows))
+    Ok(render_propfind(&rows, request))
 }
 
 struct PropRow {
     href: String,
     name: String,
+    dir: bool,
     size: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
 }
 
-fn render_propfind(rows: &[PropRow]) -> String {
+impl PropRow {
+    /// Готовое содержимое живого свойства (уже с XML-экранированием, кроме
+    /// resourcetype, где это вложенный `<D:collection/>`). `None` — свойства
+    /// у этого ресурса нет, и явный запрос получит 404-propstat.
+    fn property_value_xml(&self, property: LiveProperty) -> Option<String> {
+        match property {
+            LiveProperty::DisplayName => Some(xml_escape(&self.name)),
+            LiveProperty::ResourceType => Some(if self.dir {
+                "<D:collection/>".to_string()
+            } else {
+                String::new()
+            }),
+            LiveProperty::ContentLength => Some(self.size.to_string()),
+            LiveProperty::LastModified => self.modified.map(http_date),
+            LiveProperty::ContentType => Some(content_type_for(&self.name, self.dir).to_string()),
+            LiveProperty::CreationDate => self.created.map(iso8601_date),
+            // Блокировок в реализации нет: пустые значения — правдивый ответ.
+            LiveProperty::SupportedLock | LiveProperty::LockDiscovery => Some(String::new()),
+        }
+    }
+}
+
+fn render_propfind(rows: &[PropRow], request: &PropertyRequest) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
     );
     for row in rows {
         out.push_str("<D:response><D:href>");
         out.push_str(&xml_escape(&row.href));
-        out.push_str("</D:href><D:propstat><D:prop><D:displayname>");
-        out.push_str(&xml_escape(&row.name));
-        out.push_str("</D:displayname><D:getcontentlength>");
-        out.push_str(&row.size.to_string());
-        out.push_str(
-            "</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n",
-        );
+        out.push_str("</D:href>");
+        let mut found: Vec<LiveProperty> = Vec::new();
+        let mut missing: Vec<PropName> = Vec::new();
+        match request {
+            PropertyRequest::PropName => {
+                for property in LiveProperty::ALL {
+                    if row.property_value_xml(property).is_some() {
+                        found.push(property);
+                    }
+                }
+            }
+            PropertyRequest::AllProp(include) => {
+                for property in LiveProperty::ALL {
+                    if row.property_value_xml(property).is_some() {
+                        found.push(property);
+                    }
+                }
+                for name in include {
+                    if let Some(property) = name.live() {
+                        if !found.contains(&property) {
+                            if row.property_value_xml(property).is_some() {
+                                found.push(property);
+                            } else {
+                                missing.push(name.clone());
+                            }
+                        }
+                    } else {
+                        missing.push(name.clone());
+                    }
+                }
+            }
+            PropertyRequest::Props(props) => {
+                for name in props {
+                    if let Some(property) = name.live() {
+                        if row.property_value_xml(property).is_some() {
+                            found.push(property);
+                        } else {
+                            missing.push(name.clone());
+                        }
+                    } else {
+                        missing.push(name.clone());
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            out.push_str("<D:propstat><D:prop>");
+            for property in found {
+                if matches!(request, PropertyRequest::PropName) {
+                    out.push_str("<D:");
+                    out.push_str(property.name());
+                    out.push_str("/>");
+                } else if let Some(value) = row.property_value_xml(property) {
+                    out.push_str("<D:");
+                    out.push_str(property.name());
+                    out.push('>');
+                    out.push_str(&value);
+                    out.push_str("</D:");
+                    out.push_str(property.name());
+                    out.push('>');
+                }
+            }
+            out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
+        }
+        if !missing.is_empty() {
+            out.push_str("<D:propstat><D:prop>");
+            let mut namespaces = 0usize;
+            for name in &missing {
+                render_missing_property(&mut out, name, &mut namespaces);
+            }
+            out.push_str("</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>");
+        }
+        out.push_str("</D:response>\n");
     }
     out.push_str("</D:multistatus>\n");
     out
+}
+
+fn render_missing_property(out: &mut String, name: &PropName, namespaces: &mut usize) {
+    if name.namespace.as_deref() == Some(DAV_NAMESPACE) {
+        out.push_str("<D:");
+        out.push_str(&name.local);
+        out.push_str("/>");
+        return;
+    }
+    if let Some(namespace) = &name.namespace {
+        let prefix = format!("ns{}", *namespaces);
+        *namespaces += 1;
+        out.push('<');
+        out.push_str(&prefix);
+        out.push(':');
+        out.push_str(&name.local);
+        out.push_str(" xmlns:");
+        out.push_str(&prefix);
+        out.push_str("=\"");
+        out.push_str(&xml_escape(namespace));
+        out.push_str("\"/>");
+        return;
+    }
+    out.push('<');
+    out.push_str(&name.local);
+    out.push_str("/>");
+}
+
+fn http_date(when: SystemTime) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let timestamp = unix_seconds(when);
+    let date = time::OffsetDateTime::from_unix_timestamp(timestamp)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    let weekday = WEEKDAYS[usize::from(date.weekday().number_from_monday() % 7)];
+    let month = MONTHS[usize::from(date.month() as u8 - 1)];
+    format!(
+        "{weekday}, {:02} {month} {:04} {:02}:{:02}:{:02} GMT",
+        date.day(),
+        date.year(),
+        date.hour(),
+        date.minute(),
+        date.second()
+    )
+}
+
+fn iso8601_date(when: SystemTime) -> String {
+    let timestamp = unix_seconds(when);
+    let date = time::OffsetDateTime::from_unix_timestamp(timestamp)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        date.year(),
+        date.month() as u8,
+        date.day(),
+        date.hour(),
+        date.minute(),
+        date.second()
+    )
+}
+
+/// Секунды UTC, прижатые к диапазону, который умеет HTTP-дата/ISO-8601.
+fn unix_seconds(when: SystemTime) -> i64 {
+    const MAX_SECONDS: i64 = 253_402_300_799;
+    let seconds = match when.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(MAX_SECONDS),
+        Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(MAX_SECONDS),
+    };
+    seconds.clamp(0, MAX_SECONDS)
+}
+
+fn content_type_for(name: &str, dir: bool) -> &'static str {
+    if dir {
+        return "httpd/unix-directory";
+    }
+    let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    if extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm") {
+        "text/html"
+    } else if extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("log") {
+        "text/plain"
+    } else if extension.eq_ignore_ascii_case("css") {
+        "text/css"
+    } else if extension.eq_ignore_ascii_case("js") || extension.eq_ignore_ascii_case("mjs") {
+        "application/javascript"
+    } else if extension.eq_ignore_ascii_case("json") {
+        "application/json"
+    } else if extension.eq_ignore_ascii_case("xml") {
+        "application/xml"
+    } else if extension.eq_ignore_ascii_case("svg") {
+        "image/svg+xml"
+    } else if extension.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else if extension.eq_ignore_ascii_case("gif") {
+        "image/gif"
+    } else if extension.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else if extension.eq_ignore_ascii_case("ico") {
+        "image/x-icon"
+    } else if extension.eq_ignore_ascii_case("pdf") {
+        "application/pdf"
+    } else if extension.eq_ignore_ascii_case("zip") {
+        "application/zip"
+    } else if extension.eq_ignore_ascii_case("gz") {
+        "application/gzip"
+    } else if extension.eq_ignore_ascii_case("tar") {
+        "application/x-tar"
+    } else if extension.eq_ignore_ascii_case("wasm") {
+        "application/wasm"
+    } else if extension.eq_ignore_ascii_case("mp4") {
+        "video/mp4"
+    } else if extension.eq_ignore_ascii_case("webm") {
+        "video/webm"
+    } else if extension.eq_ignore_ascii_case("mp3") {
+        "audio/mpeg"
+    } else if extension.eq_ignore_ascii_case("ogg") {
+        "audio/ogg"
+    } else if extension.eq_ignore_ascii_case("wav") {
+        "audio/wav"
+    } else if extension.eq_ignore_ascii_case("md") {
+        "text/markdown"
+    } else if extension.eq_ignore_ascii_case("csv") {
+        "text/csv"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 fn xml_escape(text: &str) -> String {
@@ -420,6 +938,8 @@ struct RealFile {
     real: PathBuf,
     dir: bool,
     len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
 }
 
 async fn canonical_root(root: &Path) -> Result<PathBuf, StatusCode> {
@@ -521,6 +1041,8 @@ async fn real_inside(base: &Path, parts: &[String]) -> Result<RealFile, StatusCo
         real,
         dir: meta.is_dir(),
         len: meta.len(),
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
     })
 }
 
@@ -674,5 +1196,226 @@ fn hex_val(byte: u8) -> Result<u8, ()> {
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const ALLPROP: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#;
+
+    fn files() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("note & plan.txt"), b"hello").unwrap();
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn propfind_allprop_reports_file_and_directory_live_properties() {
+        let dir = files();
+        let root = dir.path();
+        let directory = propfind_xml(root, "", 0).await.unwrap();
+        assert!(directory.contains("<D:href>/</D:href>"));
+        assert!(directory.contains("<D:displayname>/</D:displayname>"));
+        assert!(directory.contains("<D:resourcetype><D:collection/></D:resourcetype>"));
+        assert!(directory.contains("<D:getcontentlength>0</D:getcontentlength>"));
+        assert!(directory.contains("<D:getcontenttype>httpd/unix-directory</D:getcontenttype>"));
+        assert!(directory.contains("<D:getlastmodified>"));
+        assert!(directory.contains(" GMT</D:getlastmodified>"));
+        assert!(directory.contains("<D:supportedlock></D:supportedlock>"));
+        assert!(directory.contains("<D:lockdiscovery></D:lockdiscovery>"));
+
+        let file = propfind_xml(root, "note & plan.txt", 0).await.unwrap();
+        assert!(file.contains("<D:href>/note%20%26%20plan.txt</D:href>"));
+        assert!(file.contains("<D:displayname>note &amp; plan.txt</D:displayname>"));
+        assert!(file.contains("<D:resourcetype></D:resourcetype>"));
+        assert!(!file.contains("<D:collection/>"));
+        assert!(file.contains("<D:getcontentlength>5</D:getcontentlength>"));
+        assert!(file.contains("<D:getcontenttype>text/plain</D:getcontenttype>"));
+        assert!(file.contains("<D:getlastmodified>"));
+        assert!(file.contains(" GMT</D:getlastmodified>"));
+        assert!(file.contains("<D:supportedlock></D:supportedlock>"));
+        assert!(file.contains("<D:lockdiscovery></D:lockdiscovery>"));
+        if fs::metadata(root.join("note & plan.txt"))
+            .unwrap()
+            .created()
+            .is_ok()
+        {
+            assert!(file.contains("<D:creationdate>"));
+        }
+
+        let folder = propfind_xml(root, "folder", 0).await.unwrap();
+        assert!(folder.contains("<D:resourcetype><D:collection/></D:resourcetype>"));
+        assert!(folder.contains("<D:getcontenttype>httpd/unix-directory</D:getcontenttype>"));
+    }
+
+    #[tokio::test]
+    async fn propfind_depth_zero_lists_only_the_target_and_depth_one_its_children() {
+        let dir = files();
+        let root = dir.path();
+        let zero = propfind_xml(root, "", 0).await.unwrap();
+        assert_eq!(zero.matches("<D:response>").count(), 1);
+        assert!(!zero.contains("note &amp; plan.txt"));
+        assert!(!zero.contains("folder"));
+
+        let one = propfind_xml(root, "", 1).await.unwrap();
+        assert_eq!(one.matches("<D:response>").count(), 3);
+        assert!(one.contains("<D:displayname>folder</D:displayname>"));
+        assert!(one.contains("<D:displayname>note &amp; plan.txt</D:displayname>"));
+        assert!(one.contains("<D:href>/folder</D:href>"));
+        assert!(one.contains("<D:href>/note%20%26%20plan.txt</D:href>"));
+
+        let file = propfind_xml(root, "note & plan.txt", 1).await.unwrap();
+        assert_eq!(file.matches("<D:response>").count(), 1);
+        assert!(file.contains("<D:getcontentlength>5</D:getcontentlength>"));
+
+        assert_eq!(
+            propfind_xml(root, "", 2).await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            propfind_xml_body(root, "", 2, b"not xml")
+                .await
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn propfind_body_selects_properties_and_groups_missing_ones() {
+        let dir = files();
+        let root = dir.path();
+        let default = propfind_xml(root, "", 0).await.unwrap();
+        assert_eq!(
+            propfind_xml_body(root, "", 0, ALLPROP.as_bytes())
+                .await
+                .unwrap(),
+            default
+        );
+        assert_eq!(
+            propfind_xml_body(root, "", 0, b"  \r\n\t").await.unwrap(),
+            default
+        );
+
+        let propname = r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
+        let names = propfind_xml_body(root, "", 0, propname.as_bytes())
+            .await
+            .unwrap();
+        assert!(names.contains("<D:displayname/>"));
+        assert!(names.contains("<D:getcontentlength/>"));
+        assert!(!names.contains("<D:getcontentlength>"));
+        assert!(!names.contains("404 Not Found"));
+
+        let selected = r#"<D:propfind xmlns:D="DAV:" xmlns:X="urn:test"><D:prop><D:resourcetype/><D:getcontentlength/><D:getetag/><X:custom/></D:prop></D:propfind>"#;
+        let xml = propfind_xml_body(root, "", 0, selected.as_bytes())
+            .await
+            .unwrap();
+        assert!(xml.contains("<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getcontentlength>0</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"));
+        assert!(xml.contains("<D:propstat><D:prop><D:getetag/><ns0:custom xmlns:ns0=\"urn:test\"/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>"));
+        assert!(!xml.contains("<D:displayname"));
+        assert!(!xml.contains("<D:getlastmodified"));
+
+        let include = r#"<D:propfind xmlns:D="DAV:" xmlns:X="urn:x"><D:allprop/><D:include><D:getetag/><X:extra/><D:getcontentlength/></D:include></D:propfind>"#;
+        let xml = propfind_xml_body(root, "note & plan.txt", 0, include.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            xml.matches("<D:getcontentlength>5</D:getcontentlength>")
+                .count(),
+            1
+        );
+        assert!(xml.contains("<D:getetag/>"));
+        assert!(xml.contains("<ns0:extra xmlns:ns0=\"urn:x\"/>"));
+        assert!(xml.contains("404 Not Found"));
+
+        let empty_prop = r#"<D:propfind xmlns:D="DAV:"><D:prop/></D:propfind>"#;
+        let xml = propfind_xml_body(root, "", 0, empty_prop.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(xml.matches("<D:response>").count(), 1);
+        assert!(xml.contains("<D:href>/</D:href>"));
+        assert!(!xml.contains("<D:propstat>"));
+    }
+
+    #[tokio::test]
+    async fn propfind_rejects_bad_body_depth_and_missing_paths_without_leaving_xml() {
+        let dir = files();
+        let root = dir.path();
+        let too_deep = format!(
+            r#"<D:propfind xmlns:D="DAV:"><D:prop>{}x{}</D:prop></D:propfind>"#,
+            "<D:x>".repeat(20),
+            "</D:x>".repeat(20)
+        );
+        let too_many = format!(
+            r#"<D:propfind xmlns:D="DAV:"><D:prop>{}</D:prop></D:propfind>"#,
+            "<D:x/>".repeat(PROPFIND_MAX_PROPERTIES + 1)
+        );
+        let bad = [
+            "<D:propfind".to_string(),
+            r#"<propfind><allprop/></propfind>"#.to_string(),
+            r#"<D:notpropfind xmlns:D="DAV:"><D:allprop/></D:notpropfind>"#.to_string(),
+            r#"<D:propfind xmlns:D="DAV:"><D:allprop/><D:propname/></D:propfind>"#.to_string(),
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:displayname/></D:prop><D:propname/></D:propfind>"#.to_string(),
+            r#"<D:propfind xmlns:D="DAV:"><D:unknown/></D:propfind>"#.to_string(),
+            r#"<D:propfind xmlns:D="DAV:"><D:propname><D:x/></D:propname></D:propfind>"#.to_string(),
+            r#"<!DOCTYPE D:propfind [<!ENTITY x "y">]><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#.to_string(),
+            too_deep,
+            too_many,
+        ];
+        for body in &bad {
+            assert_eq!(
+                propfind_xml_body(root, "", 0, body.as_bytes())
+                    .await
+                    .unwrap_err(),
+                StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
+        let oversized = vec![b' '; PROPFIND_MAX_BODY + 1];
+        assert_eq!(
+            propfind_xml_body(root, "", 0, &oversized)
+                .await
+                .unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        assert_eq!(
+            propfind_xml(root, "missing.txt", 0).await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            propfind_xml_body(root, "missing.txt", 0, ALLPROP.as_bytes())
+                .await
+                .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            propfind_xml_body(root, "missing.txt", 0, b"<bad")
+                .await
+                .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            propfind_xml(root, "../outside", 0).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn propfind_escapes_names_and_formats_dates() {
+        assert_eq!(xml_escape("<&>\"'"), "&lt;&amp;&gt;&quot;'");
+        let when = UNIX_EPOCH + Duration::from_secs(784_111_777);
+        assert_eq!(http_date(when), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(iso8601_date(when), "1994-11-06T08:49:37Z");
+        assert_eq!(content_type_for("A.HTML", false), "text/html");
+        assert_eq!(
+            content_type_for("without-extension", false),
+            "application/octet-stream"
+        );
+        assert_eq!(content_type_for("x", true), "httpd/unix-directory");
     }
 }

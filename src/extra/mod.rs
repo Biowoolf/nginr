@@ -221,6 +221,21 @@ impl DavMethods {
     }
 }
 
+/// Параметры постобработки итоговой картинки (`image_filter_sharpen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImageOptions {
+    /// Процент усиления резкости; 0 — без обработки (значение nginx по умолчанию).
+    pub sharpen: u32,
+}
+
+/// Геометрическая операция `image_filter`, к которой применимы [`ImageOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageProcess {
+    Rotate(u16),
+    Resize { width: u32, height: u32 },
+    Crop { width: u32, height: u32 },
+}
+
 /// Что делать с телом картинки. По умолчанию фильтр выключен.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFilter {
@@ -228,8 +243,35 @@ pub enum ImageFilter {
     Test,
     Size,
     Rotate(u16),
-    Resize { width: u32, height: u32 },
-    Crop { width: u32, height: u32 },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    Crop {
+        width: u32,
+        height: u32,
+    },
+    /// rotate/resize/crop с нестандартными параметрами постобработки.
+    /// Старые варианты остаются для параметров по умолчанию и совместимости.
+    Processed(ImageProcess, ImageOptions),
+}
+
+impl ImageFilter {
+    /// Применяет параметры постобработки к геометрической операции. Для
+    /// `off`/`test`/`size` параметры не нужны: nginx их не использует.
+    pub fn with_options(self, options: ImageOptions) -> Self {
+        if options == ImageOptions::default() {
+            return self;
+        }
+        let process = match self {
+            ImageFilter::Rotate(degrees) => ImageProcess::Rotate(degrees),
+            ImageFilter::Resize { width, height } => ImageProcess::Resize { width, height },
+            ImageFilter::Crop { width, height } => ImageProcess::Crop { width, height },
+            ImageFilter::Processed(process, _) => return ImageFilter::Processed(process, options),
+            other => return other,
+        };
+        ImageFilter::Processed(process, options)
+    }
 }
 
 /// Параметр XSLT. Значение — литерал или уже известная переменная.
@@ -271,6 +313,7 @@ pub struct Extra {
     pub mp4: bool,
     pub mp4_key_frame: bool,
     pub image: ImageFilter,
+    pub image_sharpen: u32,
     pub jpeg_quality: u8,
     pub xslt: Option<PathBuf>,
     pub xslt_params: Vec<XsltParam>,
@@ -301,6 +344,7 @@ impl Default for Extra {
             mp4: false,
             mp4_key_frame: false,
             image: ImageFilter::Off,
+            image_sharpen: 0,
             jpeg_quality: 75,
             xslt: None,
             xslt_params: Vec::new(),
@@ -341,6 +385,7 @@ impl std::fmt::Debug for Extra {
             .field("mp4", &self.mp4)
             .field("mp4_key_frame", &self.mp4_key_frame)
             .field("image", &self.image)
+            .field("image_sharpen", &self.image_sharpen)
             .field("jpeg_quality", &self.jpeg_quality)
             .field("xslt", &self.xslt.as_ref().map(|_| "задан"))
             .field("xslt_params", &self.xslt_params.len())
@@ -361,7 +406,7 @@ pub use self::browser::{
 };
 pub use self::dav::{
     begin_put, copy_jailed, delete_jailed, destination_path, mkcol_jailed, move_jailed,
-    propfind_depth, propfind_xml, DavAccess, PendingPut,
+    propfind_depth, propfind_xml_body, DavAccess, PendingPut,
 };
 pub use self::empty_gif::{EMPTY_GIF, EMPTY_GIF_MODIFIED};
 pub use self::media::{
