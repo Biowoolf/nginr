@@ -13,8 +13,12 @@
 
         git add -- CONTRIBUTING.md
         pwsh -File scripts/commit.ps1 -Added "Правило сообщения коммита."
-        pwsh -File scripts/commit.ps1 -Added "Первый пункт.","Второй пункт." -Fixed "Обрыв больше не бросает апстрим."
+        pwsh -File scripts/commit.ps1 -Added "Первый пункт." -Added "Второй пункт." -Fixed "Обрыв больше не бросает апстрим."
+
+    При запуске через -File каждый пункт передаётся повтором параметра.
+    Запятая между кавычками не собирает массив и не должна использоваться.
 #>
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string[]]$Added,
     [string[]]$Changed,
