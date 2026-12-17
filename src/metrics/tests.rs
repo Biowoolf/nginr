@@ -2,7 +2,7 @@
 
 use super::config::MAX_TOKEN_LEN;
 use super::prometheus::escape_label_value;
-use super::snapshot::TraceMetrics;
+use super::snapshot::{OtelMetrics, TraceMetrics};
 use super::*;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -427,6 +427,18 @@ fn snapshot_json_includes_histogram_shapes_and_trace_fields() {
     ] {
         assert!(trace[field].is_u64(), "trace.{field}: {trace:?}");
     }
+    let otel = value["otel"].as_object().expect("otel — объект");
+    assert_eq!(otel.len(), 6);
+    for field in [
+        "batches_sent",
+        "spans_sent",
+        "export_errors",
+        "dropped_spans",
+        "dropped_attributes",
+        "dropped_span_records",
+    ] {
+        assert!(otel[field].is_u64(), "otel.{field}: {otel:?}");
+    }
 }
 
 #[test]
@@ -756,6 +768,19 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
             "нет trace.{field}: {body}"
         );
     }
+    for field in [
+        "batches_sent",
+        "spans_sent",
+        "export_errors",
+        "dropped_spans",
+        "dropped_attributes",
+        "dropped_span_records",
+    ] {
+        assert!(
+            value["otel"].get(field).is_some(),
+            "нет otel.{field}: {body}"
+        );
+    }
     assert!(!body.contains("127.0.0.1"), "{body}");
 
     stop_endpoint(stop, task).await;
@@ -1046,6 +1071,7 @@ fn prometheus_values_match_json_snapshot() {
             "grpc_pools",
             "histograms",
             "http",
+            "otel",
             "proxy_upstreams",
             "trace"
         ]
@@ -1261,6 +1287,24 @@ fn prometheus_values_match_json_snapshot() {
             prometheus_u64(&text, "nginr_trace_batch_flushes_total", &labels),
             trace[field].as_u64().unwrap(),
             "nginr_trace_batch_flushes_total{labels}"
+        );
+    }
+    let otel = &json["otel"];
+    for (metric, field) in [
+        ("nginr_otel_batches_sent_total", "batches_sent"),
+        ("nginr_otel_spans_sent_total", "spans_sent"),
+        ("nginr_otel_export_errors_total", "export_errors"),
+        ("nginr_otel_dropped_spans_total", "dropped_spans"),
+        ("nginr_otel_dropped_attributes_total", "dropped_attributes"),
+        (
+            "nginr_otel_dropped_span_records_total",
+            "dropped_span_records",
+        ),
+    ] {
+        assert_eq!(
+            prometheus_u64(&text, metric, ""),
+            otel[field].as_u64().unwrap(),
+            "{metric}"
         );
     }
 }
@@ -1489,4 +1533,88 @@ fn monitoring_examples_reference_exposed_metrics_and_endpoint() {
     assert!(readme.contains("NGINR_METRICS_LISTEN"));
     assert!(readme.contains("NGINR_METRICS_TOKEN"));
     assert!(readme.contains("/metrics/prometheus"));
+}
+
+#[test]
+fn otel_metrics_map_every_otel_stats_field() {
+    let source = crate::otel::OtelStats {
+        batches_sent: 1,
+        spans_sent: 2,
+        export_errors: 3,
+        dropped_spans: 4,
+        dropped_attributes: 5,
+        dropped_span_records: 6,
+    };
+    let value = serde_json::to_value(OtelMetrics::from(source)).unwrap();
+    assert_eq!(value["batches_sent"], 1);
+    assert_eq!(value["spans_sent"], 2);
+    assert_eq!(value["export_errors"], 3);
+    assert_eq!(value["dropped_spans"], 4);
+    assert_eq!(value["dropped_attributes"], 5);
+    assert_eq!(value["dropped_span_records"], 6);
+    assert_eq!(value.as_object().unwrap().len(), 6);
+}
+
+#[test]
+fn otel_prometheus_counters_have_help_type_and_values() {
+    let metrics = OtelMetrics {
+        batches_sent: 11,
+        spans_sent: 12,
+        export_errors: 13,
+        dropped_spans: 14,
+        dropped_attributes: 15,
+        dropped_span_records: 16,
+    };
+    let mut text = String::new();
+    super::prometheus::write_otel_prometheus(&mut text, &metrics);
+    for (name, value) in [
+        ("nginr_otel_batches_sent_total", 11),
+        ("nginr_otel_spans_sent_total", 12),
+        ("nginr_otel_export_errors_total", 13),
+        ("nginr_otel_dropped_spans_total", 14),
+        ("nginr_otel_dropped_attributes_total", 15),
+        ("nginr_otel_dropped_span_records_total", 16),
+    ] {
+        assert!(text.contains(&format!("# HELP {name} ")), "нет HELP {name}");
+        assert!(
+            text.contains(&format!("# TYPE {name} counter\n")),
+            "нет TYPE {name}"
+        );
+        assert!(
+            text.lines().any(|line| line == format!("{name} {value}")),
+            "нет значения {name}: {text}"
+        );
+    }
+}
+
+#[test]
+fn otel_defaults_are_zero_and_safe_without_exporter() {
+    let metrics = OtelMetrics::default();
+    let json = serde_json::to_value(metrics).unwrap();
+    for field in [
+        "batches_sent",
+        "spans_sent",
+        "export_errors",
+        "dropped_spans",
+        "dropped_attributes",
+        "dropped_span_records",
+    ] {
+        assert_eq!(json[field], 0, "{field}");
+    }
+    let mut text = String::new();
+    super::prometheus::write_otel_prometheus(&mut text, &metrics);
+    for name in [
+        "nginr_otel_batches_sent_total",
+        "nginr_otel_spans_sent_total",
+        "nginr_otel_export_errors_total",
+        "nginr_otel_dropped_spans_total",
+        "nginr_otel_dropped_attributes_total",
+        "nginr_otel_dropped_span_records_total",
+    ] {
+        assert!(
+            text.lines().any(|line| line == format!("{name} 0")),
+            "{name}"
+        );
+        assert!(text.contains(&format!("# TYPE {name} counter\n")), "{name}");
+    }
 }

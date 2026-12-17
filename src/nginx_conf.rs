@@ -1688,6 +1688,11 @@ fn parse_http(
             }
             Stmt::Block {
                 name, args, body, ..
+            } if name == "charset_map" => {
+                parse_charset_map(args, body, &placed, &mut inherit.body.charset_maps)?;
+            }
+            Stmt::Block {
+                name, args, body, ..
             } if name == "map" => {
                 let map = parse_map(args, body, &placed, &known, VarScope::Http)?;
                 claim_var(&mut owners, &map.dest, "map", &placed)?;
@@ -1830,6 +1835,23 @@ fn parse_http(
     }
     if servers.is_empty() {
         return Err(ConfigError::Invalid("нет блока server".into()));
+    }
+    // charset_map живёт в http целиком и не зависит от порядка: итоговые
+    // таблицы раскладываются во все server/location, и только после этого
+    // проверяются имена charset/source_charset (директива могла стоять до
+    // charset_map).
+    let charset_maps = inherit.body.charset_maps.clone();
+    for server in &mut servers {
+        server.body.charset_maps = charset_maps.clone();
+        for location in &mut server.locations {
+            location.body.charset_maps = charset_maps.clone();
+        }
+    }
+    for server in &servers {
+        validate_charset_body(&server.body, &charset_maps)?;
+        for location in &server.locations {
+            validate_charset_body(&location.body, &charset_maps)?;
+        }
     }
     if let Some(src) = &inherit.extra.geo_country {
         http_vars.geoip.install_country(&src.path).map_err(|_| {
@@ -8424,6 +8446,10 @@ struct BodyDraft {
     override_charset_local: bool,
     charset_types: Option<Vec<String>>,
     charset_types_local: bool,
+    /// Пользовательские таблицы `charset_map` — только http, потом
+    /// раскладываются во все server/location после разбора всего http-блока
+    /// (nginx не зависит от порядка блоков).
+    charset_maps: Vec<crate::config::CharsetMap>,
     ssi: Option<bool>,
 }
 
@@ -8455,6 +8481,7 @@ fn fresh_body() -> BodyDraft {
         override_charset_local: false,
         charset_types: None,
         charset_types_local: false,
+        charset_maps: Vec::new(),
         ssi: None,
     }
 }
@@ -8502,6 +8529,7 @@ fn finish_body(draft: &BodyDraft) -> BodyEdit {
             .charset_types
             .clone()
             .unwrap_or_else(crate::reply::charset::default_types),
+        charset_maps: draft.charset_maps.clone(),
         ssi: draft.ssi.unwrap_or(false),
         jail: None,
         doc_uri: String::new(),
@@ -8636,14 +8664,9 @@ fn apply_body(
             if value.eq_ignore_ascii_case("off") {
                 draft.charset = None;
             } else {
-                let supported = crate::reply::charset::resolve(&value).is_some();
-                if !supported {
-                    return Err(
-                        placed.invalid(format!("charset: кодировка не поддерживается ({value})"))
-                    );
-                }
-                // Имя сохраняем как в конфиге: nginx пишет его в Content-Type
-                // без нормализации регистра/алиаса.
+                // Известность имени проверяется после разбора всего http:
+                // charset_map может стоять в любом месте http-блока (в том
+                // числе после location) и регистрирует имена кодировок.
                 draft.charset = Some(value);
             }
             draft.charset_local = true;
@@ -8657,11 +8680,8 @@ fn apply_body(
                 return Err(placed
                     .invalid("source_charset: off не поддерживается (не задавайте директиву)"));
             }
-            if crate::reply::charset::resolve(&value).is_none() {
-                return Err(placed.invalid(format!(
-                    "source_charset: кодировка не поддерживается ({value})"
-                )));
-            }
+            // См. комментарий к charset: имя может быть определено
+            // charset_map ниже в http-блоке.
             draft.source_charset = Some(value);
             draft.source_charset_local = true;
         }
@@ -8681,15 +8701,111 @@ fn apply_body(
             );
         }
         "charset_map" => {
-            return Err(placed.invalid(
-                "charset_map ещё не принимается: пользовательские таблицы перекодировки не поддерживаются",
-            ));
+            return Err(placed.invalid("charset_map: нужен блок { from to { ... } }"));
         }
         "ssi" => draft.ssi = Some(on_off(args, placed, name)?),
         name if name.starts_with("ssi_") => {
             return Err(placed.invalid(format!("{name} ещё не принимается")));
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
+/// `charset_map from to { hex-src hex-dst ... }` (только http).
+fn parse_charset_map(
+    args: &[String],
+    body: &[Stmt],
+    placed: &Placed,
+    maps: &mut Vec<crate::config::CharsetMap>,
+) -> Result<(), ConfigError> {
+    let [from, to] = args else {
+        return Err(placed.invalid("charset_map: две кодировки"));
+    };
+    if from.eq_ignore_ascii_case(to) {
+        return Err(placed.invalid(format!(
+            "charset_map между одной и той же кодировкой \"{from}\""
+        )));
+    }
+    // ngx_http_charset_map_block: пара в любом направлении считается
+    // дубликатом (charset indices уже сравниваются без учёта регистра).
+    if maps.iter().any(|map| {
+        (map.from.eq_ignore_ascii_case(from) && map.to.eq_ignore_ascii_case(to))
+            || (map.from.eq_ignore_ascii_case(to) && map.to.eq_ignore_ascii_case(from))
+    }) {
+        return Err(placed.invalid(format!(
+            "charset_map между \"{from}\" и \"{to}\" повторяется"
+        )));
+    }
+    let mut entries = Vec::with_capacity(body.len());
+    for stmt in body {
+        match stmt {
+            Stmt::Dir { name, args, .. } => {
+                let entry_placed = place_of(stmt);
+                if args.len() != 1 {
+                    return Err(
+                        entry_placed.invalid("charset_map: запись — два hex-значения (src dst)")
+                    );
+                }
+                entries.push((name.clone(), args[0].clone()));
+            }
+            other => {
+                return Err(place_of(other)
+                    .invalid("charset_map: внутри блока допустимы только пары hex-значений"));
+            }
+        }
+    }
+    let map = crate::reply::charset::build_map(from, to, &entries)
+        .map_err(|message| placed.invalid(message))?;
+    maps.push(map);
+    Ok(())
+}
+
+/// Имя кодировки известно, если его понимает `encoding_rs` либо оно
+/// участвует в каком-нибудь `charset_map` (nginx `ngx_http_add_charset`
+/// регистрирует имена из charset_map даже без встроенной таблицы).
+fn charset_name_known(name: &str, maps: &[crate::config::CharsetMap]) -> bool {
+    crate::reply::charset::resolve(name).is_some()
+        || maps
+            .iter()
+            .any(|map| map.from.eq_ignore_ascii_case(name) || map.to.eq_ignore_ascii_case(name))
+}
+
+/// Проверка имён и пары `charset`/`source_charset` после разбора всего http:
+/// в nginx charset_map регистрирует charset по всему http независимо от
+/// порядка, а пара без таблицы (и без встроенной перекодировки) — ошибка
+/// конфигурации `no "charset_map" between the charsets`.
+fn validate_charset_body(
+    body: &BodyDraft,
+    maps: &[crate::config::CharsetMap],
+) -> Result<(), ConfigError> {
+    if let Some(name) = body.charset.as_deref() {
+        if !charset_name_known(name, maps) {
+            return Err(ConfigError::Invalid(format!(
+                "charset: кодировка не поддерживается ({name})"
+            )));
+        }
+    }
+    if let Some(name) = body.source_charset.as_deref() {
+        if !charset_name_known(name, maps) {
+            return Err(ConfigError::Invalid(format!(
+                "source_charset: кодировка не поддерживается ({name})"
+            )));
+        }
+    }
+    if let (Some(destination), Some(source)) =
+        (body.charset.as_deref(), body.source_charset.as_deref())
+    {
+        if !source.eq_ignore_ascii_case(destination) {
+            let custom = crate::reply::charset::custom_map(maps, source, destination).is_some();
+            let builtin = crate::reply::charset::resolve(source).is_some()
+                && crate::reply::charset::resolve(destination).is_some();
+            if !custom && !builtin {
+                return Err(ConfigError::Invalid(format!(
+                    "no \"charset_map\" between the charsets \"{source}\" and \"{destination}\""
+                )));
+            }
+        }
     }
     Ok(())
 }

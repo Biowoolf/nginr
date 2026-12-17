@@ -232,6 +232,33 @@ impl From<crate::trace::TraceStats> for TraceMetrics {
     }
 }
 
+/// Счётчики nginx-профиля OTel из `crate::otel::stats()`.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub(super) struct OtelMetrics {
+    pub(super) batches_sent: u64,
+    pub(super) spans_sent: u64,
+    pub(super) export_errors: u64,
+    /// Span'ы, дропнутые очередью экспортёра (переполнение/закрытие).
+    pub(super) dropped_spans: u64,
+    /// Атрибуты, опущенные валидацией/лимитами span'а.
+    pub(super) dropped_attributes: u64,
+    /// Span'ы, опущенные из-за невалидного итогового имени/раскрытия.
+    pub(super) dropped_span_records: u64,
+}
+
+impl From<crate::otel::OtelStats> for OtelMetrics {
+    fn from(stats: crate::otel::OtelStats) -> Self {
+        Self {
+            batches_sent: stats.batches_sent,
+            spans_sent: stats.spans_sent,
+            export_errors: stats.export_errors,
+            dropped_spans: stats.dropped_spans,
+            dropped_attributes: stats.dropped_attributes,
+            dropped_span_records: stats.dropped_span_records,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct Snapshot {
     pub(super) http: HttpMetrics,
@@ -240,6 +267,7 @@ pub(super) struct Snapshot {
     pub(super) proxy_upstreams: Vec<ProxyProgressSnapshot>,
     pub(super) histograms: BTreeMap<&'static str, HistogramSnapshot>,
     pub(super) trace: TraceMetrics,
+    pub(super) otel: OtelMetrics,
 }
 
 fn http_metrics(live: &Live) -> HttpMetrics {
@@ -317,6 +345,7 @@ pub(super) fn snapshot(live: &Live, config: &Config) -> Snapshot {
         proxy_upstreams,
         histograms: histograms_snapshot(),
         trace: TraceMetrics::from(crate::trace::stats()),
+        otel: OtelMetrics::from(crate::otel::stats()),
     }
 }
 

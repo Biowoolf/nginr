@@ -475,7 +475,8 @@ fn unsupported_charsets_and_other_body_directives_do_not_start() {
         assert!(
             err.contains("ещё не принимается")
                 || err.contains("локальный URI")
-                || err.contains("не поддерживается"),
+                || err.contains("не поддерживается")
+                || err.contains("нужен блок"),
             "{directive} -> {err}"
         );
     }

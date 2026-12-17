@@ -203,7 +203,7 @@ async fn edit_body_inner(
     // Перекодируем результат SSI/sub_filter: обе правки работают с исходным
     // UTF-8, а в провод уходит уже целевая кодировка.
     if let (true, Some(recode)) = (scan_charset, charset_recode) {
-        bytes = charset::convert(&bytes, recode);
+        bytes = charset::convert(&bytes, recode, &edit.charset_maps);
     }
     if !prefix.is_empty() || !suffix.is_empty() {
         let mut all = prefix;

@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use super::snapshot::{snapshot, CacheMetrics, HistogramKind, Snapshot, HISTOGRAM_NAMES};
+use super::snapshot::{
+    snapshot, CacheMetrics, HistogramKind, OtelMetrics, Snapshot, HISTOGRAM_NAMES,
+};
 use crate::config::Config;
 use crate::extra::Live;
 use crate::proxy::CacheStats;
@@ -650,6 +652,8 @@ fn write_prometheus(out: &mut String, snapshot: &Snapshot) {
         );
     }
 
+    write_otel_prometheus(out, &snapshot.otel);
+
     // --- Гистограммы: все 15 семейств, имена с префиксом nginr_. ---
     for (index, name) in HISTOGRAM_NAMES.iter().enumerate() {
         let full = format!("nginr_{name}");
@@ -681,5 +685,46 @@ fn write_prometheus(out: &mut String, snapshot: &Snapshot) {
                 None => write_metric(out, &gauge, &[], "NaN"),
             }
         }
+    }
+}
+
+/// OTel-счётчики nginx-профиля. Семейства всегда присутствуют (нулевые, пока
+/// OTel не инициализирован), чтобы алерты и дашборды не зависели от наличия
+/// трафика или exporter'а.
+pub(super) fn write_otel_prometheus(out: &mut String, otel: &OtelMetrics) {
+    for (name, help, value) in [
+        (
+            "nginr_otel_batches_sent_total",
+            "OTel trace batches successfully exported via OTLP/gRPC.",
+            otel.batches_sent,
+        ),
+        (
+            "nginr_otel_spans_sent_total",
+            "OTel spans included in successfully exported gRPC batches.",
+            otel.spans_sent,
+        ),
+        (
+            "nginr_otel_export_errors_total",
+            "OTel gRPC export attempts that failed or timed out.",
+            otel.export_errors,
+        ),
+        (
+            "nginr_otel_dropped_spans_total",
+            "OTel spans dropped because the exporter queue overflowed or was closed.",
+            otel.dropped_spans,
+        ),
+        (
+            "nginr_otel_dropped_attributes_total",
+            "OTel span attributes omitted because they failed validation or limits.",
+            otel.dropped_attributes,
+        ),
+        (
+            "nginr_otel_dropped_span_records_total",
+            "OTel spans omitted because the final span name was invalid or could not be expanded.",
+            otel.dropped_span_records,
+        ),
+    ] {
+        write_family_header(out, name, help, "counter");
+        write_metric(out, name, &[], value);
     }
 }

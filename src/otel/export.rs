@@ -5,7 +5,7 @@
 //! учитывается. Счётчики не содержат payload/метаданные.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -31,12 +31,32 @@ pub struct OtelStats {
     pub spans_sent: u64,
     pub export_errors: u64,
     pub dropped_spans: u64,
+    /// Атрибуты, опущенные при проверке имени/значения/лимитов span'а.
+    pub dropped_attributes: u64,
+    /// Span'ы, опущенные из-за невалидного итогового имени/ошибки раскрытия.
+    pub dropped_span_records: u64,
 }
 
 struct Runtime {
     sender: mpsc::Sender<Message>,
-    stats: Arc<Counters>,
     worker: JoinHandle<()>,
+}
+
+/// Общие cumulative-счётчики процесса. Они переживают shutdown worker'а и
+/// сбрасываются только новым успешным `init` (новый OTel-экспортёр).
+fn counters() -> &'static Counters {
+    static COUNTERS: OnceLock<Counters> = OnceLock::new();
+    COUNTERS.get_or_init(Counters::default)
+}
+
+fn reset_counters() {
+    let counters = counters();
+    counters.batches_sent.store(0, Ordering::Relaxed);
+    counters.spans_sent.store(0, Ordering::Relaxed);
+    counters.export_errors.store(0, Ordering::Relaxed);
+    counters.dropped_spans.store(0, Ordering::Relaxed);
+    crate::otel::span::DROPPED_ATTRIBUTES.store(0, Ordering::Relaxed);
+    crate::otel::span::DROPPED_SPANS.store(0, Ordering::Relaxed);
 }
 
 fn runtime() -> &'static Mutex<Option<Runtime>> {
@@ -65,8 +85,8 @@ pub fn init(global: &OtelGlobal) {
         .saturating_mul(exporter.batch_count)
         .max(1);
     let (sender, receiver) = mpsc::channel(capacity);
-    let stats = Arc::new(Counters::default());
-    let worker_stats = Arc::clone(&stats);
+    reset_counters();
+    let worker_stats = counters();
     let global = global.clone();
     let worker = handle.spawn(async move {
         worker_loop(receiver, exporter, global, worker_stats).await;
@@ -77,11 +97,7 @@ pub fn init(global: &OtelGlobal) {
     if let Some(old) = slot.take() {
         old.worker.abort();
     }
-    *slot = Some(Runtime {
-        sender,
-        stats,
-        worker,
-    });
+    *slot = Some(Runtime { sender, worker });
 }
 
 /// Неблокирующая постановка owned snapshot'а. Переполнение — дроп нового
@@ -96,23 +112,20 @@ pub fn enqueue(span: SpanRecord) {
     match runtime.sender.try_send(Message::Span(span)) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) | Err(mpsc::error::TrySendError::Closed(_)) => {
-            runtime.stats.dropped_spans.fetch_add(1, Ordering::Relaxed);
+            counters().dropped_spans.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
 pub fn stats() -> OtelStats {
-    let slot = runtime()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(runtime) = slot.as_ref() else {
-        return OtelStats::default();
-    };
+    let counters = counters();
     OtelStats {
-        batches_sent: runtime.stats.batches_sent.load(Ordering::Relaxed),
-        spans_sent: runtime.stats.spans_sent.load(Ordering::Relaxed),
-        export_errors: runtime.stats.export_errors.load(Ordering::Relaxed),
-        dropped_spans: runtime.stats.dropped_spans.load(Ordering::Relaxed),
+        batches_sent: counters.batches_sent.load(Ordering::Relaxed),
+        spans_sent: counters.spans_sent.load(Ordering::Relaxed),
+        export_errors: counters.export_errors.load(Ordering::Relaxed),
+        dropped_spans: counters.dropped_spans.load(Ordering::Relaxed),
+        dropped_attributes: crate::otel::span::DROPPED_ATTRIBUTES.load(Ordering::Relaxed),
+        dropped_span_records: crate::otel::span::DROPPED_SPANS.load(Ordering::Relaxed),
     }
 }
 
@@ -173,7 +186,7 @@ async fn worker_loop(
     mut receiver: mpsc::Receiver<Message>,
     exporter: super::config::OtelExporter,
     global: OtelGlobal,
-    stats: Arc<Counters>,
+    stats: &'static Counters,
 ) {
     let batch_size = exporter.batch_size.max(1);
     let interval = exporter.interval;
@@ -187,7 +200,7 @@ async fn worker_loop(
             match tokio::time::timeout_at(until, receiver.recv()).await {
                 Ok(message) => message,
                 Err(_) => {
-                    flush(&mut pending, &global, &exporter, &stats).await;
+                    flush(&mut pending, &global, &exporter, stats).await;
                     deadline = None;
                     continue;
                 }
@@ -200,7 +213,7 @@ async fn worker_loop(
                 }
                 pending.push(span);
                 if pending.len() >= batch_size {
-                    flush(&mut pending, &global, &exporter, &stats).await;
+                    flush(&mut pending, &global, &exporter, stats).await;
                     deadline = None;
                 }
             }
@@ -218,7 +231,7 @@ async fn worker_loop(
                 while !pending.is_empty() {
                     let end = batch_size.min(pending.len());
                     let mut batch: Vec<SpanRecord> = pending.drain(..end).collect();
-                    flush(&mut batch, &global, &exporter, &stats).await;
+                    flush(&mut batch, &global, &exporter, stats).await;
                 }
                 if !acked {
                     let _ = ack.send(());
@@ -229,7 +242,7 @@ async fn worker_loop(
                 while !pending.is_empty() {
                     let end = batch_size.min(pending.len());
                     let mut batch: Vec<SpanRecord> = pending.drain(..end).collect();
-                    flush(&mut batch, &global, &exporter, &stats).await;
+                    flush(&mut batch, &global, &exporter, stats).await;
                 }
                 return;
             }

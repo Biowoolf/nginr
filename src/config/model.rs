@@ -381,6 +381,10 @@ pub struct BodyEdit {
     /// `charset_types`: MIME-типы, к которым применяется `charset`, когда в
     /// ответе нет `charset`. По умолчанию список nginx.
     pub charset_types: Vec<String>,
+    /// Пользовательские таблицы `charset_map from to { ... }` (только http).
+    /// Имеют приоритет над встроенными направлениями `encoding_rs` для пары
+    /// `from`→`to` и обратного направления.
+    pub charset_maps: Vec<CharsetMap>,
     pub ssi: bool,
     pub jail: Option<BodyJail>,
     /// Путь запроса после decode. Нужен SSI `file`, чтобы остаться рядом с документом.
@@ -411,11 +415,36 @@ impl Default for BodyEdit {
             source_charset: None,
             override_charset: false,
             charset_types: crate::reply::charset::default_types(),
+            charset_maps: Vec::new(),
             ssi: false,
             jail: None,
             doc_uri: String::new(),
         }
     }
+}
+
+/// Пользовательская байтовая таблица `charset_map from to { ... }` из nginx.
+///
+/// Хранится в уже собранном виде: прямое направление `from`→`to` — для
+/// каждого байта `from` до 4 байт `to`; для `to = utf-8` это UTF-8
+/// последовательность одного символа BMP (1..=3 байт), иначе ровно один байт.
+/// Обратное направление для `to = utf-8` идёт по кодовым точкам BMP
+/// (`reverse_codepoints`), для остальных целей — по байтам (`reverse`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharsetMap {
+    /// Имя исходной кодировки как в конфиге.
+    pub from: String,
+    /// Имя целевой кодировки как в конфиге.
+    pub to: String,
+    /// Целевая кодировка — UTF-8 (nginx разрешает многобайтные значения
+    /// только для неё).
+    pub to_utf8: bool,
+    pub forward: [[u8; 4]; 256],
+    pub forward_len: [u8; 256],
+    /// `to`→`from` по байтам; используется, когда `to` не UTF-8.
+    pub reverse: [u8; 256],
+    /// `to = utf-8`: кодовая точка BMP → байт `from`, по возрастанию.
+    pub reverse_codepoints: Vec<(u16, u8)>,
 }
 
 /// В nginx `ngx_http_ssi_merge_loc_conf` по умолчанию передаёт в
