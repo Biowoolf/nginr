@@ -33,6 +33,14 @@ impl CacheStatus {
     }
 }
 
+const DEFAULT_CACHE_MIN_FREE_BYTES: u64 = 0;
+const DEFAULT_CACHE_MANAGER_FILES: usize = 100;
+const DEFAULT_CACHE_MANAGER_SLEEP: Duration = Duration::from_millis(50);
+const DEFAULT_CACHE_MANAGER_THRESHOLD: Duration = Duration::from_millis(200);
+const DEFAULT_CACHE_LOADER_FILES: usize = 100;
+const DEFAULT_CACHE_LOADER_SLEEP: Duration = Duration::from_millis(50);
+const DEFAULT_CACHE_LOADER_THRESHOLD: Duration = Duration::from_millis(200);
+
 /// Каталог кэша. `declared` (`keys_zone`) — ленивый бюджет PAYLOAD байт
 /// горячего RAM-слоя: заранее память под него не выделяется.
 #[derive(Debug)]
@@ -43,6 +51,30 @@ pub struct CacheZone {
     pub(super) max_size: Option<u64>,
     pub(super) inactive: Option<Duration>,
     pub(super) levels: Vec<u8>,
+    /// Политика `proxy_cache_path` для будущего manager: минимальный объём
+    /// свободного места на диске в байтах (`min_free`). Поля политики — простые
+    /// значения, которые парсер задаёт до запуска сервера; manager читает их
+    /// без дополнительной синхронизации.
+    #[allow(dead_code)]
+    pub(crate) min_free_bytes: u64,
+    /// Manager: число файлов, обрабатываемых за одну порцию (`manager_files`).
+    #[allow(dead_code)]
+    pub(crate) manager_files: usize,
+    /// Manager: пауза между порциями (`manager_sleep`).
+    #[allow(dead_code)]
+    pub(crate) manager_sleep: Duration,
+    /// Manager: максимальная длительность порции (`manager_threshold`).
+    #[allow(dead_code)]
+    pub(crate) manager_threshold: Duration,
+    /// Loader: число файлов, обрабатываемых за одну порцию (`loader_files`).
+    #[allow(dead_code)]
+    pub(crate) loader_files: usize,
+    /// Loader: пауза между порциями (`loader_sleep`).
+    #[allow(dead_code)]
+    pub(crate) loader_sleep: Duration,
+    /// Loader: максимальная длительность порции (`loader_threshold`).
+    #[allow(dead_code)]
+    pub(crate) loader_threshold: Duration,
     /// `use_temp_path`: временные файлы записи создаются в temp-каталоге
     /// (поведение nginx, включено по умолчанию), а не рядом с cache-файлом.
     /// Выставляется парсером `proxy_cache_path` до запуска сервера.
@@ -339,6 +371,13 @@ impl CacheZone {
             max_size,
             inactive,
             levels,
+            min_free_bytes: DEFAULT_CACHE_MIN_FREE_BYTES,
+            manager_files: DEFAULT_CACHE_MANAGER_FILES,
+            manager_sleep: DEFAULT_CACHE_MANAGER_SLEEP,
+            manager_threshold: DEFAULT_CACHE_MANAGER_THRESHOLD,
+            loader_files: DEFAULT_CACHE_LOADER_FILES,
+            loader_sleep: DEFAULT_CACHE_LOADER_SLEEP,
+            loader_threshold: DEFAULT_CACHE_LOADER_THRESHOLD,
             use_temp_path: AtomicBool::new(true),
             temp_dir: Mutex::new(None),
             state: Mutex::new(CacheState::default()),
@@ -355,6 +394,40 @@ impl CacheZone {
     /// `proxy_cache_path`). Вызывается парсером до начала работы сервера.
     pub(crate) fn set_use_temp_path(&self, on: bool) {
         self.use_temp_path.store(on, Ordering::Relaxed);
+    }
+
+    /// Задать `min_free` политики `proxy_cache_path` (байты). Как и остальные
+    /// сеттеры политики, вызывается парсером до публикации зоны. Для простых
+    /// полей нужен уникальный доступ: сразу после `CacheZone::open` его даёт
+    /// `Arc::get_mut(&mut zone)`.
+    #[allow(dead_code)]
+    pub(crate) fn set_min_free(&mut self, bytes: u64) {
+        self.min_free_bytes = bytes;
+    }
+
+    /// Задать manager-параметры `proxy_cache_path`: `manager_files`,
+    /// `manager_sleep`, `manager_threshold`. Сеттер требует `&mut self`:
+    /// парсер вызывает его до того, как `Arc<CacheZone>` станет общим.
+    #[allow(dead_code)]
+    pub(crate) fn set_manager_policy(
+        &mut self,
+        files: usize,
+        sleep: Duration,
+        threshold: Duration,
+    ) {
+        self.manager_files = files;
+        self.manager_sleep = sleep;
+        self.manager_threshold = threshold;
+    }
+
+    /// Задать loader-параметры `proxy_cache_path`: `loader_files`,
+    /// `loader_sleep`, `loader_threshold`. Сеттер требует `&mut self`:
+    /// парсер вызывает его до того, как `Arc<CacheZone>` станет общим.
+    #[allow(dead_code)]
+    pub(crate) fn set_loader_policy(&mut self, files: usize, sleep: Duration, threshold: Duration) {
+        self.loader_files = files;
+        self.loader_sleep = sleep;
+        self.loader_threshold = threshold;
     }
 
     /// Задать temp-каталог и уровни для `use_temp_path=on` — значения
@@ -2809,4 +2882,75 @@ pub(super) fn declared_content_length(headers: &HeaderMap) -> Option<Option<u64>
         declared = Some(len);
     }
     Some(declared)
+}
+
+#[cfg(test)]
+mod cache_policy_unit_tests {
+    use super::*;
+
+    fn fresh_zone() -> Arc<CacheZone> {
+        CacheZone::open(
+            "policy-test".to_string(),
+            0,
+            PathBuf::from("unused-policy-test-dir"),
+            Some(1024),
+            None,
+            vec![1, 2],
+        )
+    }
+
+    #[test]
+    fn cache_zone_policy_defaults_are_nginx_defaults() {
+        let zone = fresh_zone();
+        assert_eq!(zone.min_free_bytes, 0);
+        assert_eq!(zone.manager_files, 100);
+        assert_eq!(zone.manager_sleep, Duration::from_millis(50));
+        assert_eq!(zone.manager_threshold, Duration::from_millis(200));
+        assert_eq!(zone.loader_files, 100);
+        assert_eq!(zone.loader_sleep, Duration::from_millis(50));
+        assert_eq!(zone.loader_threshold, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn cache_zone_policy_setters_store_exact_values() {
+        let mut zone = fresh_zone();
+        let zone = Arc::get_mut(&mut zone).expect("свежая зона должна быть уникальной");
+
+        zone.set_min_free(4096);
+        zone.set_manager_policy(7, Duration::from_millis(125), Duration::from_secs(3));
+        zone.set_loader_policy(11, Duration::from_micros(250), Duration::from_millis(750));
+
+        assert_eq!(zone.min_free_bytes, 4096);
+        assert_eq!(zone.manager_files, 7);
+        assert_eq!(zone.manager_sleep, Duration::from_millis(125));
+        assert_eq!(zone.manager_threshold, Duration::from_secs(3));
+        assert_eq!(zone.loader_files, 11);
+        assert_eq!(zone.loader_sleep, Duration::from_micros(250));
+        assert_eq!(zone.loader_threshold, Duration::from_millis(750));
+    }
+
+    #[test]
+    fn cache_zone_policy_setters_accept_zero() {
+        let mut zone = fresh_zone();
+        let zone = Arc::get_mut(&mut zone).expect("свежая зона должна быть уникальной");
+        let zero = Duration::from_millis(0);
+
+        zone.set_min_free(0);
+        zone.set_manager_policy(0, zero, zero);
+        zone.set_loader_policy(0, zero, zero);
+
+        assert_eq!(zone.min_free_bytes, 0);
+        assert_eq!(
+            (
+                zone.manager_files,
+                zone.manager_sleep,
+                zone.manager_threshold
+            ),
+            (0, zero, zero)
+        );
+        assert_eq!(
+            (zone.loader_files, zone.loader_sleep, zone.loader_threshold),
+            (0, zero, zero)
+        );
+    }
 }

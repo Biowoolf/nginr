@@ -357,3 +357,9 @@ Defaults заданы в `ngx_http_file_cache.c:2405-2420`, разбор — `:2
   5609-5677, 6812-6819, 16263-16270`, `src/main.rs:78-93`, `src/server/serve.rs:18-29`,
   `src/server/background.rs`, `src/metrics/snapshot.rs:266-293`, `src/proxy/tests.rs:17-39`,
   `src/proxy/tests/cache_storage.rs:297-364, 497-538`, `Cargo.toml`, `src/lib.rs:1`.
+
+## 10. Статус реализации (2026-12-17)
+
+- **F1 готов (код, не runtime):** `src/proxy/cache_fs.rs::available_space(Path) -> io::Result<u64>` на `fs4 1.0.2`; `Ok(0)` — валидное отсутствие места, `Err` — fail-open WARN у вызывающего, не free=0. +3 unit tests.
+- **P1 подготовка готова частично:** `CacheZone` поля/сеттеры политики и defaults nginx; `CacheZone::open` сигнатура не менялась. Parser `nginx_conf.rs` НЕ трогался: новые параметры запрещено принимать до готовности runtime.
+- **Не реализовано:** L1 фоновый loader/merge индекс и M1 manager вытеснение/min_free; CACHE-04 остаётся открытым.

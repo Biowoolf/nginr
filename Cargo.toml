@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 bytes = "1.12.2"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+fs4 = "=1.0.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"

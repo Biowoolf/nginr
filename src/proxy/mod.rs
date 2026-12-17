@@ -1,5 +1,6 @@
 mod buffer;
 mod cache;
+mod cache_fs;
 mod protocol;
 mod rewrite;
 #[cfg(test)]

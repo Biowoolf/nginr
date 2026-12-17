@@ -32,6 +32,7 @@ include!("tests/trace.rs");
 include!("tests/tls_upstream.rs");
 include!("tests/rewrite.rs");
 include!("tests/cache_policy.rs");
+include!("tests/cache_fs.rs");
 include!("tests/cache_refresh.rs");
 include!("tests/dns.rs");
 include!("tests/buffering.rs");
