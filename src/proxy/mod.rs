@@ -1,6 +1,7 @@
 mod buffer;
 mod cache;
 mod cache_fs;
+mod cache_manager;
 mod protocol;
 mod rewrite;
 #[cfg(test)]
@@ -27,6 +28,8 @@ pub(crate) use upstream::{Balance, DynamicPeer, HashKey, RandomTwo, Sticky};
 
 use buffer::*;
 use cache::*;
+#[cfg(test)]
+use cache_manager::*;
 use protocol::*;
 use rewrite::*;
 use transport::*;

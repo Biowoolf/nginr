@@ -5609,13 +5609,21 @@ fn parse_cache_path(
     let mut zone_name_text = None;
     let mut declared = None;
     let mut max_size = None;
-    let mut inactive = None;
+    // nginx: `inactive` по умолчанию 600s (`ngx_http_file_cache.c:2407`).
+    // Прямые `CacheZone::open(..., None, ...)` в тестах это не меняет:
+    // None по-прежнему означает «без срока».
+    let mut inactive = Some(Duration::from_secs(600));
+    let mut inactive_seen = false;
     let mut levels = Vec::new();
     let mut temp_seen = false;
     let mut use_temp_path = true;
     let mut loader_files = None;
     let mut loader_sleep = None;
     let mut loader_threshold = None;
+    let mut manager_files = None;
+    let mut manager_sleep = None;
+    let mut manager_threshold = None;
+    let mut min_free = None;
     for arg in &args[1..] {
         if let Some(rest) = arg.strip_prefix("keys_zone=") {
             if zone_name_text.is_some() {
@@ -5643,9 +5651,10 @@ fn parse_cache_path(
             }
             max_size = Some(size);
         } else if let Some(rest) = arg.strip_prefix("inactive=") {
-            if inactive.is_some() {
+            if inactive_seen {
                 return Err(placed.invalid("inactive повторяется"));
             }
+            inactive_seen = true;
             let time = parse_time(rest).map_err(|_| placed.invalid("inactive"))?;
             if time.is_zero() {
                 return Err(placed.invalid("inactive 0"));
@@ -5681,6 +5690,48 @@ fn parse_cache_path(
             let time = parse_time(rest)
                 .map_err(|_| placed.invalid(format!("loader_threshold: не время ({rest})")))?;
             loader_threshold = Some(time);
+        } else if let Some(rest) = arg.strip_prefix("manager_files=") {
+            if manager_files.is_some() {
+                return Err(placed.invalid("manager_files повторяется"));
+            }
+            if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(placed.invalid(format!(
+                    "manager_files: целое десятичное число без знака и суффикса ({rest})"
+                )));
+            }
+            let files: u64 = rest.parse().map_err(|_| {
+                placed.invalid(format!("manager_files: вне диапазона u64 ({rest})"))
+            })?;
+            let files = usize::try_from(files).map_err(|_| {
+                placed.invalid(format!("manager_files: вне диапазона usize ({rest})"))
+            })?;
+            manager_files = Some(files);
+        } else if let Some(rest) = arg.strip_prefix("manager_sleep=") {
+            if manager_sleep.is_some() {
+                return Err(placed.invalid("manager_sleep повторяется"));
+            }
+            let time = parse_time(rest)
+                .map_err(|_| placed.invalid(format!("manager_sleep: не время ({rest})")))?;
+            manager_sleep = Some(time);
+        } else if let Some(rest) = arg.strip_prefix("manager_threshold=") {
+            if manager_threshold.is_some() {
+                return Err(placed.invalid("manager_threshold повторяется"));
+            }
+            let time = parse_time(rest)
+                .map_err(|_| placed.invalid(format!("manager_threshold: не время ({rest})")))?;
+            manager_threshold = Some(time);
+        } else if let Some(rest) = arg.strip_prefix("min_free=") {
+            if min_free.is_some() {
+                return Err(placed.invalid("min_free повторяется"));
+            }
+            // `ngx_parse_offset` не принимает знак; `u64::from_str` в Rust
+            // допускает ведущий '+', поэтому отвергаем его явно.
+            if rest.starts_with(['+', '-']) {
+                return Err(placed.invalid(format!("min_free: не размер ({rest})")));
+            }
+            let size = parse_size(rest)
+                .map_err(|_| placed.invalid(format!("min_free: не размер ({rest})")))?;
+            min_free = Some(size);
         } else if let Some(rest) = arg.strip_prefix("levels=") {
             if !levels.is_empty() {
                 return Err(placed.invalid("levels повторяется"));
@@ -5714,6 +5765,12 @@ fn parse_cache_path(
     let sleep = loader_sleep.unwrap_or(policy.loader_sleep);
     let threshold = loader_threshold.unwrap_or(policy.loader_threshold);
     policy.set_loader_policy(files, sleep, threshold);
+    let files = manager_files.unwrap_or(policy.manager_files);
+    let sleep = manager_sleep.unwrap_or(policy.manager_sleep);
+    let threshold = manager_threshold.unwrap_or(policy.manager_threshold);
+    policy.set_manager_policy(files, sleep, threshold);
+    let bytes = min_free.unwrap_or(policy.min_free_bytes);
+    policy.set_min_free(bytes);
     Ok(zone)
 }
 
@@ -16475,9 +16532,7 @@ mod tests {
     #[test]
     fn stage10_rejects_unfinished_cache_and_records_zone_size() {
         let cases = [
-            "http { proxy_cache_path c keys_zone=one:1m manager_files=1; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { proxy_cache_path c keys_zone=one:1m purger=on; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
-            "http { proxy_cache_path c keys_zone=one:1m min_free=1g; server { listen 127.0.0.1:9; location / { proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_cache_purge on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store on; proxy_pass http://127.0.0.1:1; } } }",
             "http { server { listen 127.0.0.1:9; location / { proxy_store_access user:rw; proxy_pass http://127.0.0.1:1; } } }",
@@ -16662,19 +16717,279 @@ mod tests {
         }
     }
 
+    fn parse_cache_policy_zone(extra: &str) -> Result<Arc<CacheZone>, ConfigError> {
+        let text = format!(
+            "http {{ proxy_cache_path c keys_zone=one:1m {extra}; server {{ listen 127.0.0.1:9; location / {{ proxy_cache one; proxy_pass http://127.0.0.1:1; }} }} }}"
+        );
+        let config = text_config(&text)?;
+        Ok(config.sites[0].locations[0]
+            .proxy
+            .as_ref()
+            .expect("proxy location")
+            .cache
+            .as_ref()
+            .expect("cache zone")
+            .clone())
+    }
+
+    fn parse_manager_policy(extra: &str) -> Result<(usize, Duration, Duration, u64), ConfigError> {
+        let zone = parse_cache_policy_zone(extra)?;
+        Ok((
+            zone.manager_files,
+            zone.manager_sleep,
+            zone.manager_threshold,
+            zone.min_free_bytes,
+        ))
+    }
+
     #[test]
-    fn cache_path_loader_slice_keeps_manager_and_min_free_unknown() {
-        for arg in [
-            "manager_files=1",
-            "manager_sleep=50ms",
-            "manager_threshold=200ms",
-            "min_free=1g",
-        ] {
-            let err = parse_loader_policy(arg).unwrap_err().to_string();
-            let name = arg.split('=').next().unwrap();
-            assert!(err.contains("ещё не принимается"), "{arg}: {err}");
-            assert!(err.contains(name), "{arg}: {err}");
+    fn cache_path_manager_policy_defaults_and_valid_values() {
+        assert_eq!(
+            parse_manager_policy("").unwrap(),
+            (
+                100,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                0
+            ),
+            "без параметров действуют nginx defaults"
+        );
+        assert_eq!(
+            parse_manager_policy(
+                "manager_files=7 manager_sleep=125ms manager_threshold=3s min_free=2m"
+            )
+            .unwrap(),
+            (
+                7,
+                Duration::from_millis(125),
+                Duration::from_secs(3),
+                2 * 1024 * 1024
+            )
+        );
+        assert_eq!(
+            parse_manager_policy(
+                "manager_files=0 manager_sleep=0 manager_threshold=0ms min_free=0"
+            )
+            .unwrap(),
+            (0, Duration::ZERO, Duration::ZERO, 0),
+            "нулевые значения допустимы"
+        );
+        assert_eq!(
+            parse_manager_policy(&format!("manager_files={}", usize::MAX)).unwrap(),
+            (
+                usize::MAX,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                0
+            ),
+            "граница usize принимается"
+        );
+        assert_eq!(
+            parse_manager_policy(&format!("min_free={}", u64::MAX)).unwrap(),
+            (
+                100,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                u64::MAX
+            ),
+            "граница u64 принимается"
+        );
+
+        let size_units = [
+            ("0", 0u64),
+            ("1", 1),
+            ("4096", 4096),
+            ("2k", 2 * 1024),
+            ("3K", 3 * 1024),
+            ("4m", 4 * 1024 * 1024),
+            ("5M", 5 * 1024 * 1024),
+            ("6g", 6 * 1024 * 1024 * 1024),
+            ("7G", 7 * 1024 * 1024 * 1024),
+        ];
+        for (value, expected) in size_units {
+            assert_eq!(
+                parse_manager_policy(&format!("min_free={value}")).unwrap(),
+                (
+                    100,
+                    Duration::from_millis(50),
+                    Duration::from_millis(200),
+                    expected
+                ),
+                "min_free={value}"
+            );
         }
+
+        let time_units = [
+            ("0", Duration::ZERO),
+            ("1", Duration::from_secs(1)),
+            ("2ms", Duration::from_millis(2)),
+            ("3s", Duration::from_secs(3)),
+            ("4m", Duration::from_secs(4 * 60)),
+            ("5h", Duration::from_secs(5 * 3600)),
+            ("6d", Duration::from_secs(6 * 86_400)),
+            ("7w", Duration::from_secs(7 * 86_400 * 7)),
+            ("8M", Duration::from_secs(8 * 86_400 * 30)),
+            ("9y", Duration::from_secs(9 * 86_400 * 365)),
+        ];
+        for (value, expected) in time_units {
+            assert_eq!(
+                parse_manager_policy(&format!("manager_sleep={value}")).unwrap(),
+                (100, expected, Duration::from_millis(200), 0),
+                "manager_sleep={value}"
+            );
+            assert_eq!(
+                parse_manager_policy(&format!("manager_threshold={value}")).unwrap(),
+                (100, Duration::from_millis(50), expected, 0),
+                "manager_threshold={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_path_manager_policy_is_inherited_by_locations() {
+        let config = text_config(
+            r#"
+            http {
+                proxy_cache_path c keys_zone=one:1m manager_files=11 manager_sleep=2m manager_threshold=1h min_free=3g;
+                server {
+                    listen 127.0.0.1:9;
+                    proxy_cache one;
+                    location /inherit { proxy_pass http://127.0.0.1:1; }
+                    location /off {
+                        proxy_cache off;
+                        proxy_pass http://127.0.0.1:1;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let inherited = config.sites[0].locations[0]
+            .proxy
+            .as_ref()
+            .unwrap()
+            .cache
+            .as_ref()
+            .expect("location /inherit должен унаследовать зону");
+        assert_eq!(
+            (
+                inherited.manager_files,
+                inherited.manager_sleep,
+                inherited.manager_threshold,
+                inherited.min_free_bytes
+            ),
+            (
+                11,
+                Duration::from_secs(2 * 60),
+                Duration::from_secs(3600),
+                3 * 1024 * 1024 * 1024
+            )
+        );
+        let off = config.sites[0].locations[1].proxy.as_ref().unwrap();
+        assert!(off.cache.is_none(), "proxy_cache off отключает зону");
+    }
+
+    #[test]
+    fn cache_path_manager_policy_rejects_invalid_duplicate_and_overflow() {
+        for value in ["", "-1", "+1", "1k", "1s", "1.0", "0x10", "1_000"] {
+            let err = parse_manager_policy(&format!("manager_files={value}")).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("manager_files"),
+                "manager_files={value}: {message}"
+            );
+        }
+        let too_big_for_u64 = "18446744073709551616";
+        let too_big_for_usize = format!("{}", (usize::MAX as u128) + 1);
+        for value in [too_big_for_u64, too_big_for_usize.as_str()] {
+            let err = parse_manager_policy(&format!("manager_files={value}")).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("manager_files"),
+                "manager_files={value}: {message}"
+            );
+        }
+
+        for name in ["manager_sleep", "manager_threshold"] {
+            for value in [
+                "",
+                "-1",
+                "abc",
+                "1x",
+                "1.5s",
+                "1msx",
+                "18446744073709551616s",
+                "18446744073709551615y",
+                "18446744073709551615M",
+            ] {
+                let err = parse_manager_policy(&format!("{name}={value}")).unwrap_err();
+                let message = err.to_string();
+                assert!(message.contains(name), "{name}={value}: {message}");
+            }
+        }
+
+        for value in [
+            "",
+            "-1",
+            "+1",
+            "+1g",
+            "abc",
+            "1t",
+            "1.5m",
+            "1m,",
+            "0x10",
+            "1_000",
+            "18446744073709551616",
+            "18446744073709551615g",
+            "17179869184g",
+        ] {
+            let err = parse_manager_policy(&format!("min_free={value}")).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("min_free"), "min_free={value}: {message}");
+        }
+
+        for (name, first, second) in [
+            ("manager_files", "1", "2"),
+            ("manager_sleep", "1ms", "2ms"),
+            ("manager_threshold", "1s", "2s"),
+            ("min_free", "1k", "2k"),
+        ] {
+            let err = parse_manager_policy(&format!("{name}={first} {name}={second}"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.contains("повторяется"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn cache_path_inactive_defaults_to_600s_and_keeps_explicit_values() {
+        assert_eq!(
+            parse_cache_policy_zone("").unwrap().inactive,
+            Some(Duration::from_secs(600)),
+            "nginx default inactive=600s, а не None"
+        );
+        assert_eq!(
+            parse_cache_policy_zone("inactive=1m").unwrap().inactive,
+            Some(Duration::from_secs(60)),
+            "явный inactive сохраняется"
+        );
+        assert_eq!(
+            parse_cache_policy_zone("inactive=2s manager_files=1")
+                .unwrap()
+                .inactive,
+            Some(Duration::from_secs(2)),
+            "явный inactive не зависит от manager-параметров"
+        );
+        let err = parse_cache_policy_zone("inactive=0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inactive"), "inactive=0: {err}");
+        let err = parse_cache_policy_zone("inactive=1s inactive=2s")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inactive"), "{err}");
+        assert!(err.contains("повторяется"), "{err}");
     }
 
     /// MIME-таблица location по префиксу пути.

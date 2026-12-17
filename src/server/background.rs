@@ -92,10 +92,12 @@ pub(super) async fn spawn(
         });
     }
 
-    // CACHE-04 loader: по одному фоновому обходу на уникальную зону кэша.
-    // Идентичность зоны — `Arc`, а не имя: клонированный Config и несколько
-    // location/server делят один и тот же Arc<CacheZone>. Повторный serve()
-    // с тем же Arc второй loader не запускает (claim_loader()).
+    // CACHE-04 loader + M1 manager: по одному task'у каждого на уникальную
+    // зону кэша. Идентичность зоны — `Arc`, а не имя: клонированный Config и
+    // несколько location/server делят один и тот же Arc<CacheZone>.
+    // Повторный serve() с тем же Arc второй loader не запускает
+    // (claim_loader()); manager живёт до отмены и после завершения task'а
+    // может быть поднят следующим serve() (claim_manager()).
     let mut seen_zones: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let sites = config.sites.iter().chain(
         config
@@ -115,16 +117,25 @@ pub(super) async fn spawn(
             if !seen_zones.insert(Arc::as_ptr(zone) as usize) {
                 continue;
             }
+            let zone = Arc::clone(zone);
             // `loader_started` выставляется синхронно здесь, до первого
             // запроса: ensure_index() больше не уйдёт в полный скан.
-            if !zone.claim_loader() {
-                continue;
+            // Если loader уже был запущен (повторный serve с тем же Arc),
+            // manager всё равно нужно попытаться поднять: это независимый
+            // долгоживущий task.
+            if zone.claim_loader() {
+                let loader_zone = Arc::clone(&zone);
+                let stop = shutdown.clone();
+                tasks.spawn(async move {
+                    loader_zone.run_loader(stop).await;
+                });
             }
-            let zone = Arc::clone(zone);
-            let stop = shutdown.clone();
-            tasks.spawn(async move {
-                zone.run_loader(stop).await;
-            });
+            if zone.claim_manager() {
+                let stop = shutdown.clone();
+                tasks.spawn(async move {
+                    zone.run_manager(stop).await;
+                });
+            }
         }
     }
 }

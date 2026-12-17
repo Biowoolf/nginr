@@ -23,7 +23,7 @@
 13. [NGINX gap plan](nginx-gap-plan.md) — что ещё не реализовано из открытого nginx, приоритеты и следующий спринт
 14. [TLS compatibility ADR: P0-05/P0-06](nginx-tls-compat-plan.md) — P0-05 и P0-06 реализованы для поддержанных директив
 15. [Карта кода src](code-layout.md) — фактическая раскладка модулей и каталогов, правила и кандидаты на декомпозицию
-16. [Операционная доска backlog](completion-board.md) — 23 открытых пакета, 65 закрытых, 10 `[!]`; актуальная доска после аудита, волны, владельцы и DoD
+16. [Операционная доска backlog](completion-board.md) — 22 открытых пакета, 66 закрытых, 10 `[!]`; актуальная доска после аудита, волны, владельцы и DoD
 17. [План распространения и упаковки](distribution-plan.md) — deb/rpm, архивы, OCI, Windows/macOS, подписи и релизный CI
 18. [Справочные man-страницы](man/nginr.8) — `nginr(8)` CLI и `nginr(5)` формат конфигурации
 19. [Сборка пакетов nginr (deb/rpm/tar.gz/zip)](../packaging/README.md) — шаблоны, tooling, SBOM/checksums, release verification, sign-скрипты, tar/zip tooling и границы D1/D3 (частично)
@@ -34,7 +34,7 @@
 24. [TRACE-PERF-01: методология и phase1-отчёт](trace-perf-report.md) — prior clean numbers iter25, план 5×30s A/B, heap/soak, acceptance; smoke iter41 mechanics valid=false (host_not_quiet), числа не доказательство; [harness](trace-perf-report.md) — фаза 1, задача остаётся open
 25. [P2-04: оставшиеся mail-контракты — M1–M8](p2-04-remaining-contracts.md) — декомпозиция realip/XCLIENT/auth methods/backend-диалога; mail resolver P2-04i уже реализован отдельно, документ — планирование оставшегося объёма
 26. [P2-06: остаточный контракт OTel (`ngx_otel_module`)](p2-06-otel-contract.md) — план OT-1…OT-4: семь директив, `$otel_*`, head sampling, OTLP/gRPC; `P2-06` остаётся `[ ]`
-27. [P2/CACHE-04: контракт cache manager и loader](p2-cache04-manager-contract.md) — план 7 параметров `proxy_cache_path`, фоновые manager/loader и `min_free`; `CACHE-04` остаётся `[ ]`
+27. [P2/CACHE-04: контракт cache manager и loader](p2-cache04-manager-contract.md) — 7 параметров `proxy_cache_path`, фоновые loader/manager и `min_free` реализованы; CACHE-04 `[x]`, план и known non-goals сохранены
 
 ## Компоненты
 

@@ -40,3 +40,4 @@ include!("tests/request_controls.rs");
 include!("tests/error_policy.rs");
 include!("tests/bind_keepalive.rs");
 include!("tests/cache_loader.rs");
+include!("tests/cache_manager.rs");

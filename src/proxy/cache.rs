@@ -61,7 +61,10 @@ pub struct CacheZone {
     pub declared: u64,
     pub(super) path: PathBuf,
     pub(super) max_size: Option<u64>,
-    pub(super) inactive: Option<Duration>,
+    /// `proxy_cache_path ... inactive=...`; `None` — прямые
+    /// `CacheZone::open(..., None, ...)` в тестах (без срока).
+    /// `pub(crate)`, чтобы parser-тесты могли проверить default 600s.
+    pub(crate) inactive: Option<Duration>,
     pub(super) levels: Vec<u8>,
     /// Политика `proxy_cache_path` для будущего manager: минимальный объём
     /// свободного места на диске в байтах (`min_free`). Поля политики — простые
@@ -95,6 +98,10 @@ pub struct CacheZone {
     /// Одноразовый guard от параллельных loader'ов: повторный `serve()` с
     /// тем же `Arc<CacheZone>` не должен запускать второй обход.
     pub(super) loader_running: AtomicBool,
+    /// Guard от параллельных manager'ов одной зоны. В отличие от loader'а
+    /// manager долгоживущий: флаг снимается по завершении task'а (отмена
+    /// `serve()`), после чего следующий `serve()` может поднять новый.
+    pub(super) manager_running: AtomicBool,
     /// `use_temp_path`: временные файлы записи создаются в temp-каталоге
     /// (поведение nginx, включено по умолчанию), а не рядом с cache-файлом.
     /// Выставляется парсером `proxy_cache_path` до запуска сервера.
@@ -145,6 +152,14 @@ pub(super) struct CacheState {
     /// обновление (`proxy_cache_background_update`). Таблица ограничена
     /// `CACHE_REFRESH_MAX`, запись живёт ровно столько, сколько задача.
     pub(super) refreshing: std::collections::HashSet<String>,
+    /// Пути, для которых уже зарезервировано место и идёт запись
+    /// (`StoreTicket`): от `reserve_store` до `commit`/`Drop`, со счётчиком
+    /// вложенных/повторных записей. Manager не выбирает такие пути жертвами.
+    pub(super) writing: HashMap<PathBuf, usize>,
+    /// Пути, снятые manager'ом с индекса и ожидающие `remove_file` (и до
+    /// снятия отметки). Store, публикующий запись в тот же путь, ждёт
+    /// снятия отметки перед `rename`; lookup такого пути — MISS.
+    pub(super) deleting: std::collections::HashSet<PathBuf>,
 }
 
 /// Владелец cold-miss lock. `deadline` — момент, после которого другой
@@ -321,6 +336,29 @@ pub(crate) struct CacheStats {
 }
 
 impl CacheState {
+    /// Отметить начало записи в `path` (RAII-билет `StoreTicket`).
+    pub(super) fn begin_writing(&mut self, path: &Path) {
+        let count = self.writing.entry(path.to_path_buf()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Снять отметку записи (commit или Drop билета).
+    pub(super) fn end_writing(&mut self, path: &Path) {
+        let Some(count) = self.writing.get_mut(path) else {
+            return;
+        };
+        if *count <= 1 {
+            self.writing.remove(path);
+        } else {
+            *count -= 1;
+        }
+    }
+
+    /// Занят ли путь записью или удалением manager'а.
+    pub(super) fn is_occupied(&self, path: &Path) -> bool {
+        self.writing.contains_key(path) || self.deleting.contains(path)
+    }
+
     pub(super) fn remove_hot(&mut self, path: &Path) -> bool {
         if let Some(old) = self.hot.remove(path) {
             self.hot_bytes = self.hot_bytes.saturating_sub(old.body_len);
@@ -406,6 +444,7 @@ impl CacheZone {
             loader_threshold: DEFAULT_CACHE_LOADER_THRESHOLD,
             loader_started: AtomicBool::new(false),
             loader_running: AtomicBool::new(false),
+            manager_running: AtomicBool::new(false),
             use_temp_path: AtomicBool::new(true),
             temp_dir: Mutex::new(None),
             state: Mutex::new(CacheState::default()),
@@ -1658,6 +1697,9 @@ pub(super) async fn run_stream_store_inner(
         return (StreamStoreOutcome::Error("io"), Some(store.written));
     }
     store.file.take();
+    // Manager мог снять старую запись того же пути и ещё удалять файл:
+    // публикуем новую только после снятия отметки `deleting`.
+    store.zone.wait_until_publishable(&store.path).await;
     if publish_entry(&store.tmp, &store.path).await.is_err() {
         return (StreamStoreOutcome::Error("io"), Some(store.written));
     }
@@ -2173,14 +2215,27 @@ impl<'a> CacheLoader<'a> {
                 LoaderVisit::Examined => {}
                 LoaderVisit::Candidate(candidate) => {
                     files = files.saturating_add(1);
-                    match self.zone.import_index_entry(
-                        candidate.path,
+                    // Импортируем и запоминаем поколение своей вставки:
+                    // manager мог удалить файл между обходом и импортом.
+                    let (result, generation) = self.zone.import_index_entry_generation(
+                        candidate.path.clone(),
                         candidate.len,
                         candidate.modified,
-                    ) {
+                    );
+                    match result {
                         ImportResult::Inserted => {
-                            self.imported_files = self.imported_files.saturating_add(1);
-                            self.imported_bytes = self.imported_bytes.saturating_add(candidate.len);
+                            // Проверяем, что файл ещё существует. Если manager
+                            // успел его удалить, снимаем только свою вставку
+                            // (по поколению), не трогая возможный новый store.
+                            if tokio::fs::symlink_metadata(&candidate.path).await.is_ok() {
+                                self.imported_files = self.imported_files.saturating_add(1);
+                                self.imported_bytes =
+                                    self.imported_bytes.saturating_add(candidate.len);
+                            } else if let Some(generation) = generation {
+                                self.zone
+                                    .discard_entry(&candidate.path, Some(generation))
+                                    .await;
+                            }
                         }
                         ImportResult::Present => {}
                         ImportResult::AtCapacity => {
@@ -2404,12 +2459,31 @@ impl CacheZone {
         len: u64,
         modified: SystemTime,
     ) -> ImportResult {
+        self.import_index_entry_generation(path, len, modified).0
+    }
+
+    /// То же, что `import_index_entry`, но при успешной вставке возвращает
+    /// ещё и поколение вставленной записи — чтобы loader мог откатить именно
+    /// свою вставку, если файл успел исчезнуть (manager вытеснил его).
+    pub(super) fn import_index_entry_generation(
+        &self,
+        path: PathBuf,
+        len: u64,
+        modified: SystemTime,
+    ) -> (ImportResult, Option<u64>) {
         let mut state = lock(&self.state);
         if state.entries.contains_key(&path) {
-            return ImportResult::Present;
+            return (ImportResult::Present, None);
+        }
+        // Путь сейчас пишется Store'ом или удаляется manager'ом: не
+        // импортируем его из обхода (иначе `total`/индекс разойдутся с
+        // диском). Store сам добавит запись в commit, удалённый файл
+        // импортировать уже нельзя.
+        if state.is_occupied(&path) {
+            return (ImportResult::Present, None);
         }
         if state.entries.len() >= CACHE_INDEX_MAX_ENTRIES {
-            return ImportResult::AtCapacity;
+            return (ImportResult::AtCapacity, None);
         }
         let expire_at = self.expire_deadline(Instant::now());
         state.next_generation = state.next_generation.wrapping_add(1);
@@ -2424,7 +2498,7 @@ impl CacheZone {
                 expire_at,
             },
         );
-        ImportResult::Inserted
+        (ImportResult::Inserted, Some(generation))
     }
 
     /// Захватить право на единственный loader зоны. Синхронно выставляет
@@ -2447,6 +2521,41 @@ impl CacheZone {
 
     fn finish_loader(&self) {
         self.loader_running.store(false, Ordering::Release);
+    }
+
+    /// Захватить право на единственный manager зоны. Возвращает false, если
+    /// manager этой зоны уже запущен; после завершения task'а (отмена
+    /// `serve()`) флаг снимается и следующий `serve()` может запустить новый.
+    pub(crate) fn claim_manager(&self) -> bool {
+        self.manager_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn finish_manager(&self) {
+        self.manager_running.store(false, Ordering::Release);
+    }
+
+    /// Store, публикующий запись в `path`, не должен делать `rename`, пока
+    /// manager удаляет файл по этому пути: иначе `remove_file` мог бы снять
+    /// только что опубликованный файл. Ждём снятия отметки `deleting` по
+    /// watch-каналу, не удерживая state-мьютекс и без файлового I/O.
+    pub(super) async fn wait_until_publishable(&self, path: &Path) {
+        let mut changed = self.lock_changed.subscribe();
+        loop {
+            let deleting = {
+                let state = lock(&self.state);
+                state.deleting.contains(path)
+            };
+            if !deleting {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                // Отправитель жив, пока жива зона (Arc у вызывающего);
+                // ошибка невозможна, но не крутимся вхолостую.
+                return;
+            }
+        }
     }
 
     /// Фоновый loader зоны: один порционный обход, запускается из
@@ -2496,6 +2605,11 @@ impl CacheZone {
 
     pub(super) fn lookup_hot(&self, path: &Path, want_body: bool) -> Option<Found> {
         let mut state = lock(&self.state);
+        // Путь уже снят manager'ом и ожидает удаления файла: hot-копия
+        // (если гонка успела её оставить) не должна отдаваться.
+        if state.deleting.contains(path) {
+            return None;
+        }
         if let Some(inactive) = self.inactive {
             let expired = state
                 .hot
@@ -2565,6 +2679,14 @@ impl CacheZone {
         }
         self.ensure_index().await;
         let observed = self.entry_generation(&path);
+        // Путь в `deleting`: запись уже снята с индекса manager'ом и файл
+        // вот-вот будет удалён — для запроса это MISS. Проверяем после
+        // снятия `observed`: если manager успел снять запись между этими
+        // двумя действиями, `observed` ещё старого поколения и
+        // `note_disk_hit` не воскресит запись (observed.is_some()).
+        if lock(&self.state).deleting.contains(&path) {
+            return None;
+        }
         let file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(_) => {
@@ -2751,6 +2873,9 @@ impl CacheZone {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err("io");
         }
+        // Manager мог снять старую запись того же пути и ещё удалять файл:
+        // публикуем новую только после снятия отметки `deleting`.
+        self.wait_until_publishable(&path).await;
         if publish_entry(&tmp, &path).await.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err("io");
@@ -2840,6 +2965,8 @@ impl CacheZone {
             }
         }
         state.pending = state.pending.saturating_add(size);
+        // С этого момента и до commit/Drop путь защищён от manager-вытеснения.
+        state.begin_writing(dest);
         StoreTicket {
             zone: Arc::clone(self),
             path: dest.to_path_buf(),
@@ -2884,6 +3011,11 @@ impl CacheZone {
     ) {
         let mut state = lock(&self.state);
         state.disk_hits = state.disk_hits.saturating_add(1);
+        // Пока manager удаляет файл этого пути, успешный lookup по уже
+        // открытому handle не должен воскрешать запись в индексе.
+        if state.deleting.contains(path) {
+            return;
+        }
         let next = state.next_generation.wrapping_add(1);
         let expire_at = self.expire_deadline(Instant::now());
         match state.entries.get_mut(path) {
@@ -3024,6 +3156,7 @@ impl StoreTicket {
     pub(super) fn commit(mut self, modified: SystemTime) -> Vec<PathBuf> {
         let mut state = lock(&self.zone.state);
         state.pending = state.pending.saturating_sub(self.size);
+        state.end_writing(&self.path);
         state.next_generation = state.next_generation.wrapping_add(1);
         let generation = state.next_generation;
         let expire_at = self.zone.expire_deadline(Instant::now());
@@ -3077,6 +3210,7 @@ impl Drop for StoreTicket {
         }
         let mut state = lock(&self.zone.state);
         state.pending = state.pending.saturating_sub(self.size);
+        state.end_writing(&self.path);
     }
 }
 
