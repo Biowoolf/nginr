@@ -86,6 +86,7 @@ pub(super) async fn drive(
                         handshake
                             .set_str("alpn", crate::tls::alpn_name(connection.alpn_protocol()));
                     }
+                    let tls_context = handshake.context();
                     handshake.finish_with("complete");
                     let chosen = stream
                         .get_ref()
@@ -107,6 +108,7 @@ pub(super) async fn drive(
                                     local,
                                 },
                                 &http2,
+                                Some(tls_context.clone()),
                             )
                             .await;
                         }
@@ -123,6 +125,7 @@ pub(super) async fn drive(
                                     live: Arc::clone(&live),
                                     local,
                                 },
+                                Some(tls_context.clone()),
                             )
                             .await;
                         }
@@ -139,6 +142,7 @@ pub(super) async fn drive(
                                     live: Arc::clone(&live),
                                     local,
                                 },
+                                Some(tls_context),
                             )
                             .await;
                         }
@@ -178,6 +182,7 @@ pub(super) async fn drive(
                             local,
                         },
                         &http2,
+                        None,
                     )
                     .await;
                 }
@@ -194,6 +199,7 @@ pub(super) async fn drive(
                             live: Arc::clone(&live),
                             local,
                         },
+                        None,
                     )
                     .await;
                 }
@@ -215,6 +221,7 @@ pub(super) async fn drive(
                 live,
                 local,
             },
+            None,
         )
         .await;
     };

@@ -114,8 +114,19 @@ pub(super) async fn drive_quic(
             return;
         }
     };
+    let tls_context = handshake.context();
     handshake.finish_with("complete");
-    http::serve_h3(connection, peer, &config, &sites, shutdown, live, local).await;
+    http::serve_h3(
+        connection,
+        peer,
+        &config,
+        &sites,
+        shutdown,
+        live,
+        local,
+        Some(tls_context),
+    )
+    .await;
 }
 
 pub(super) fn close_quic(doors: &[Door]) {

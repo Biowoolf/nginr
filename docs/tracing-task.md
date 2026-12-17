@@ -109,7 +109,7 @@ HTTP/3 проходит тот же путь `http.request` и access log с `tr
 ## 8. Известные ограничения
 
 - Нет vendor-merge для `tracestate`, baggage не декодируется; действуют строгие лимиты `tracestate` 512 байт/32 участника и `baggage` 4096 байт/180 участников. `trace_state` в OTLP не кодируется; state не попадает в атрибуты и логи.
-- Входящий `tls.handshake` — отдельный корневой спан; HTTP-запросы на этом TLS-соединении не являются его дочерними спанами и не разделяют с ним один trace.
+- Входящий `tls.handshake` по-прежнему отдельный спан. HTTP/1, HTTP/2 и HTTP/3 на этом соединении берут его `trace_id`, а `parent_span_id` запроса указывает на рукопожатие, если у запроса нет своего `traceparent`. Имя сертификата и ключ в атрибуты не пишутся. Рукопожатия stream и почты с HTTP не связаны.
 - `app.response_headers`/`app.response_body` — приближённые границы чтения по протоколу, а не точные socket-level фазы; `response.bytes` — payload (после заголовков протокола/HTTP/CGI), а не полный проводной объём ответа; `request.bytes` — полный исходящий app-запрос.
 - Для multi-zone `access.limit_conn`/`access.limit_req` пишут только `limit.zones`; `limit.active`, `limit.rate` и `limit.key_kind` выводятся только для одной зоны. `limit.active` — число слотов без раскрытия ключа/IP.
 - `stream.udp.worker` — агрегатный корневой спан: он завершается только при остановке worker-а, а не по каждой датаграмме; разбивки по UDP-клиентам нет.

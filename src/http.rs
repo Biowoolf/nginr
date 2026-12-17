@@ -73,6 +73,7 @@ pub async fn serve_connection<IO>(
     sites: &[Site],
     shutdown: CancellationToken,
     transport: Transport,
+    tls_parent: Option<trace::TraceContext>,
 ) where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -115,6 +116,7 @@ pub async fn serve_connection<IO>(
         let alt_svc = alt_svc.clone();
         let live = Arc::clone(&live);
         let connection_proxy = connection_proxy;
+        let tls_parent = tls_parent.clone();
         async move {
             let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
             let request_id = live.request();
@@ -139,6 +141,7 @@ pub async fn serve_connection<IO>(
                     h2_idle_ms: 0,
                     alt_svc,
                     live: &live,
+                    tls_parent,
                 },
             );
             let response = match connection_proxy {
@@ -170,6 +173,7 @@ pub async fn serve_h2<IO>(
     shutdown: CancellationToken,
     transport: Transport,
     http2: &Http2,
+    tls_parent: Option<trace::TraceContext>,
 ) where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -215,6 +219,7 @@ pub async fn serve_h2<IO>(
         let alt_svc = alt_svc.clone();
         let live = Arc::clone(&live);
         let connection_proxy = connection_proxy;
+        let tls_parent = tls_parent.clone();
         async move {
             let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
             let request_id = live.request();
@@ -243,6 +248,7 @@ pub async fn serve_h2<IO>(
                         h2_idle_ms,
                         alt_svc,
                         live: &live,
+                        tls_parent,
                     },
                 )
                 .await
@@ -375,6 +381,7 @@ pub(crate) async fn serve_h3(
     shutdown: CancellationToken,
     live: Arc<extra::Live>,
     local: SocketAddr,
+    tls_parent: Option<trace::TraceContext>,
 ) {
     let mut h3 = match h3::server::Connection::new(h3_quinn::Connection::new(connection)).await {
         Ok(conn) => conn,
@@ -393,6 +400,7 @@ pub(crate) async fn serve_h3(
                         let config = config.clone();
                         let sites = sites.to_vec();
                         let live = Arc::clone(&live);
+                        let tls_parent = tls_parent.clone();
                         tasks.spawn(async move {
                             let Ok((request, stream)) = resolver.resolve_request().await else {
                                 return;
@@ -457,9 +465,17 @@ pub(crate) async fn serve_h3(
                             let Some(stream) = slot.lock().await.take() else {
                                 return;
                             };
-                            let response =
-                                answer_h3(request, body, peer, &config, &sites, &live, local)
-                                    .await;
+                            let response = answer_h3(
+                                request,
+                                body,
+                                peer,
+                                &config,
+                                &sites,
+                                &live,
+                                local,
+                                tls_parent,
+                            )
+                            .await;
                             let _ = write_h3(stream, response).await;
                         });
                     }
@@ -490,6 +506,7 @@ async fn answer_h3(
     sites: &[Site],
     live: &extra::Live,
     local: SocketAddr,
+    tls_parent: Option<trace::TraceContext>,
 ) -> Response<AccessBody> {
     let request_id = live.request();
     let root = start_http_root(
@@ -498,6 +515,7 @@ async fn answer_h3(
         peer,
         true,
         protocol_version(Version::HTTP_3),
+        tls_parent,
     );
     let context = root.context();
     let error_log = reply_for(request.headers(), sites, request.uri().path()).error_log;
@@ -856,6 +874,31 @@ fn safe_server_name(host: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
 }
 
+fn choose_http_parent(
+    incoming: Option<trace::TraceContext>,
+    tls_parent: Option<trace::TraceContext>,
+) -> Option<trace::TraceContext> {
+    if let Some(parent) = incoming {
+        return Some(parent);
+    }
+    tls_parent.filter(|parent| parent.trace_id != [0; 16])
+}
+
+fn http_root_parent(
+    headers: &HeaderMap,
+    tls_parent: Option<trace::TraceContext>,
+) -> (Option<trace::TraceContext>, trace::RemoteState) {
+    if let Some(parent) = incoming_parent(headers) {
+        // tracestate/baggage разбираем только при валидном traceparent и только
+        // при включённой трассировке (incoming_parent уже проверил enabled()).
+        return (Some(parent), incoming_state(headers));
+    }
+    (
+        choose_http_parent(None, tls_parent),
+        trace::RemoteState::default(),
+    )
+}
+
 /// Root HTTP-запроса: создаётся до любого route/static/ACME-кода и живёт в
 /// `AccessFields` до фактического завершения тела. При выключенной трассировке
 /// возвращается no-op Span.
@@ -865,15 +908,9 @@ fn start_http_root<B>(
     peer: SocketAddr,
     https: bool,
     protocol: &'static str,
+    tls_parent: Option<trace::TraceContext>,
 ) -> trace::Span {
-    let parent = incoming_parent(request.headers());
-    // tracestate/baggage разбираем только при валидном traceparent и только
-    // при включённой трассировке (incoming_parent уже проверил enabled()).
-    let remote = if parent.is_some() {
-        incoming_state(request.headers())
-    } else {
-        trace::RemoteState::default()
-    };
+    let (parent, remote) = http_root_parent(request.headers(), tls_parent);
     let mut root = trace::start_root_with_remote("http.request", request_id, parent, remote);
     if !root.is_recording() {
         return root;
@@ -1371,6 +1408,7 @@ struct Call<'a> {
     h2_idle_ms: u64,
     alt_svc: Option<header::HeaderValue>,
     live: &'a extra::Live,
+    tls_parent: Option<trace::TraceContext>,
 }
 
 async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody> {
@@ -1380,6 +1418,7 @@ async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody
         call.peer,
         call.https,
         protocol_version(request.version()),
+        call.tls_parent.clone(),
     );
     let context = root.context();
     let error_log = reply_for(request.headers(), call.sites, request.uri().path()).error_log;
@@ -1415,6 +1454,7 @@ async fn handle_inner(
         h2_idle_ms,
         alt_svc,
         live,
+        tls_parent: _,
     } = call;
     let started = Instant::now();
     let method = request.method().clone();
@@ -8650,6 +8690,58 @@ mod tests {
             headers.insert("traceparent", header::HeaderValue::from_static(value));
             assert!(parse_incoming_parent(&headers).is_none(), "{value}");
         }
+    }
+
+    #[test]
+    fn http_request_span_uses_tls_parent_unless_traceparent() {
+        let (handshake, _capture) =
+            trace::build_test_root("tls.handshake", 0, None, true, 1_000, 8);
+        let tls_parent = handshake.context();
+        handshake.finish_with("complete");
+        assert_ne!(tls_parent.trace_id, [0; 16]);
+
+        let linked = http_request_context(None, Some(tls_parent.clone()));
+        assert_eq!(linked.trace_id, tls_parent.trace_id);
+        assert_eq!(linked.parent_span_id, Some(tls_parent.span_id));
+
+        let mut traced = Request::builder().uri("/").body(()).unwrap();
+        traced.headers_mut().insert(
+            "traceparent",
+            header::HeaderValue::from_static(
+                "00-11111111111111111111111111111111-2222222222222222-01",
+            ),
+        );
+        let incoming = parse_incoming_parent(traced.headers()).unwrap();
+        let linked = http_request_context(Some(incoming.clone()), Some(tls_parent.clone()));
+        assert_eq!(linked.trace_id, incoming.trace_id);
+        assert_eq!(linked.parent_span_id, Some(incoming.span_id));
+        assert_ne!(linked.trace_id, tls_parent.trace_id);
+
+        let zero = trace::TraceContext::disabled();
+        assert_eq!(zero.trace_id, [0; 16]);
+        let linked = http_request_context(None, Some(zero));
+        assert_ne!(linked.trace_id, [0; 16]);
+        assert!(linked.parent_span_id.is_none());
+    }
+
+    /// Пока сбор выключен, `start_root_with_remote` не выдаёт идентификаторы.
+    /// Выбор родителя проверяется через `choose_http_parent`, а связь
+    /// идентификаторов — тем же `build_test_root_remote`, что пишет корень.
+    fn http_request_context(
+        incoming: Option<trace::TraceContext>,
+        tls_parent: Option<trace::TraceContext>,
+    ) -> trace::TraceContext {
+        let parent = choose_http_parent(incoming, tls_parent);
+        let (span, _capture) = trace::build_test_root_remote(
+            "http.request",
+            1,
+            parent,
+            trace::RemoteState::default(),
+            true,
+            1_000,
+            8,
+        );
+        span.context()
     }
 
     #[test]
