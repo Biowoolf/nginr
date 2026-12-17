@@ -287,6 +287,85 @@ pub async fn serve_h2<IO>(
     }
 }
 
+/// Обрыв чтения тела HTTP/3 до маршрутизации. Апстрим при этом не открывается.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum H3BodyFail {
+    Limit,
+    Timeout,
+    Closed,
+}
+
+/// Собрать тело из уже полученных чанков. `Ok(None)` — конец потока.
+fn absorb_h3_body(
+    chunks: &[Result<Option<&[u8]>, ()>],
+    declared: Option<u64>,
+    max: u64,
+) -> Result<Vec<u8>, H3BodyFail> {
+    if matches!(declared, Some(declared) if declared > max) {
+        return Err(H3BodyFail::Limit);
+    }
+    let mut body = Vec::new();
+    for chunk in chunks {
+        match chunk {
+            Err(()) => return Err(H3BodyFail::Closed),
+            Ok(None) => {
+                if matches!(declared, Some(declared) if declared != body.len() as u64) {
+                    return Err(H3BodyFail::Closed);
+                }
+                return Ok(body);
+            }
+            Ok(Some(chunk)) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let next = (body.len() as u64).saturating_add(chunk.len() as u64);
+                if next > max {
+                    return Err(H3BodyFail::Limit);
+                }
+                body.extend_from_slice(chunk);
+            }
+        }
+    }
+    Err(H3BodyFail::Closed)
+}
+
+/// Дочитать тело HTTP/3. Лимит и таймаут срабатывают на очередном чанке, не после полного чтения.
+async fn read_h3_request_body<F, Fut>(
+    mut recv: F,
+    declared: Option<u64>,
+    max: u64,
+    read_timeout: Duration,
+) -> Result<Bytes, H3BodyFail>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<Bytes>, ()>>,
+{
+    if matches!(declared, Some(declared) if declared > max) {
+        return Err(H3BodyFail::Limit);
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout(read_timeout, recv()).await {
+            Err(_) => return Err(H3BodyFail::Timeout),
+            Ok(Err(())) => return Err(H3BodyFail::Closed),
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let next = (body.len() as u64).saturating_add(chunk.len() as u64);
+        if next > max {
+            return Err(H3BodyFail::Limit);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if matches!(declared, Some(declared) if declared != body.len() as u64) {
+        return Err(H3BodyFail::Closed);
+    }
+    Ok(Bytes::from(body))
+}
+
 /// Одно соединение QUIC: файлы того же сайта и того же корня, затем `reply::polish`.
 pub(crate) async fn serve_h3(
     connection: quinn::Connection,
@@ -318,8 +397,69 @@ pub(crate) async fn serve_h3(
                             let Ok((request, stream)) = resolver.resolve_request().await else {
                                 return;
                             };
+                            let declared = match content_length(request.headers()) {
+                                Err(()) => {
+                                    let _ = write_h3(
+                                        stream,
+                                        h3_error_response(StatusCode::BAD_REQUEST),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Ok(declared) => declared,
+                            };
+                            // Поток живёт в слоте, чтобы recv был 'static: read_h3_request_body
+                            // принимает FnMut() -> Fut без привязки Fut к заимствованию потока.
+                            let slot = Arc::new(tokio::sync::Mutex::new(Some(stream)));
+                            let reading = Arc::clone(&slot);
+                            // HTTP/3 всегда дочитывает тело до прокси; proxy_request_buffering off на HTTP/3 не стримит.
+                            let read = read_h3_request_body(
+                                move || {
+                                    let reading = Arc::clone(&reading);
+                                    async move {
+                                        let mut guard = reading.lock().await;
+                                        let Some(stream) = guard.as_mut() else {
+                                            return Err(());
+                                        };
+                                        match stream.recv_data().await {
+                                            Ok(None) => Ok(None),
+                                            Ok(Some(mut data)) => {
+                                                let len = bytes::Buf::remaining(&data);
+                                                Ok(Some(bytes::Buf::copy_to_bytes(
+                                                    &mut data, len,
+                                                )))
+                                            }
+                                            Err(_) => Err(()),
+                                        }
+                                    }
+                                },
+                                declared,
+                                config.max_body_bytes,
+                                config.read_timeout,
+                            );
+                            let body = match read.await {
+                                Ok(body) => body,
+                                Err(fail) => {
+                                    let status = match fail {
+                                        H3BodyFail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+                                        H3BodyFail::Timeout => StatusCode::REQUEST_TIMEOUT,
+                                        H3BodyFail::Closed => StatusCode::BAD_REQUEST,
+                                    };
+                                    let Some(stream) = slot.lock().await.take() else {
+                                        return;
+                                    };
+                                    if write_h3(stream, h3_error_response(status)).await.is_err() {
+                                        return;
+                                    }
+                                    return;
+                                }
+                            };
+                            let Some(stream) = slot.lock().await.take() else {
+                                return;
+                            };
                             let response =
-                                answer_h3(request, peer, &config, &sites, &live, local).await;
+                                answer_h3(request, body, peer, &config, &sites, &live, local)
+                                    .await;
                             let _ = write_h3(stream, response).await;
                         });
                     }
@@ -344,6 +484,7 @@ pub(crate) async fn serve_h3(
 
 async fn answer_h3(
     request: Request<()>,
+    body: Bytes,
     peer: SocketAddr,
     config: &Config,
     sites: &[Site],
@@ -364,7 +505,7 @@ async fn answer_h3(
         context,
         crate::config::with_request_error_log(
             error_log,
-            answer_h3_inner(request, request_id, peer, local, config, sites, live),
+            answer_h3_inner(request, body, request_id, peer, local, config, sites, live),
         ),
     )
     .await;
@@ -374,6 +515,7 @@ async fn answer_h3(
 
 async fn answer_h3_inner(
     mut request: Request<()>,
+    body: Bytes,
     request_id: u64,
     peer: SocketAddr,
     local: SocketAddr,
@@ -466,6 +608,7 @@ async fn answer_h3_inner(
                             https: true,
                             http_vars: &config.http_vars,
                             files_only: true,
+                            h3_body: body,
                             live,
                         },
                     )
@@ -1172,6 +1315,21 @@ where
     Ok(())
 }
 
+fn h3_error_response(status: StatusCode) -> Response<AccessBody> {
+    let response = text_response(status);
+    let expected_len = content_length(response.headers()).ok().flatten();
+    let (parts, body) = response.into_parts();
+    let body = AccessBody {
+        inner: body,
+        fields: None,
+        stats: AccessStats::default(),
+        expected_len,
+        drop_is_complete: false,
+        mode: AccessMode::H3,
+    };
+    Response::from_parts(parts, body)
+}
+
 fn h3_parts<B>(response: Response<B>) -> (Response<()>, B) {
     let (mut parts, body) = response.into_parts();
     parts.headers.retain(|name, _| {
@@ -1381,6 +1539,7 @@ async fn handle_inner(
                         https,
                         http_vars,
                         files_only: false,
+                        h3_body: Bytes::new(),
                         live,
                     },
                 )
@@ -2095,6 +2254,7 @@ struct Scope<'a> {
     https: bool,
     http_vars: &'a HttpVars,
     files_only: bool,
+    h3_body: Bytes,
     live: &'a extra::Live,
 }
 
@@ -2123,6 +2283,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         https,
         http_vars,
         files_only,
+        h3_body,
         live,
     } = scope;
     if sites.is_empty() {
@@ -2506,7 +2667,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         }
         let target_uri = req.uri.clone();
         if let Some(proxy) = &location.proxy {
-            if files_only {
+            if files_only && version != Version::HTTP_3 {
                 return finish(
                     text_response(StatusCode::NOT_IMPLEMENTED),
                     reply,
@@ -2516,6 +2677,189 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                 );
             }
             let Some(request) = carried.take() else {
+                if version == Version::HTTP_3 {
+                    // CONNECT на H1 уходит в apps::connect и требует Request<Incoming>
+                    // вместе с upgrade. На HTTP/3 апгрейд не создаём.
+                    if ask.method == Method::CONNECT {
+                        return finish(method_not_allowed(), reply, true, guard, &req);
+                    }
+                    let resolved_proxy;
+                    let proxy: &crate::proxy::Proxy =
+                        match resolve_proxy_request(proxy, &mut req, true) {
+                            Ok(Some(resolved)) => {
+                                resolved_proxy = resolved;
+                                &resolved_proxy
+                            }
+                            Ok(None) => proxy,
+                            Err(()) => {
+                                return finish(
+                                    text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                                    reply,
+                                    false,
+                                    guard,
+                                    &req,
+                                )
+                            }
+                        };
+                    let authorized = ask.headers.contains_key(header::AUTHORIZATION);
+                    let cache_key = if authorized {
+                        None
+                    } else {
+                        proxy_cache_key(proxy, &mut req)
+                    };
+                    let (cache_bypass, cache_no_cache) = if authorized || proxy.cache.is_none() {
+                        (false, false)
+                    } else {
+                        req.bind("proxy_host", proxy.host_label.clone());
+                        (
+                            cache_predicate(proxy, &proxy.cache_bypass, &mut req),
+                            cache_predicate(proxy, &proxy.cache_no_cache, &mut req),
+                        )
+                    };
+                    let mirror = mirror_dest(proxy, &site.locations, &mut req, authorized);
+                    req.bind("proxy_host", proxy.host_label.clone());
+                    let ctx = crate::proxy::Ctx {
+                        peer: SocketAddr::new(client, client_port),
+                        max_body,
+                        max_header,
+                        client_body: reply.client_body.clone(),
+                        cache_key,
+                        mirror_hop: false,
+                        slice: location.reply.slice,
+                        cache_bypass,
+                        cache_no_cache,
+                        https,
+                        server_name: req.server_name.clone(),
+                        server_addr: local.ip().to_string(),
+                        server_port: local.port(),
+                        request_id: format!("{request_id:016x}"),
+                        cache_refresh: false,
+                    };
+                    // Тот же URI, что H1 получает через retarget: декодированный
+                    // путь после rewrite и исходные аргументы.
+                    let path_and_query = if req.args.is_empty() {
+                        target_uri.clone()
+                    } else {
+                        format!("{target_uri}?{}", req.args)
+                    };
+                    // Закрытие QUIC вызывает tasks.abort_all() и роняет future
+                    // маршрута до заголовков апстрима. С директивой обмен живёт
+                    // в своей задаче и дочитывает ответ, если получателя уже нет.
+                    let mut response = if proxy.ignore_client_abort {
+                        let kind = location.kind.clone();
+                        let forward_proxy = proxy.clone();
+                        let method = ask.method.clone();
+                        let headers = ask.headers.clone();
+                        let body = h3_body.clone();
+                        let target = target_uri.clone();
+                        let trace_context = crate::trace::current();
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        tokio::spawn(async move {
+                            let forward = async move {
+                                crate::proxy::forward_buffered(
+                                    method,
+                                    Version::HTTP_3,
+                                    &path_and_query,
+                                    headers,
+                                    body,
+                                    &kind,
+                                    &forward_proxy,
+                                    mirror,
+                                    ctx,
+                                    &target,
+                                )
+                                .await
+                            };
+                            let response = match trace_context {
+                                Some(context) => crate::trace::in_context(context, forward).await,
+                                None => forward.await,
+                            };
+                            if let Err(response) = tx.send(response) {
+                                let mut body = response.into_body();
+                                while let Some(frame) = body.frame().await {
+                                    if frame.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        match rx.await {
+                            Ok(response) => response,
+                            Err(_) => {
+                                return finish(
+                                    text_response(StatusCode::INTERNAL_SERVER_ERROR),
+                                    reply,
+                                    false,
+                                    guard,
+                                    &req,
+                                )
+                            }
+                        }
+                    } else {
+                        crate::proxy::forward_buffered(
+                            ask.method.clone(),
+                            Version::HTTP_3,
+                            &path_and_query,
+                            ask.headers.clone(),
+                            h3_body.clone(),
+                            &location.kind,
+                            proxy,
+                            mirror,
+                            ctx,
+                            &target_uri,
+                        )
+                        .await
+                    };
+                    if !deferred_headers.is_empty() {
+                        let status = response
+                            .extensions()
+                            .get::<crate::proxy::CacheStatus>()
+                            .map(|status| status.as_str())
+                            .unwrap_or("");
+                        req.bind("upstream_cache_status", status.to_string());
+                        finish_deferred_headers(&mut reply, &deferred_headers, &mut req);
+                    }
+                    if proxy.force_ranges {
+                        response = crate::proxy::force_ranges_response(
+                            response,
+                            &ask.headers,
+                            reply.max_ranges,
+                        );
+                    }
+                    if proxy.intercept_errors {
+                        let status = response.status();
+                        if status.as_u16() >= 300 {
+                            if let Some(files) = &location.files {
+                                if files.error_page.contains_key(&status.as_u16()) {
+                                    let head = ask.method == Method::HEAD;
+                                    let mut page = error_response(
+                                        files,
+                                        status,
+                                        head,
+                                        &reply,
+                                        &ask.headers,
+                                    )
+                                    .await;
+                                    if status == StatusCode::UNAUTHORIZED {
+                                        for value in
+                                            response.headers().get_all(header::WWW_AUTHENTICATE)
+                                        {
+                                            page.headers_mut().append(
+                                                header::WWW_AUTHENTICATE,
+                                                value.clone(),
+                                            );
+                                        }
+                                    }
+                                    return finish(page, reply, false, guard, &req);
+                                }
+                            }
+                        }
+                    }
+                    if proxy.ignore_client_abort {
+                        response = crate::proxy::ignore_client_abort_response(response);
+                    }
+                    return finish(response, reply, true, guard, &req);
+                }
                 return finish(
                     text_response(StatusCode::NOT_IMPLEMENTED),
                     reply,
@@ -11647,8 +11991,17 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
         let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let request = Request::builder().method(method).uri(uri).body(()).unwrap();
-        let (response, _fields) =
-            answer_h3_inner(request, 7, peer, local, config, &config.sites, &live).await;
+        let (response, _fields) = answer_h3_inner(
+            request,
+            Bytes::new(),
+            7,
+            peer,
+            local,
+            config,
+            &config.sites,
+            &live,
+        )
+        .await;
         let status = response.status();
         let body = response
             .into_body()
@@ -13409,8 +13762,17 @@ mod tests {
             builder = builder.header(*name, *value);
         }
         let request = builder.body(()).unwrap();
-        let (response, _fields) =
-            answer_h3_inner(request, 7, peer, local, config, &config.sites, &live).await;
+        let (response, _fields) = answer_h3_inner(
+            request,
+            Bytes::new(),
+            7,
+            peer,
+            local,
+            config,
+            &config.sites,
+            &live,
+        )
+        .await;
         let status = response.status();
         let headers = response.headers().clone();
         let body = response
@@ -14967,5 +15329,341 @@ mod tests {
         shutdown.cancel();
         serve.await.unwrap();
         upstream_task.await.unwrap();
+    }
+
+    #[test]
+    fn absorb_h3_body_joins_chunks_and_rejects_limits_and_short_reads() {
+        let chunks = [
+            Ok(Some(&b"ab"[..])),
+            Ok(Some(&b"c"[..])),
+            Ok(None),
+        ];
+        assert_eq!(
+            absorb_h3_body(&chunks, None, 10).unwrap(),
+            b"abc".to_vec()
+        );
+        assert_eq!(
+            absorb_h3_body(&[Ok(Some(&b"abcde"[..]))], None, 4),
+            Err(H3BodyFail::Limit)
+        );
+        assert_eq!(
+            absorb_h3_body(&[Ok(Some(&b"abcd"[..]))], Some(9), 4),
+            Err(H3BodyFail::Limit)
+        );
+        assert_eq!(
+            absorb_h3_body(&[Err(())], None, 10),
+            Err(H3BodyFail::Closed)
+        );
+        assert_eq!(
+            absorb_h3_body(&[Ok(Some(&b"a"[..])), Ok(None)], Some(2), 10),
+            Err(H3BodyFail::Closed)
+        );
+        assert_eq!(absorb_h3_body(&[Ok(None)], None, 10).unwrap(), Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn read_h3_request_body_times_out_when_recv_never_completes() {
+        let result = read_h3_request_body(
+            || std::future::pending(),
+            None,
+            10,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(result, Err(H3BodyFail::Timeout));
+    }
+
+    #[tokio::test]
+    async fn http3_buffered_proxy_forwards_body_and_keeps_grpc_unimplemented() {
+        use http_body_util::BodyExt as _;
+        use std::sync::atomic::AtomicBool;
+
+        async fn read_upstream(sock: &mut tokio::net::TcpStream) -> (String, String, Vec<u8>) {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end - 4]).to_string();
+            let mut content_length = 0usize;
+            for line in head.split("\r\n").skip(1) {
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < content_length {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(content_length);
+            let request_line = head.split("\r\n").next().unwrap_or("");
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            (method, path, body)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let item = read_upstream(&mut sock).await;
+                recorded.lock().unwrap().push(item);
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        location / {{ proxy_pass http://127.0.0.1:{port}; }}
+                        location /grpc {{ grpc_pass grpc://127.0.0.1:{port}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let live = extra::Live::new();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(header::CONTENT_LENGTH, "2")
+            .body(())
+            .unwrap();
+        let (response, _) = answer_h3_inner(
+            post,
+            Bytes::from_static(b"hi"),
+            7,
+            peer,
+            local,
+            &config,
+            &config.sites,
+            &live,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let post_body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(post_body.as_ref(), b"ok");
+
+        let get = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .body(())
+            .unwrap();
+        let (response, _) = answer_h3_inner(
+            get,
+            Bytes::new(),
+            7,
+            peer,
+            local,
+            &config,
+            &config.sites,
+            &live,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "POST");
+        assert_eq!(got[0].1, "/");
+        assert_eq!(got[0].2, b"hi");
+        assert_eq!(got[1].0, "GET");
+        assert_eq!(got[1].2, b"");
+
+        let limited = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let limited_port = limited.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&accepted);
+        let accept = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(200), limited.accept())
+                .await
+                .is_ok()
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        let limit_dir = tempfile::tempdir().unwrap();
+        let limit_conf = limit_dir.path().join("nginx.conf");
+        std::fs::write(
+            &limit_conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    client_max_body_size 4;
+                    server {{
+                        listen 127.0.0.1:0;
+                        location / {{ proxy_pass http://127.0.0.1:{limited_port}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let limited_config = crate::config::load(&limit_conf).unwrap();
+        let too_big = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(header::CONTENT_LENGTH, "5")
+            .body(())
+            .unwrap();
+        let (response, _) = answer_h3_inner(
+            too_big,
+            Bytes::from_static(b"hello"),
+            7,
+            peer,
+            local,
+            &limited_config,
+            &limited_config.sites,
+            &live,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        accept.await.unwrap();
+        assert!(!accepted.load(Ordering::Relaxed));
+
+        let grpc = Request::builder()
+            .method(Method::GET)
+            .uri("/grpc")
+            .body(())
+            .unwrap();
+        let (response, _) = answer_h3_inner(
+            grpc,
+            Bytes::new(),
+            7,
+            peer,
+            local,
+            &config,
+            &config.sites,
+            &live,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn http3_ignore_client_abort_drains_upstream_when_route_is_cancelled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = Arc::clone(&started);
+        let go = Arc::clone(&release);
+        let flag = Arc::clone(&wrote);
+        let upstream = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let mut got = Vec::new();
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            ready.notify_one();
+            go.notified().await;
+            let payload = vec![b'x'; 64 * 1024];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let exchange = async {
+                sock.write_all(head.as_bytes()).await?;
+                sock.write_all(&payload).await?;
+                let mut tmp = [0u8; 1];
+                let n = sock.read(&mut tmp).await?;
+                Ok::<usize, std::io::Error>(n)
+            };
+            if tokio::time::timeout(Duration::from_secs(2), exchange)
+                .await
+                .is_ok_and(|result| matches!(result, Ok(0)))
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        location / {{
+                            proxy_pass http://127.0.0.1:{port};
+                            proxy_ignore_client_abort on;
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let live = extra::Live::new();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header(header::CONTENT_LENGTH, "2")
+            .body(())
+            .unwrap();
+        let route = tokio::spawn(async move {
+            answer_h3_inner(
+                request,
+                Bytes::from_static(b"hi"),
+                7,
+                peer,
+                local,
+                &config,
+                &config.sites,
+                &live,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        route.abort();
+        release.notify_one();
+        upstream.await.unwrap();
+        assert!(
+            wrote.load(Ordering::Relaxed),
+            "апстрим должен дописать тело после отмены маршрута"
+        );
     }
 }

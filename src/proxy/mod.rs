@@ -453,6 +453,58 @@ pub async fn forward(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_buffered(
+    method: Method,
+    version: Version,
+    path_and_query: &str,
+    headers: HeaderMap,
+    body: Bytes,
+    kind: &LocationKind,
+    proxy: &Proxy,
+    mirror: Option<MirrorDest>,
+    ctx: Ctx,
+    decoded: &str,
+) -> Response<RespBody> {
+    if body.len() as u64 > ctx.max_body {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if let Ok(Some(len)) = content_length(&headers) {
+        if len > ctx.max_body {
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    let client_path = path_and_query.split('?').next().unwrap_or("/").to_string();
+    let query = path_and_query
+        .split_once('?')
+        .map(|(_, query)| query.to_string());
+    let empty = body.is_empty();
+    drive(
+        Drive {
+            method,
+            version,
+            headers,
+            query,
+            raw: path_and_query.to_string(),
+            client_path,
+            carry: None,
+            replay: if empty {
+                None
+            } else {
+                Some(Replay::Memory(body))
+            },
+            empty,
+            client_up: None,
+        },
+        kind,
+        proxy,
+        mirror,
+        ctx,
+        decoded,
+    )
+    .await
+}
+
 pub async fn forward_empty(
     method: Method,
     path_and_query: &str,
@@ -573,6 +625,8 @@ async fn drive_inner(
                         }
                         Err(FailKind::Reset) => return text_response(StatusCode::BAD_GATEWAY),
                     }
+                } else if let Some(Replay::Memory(bytes)) = &input.replay {
+                    bytes.clone()
                 } else {
                     Bytes::new()
                 }
