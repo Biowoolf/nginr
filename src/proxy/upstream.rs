@@ -232,14 +232,26 @@ pub(crate) enum HashKey {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Sticky {
-    pub(crate) name: String,
-    pub(crate) max_age: Option<u64>,
-    pub(crate) domain: Option<String>,
-    pub(crate) path: Option<String>,
-    pub(crate) httponly: bool,
-    pub(crate) secure: bool,
-    pub(crate) samesite: Option<String>,
+pub(crate) enum Sticky {
+    Cookie {
+        name: String,
+        max_age: Option<u64>,
+        domain: Option<String>,
+        path: Option<String>,
+        httponly: bool,
+        secure: bool,
+        samesite: Option<String>,
+    },
+    Route(RouteKey),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RouteKey {
+    RequestUri,
+    Uri,
+    RemoteAddr,
+    Arg(String),
+    Cookie(String),
 }
 
 #[derive(Debug)]
@@ -772,6 +784,7 @@ pub(super) struct Pick<'a> {
     pub(super) path: &'a str,
     pub(super) query: Option<&'a str>,
     pub(super) cookie: Option<&'a str>,
+    pub(super) route: Option<&'a str>,
 }
 
 pub(super) struct ConnGuard {
@@ -820,7 +833,7 @@ pub(super) fn select(
     tried: &[usize],
     key: &Pick<'_>,
 ) -> Option<usize> {
-    if let Some(index) = sticky_peer(group, inner, tried, key.cookie) {
+    if let Some(index) = sticky_peer(group, inner, tried, key) {
         return Some(index);
     }
     if let Some(index) = method_peer(group, inner, tried, false, key) {
@@ -882,25 +895,46 @@ pub(super) fn sticky_peer(
     group: &Group,
     inner: &mut Inner,
     tried: &[usize],
-    cookie: Option<&str>,
+    key: &Pick<'_>,
 ) -> Option<usize> {
-    group.sticky.as_ref()?;
-    let value = cookie?;
+    let sticky = group.sticky.as_ref()?;
     let now = Instant::now();
-    group.peers.iter().enumerate().find_map(|(index, peer)| {
-        if tried.contains(&index)
-            || peer.down
-            || peer.unix.is_some()
-            || peer.backup
-            || peer_id(peer) != value
-        {
-            return None;
+    match sticky {
+        Sticky::Cookie { .. } => {
+            let value = key.cookie?;
+            group.peers.iter().enumerate().find_map(|(index, peer)| {
+                if tried.contains(&index)
+                    || peer.down
+                    || peer.unix.is_some()
+                    || peer.backup
+                    || peer_id(peer) != value
+                {
+                    return None;
+                }
+                if !peer_available(&group.peers, inner, index, now) {
+                    return None;
+                }
+                Some(index)
+            })
         }
-        if !peer_available(&group.peers, inner, index, now) {
-            return None;
+        Sticky::Route(_) => {
+            let value = key.route.filter(|value| !value.is_empty())?;
+            group.peers.iter().enumerate().find_map(|(index, peer)| {
+                if tried.contains(&index)
+                    || peer.down
+                    || peer.unix.is_some()
+                    || peer.backup
+                    || peer.route.as_deref() != Some(value)
+                {
+                    return None;
+                }
+                if !peer_available(&group.peers, inner, index, now) {
+                    return None;
+                }
+                Some(index)
+            })
         }
-        Some(index)
-    })
+    }
 }
 
 pub(super) fn eligible(
@@ -1075,6 +1109,25 @@ pub(super) fn xorshift(state: &mut u64) -> u32 {
     (x >> 32) as u32
 }
 
+pub(super) fn route_material(
+    key: &RouteKey,
+    client: IpAddr,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> String {
+    match key {
+        RouteKey::RequestUri => match query {
+            Some(query) if !query.is_empty() => format!("{path}?{query}"),
+            _ => path.to_string(),
+        },
+        RouteKey::Uri => path.to_string(),
+        RouteKey::RemoteAddr => client.to_string(),
+        RouteKey::Arg(name) => query_arg(query, name).unwrap_or_default(),
+        RouteKey::Cookie(name) => cookie_value(headers, name).unwrap_or_default(),
+    }
+}
+
 pub(super) fn hash_material(key: &HashKey, pick: &Pick<'_>) -> String {
     match key {
         HashKey::RequestUri => match pick.query {
@@ -1148,28 +1201,39 @@ pub(super) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 pub(super) fn sticky_cookie(group: &Group, index: usize) -> Option<HeaderValue> {
-    let sticky = group.sticky.as_ref()?;
+    let Sticky::Cookie {
+        name,
+        max_age,
+        domain,
+        path,
+        httponly,
+        secure,
+        samesite,
+    } = group.sticky.as_ref()?
+    else {
+        return None;
+    };
     let peer = group.peers.get(index)?;
-    let mut text = format!("{}={}", sticky.name, peer_id(peer));
-    if let Some(path) = &sticky.path {
+    let mut text = format!("{}={}", name, peer_id(peer));
+    if let Some(path) = path {
         text.push_str("; Path=");
         text.push_str(path);
     }
-    if let Some(domain) = &sticky.domain {
+    if let Some(domain) = domain {
         text.push_str("; Domain=");
         text.push_str(domain);
     }
-    if let Some(max_age) = sticky.max_age {
+    if let Some(max_age) = max_age {
         text.push_str("; Max-Age=");
         text.push_str(&max_age.to_string());
     }
-    if sticky.httponly {
+    if *httponly {
         text.push_str("; HttpOnly");
     }
-    if sticky.secure {
+    if *secure {
         text.push_str("; Secure");
     }
-    if let Some(samesite) = &sticky.samesite {
+    if let Some(samesite) = samesite {
         text.push_str("; SameSite=");
         text.push_str(samesite);
     }

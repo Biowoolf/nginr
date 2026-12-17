@@ -28,7 +28,7 @@ use crate::mail::{
 use crate::otel::{OtelExporter, OtelGlobal, OtelLevel, OtelSpanAttr, TraceContextMode};
 use crate::proxy::{
     Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, HostTarget, MirrorTo, Peer, Proxy,
-    RandomTwo, SetHeader, Sticky, Target,
+    RandomTwo, RouteKey, SetHeader, Sticky, Target,
 };
 use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, StreamSet, StreamVarsCatalog, Virt};
 use crate::vars::{
@@ -6354,8 +6354,11 @@ fn parse_sticky(args: &[String], placed: &Placed) -> Result<Sticky, ConfigError>
     let Some(kind) = args.first() else {
         return Err(placed.invalid("sticky"));
     };
-    if kind == "route" || kind == "learn" {
-        return Err(placed.invalid("sticky route и learn ещё не принимаются"));
+    if kind == "learn" {
+        return Err(placed.invalid("sticky learn ещё не принимаются"));
+    }
+    if kind == "route" {
+        return parse_sticky_route(args, placed);
     }
     if kind != "cookie" {
         return Err(placed.invalid("sticky"));
@@ -6366,7 +6369,7 @@ fn parse_sticky(args: &[String], placed: &Placed) -> Result<Sticky, ConfigError>
     if !cookie_token(name) {
         return Err(placed.invalid("sticky cookie: имя"));
     }
-    let mut sticky = Sticky {
+    let mut sticky = Sticky::Cookie {
         name: name.clone(),
         max_age: None,
         domain: None,
@@ -6375,13 +6378,25 @@ fn parse_sticky(args: &[String], placed: &Placed) -> Result<Sticky, ConfigError>
         secure: false,
         samesite: None,
     };
+    let Sticky::Cookie {
+        max_age,
+        domain,
+        path,
+        httponly,
+        secure,
+        samesite,
+        ..
+    } = &mut sticky
+    else {
+        unreachable!("cookie branch");
+    };
     for arg in &args[2..] {
         if arg == "httponly" {
-            sticky.httponly = true;
+            *httponly = true;
             continue;
         }
         if arg == "secure" {
-            sticky.secure = true;
+            *secure = true;
             continue;
         }
         let Some((key, value)) = arg.split_once('=') else {
@@ -6397,12 +6412,12 @@ fn parse_sticky(args: &[String], placed: &Placed) -> Result<Sticky, ConfigError>
                 if secs == 0 || secs > 366 * 24 * 60 * 60 {
                     return Err(placed.invalid("sticky: expires"));
                 }
-                sticky.max_age = Some(secs);
+                *max_age = Some(secs);
             }
-            "domain" => sticky.domain = Some(value.to_string()),
-            "path" => sticky.path = Some(value.to_string()),
+            "domain" => *domain = Some(value.to_string()),
+            "path" => *path = Some(value.to_string()),
             "samesite" => {
-                sticky.samesite = Some(match value {
+                *samesite = Some(match value {
                     "strict" => "Strict".to_string(),
                     "lax" => "Lax".to_string(),
                     "none" => "None".to_string(),
@@ -6413,6 +6428,44 @@ fn parse_sticky(args: &[String], placed: &Placed) -> Result<Sticky, ConfigError>
         }
     }
     Ok(sticky)
+}
+
+fn parse_sticky_route(args: &[String], placed: &Placed) -> Result<Sticky, ConfigError> {
+    if args.len() != 2 {
+        return Err(placed.invalid("sticky route"));
+    }
+    let variable = args[1].as_str();
+    let key = match variable {
+        "$request_uri" => RouteKey::RequestUri,
+        "$uri" => RouteKey::Uri,
+        "$remote_addr" => RouteKey::RemoteAddr,
+        other if other.starts_with("$arg_") || other.starts_with("$cookie_") => {
+            let name = if let Some(name) = other.strip_prefix("$arg_") {
+                name
+            } else {
+                other.strip_prefix("$cookie_").unwrap_or("")
+            };
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(placed.invalid("sticky route"));
+            }
+            if other.starts_with("$arg_") {
+                RouteKey::Arg(name.to_string())
+            } else {
+                RouteKey::Cookie(name.to_string())
+            }
+        }
+        other if other.starts_with('$') => {
+            return Err(placed.invalid(
+                "sticky route: эта переменная ещё не принимается",
+            ));
+        }
+        _ => return Err(placed.invalid("sticky route")),
+    };
+    Ok(Sticky::Route(key))
 }
 
 fn cookie_token(text: &str) -> bool {

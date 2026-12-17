@@ -24,7 +24,7 @@ pub use upstream::{
     Target, DEFAULT_HIDE_HEADERS, IGNORE_CACHE_CONTROL, IGNORE_EXPIRES, IGNORE_SET_COOKIE,
     IGNORE_VARY, IGNORE_X_ACCEL_BUFFERING, IGNORE_X_ACCEL_EXPIRES,
 };
-pub(crate) use upstream::{Balance, DynamicPeer, HashKey, RandomTwo, Sticky};
+pub(crate) use upstream::{Balance, DynamicPeer, HashKey, RandomTwo, RouteKey, Sticky};
 
 use buffer::*;
 use cache::*;
@@ -915,15 +915,28 @@ async fn drive_inner(
                 }
             }
             Target::Group(group) => {
-                let cookie = group
-                    .sticky
-                    .as_ref()
-                    .and_then(|sticky| cookie_value(&input.headers, &sticky.name));
+                let (cookie, route) = match group.sticky.as_ref() {
+                    Some(Sticky::Cookie { name, .. }) => {
+                        (cookie_value(&input.headers, name), None)
+                    }
+                    Some(Sticky::Route(key)) => (
+                        None,
+                        Some(route_material(
+                            key,
+                            ctx.peer.ip(),
+                            &input.client_path,
+                            input.query.as_deref(),
+                            &input.headers,
+                        )),
+                    ),
+                    None => (None, None),
+                };
                 let key = Pick {
                     client: ctx.peer.ip(),
                     path: &input.client_path,
                     query: input.query.as_deref(),
                     cookie: cookie.as_deref(),
+                    route: route.as_deref(),
                 };
                 group.pick(&tried, &key).map(|guard| {
                     tried.push((guard.index, guard.addr));

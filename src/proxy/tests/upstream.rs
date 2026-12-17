@@ -484,10 +484,6 @@ fn rejects_unknown_balancer_and_a_second_method() {
             "upstream u { server 127.0.0.1:1; sticky learn name=x; }",
             "ещё не принимаются",
         ),
-        (
-            "upstream u { server 127.0.0.1:1; sticky route $route; }",
-            "ещё не принимаются",
-        ),
     ];
     for (extra, needle) in cases {
         let text = format!(
@@ -497,6 +493,125 @@ fn rejects_unknown_balancer_and_a_second_method() {
         let err = crate::config::load(&path).unwrap_err();
         assert!(err.to_string().contains(needle), "{extra} -> {err}");
     }
+}
+
+#[test]
+fn sticky_route_accepts_listed_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    for variable in [
+        "$arg_backend",
+        "$cookie_node",
+        "$uri",
+        "$request_uri",
+        "$remote_addr",
+    ] {
+        let text = format!(
+            "events {{ worker_connections 8; }} http {{ upstream u {{ server 127.0.0.1:1 route=a; sticky route {variable}; }} server {{ listen 127.0.0.1:9; location / {{ proxy_pass http://u; }} }} }}\n"
+        );
+        std::fs::write(&path, &text).unwrap();
+        crate::config::load(&path).unwrap();
+    }
+    for directive in ["sticky route $host", "sticky route $route"] {
+        let text = format!(
+            "events {{ worker_connections 8; }} http {{ upstream u {{ server 127.0.0.1:1 route=a; {directive}; }} server {{ listen 127.0.0.1:9; location / {{ proxy_pass http://u; }} }} }}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        let err = crate::config::load(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("ещё не принимается"),
+            "{directive} -> {err}"
+        );
+    }
+    for directive in [
+        "sticky route",
+        "sticky route $arg_",
+        "sticky route $cookie_",
+        "sticky route $arg_backend expires=1h",
+    ] {
+        let text = format!(
+            "events {{ worker_connections 8; }} http {{ upstream u {{ server 127.0.0.1:1 route=a; {directive}; }} server {{ listen 127.0.0.1:9; location / {{ proxy_pass http://u; }} }} }}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        let err = crate::config::load(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("sticky route"),
+            "{directive} -> {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sticky_route_arg_selects_the_named_peer() {
+    let left = Mock::serve(OK, false).await;
+    let right = Mock::serve(OK, false).await;
+    let block = format!(
+        "upstream u {{\nserver {} route=a;\nserver {} route=b;\nsticky route $arg_backend;\n}}",
+        left.addr, right.addr
+    );
+    let running = Running::boot(&conf(&block, "proxy_pass http://u;")).await;
+    let to_b = ask(
+        running.addr,
+        "GET /?backend=b HTTP/1.1\r\nHost: t\r\n\r\n",
+    )
+    .await;
+    let lower = to_b.to_ascii_lowercase();
+    assert!(lower.contains("200"), "{to_b}");
+    assert!(!lower.contains("set-cookie:"), "{to_b}");
+    assert_eq!(right.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(left.accepts.load(Ordering::SeqCst), 0);
+    let to_a = ask(
+        running.addr,
+        "GET /?backend=a HTTP/1.1\r\nHost: t\r\n\r\n",
+    )
+    .await;
+    assert!(to_a.contains("200"), "{to_a}");
+    assert_eq!(left.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    left.stop().await;
+    right.stop().await;
+}
+
+#[tokio::test]
+async fn sticky_route_cookie_selects_the_named_peer() {
+    let left = Mock::serve(OK, false).await;
+    let right = Mock::serve(OK, false).await;
+    let block = format!(
+        "upstream u {{\nserver {} route=a;\nserver {} route=b;\nsticky route $cookie_backend;\n}}",
+        left.addr, right.addr
+    );
+    let running = Running::boot(&conf(&block, "proxy_pass http://u;")).await;
+    let to_b = ask(
+        running.addr,
+        "GET / HTTP/1.1\r\nHost: t\r\nCookie: backend=b\r\n\r\n",
+    )
+    .await;
+    let lower = to_b.to_ascii_lowercase();
+    assert!(lower.contains("200"), "{to_b}");
+    assert!(!lower.contains("set-cookie:"), "{to_b}");
+    assert_eq!(right.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(left.accepts.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    left.stop().await;
+    right.stop().await;
+}
+
+#[tokio::test]
+async fn sticky_route_missing_value_still_proxies() {
+    let left = Mock::serve(OK, false).await;
+    let right = Mock::serve(OK, false).await;
+    let block = format!(
+        "upstream u {{\nserver {} route=a;\nserver {} route=b;\nsticky route $arg_backend;\n}}",
+        left.addr, right.addr
+    );
+    let running = Running::boot(&conf(&block, "proxy_pass http://u;")).await;
+    let response = ask(running.addr, "GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let lower = response.to_ascii_lowercase();
+    assert!(lower.contains("200"), "{response}");
+    assert!(!lower.contains("set-cookie:"), "{response}");
+    running.stop().await;
+    left.stop().await;
+    right.stop().await;
 }
 
 #[tokio::test]
