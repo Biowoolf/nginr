@@ -288,32 +288,30 @@ pub(super) async fn forward_udp(
     };
     let mut attempts = Vec::new();
     let mut binding = match bindings.remove(&peer) {
-        Some(existing) => {
-            match existing.socket.send(payload).await {
-                Ok(n) if n == payload.len() => {
-                    let started = Instant::now();
-                    attempts.push(UpstreamAttempt::connected(
-                        existing.upstream.clone(),
-                        started,
-                        Instant::now(),
-                    ));
-                    existing
-                }
-                _ => {
-                    let started = Instant::now();
-                    attempts.push(UpstreamAttempt::failed(
-                        existing.upstream,
-                        started,
-                        Instant::now(),
-                    ));
-                    let mut outcome = UdpOutcome::new(502, received);
-                    outcome.vars = Some(variables);
-                    outcome.logs = Some(virt.access_logs.clone());
-                    outcome.attempts = attempts;
-                    return outcome;
-                }
+        Some(existing) => match existing.socket.send(payload).await {
+            Ok(n) if n == payload.len() => {
+                let started = Instant::now();
+                attempts.push(UpstreamAttempt::connected(
+                    existing.upstream.clone(),
+                    started,
+                    Instant::now(),
+                ));
+                existing
             }
-        }
+            _ => {
+                let started = Instant::now();
+                attempts.push(UpstreamAttempt::failed(
+                    existing.upstream,
+                    started,
+                    Instant::now(),
+                ));
+                let mut outcome = UdpOutcome::new(502, received);
+                outcome.vars = Some(variables);
+                outcome.logs = Some(virt.access_logs.clone());
+                outcome.attempts = attempts;
+                return outcome;
+            }
+        },
         None => {
             let Some(upstream) = send_udp(
                 pass,

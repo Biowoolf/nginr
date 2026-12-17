@@ -6475,9 +6475,7 @@ fn parse_sticky_route(args: &[String], placed: &Placed) -> Result<Sticky, Config
             }
         }
         other if other.starts_with('$') => {
-            return Err(placed.invalid(
-                "sticky route: эта переменная ещё не принимается",
-            ));
+            return Err(placed.invalid("sticky route: эта переменная ещё не принимается"));
         }
         _ => return Err(placed.invalid("sticky route")),
     };
@@ -8171,13 +8169,15 @@ fn apply_app(
             draft.keep_conn_local = true;
             Ok(())
         }
-        "buffering" if family == "fastcgi" || family == "scgi" || family == "uwsgi" => app_flag_once(
-            &mut draft.buffering,
-            &mut draft.buffering_local,
-            name,
-            args,
-            placed,
-        ),
+        "buffering" if family == "fastcgi" || family == "scgi" || family == "uwsgi" => {
+            app_flag_once(
+                &mut draft.buffering,
+                &mut draft.buffering_local,
+                name,
+                args,
+                placed,
+            )
+        }
         "modifier1" | "modifier2" if family == "uwsgi" => {
             let local = if tail == "modifier1" {
                 &mut draft.modifier1_local

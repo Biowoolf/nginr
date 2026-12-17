@@ -2872,22 +2872,15 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                             if let Some(files) = &location.files {
                                 if files.error_page.contains_key(&status.as_u16()) {
                                     let head = ask.method == Method::HEAD;
-                                    let mut page = error_response(
-                                        files,
-                                        status,
-                                        head,
-                                        &reply,
-                                        &ask.headers,
-                                    )
-                                    .await;
+                                    let mut page =
+                                        error_response(files, status, head, &reply, &ask.headers)
+                                            .await;
                                     if status == StatusCode::UNAUTHORIZED {
                                         for value in
                                             response.headers().get_all(header::WWW_AUTHENTICATE)
                                         {
-                                            page.headers_mut().append(
-                                                header::WWW_AUTHENTICATE,
-                                                value.clone(),
-                                            );
+                                            page.headers_mut()
+                                                .append(header::WWW_AUTHENTICATE, value.clone());
                                         }
                                     }
                                     return finish(page, reply, false, guard, &req);
@@ -5872,9 +5865,7 @@ async fn transformed_file(
                 )
                 .await
             }
-            None => {
-                extra::transform_xml_blocking(dir, sheet, doc.clone(), params.to_vec()).await
-            }
+            None => extra::transform_xml_blocking(dir, sheet, doc.clone(), params.to_vec()).await,
         };
         match outcome {
             Ok(Ok(out)) => {
@@ -15425,15 +15416,8 @@ mod tests {
 
     #[test]
     fn absorb_h3_body_joins_chunks_and_rejects_limits_and_short_reads() {
-        let chunks = [
-            Ok(Some(&b"ab"[..])),
-            Ok(Some(&b"c"[..])),
-            Ok(None),
-        ];
-        assert_eq!(
-            absorb_h3_body(&chunks, None, 10).unwrap(),
-            b"abc".to_vec()
-        );
+        let chunks = [Ok(Some(&b"ab"[..])), Ok(Some(&b"c"[..])), Ok(None)];
+        assert_eq!(absorb_h3_body(&chunks, None, 10).unwrap(), b"abc".to_vec());
         assert_eq!(
             absorb_h3_body(&[Ok(Some(&b"abcde"[..]))], None, 4),
             Err(H3BodyFail::Limit)
@@ -15450,7 +15434,10 @@ mod tests {
             absorb_h3_body(&[Ok(Some(&b"a"[..])), Ok(None)], Some(2), 10),
             Err(H3BodyFail::Closed)
         );
-        assert_eq!(absorb_h3_body(&[Ok(None)], None, 10).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            absorb_h3_body(&[Ok(None)], None, 10).unwrap(),
+            Vec::<u8>::new()
+        );
     }
 
     #[tokio::test]

@@ -183,7 +183,12 @@ impl StreamVars {
             return value;
         }
         // Как в HTTP: `split_clients` всегда кэшируется, флага volatile нет.
-        if let Some(index) = self.catalog.splits.iter().position(|item| item.dest == name) {
+        if let Some(index) = self
+            .catalog
+            .splits
+            .iter()
+            .position(|item| item.dest == name)
+        {
             self.stack.push(name.to_string());
             let value = self.eval_split(index);
             self.stack.pop();

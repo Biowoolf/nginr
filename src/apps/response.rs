@@ -206,9 +206,7 @@ impl Body for HttpStreamBody {
     }
 }
 
-pub(super) fn http_stream_body(
-    receiver: mpsc::Receiver<Result<Bytes, io::Error>>,
-) -> RespBody {
+pub(super) fn http_stream_body(receiver: mpsc::Receiver<Result<Bytes, io::Error>>) -> RespBody {
     HttpStreamBody::new(receiver).boxed()
 }
 
@@ -279,14 +277,8 @@ async fn forward_http_body(
             let mut tmp = [0u8; 8192];
             while left > 0 {
                 let chunk = left.min(tmp.len());
-                let n = read_body_chunk(
-                    stream,
-                    &mut tmp[..chunk],
-                    read_timeout,
-                    tx,
-                    discard,
-                )
-                .await?;
+                let n =
+                    read_body_chunk(stream, &mut tmp[..chunk], read_timeout, tx, discard).await?;
                 if n == 0 {
                     return Err(AppOutcome::Error("io"));
                 }

@@ -744,7 +744,11 @@ impl XclientDns {
                     continue;
                 };
                 let answer = if query.qtype == 12 && query.name == "9.113.0.203.in-addr.arpa" {
-                    Some(xclient_dns_name_rdata(&query.name, 12, xclient_dns_wire(ptr_target)))
+                    Some(xclient_dns_name_rdata(
+                        &query.name,
+                        12,
+                        xclient_dns_wire(ptr_target),
+                    ))
                 } else if query.qtype == 1 && query.name == ptr_target {
                     Some(xclient_dns_name_rdata(&query.name, 1, a_octets.to_vec()))
                 } else {
@@ -865,20 +869,14 @@ async fn xclient_name_dialogue(ptr_target: &'static str, a_octets: [u8; 4]) -> S
 #[tokio::test]
 async fn xclient_name_uses_ptr_when_forward_matches_client() {
     let backend = xclient_name_dialogue("client.example", [203, 0, 113, 9]).await;
-    assert!(
-        backend.contains("NAME=client.example"),
-        "{backend}"
-    );
+    assert!(backend.contains("NAME=client.example"), "{backend}");
     assert!(!backend.contains("NAME=[UNAVAILABLE]"), "{backend}");
 }
 
 #[tokio::test]
 async fn xclient_name_unavailable_when_forward_address_differs() {
     let backend = xclient_name_dialogue("other.example", [198, 51, 100, 1]).await;
-    assert!(
-        backend.contains("NAME=[UNAVAILABLE]"),
-        "{backend}"
-    );
+    assert!(backend.contains("NAME=[UNAVAILABLE]"), "{backend}");
 }
 
 #[tokio::test]

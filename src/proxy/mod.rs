@@ -970,9 +970,7 @@ async fn drive_inner(
             }
             Target::Group(group) => {
                 let (cookie, route) = match group.sticky.as_ref() {
-                    Some(Sticky::Cookie { name, .. }) => {
-                        (cookie_value(&input.headers, name), None)
-                    }
+                    Some(Sticky::Cookie { name, .. }) => (cookie_value(&input.headers, name), None),
                     Some(Sticky::Route(key)) => (
                         None,
                         Some(route_material(
