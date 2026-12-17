@@ -26,9 +26,18 @@
 //!   an unknown `echo` produced no output.
 //! * `config timefmt` drives `date_gmt`/`date_local`; the formatter implements a
 //!   documented strftime subset and leaves unknown `%` sequences literal.
-//! * Blocks capture already rendered bytes at definition time and `stub=` uses
-//!   them only when an include misses. This is a useful subset of nginx blocks,
-//!   not a reimplementation of its deferred block buffers.
+//! * Blocks are deferred like nginx's buffers: a definition emits nothing and
+//!   stores source bytes, not rendered output. Commands inside are not executed
+//!   at definition time; `include stub=` (for a missing or empty body) replays
+//!   the stored bytes through this SSI runtime, so variables and `set`/`echo`
+//!   attributes expand at use time. nginx has one active block flag, not a
+//!   nesting stack: a nested `block` command is deferred text, the first
+//!   `endblock` closes the outer definition, and the inner block is registered
+//!   only when the outer block is eventually replayed. A block without a
+//!   closing `endblock` is registered with the bytes collected up to EOF.
+//!   First definition of a repeated name wins. A non-empty successful include
+//!   never uses `stub=`; a missing stub block remains a silent miss for
+//!   compatibility with the reduced runtime (nginx emits errmsg there).
 //! * Includes are synchronous: the file/URI is read completely before the
 //!   scanner continues, so `wait=yes`'s ordering requirement is already met.
 //!   `wait=no` and an omitted wait use that same synchronous path (nginx may
@@ -43,10 +52,14 @@
 //!   unchanged). `set` and `stub` together are rejected, as are repeated new
 //!   include parameters. Includes stay raw-byte insertion: included bytes are
 //!   not recursively filtered.
-//! * Runtime work is bounded by constant expansion/variable/nesting/block caps
-//!   and never rescans emitted output. Invalid commands that used to disappear
-//!   in the reduced runtime still disappear; `config errmsg` is emitted only
-//!   for errors in the newly implemented command evaluator.
+//! * Runtime work is bounded by constant expansion/variable/nesting/block caps.
+//!   Normal emitted output is never rescanned; only deferred block source is
+//!   replayed, through a separate `MAX_STUB_DEPTH` recursion bound. Invalid
+//!   commands that used to disappear in the reduced runtime still disappear;
+//!   `config errmsg` is emitted for errors in the command evaluator.
+
+use std::future::Future;
+use std::pin::Pin;
 
 use regex::{Regex, RegexBuilder};
 use time::{OffsetDateTime, UtcOffset};
@@ -75,6 +88,8 @@ const MAX_BLOCK_DEPTH: usize = 32;
 const MAX_BLOCKS: usize = 128;
 /// Maximum rendered bytes captured by one block.
 const MAX_BLOCK_BYTES: usize = 64 * 1024;
+/// Maximum nested deferred-stub replays before the include fails with errmsg.
+const MAX_STUB_DEPTH: usize = 32;
 /// Bounds handed to the regex compiler's NFA/DFA program builders.
 const REGEX_SIZE_LIMIT: usize = 64 * 1024;
 const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
@@ -129,6 +144,7 @@ enum SsiInclude {
     Hit {
         bytes: Vec<u8>,
         set: Option<String>,
+        stub: Option<String>,
     },
     Invalid,
 }
@@ -178,30 +194,14 @@ struct SsiRuntime {
     block_captures: Vec<BlockCapture>,
     inert_block_depth: usize,
     out: Vec<u8>,
+    stats: SsiStats,
     value_limit: usize,
 }
 
 pub(super) async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> (Vec<u8>, SsiStats) {
-    let mut stats = SsiStats::default();
     let mut runtime = SsiRuntime::new(edit.ssi_value_length);
-    let mut rest = body;
-    while let Some(pos) = find_bytes(rest, b"<!--#") {
-        runtime.emit_literal(&rest[..pos]);
-        let after = &rest[pos + 5..];
-        let Some(end) = find_bytes(after, b"-->") else {
-            runtime.emit_literal(&rest[pos..]);
-            return (runtime.finish(), stats);
-        };
-        stats.directives += 1;
-        match runtime.directive(&after[..end], edit, max_body).await {
-            DirectiveOutcome::IncludeHit => stats.includes += 1,
-            DirectiveOutcome::IncludeMiss => stats.misses += 1,
-            DirectiveOutcome::Neutral => {}
-        }
-        rest = &after[end + 3..];
-    }
-    runtime.emit_literal(rest);
-    (runtime.finish(), stats)
+    runtime.process_body(body, edit, max_body, 0).await;
+    runtime.finish()
 }
 
 impl SsiRuntime {
@@ -218,13 +218,62 @@ impl SsiRuntime {
             block_captures: Vec::new(),
             inert_block_depth: 0,
             out: Vec::new(),
+            stats: SsiStats::default(),
             value_limit,
         }
     }
 
-    fn finish(self) -> Vec<u8> {
-        // Bytes captured by an unclosed block are intentionally discarded.
-        self.out
+    fn finish(self) -> (Vec<u8>, SsiStats) {
+        (self.out, self.stats)
+    }
+
+    /// Recursive body processing is reached only through `include stub=`. The
+    /// returned future is boxed to give the async call graph a finite size;
+    /// `stub_depth` bounds runaway self/mutually recursive block references.
+    fn process_body<'a>(
+        &'a mut self,
+        body: &'a [u8],
+        edit: &'a BodyEdit,
+        max_body: u64,
+        stub_depth: usize,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.process_body_inner(body, edit, max_body, stub_depth)
+                .await;
+        })
+    }
+
+    async fn process_body_inner(
+        &mut self,
+        body: &[u8],
+        edit: &BodyEdit,
+        max_body: u64,
+        stub_depth: usize,
+    ) {
+        let mut rest = body;
+        while let Some(pos) = find_bytes(rest, b"<!--#") {
+            self.emit_literal(&rest[..pos]);
+            let after = &rest[pos + 5..];
+            let Some(end) = find_bytes(after, b"-->") else {
+                self.emit_literal(&rest[pos..]);
+                // nginx registers a block when its `block` command runs, so an
+                // unclosed block still exists with whatever was collected.
+                self.commit_unclosed_blocks();
+                return;
+            };
+            self.stats.directives += 1;
+            match self
+                .directive(&after[..end], edit, max_body, stub_depth)
+                .await
+            {
+                DirectiveOutcome::IncludeHit => self.stats.includes += 1,
+                DirectiveOutcome::IncludeMiss => self.stats.misses += 1,
+                DirectiveOutcome::Neutral => {}
+            }
+            rest = &after[end + 3..];
+        }
+        self.emit_literal(rest);
+        self.commit_unclosed_blocks();
     }
 
     fn visible(&self) -> bool {
@@ -264,6 +313,16 @@ impl SsiRuntime {
         }
     }
 
+    /// Store one SSI command as deferred source inside the active block. nginx
+    /// reconstructs recognized commands from their parsed parameters; keeping
+    /// the original command bytes is equivalent for this parser and preserves
+    /// all variable references until the block is rendered by a stub include.
+    fn defer_command(&mut self, inner: &[u8]) {
+        self.emit(b"<!--#");
+        self.emit(inner);
+        self.emit(b"-->");
+    }
+
     /// Emit the currently configured error text. Callers decide whether the
     /// command's surrounding conditional scope makes that error visible.
     fn fail(&mut self) {
@@ -276,16 +335,35 @@ impl SsiRuntime {
         inner: &[u8],
         edit: &BodyEdit,
         max_body: u64,
+        stub_depth: usize,
     ) -> DirectiveOutcome {
+        let active_capture = self
+            .block_captures
+            .last()
+            .is_some_and(|capture| capture.active);
         let Ok(text) = std::str::from_utf8(inner) else {
+            if active_capture {
+                self.defer_command(inner);
+            }
             return DirectiveOutcome::Neutral;
         };
         let text = text.trim();
         let Some(command) = text.split_whitespace().next() else {
+            if active_capture {
+                self.defer_command(inner);
+            }
             return DirectiveOutcome::Neutral;
         };
         // `text` was trimmed, so the first command starts at byte zero.
         let rest = text[command.len()..].trim();
+        // nginx's `ctx->output == 0 && cmd->block == 0` path reconstructs every
+        // command except `endblock` into the active block instead of executing
+        // it. In particular a nested `block` command is just deferred text;
+        // the first `endblock` closes the currently defining block.
+        if active_capture && command != "endblock" {
+            self.defer_command(inner);
+            return DirectiveOutcome::Neutral;
+        }
         match command {
             "if" => {
                 self.command_if(rest);
@@ -320,7 +398,7 @@ impl SsiRuntime {
                         self.fail();
                         DirectiveOutcome::Neutral
                     }
-                    SsiInclude::Hit { bytes, set } => {
+                    SsiInclude::Hit { bytes, set, stub } => {
                         if let Some(name) = set {
                             // nginx's IN_MEMORY subrequest captures the body
                             // for the variable and does not pass it to the
@@ -331,6 +409,12 @@ impl SsiRuntime {
                             } else {
                                 self.fail();
                                 DirectiveOutcome::IncludeMiss
+                            }
+                        } else if bytes.is_empty() {
+                            if let Some(name) = stub {
+                                self.include_stub(&name, edit, max_body, stub_depth).await
+                            } else {
+                                DirectiveOutcome::IncludeHit
                             }
                         } else {
                             self.emit(&bytes);
@@ -346,17 +430,7 @@ impl SsiRuntime {
                                 DirectiveOutcome::Neutral
                             }
                         } else if let Some(name) = stub {
-                            let block = self
-                                .blocks
-                                .iter()
-                                .find(|(block_name, _)| block_name == &name)
-                                .map(|(_, bytes)| bytes.clone());
-                            if let Some(bytes) = block {
-                                self.emit(&bytes);
-                                DirectiveOutcome::IncludeHit
-                            } else {
-                                DirectiveOutcome::IncludeMiss
-                            }
+                            self.include_stub(&name, edit, max_body, stub_depth).await
                         } else {
                             DirectiveOutcome::IncludeMiss
                         }
@@ -385,6 +459,32 @@ impl SsiRuntime {
             // the reduced SSI runtime: no command is ever handed to a shell.
             _ => DirectiveOutcome::Neutral,
         }
+    }
+
+    async fn include_stub(
+        &mut self,
+        name: &str,
+        edit: &BodyEdit,
+        max_body: u64,
+        stub_depth: usize,
+    ) -> DirectiveOutcome {
+        let block = self
+            .blocks
+            .iter()
+            .find(|(block_name, _)| block_name == name)
+            .map(|(_, bytes)| bytes.clone());
+        let Some(bytes) = block else {
+            // The reduced runtime historically treated a missing stub block as
+            // a silent miss rather than nginx's errmsg; keep that behaviour.
+            return DirectiveOutcome::IncludeMiss;
+        };
+        if stub_depth >= MAX_STUB_DEPTH {
+            self.fail();
+            return DirectiveOutcome::Neutral;
+        }
+        self.process_body(&bytes, edit, max_body, stub_depth + 1)
+            .await;
+        DirectiveOutcome::IncludeHit
     }
 
     fn command_echo(&mut self, rest: &str) {
@@ -644,35 +744,52 @@ impl SsiRuntime {
             return;
         }
         let Some(capture) = self.block_captures.pop() else {
-            if self.visible() {
-                self.fail();
-            }
+            // nginx's `ngx_http_ssi_endblock` merely restores output/block
+            // flags; an unmatched endblock is not an error. This also lets
+            // the second endblock in nested-block source be harmless after
+            // the first one closed the outer definition.
             return;
         };
-        if !params_empty(rest) && self.visible() {
+        let visible = self.visible();
+        if !params_empty(rest) && visible {
             self.fail();
         }
+        if !self.commit_block(capture) && visible {
+            self.fail();
+        }
+    }
+
+    /// Commit a collected deferred block. nginx looks block names up from the
+    /// start of its list, so the first definition of a name wins; later blocks
+    /// are still consumed (and their inline output suppressed).
+    fn commit_block(&mut self, capture: BlockCapture) -> bool {
         if !capture.active {
-            return;
+            return true;
         }
         if capture.overflow {
-            if self.visible() {
-                self.fail();
-            }
-            return;
+            return false;
         }
         if self.blocks.iter().any(|(name, _)| name == &capture.name) {
-            // nginx looks block names up from the start; the first definition
-            // wins. Still consume later definitions so nesting stays balanced.
-            return;
+            return true;
         }
         if self.blocks.len() >= MAX_BLOCKS {
-            if self.visible() {
-                self.fail();
-            }
-            return;
+            return false;
         }
         self.blocks.push((capture.name, capture.buf));
+        true
+    }
+
+    /// nginx registers a block as soon as its `block` command runs, so a block
+    /// without a matching `endblock` still exists with the bytes collected so
+    /// far. This matters for a deferred nested `block` inside another block:
+    /// the first `endblock` closes the outer definition, and the nested block
+    /// is registered only when the outer block is rendered by a stub.
+    fn commit_unclosed_blocks(&mut self) {
+        while let Some(capture) = self.block_captures.pop() {
+            if !self.commit_block(capture) && self.visible() {
+                self.fail();
+            }
+        }
     }
 
     fn variable(&self, name: &str) -> Option<String> {
@@ -1243,7 +1360,7 @@ async fn ssi_include(
             if set.is_some() && bytes.len() > MAX_INCLUDE_SET_BYTES {
                 SsiInclude::Miss { stub: None, set }
             } else {
-                SsiInclude::Hit { bytes, set }
+                SsiInclude::Hit { bytes, set, stub }
             }
         }
         None => SsiInclude::Miss { stub, set },

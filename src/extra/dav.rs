@@ -9,6 +9,8 @@ use hyper::StatusCode;
 use oxixml_infoset::{NodeKind, NodeRef, Tree, XdmNode};
 use ring::rand::{SecureRandom, SystemRandom};
 
+use crate::config::ContentTypes;
+
 /// Права создаваемых WebDAV файлов и каталогов (`dav_access`).
 ///
 /// Значение хранит только биты `rwxrwxrwx`. В nginx `dav_access` допускает
@@ -299,18 +301,20 @@ enum LiveProperty {
     ContentLength,
     LastModified,
     ContentType,
+    Etag,
     CreationDate,
     SupportedLock,
     LockDiscovery,
 }
 
 impl LiveProperty {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::DisplayName,
         Self::ResourceType,
         Self::ContentLength,
         Self::LastModified,
         Self::ContentType,
+        Self::Etag,
         Self::CreationDate,
         Self::SupportedLock,
         Self::LockDiscovery,
@@ -323,6 +327,7 @@ impl LiveProperty {
             Self::ContentLength => "getcontentlength",
             Self::LastModified => "getlastmodified",
             Self::ContentType => "getcontenttype",
+            Self::Etag => "getetag",
             Self::CreationDate => "creationdate",
             Self::SupportedLock => "supportedlock",
             Self::LockDiscovery => "lockdiscovery",
@@ -546,22 +551,38 @@ fn xml_too_deep_or_has_doctype(text: &str) -> bool {
 
 #[cfg(test)]
 pub async fn propfind_xml(root: &Path, relative: &str, depth: u8) -> Result<String, StatusCode> {
-    propfind_xml_inner(root, relative, depth, &PropertyRequest::AllProp(Vec::new())).await
+    let types = ContentTypes::default();
+    propfind_xml_inner(
+        root,
+        relative,
+        depth,
+        &PropertyRequest::AllProp(Vec::new()),
+        true,
+        &types,
+    )
+    .await
 }
 
 /// PROPFIND с телом запроса: allprop (в том числе пустое тело), propname или
 /// prop. Разбор ограничен [`PROPFIND_MAX_BODY`] и числом имён свойств.
+///
+/// `etag_enabled` — `reply.core.etag`: при `etag off` getetag недоступен, как
+/// и заголовок ETag у статического GET. `types` — унаследованная таблица
+/// `types`/`default_type`; для getcontenttype файла берётся её результат,
+/// для каталога всегда `httpd/unix-directory`.
 pub async fn propfind_xml_body(
     root: &Path,
     relative: &str,
     depth: u8,
     body: &[u8],
+    etag_enabled: bool,
+    types: &ContentTypes,
 ) -> Result<String, StatusCode> {
     if depth > 1 {
         return Err(StatusCode::FORBIDDEN);
     }
     let request = parse_propfind_request(body)?;
-    propfind_xml_inner(root, relative, depth, &request).await
+    propfind_xml_inner(root, relative, depth, &request, etag_enabled, types).await
 }
 
 async fn propfind_xml_inner(
@@ -569,6 +590,8 @@ async fn propfind_xml_inner(
     relative: &str,
     depth: u8,
     request: &PropertyRequest,
+    etag_enabled: bool,
+    types: &ContentTypes,
 ) -> Result<String, StatusCode> {
     if depth > 1 {
         return Err(StatusCode::FORBIDDEN);
@@ -586,6 +609,16 @@ async fn propfind_xml_inner(
             .unwrap_or("")
             .to_string()
     };
+    let content_type = if src.dir {
+        "httpd/unix-directory".to_string()
+    } else {
+        types.for_path(&src.real).to_string()
+    };
+    let etag = if etag_enabled && !src.dir {
+        Some(crate::http::static_etag(src.mtime, src.len))
+    } else {
+        None
+    };
     let mut rows = vec![PropRow {
         href: if parts.is_empty() {
             "/".to_string()
@@ -601,6 +634,8 @@ async fn propfind_xml_inner(
         size: if src.dir { 0 } else { src.len },
         modified: src.modified,
         created: src.created,
+        content_type,
+        etag,
     }];
     if depth == 1 && src.dir {
         let mut dir = tokio::fs::read_dir(&src.real)
@@ -624,10 +659,20 @@ async fn propfind_xml_inner(
             let Ok(meta) = tokio::fs::symlink_metadata(&child).await else {
                 continue;
             };
-            let size = if meta.file_type().is_file() {
-                meta.len()
+            let is_file = meta.file_type().is_file();
+            let size = if is_file { meta.len() } else { 0 };
+            let etag = if etag_enabled && is_file {
+                Some(crate::http::static_etag(
+                    crate::http::file_mtime(&meta),
+                    size,
+                ))
             } else {
-                0
+                None
+            };
+            let content_type = if meta.is_dir() {
+                "httpd/unix-directory".to_string()
+            } else {
+                types.for_path(&child).to_string()
             };
             rows.push(PropRow {
                 href: encode_href(&parts, &name),
@@ -636,6 +681,8 @@ async fn propfind_xml_inner(
                 size,
                 modified: meta.modified().ok(),
                 created: meta.created().ok(),
+                content_type,
+                etag,
             });
         }
     }
@@ -649,6 +696,8 @@ struct PropRow {
     size: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
+    content_type: String,
+    etag: Option<String>,
 }
 
 impl PropRow {
@@ -665,7 +714,8 @@ impl PropRow {
             }),
             LiveProperty::ContentLength => Some(self.size.to_string()),
             LiveProperty::LastModified => self.modified.map(http_date),
-            LiveProperty::ContentType => Some(content_type_for(&self.name, self.dir).to_string()),
+            LiveProperty::ContentType => Some(xml_escape(&self.content_type)),
+            LiveProperty::Etag => self.etag.as_deref().map(xml_escape),
             LiveProperty::CreationDate => self.created.map(iso8601_date),
             // Блокировок в реализации нет: пустые значения — правдивый ответ.
             LiveProperty::SupportedLock | LiveProperty::LockDiscovery => Some(String::new()),
@@ -829,64 +879,6 @@ fn unix_seconds(when: SystemTime) -> i64 {
     seconds.clamp(0, MAX_SECONDS)
 }
 
-fn content_type_for(name: &str, dir: bool) -> &'static str {
-    if dir {
-        return "httpd/unix-directory";
-    }
-    let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    if extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm") {
-        "text/html"
-    } else if extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("log") {
-        "text/plain"
-    } else if extension.eq_ignore_ascii_case("css") {
-        "text/css"
-    } else if extension.eq_ignore_ascii_case("js") || extension.eq_ignore_ascii_case("mjs") {
-        "application/javascript"
-    } else if extension.eq_ignore_ascii_case("json") {
-        "application/json"
-    } else if extension.eq_ignore_ascii_case("xml") {
-        "application/xml"
-    } else if extension.eq_ignore_ascii_case("svg") {
-        "image/svg+xml"
-    } else if extension.eq_ignore_ascii_case("png") {
-        "image/png"
-    } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
-        "image/jpeg"
-    } else if extension.eq_ignore_ascii_case("gif") {
-        "image/gif"
-    } else if extension.eq_ignore_ascii_case("webp") {
-        "image/webp"
-    } else if extension.eq_ignore_ascii_case("ico") {
-        "image/x-icon"
-    } else if extension.eq_ignore_ascii_case("pdf") {
-        "application/pdf"
-    } else if extension.eq_ignore_ascii_case("zip") {
-        "application/zip"
-    } else if extension.eq_ignore_ascii_case("gz") {
-        "application/gzip"
-    } else if extension.eq_ignore_ascii_case("tar") {
-        "application/x-tar"
-    } else if extension.eq_ignore_ascii_case("wasm") {
-        "application/wasm"
-    } else if extension.eq_ignore_ascii_case("mp4") {
-        "video/mp4"
-    } else if extension.eq_ignore_ascii_case("webm") {
-        "video/webm"
-    } else if extension.eq_ignore_ascii_case("mp3") {
-        "audio/mpeg"
-    } else if extension.eq_ignore_ascii_case("ogg") {
-        "audio/ogg"
-    } else if extension.eq_ignore_ascii_case("wav") {
-        "audio/wav"
-    } else if extension.eq_ignore_ascii_case("md") {
-        "text/markdown"
-    } else if extension.eq_ignore_ascii_case("csv") {
-        "text/csv"
-    } else {
-        "application/octet-stream"
-    }
-}
-
 fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -940,6 +932,8 @@ struct RealFile {
     len: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
+    /// mtime в секундах так же, как его считает статический GET для ETag.
+    mtime: i64,
 }
 
 async fn canonical_root(root: &Path) -> Result<PathBuf, StatusCode> {
@@ -1043,6 +1037,7 @@ async fn real_inside(base: &Path, parts: &[String]) -> Result<RealFile, StatusCo
         len: meta.len(),
         modified: meta.modified().ok(),
         created: meta.created().ok(),
+        mtime: crate::http::file_mtime(&meta),
     })
 }
 
@@ -1214,6 +1209,16 @@ mod tests {
         dir
     }
 
+    async fn propfind_body(
+        root: &Path,
+        relative: &str,
+        depth: u8,
+        body: &[u8],
+    ) -> Result<String, StatusCode> {
+        let types = ContentTypes::default();
+        propfind_xml_body(root, relative, depth, body, true, &types).await
+    }
+
     #[tokio::test]
     async fn propfind_allprop_reports_file_and_directory_live_properties() {
         let dir = files();
@@ -1235,7 +1240,7 @@ mod tests {
         assert!(file.contains("<D:resourcetype></D:resourcetype>"));
         assert!(!file.contains("<D:collection/>"));
         assert!(file.contains("<D:getcontentlength>5</D:getcontentlength>"));
-        assert!(file.contains("<D:getcontenttype>text/plain</D:getcontenttype>"));
+        assert!(file.contains("<D:getcontenttype>text/plain; charset=utf-8</D:getcontenttype>"));
         assert!(file.contains("<D:getlastmodified>"));
         assert!(file.contains(" GMT</D:getlastmodified>"));
         assert!(file.contains("<D:supportedlock></D:supportedlock>"));
@@ -1278,9 +1283,7 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            propfind_xml_body(root, "", 2, b"not xml")
-                .await
-                .unwrap_err(),
+            propfind_body(root, "", 2, b"not xml").await.unwrap_err(),
             StatusCode::FORBIDDEN
         );
     }
@@ -1291,18 +1294,18 @@ mod tests {
         let root = dir.path();
         let default = propfind_xml(root, "", 0).await.unwrap();
         assert_eq!(
-            propfind_xml_body(root, "", 0, ALLPROP.as_bytes())
+            propfind_body(root, "", 0, ALLPROP.as_bytes())
                 .await
                 .unwrap(),
             default
         );
         assert_eq!(
-            propfind_xml_body(root, "", 0, b"  \r\n\t").await.unwrap(),
+            propfind_body(root, "", 0, b"  \r\n\t").await.unwrap(),
             default
         );
 
         let propname = r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
-        let names = propfind_xml_body(root, "", 0, propname.as_bytes())
+        let names = propfind_body(root, "", 0, propname.as_bytes())
             .await
             .unwrap();
         assert!(names.contains("<D:displayname/>"));
@@ -1311,7 +1314,7 @@ mod tests {
         assert!(!names.contains("404 Not Found"));
 
         let selected = r#"<D:propfind xmlns:D="DAV:" xmlns:X="urn:test"><D:prop><D:resourcetype/><D:getcontentlength/><D:getetag/><X:custom/></D:prop></D:propfind>"#;
-        let xml = propfind_xml_body(root, "", 0, selected.as_bytes())
+        let xml = propfind_body(root, "", 0, selected.as_bytes())
             .await
             .unwrap();
         assert!(xml.contains("<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getcontentlength>0</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"));
@@ -1320,7 +1323,7 @@ mod tests {
         assert!(!xml.contains("<D:getlastmodified"));
 
         let include = r#"<D:propfind xmlns:D="DAV:" xmlns:X="urn:x"><D:allprop/><D:include><D:getetag/><X:extra/><D:getcontentlength/></D:include></D:propfind>"#;
-        let xml = propfind_xml_body(root, "note & plan.txt", 0, include.as_bytes())
+        let xml = propfind_body(root, "note & plan.txt", 0, include.as_bytes())
             .await
             .unwrap();
         assert_eq!(
@@ -1328,12 +1331,16 @@ mod tests {
                 .count(),
             1
         );
-        assert!(xml.contains("<D:getetag/>"));
+        let meta = fs::metadata(root.join("note & plan.txt")).unwrap();
+        let etag = crate::http::static_etag(crate::http::file_mtime(&meta), meta.len());
+        assert_eq!(xml.matches("<D:getetag>").count(), 1);
+        assert!(xml.contains(&format!("<D:getetag>{}</D:getetag>", xml_escape(&etag))));
+        assert!(!xml.contains("<D:getetag/>"));
         assert!(xml.contains("<ns0:extra xmlns:ns0=\"urn:x\"/>"));
         assert!(xml.contains("404 Not Found"));
 
         let empty_prop = r#"<D:propfind xmlns:D="DAV:"><D:prop/></D:propfind>"#;
-        let xml = propfind_xml_body(root, "", 0, empty_prop.as_bytes())
+        let xml = propfind_body(root, "", 0, empty_prop.as_bytes())
             .await
             .unwrap();
         assert_eq!(xml.matches("<D:response>").count(), 1);
@@ -1368,7 +1375,7 @@ mod tests {
         ];
         for body in &bad {
             assert_eq!(
-                propfind_xml_body(root, "", 0, body.as_bytes())
+                propfind_body(root, "", 0, body.as_bytes())
                     .await
                     .unwrap_err(),
                 StatusCode::BAD_REQUEST,
@@ -1377,9 +1384,7 @@ mod tests {
         }
         let oversized = vec![b' '; PROPFIND_MAX_BODY + 1];
         assert_eq!(
-            propfind_xml_body(root, "", 0, &oversized)
-                .await
-                .unwrap_err(),
+            propfind_body(root, "", 0, &oversized).await.unwrap_err(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
 
@@ -1388,13 +1393,13 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            propfind_xml_body(root, "missing.txt", 0, ALLPROP.as_bytes())
+            propfind_body(root, "missing.txt", 0, ALLPROP.as_bytes())
                 .await
                 .unwrap_err(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            propfind_xml_body(root, "missing.txt", 0, b"<bad")
+            propfind_body(root, "missing.txt", 0, b"<bad")
                 .await
                 .unwrap_err(),
             StatusCode::BAD_REQUEST
@@ -1411,11 +1416,134 @@ mod tests {
         let when = UNIX_EPOCH + Duration::from_secs(784_111_777);
         assert_eq!(http_date(when), "Sun, 06 Nov 1994 08:49:37 GMT");
         assert_eq!(iso8601_date(when), "1994-11-06T08:49:37Z");
-        assert_eq!(content_type_for("A.HTML", false), "text/html");
-        assert_eq!(
-            content_type_for("without-extension", false),
-            "application/octet-stream"
+    }
+
+    #[tokio::test]
+    async fn propfind_getetag_matches_static_get_and_tracks_size_mtime_and_etag_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("data.txt");
+        fs::write(&path, b"hello").unwrap();
+        let types = ContentTypes::default();
+        let selected = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#;
+        let etag_for = |path: &Path| {
+            let meta = fs::metadata(path).unwrap();
+            crate::http::static_etag(crate::http::file_mtime(&meta), meta.len())
+        };
+
+        let first = etag_for(&path);
+        let first_xml = format!("<D:getetag>{}</D:getetag>", xml_escape(&first));
+        let xml = propfind_xml_body(root, "data.txt", 0, selected.as_bytes(), true, &types)
+            .await
+            .unwrap();
+        assert!(xml.contains(&first_xml), "{xml}");
+        let all = propfind_xml_body(root, "data.txt", 0, ALLPROP.as_bytes(), true, &types)
+            .await
+            .unwrap();
+        assert!(all.contains(&first_xml), "{all}");
+
+        fs::write(&path, b"hello, world").unwrap();
+        let second = etag_for(&path);
+        assert_ne!(first, second);
+        let xml = propfind_xml_body(root, "data.txt", 0, selected.as_bytes(), true, &types)
+            .await
+            .unwrap();
+        assert!(
+            xml.contains(&format!("<D:getetag>{}</D:getetag>", xml_escape(&second))),
+            "{xml}"
         );
-        assert_eq!(content_type_for("x", true), "httpd/unix-directory");
+
+        let meta = fs::metadata(&path).unwrap();
+        let later = meta.modified().unwrap() + Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let third = etag_for(&path);
+        assert_ne!(second, third);
+        let xml = propfind_xml_body(root, "data.txt", 0, selected.as_bytes(), true, &types)
+            .await
+            .unwrap();
+        assert!(
+            xml.contains(&format!("<D:getetag>{}</D:getetag>", xml_escape(&third))),
+            "{xml}"
+        );
+
+        let off = propfind_xml_body(root, "data.txt", 0, selected.as_bytes(), false, &types)
+            .await
+            .unwrap();
+        assert!(off.contains("<D:getetag/>"), "{off}");
+        assert!(off.contains("HTTP/1.1 404 Not Found"), "{off}");
+        assert!(!off.contains("<D:getetag>"), "{off}");
+        let all_off = propfind_xml_body(root, "data.txt", 0, ALLPROP.as_bytes(), false, &types)
+            .await
+            .unwrap();
+        assert!(!all_off.contains("<D:getetag"), "{all_off}");
+
+        let directory = propfind_xml_body(root, "", 0, selected.as_bytes(), true, &types)
+            .await
+            .unwrap();
+        assert!(directory.contains("<D:getetag/>"), "{directory}");
+        assert!(directory.contains("404 Not Found"), "{directory}");
+    }
+
+    #[tokio::test]
+    async fn propfind_getcontenttype_uses_configured_types_and_default_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("page.txt"), b"x").unwrap();
+        fs::write(root.join("blob.unknown-ext"), b"x").unwrap();
+        let mut types = ContentTypes::default();
+        let _ = std::sync::Arc::make_mut(&mut types.map)
+            .insert("txt".to_string(), "application/x-custom".to_string());
+        types.default_type = Some("application/x-fallback".to_string());
+        let selected =
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getcontenttype/></D:prop></D:propfind>"#;
+
+        let page = propfind_xml_body(root, "page.txt", 0, selected.as_bytes(), true, &types)
+            .await
+            .unwrap();
+        assert!(
+            page.contains("<D:getcontenttype>application/x-custom</D:getcontenttype>"),
+            "{page}"
+        );
+        let unknown = propfind_xml_body(
+            root,
+            "blob.unknown-ext",
+            0,
+            selected.as_bytes(),
+            true,
+            &types,
+        )
+        .await
+        .unwrap();
+        assert!(
+            unknown.contains("<D:getcontenttype>application/x-fallback</D:getcontenttype>"),
+            "{unknown}"
+        );
+        let builtin_types = ContentTypes::default();
+        let builtin = propfind_xml_body(
+            root,
+            "blob.unknown-ext",
+            0,
+            selected.as_bytes(),
+            true,
+            &builtin_types,
+        )
+        .await
+        .unwrap();
+        assert!(
+            builtin.contains("<D:getcontenttype>application/octet-stream</D:getcontenttype>"),
+            "{builtin}"
+        );
+        let directory = propfind_xml_body(root, "", 0, selected.as_bytes(), true, &types)
+            .await
+            .unwrap();
+        assert!(
+            directory.contains("<D:getcontenttype>httpd/unix-directory</D:getcontenttype>"),
+            "{directory}"
+        );
     }
 }

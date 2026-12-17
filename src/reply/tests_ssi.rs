@@ -439,6 +439,130 @@ async fn include_set_rejects_stub_and_repeated_parameters_before_side_effects() 
 }
 
 #[tokio::test]
+async fn deferred_block_definition_is_silent_and_missing_include_replays_it() {
+    let page = concat!(
+        "A<!--# block name=hello -->HELLO<!--# endblock -->B",
+        r#"[<!--# include virtual="/absent.html" stub=hello -->]"#,
+        "C",
+    );
+    let (out, stats) = render(page).await;
+    assert_eq!(out, "AB[HELLO]C");
+    assert_eq!(stats.directives, 3);
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn include_stub_replaces_empty_body_but_not_nonempty_hit() {
+    let fixture = include_fixture(255);
+    std::fs::write(fixture._dir.path().join("www").join("empty.txt"), b"").unwrap();
+    let page = concat!(
+        "<!--# block name=fallback -->EMPTY-FALLBACK<!--# endblock -->",
+        r#"[<!--# include virtual="/empty.txt" stub=fallback -->]"#,
+        "|",
+        r#"[<!--# include virtual="/virtual.txt" stub=fallback -->]"#,
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(out, "[EMPTY-FALLBACK]|[VIRTUAL]");
+    assert_eq!(stats.includes, 2);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn repeated_block_name_keeps_first_deferred_definition() {
+    let page = concat!(
+        "<!--# block name=repeat -->FIRST<!--# endblock -->",
+        "<!--# block name=repeat -->SECOND<!--# endblock -->",
+        r#"[<!--# include virtual="/absent.html" stub=repeat -->]"#,
+    );
+    let (out, stats) = render(page).await;
+    assert_eq!(out, "[FIRST]");
+    assert_eq!(stats.includes, 1);
+}
+
+#[tokio::test]
+async fn nested_block_is_deferred_until_outer_stub_is_rendered() {
+    let page = concat!(
+        "A<!--# block name=outer -->O1",
+        "<!--# block name=inner -->I1",
+        "<!--# endblock -->O2<!--# endblock -->B[",
+        r#"<!--# include virtual="/absent.html" stub=outer -->"#,
+        "]|[",
+        r#"<!--# include virtual="/absent.html" stub=inner -->"#,
+        "]",
+    );
+    let (out, _) = render(page).await;
+    // nginx has one block flag, not a nesting stack: the first endblock
+    // closes the outer definition, so O2 and the second endblock are already
+    // outside it. Stub outer registers the deferred inner block; because the
+    // first endblock consumed outer's close, inner is committed at EOF with
+    // I1 and becomes usable for the second stub include.
+    assert_eq!(out, "AO2B[O1]|[I1]");
+}
+
+#[tokio::test]
+async fn deferred_block_commands_expand_variables_at_stub_use_time() {
+    let page = concat!(
+        "<!--# set var=who value=before -->",
+        "<!--# block name=timing -->",
+        "[<!--# echo var=who -->|",
+        r#"<!--# set var=copy value="$who" --><!--# echo var=copy -->|"#,
+        "<!--# set var=who value=inside --><!--# echo var=who -->]",
+        "<!--# endblock -->",
+        "<!--# set var=who value=after -->",
+        r#"<!--# include virtual="/absent.html" stub=timing -->"#,
+        "|<!--# echo var=who -->",
+    );
+    let (out, stats) = render(page).await;
+    assert_eq!(out, "[after|after|inside]|inside");
+    assert_eq!(stats.includes, 1);
+}
+
+#[tokio::test]
+async fn block_size_cap_rejects_an_oversized_deferred_block() {
+    let oversized = "x".repeat(64 * 1024 + 1);
+    let page = format!(
+        r#"A<!--# block name=big -->{oversized}<!--# endblock -->B[<!--# include virtual="/absent.html" stub=big -->]C"#
+    );
+    let (out, stats) = render(&page).await;
+    assert_eq!(out, format!("A{ERROR}B[]C"));
+    assert_eq!(stats.directives, 3);
+    assert_eq!(stats.includes, 0);
+    assert_eq!(stats.misses, 1);
+}
+
+#[tokio::test]
+async fn block_count_cap_keeps_the_first_128_definitions() {
+    let mut page = String::new();
+    for index in 0..129 {
+        page.push_str(&format!(
+            "<!--# block name=b{index} -->{index}<!--# endblock -->"
+        ));
+    }
+    page.push_str(
+        r#"[<!--# include virtual="/absent.html" stub=b127 -->]|[<!--# include virtual="/absent.html" stub=b128 -->]"#,
+    );
+    let (out, stats) = render(&page).await;
+    assert_eq!(out, format!("{ERROR}[127]|[]"));
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 1);
+}
+
+#[tokio::test]
+async fn self_referencing_stub_stops_at_the_recursion_limit() {
+    let page = concat!(
+        "<!--# block name=loop -->L",
+        r#"<!--# include virtual="/absent.html" stub=loop -->"#,
+        "<!--# endblock -->",
+        r#"[<!--# include virtual="/absent.html" stub=loop -->]"#,
+    );
+    let (out, stats) = render(page).await;
+    assert_eq!(out, format!("[{}{ERROR}]", "L".repeat(32)));
+    assert_eq!(stats.includes, 32);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
 async fn time_formatter_supports_the_documented_strftime_subset() {
     // 2000-02-29 12:34:56 UTC, a leap-day Tuesday.
     let dt = OffsetDateTime::from_unix_timestamp(951_827_696).unwrap();

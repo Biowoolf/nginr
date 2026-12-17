@@ -4718,7 +4718,16 @@ async fn dav_propfind(
         }
         None => Bytes::new(),
     };
-    match extra::propfind_xml_body(&root, &relative, depth, &body).await {
+    match extra::propfind_xml_body(
+        &root,
+        &relative,
+        depth,
+        &body,
+        location.reply.core.etag,
+        &location.reply.types,
+    )
+    .await
+    {
         Ok(body) => page_response(
             StatusCode::MULTI_STATUS,
             "application/xml; charset=utf-8",
@@ -5600,7 +5609,7 @@ fn attach_static_stream(
 }
 
 /// mtime файла в секундах Unix epoch (как `time_t` в nginx).
-fn file_mtime(meta: &std::fs::Metadata) -> i64 {
+pub(crate) fn file_mtime(meta: &std::fs::Metadata) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -5617,7 +5626,7 @@ fn file_mtime(meta: &std::fs::Metadata) -> i64 {
 }
 
 /// ETag статики в формате nginx: `"<mtime в hex>-<длина в hex>"`.
-fn static_etag(modified: i64, len: u64) -> String {
+pub(crate) fn static_etag(modified: i64, len: u64) -> String {
     format!("\"{modified:x}-{len:x}\"")
 }
 
