@@ -120,11 +120,14 @@ async fn run_server(path: PathBuf) -> ExitCode {
     // Читает NGINR_TRACE_* и при NGINR_TRACE_SAMPLE_PERCENT > 0 запускает
     // экспортёр в текущем Tokio runtime. По умолчанию — no-op.
     nginr::trace::init();
+    // nginx-профиль OTel: отдельный worker только при otel_exporter в конфиге.
+    nginr::otel::init(&config.http_vars.otel);
     let server = match nginr::Server::bind(config).await {
         Ok(server) => server,
         Err(err) => {
             tracing::error!("{err}");
             let _ = nginr::trace::shutdown(Duration::from_secs(2)).await;
+            nginr::otel::shutdown(Duration::from_secs(2)).await;
             return ExitCode::from(1);
         }
     };
@@ -140,6 +143,7 @@ async fn run_server(path: PathBuf) -> ExitCode {
     // Штатная остановка: закрыть очередь и дождаться отправки накопленных
     // трейсов, но не дольше двух секунд.
     let _ = nginr::trace::shutdown(Duration::from_secs(2)).await;
+    nginr::otel::shutdown(Duration::from_secs(2)).await;
     if let Err(err) = served {
         tracing::error!("{err}");
         return ExitCode::from(1);

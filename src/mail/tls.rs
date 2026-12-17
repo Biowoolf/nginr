@@ -260,12 +260,13 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
             pos: 0,
             inner: socket,
         };
-        // Один MailClient на соединение: effective peer/local и POP3 salt,
-        // который должен пережить STARTTLS (talk вызывается повторно).
+        // Один MailClient на соединение: effective peer/local и нейтральный
+        // salt/challenge (POP3 greeting, SMTP/IMAP CRAM-MD5, digest), который
+        // должен пережить STARTTLS (talk вызывается повторно).
         let mut client_side = MailClient {
             peer,
             local_addr,
-            pop3_salt: None,
+            salt: None,
         };
         trace::in_context(context, async {
             tracing::debug!(%peer, protocol = session.protocol.as_str(), "почта");

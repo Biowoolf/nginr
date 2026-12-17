@@ -50,6 +50,13 @@ impl Template {
             .any(|piece| matches!(piece, Piece::Var(var) if var == name))
     }
 
+    /// Есть ли в шаблоне переменная с данным префиксом (например `otel_`).
+    pub fn mentions_prefix(&self, prefix: &str) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Var(var) if var.starts_with(prefix)))
+    }
+
     pub fn redirect_shape_ok(&self) -> bool {
         if self
             .pieces

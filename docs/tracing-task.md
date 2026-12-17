@@ -1,13 +1,13 @@
 # TRACE-001: трассировка критичных операций
 
 **Статус:** реализовано (2026-12-15). Финальные хвосты: OTLP/gRPC, `NGINR_TRACE_TAIL`, W3C `tracestate`/`baggage`, фазы `app.response_headers`/`app.response_body`, атрибуты `limit.active`/`limit.rate`/`limit.key_kind` и Prometheus-эндпоинт.
-**Связь:** дополняет [code-health-plan.md](code-health-plan.md) (K1), [optimization-plan.md](optimization-plan.md) (O1/O7) и [optimization-log.md](optimization-log.md). Трассировка дополняет access log, метрики и существующий `otel_trace`, а не заменяет их.
+**Связь:** дополняет [code-health-plan.md](code-health-plan.md) (K1), [optimization-plan.md](optimization-plan.md) (O1/O7) и [optimization-log.md](optimization-log.md). Трассировка дополняет access log, метрики и OTel-слой (`src/otel/`, директивы `otel_*`), а не заменяет их.
 
 ## 1. Назначение
 
 Встроенная трассировка связывает один запрос или фоновую операцию в дерево спанов: `request_id` из access log становится атрибутом корневого спана, а в access log добавляются `trace_id` и `span_id`. По трейсу видно, был ли ответ из горячей памяти или с диска, сколько заняли попытки, connect, ожидание заголовков и чтение тела, какой был исход у gRPC-пула, какие фильтры тела и проверки доступа сработали и где произошла ошибка.
 
-Реализация находится в [src/trace/](../src/trace/) (`mod`/`config`/`propagation`/`model`/`otlp`/`transport`/`export`/`util`/`tests`). Она не заменяет экспериментальный `otel_trace` (он остаётся отдельным плоским span-событием) и не меняет формат `stub_status`.
+Реализация находится в [src/trace/](../src/trace/) (`mod`/`config`/`propagation`/`model`/`otlp`/`transport`/`export`/`util`/`tests`). TRACE-001 остаётся env-настройкой и не меняет формат `stub_status`; OTel parity (все 7 директив `otel_*`, `$otel_*`, W3C propagation, OTLP protobuf/gRPC exporter) реализован отдельным модулем [src/otel/](../src/otel/) в 2026-12-17 и не создаёт второй trace worker. `NGINR_TRACE_SAMPLE_PERCENT` взаимно исключён с otel-директивами/переменными; подробности — [user.md](user.md), [p2-06-otel-contract.md](p2-06-otel-contract.md).
 
 С P0-03 nginx-style `access_log` пишется отдельно в `AccessBody::finish` для H1/H2/H3 и не отключает внутренний tracing target `access`; `error_log`-слой дублирует tracing-события не ниже уровня, кроме target `access`, и использует task-local server/location. Поэтому `access_log off` не выключает трассировку, а `error_log` не заменяет OTLP-экспорт. Переменные P0-02 и логи применяются и к HTTP/3.
 

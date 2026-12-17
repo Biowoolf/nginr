@@ -230,19 +230,43 @@ pub(super) async fn post_grpc(
     message: Vec<u8>,
     custom_ca: Option<&TraceCa>,
 ) -> Result<(), ExportFailure> {
+    post_grpc_metadata(endpoint, message, custom_ca, &[]).await
+}
+
+async fn post_grpc_metadata(
+    endpoint: &TraceEndpoint,
+    message: Vec<u8>,
+    custom_ca: Option<&TraceCa>,
+    metadata: &[(String, String)],
+) -> Result<(), ExportFailure> {
     let tcp = otlp_tcp(endpoint).await.map_err(ExportFailure::transient)?;
     if endpoint.https {
         let tls = otlp_tls(endpoint, tcp, grpc_tls_client(custom_ca)).await?;
-        grpc_rpc(TokioIo::new(tls), endpoint, message).await
+        grpc_rpc(TokioIo::new(tls), endpoint, message, metadata).await
     } else {
-        grpc_rpc(TokioIo::new(tcp), endpoint, message).await
+        grpc_rpc(TokioIo::new(tcp), endpoint, message, metadata).await
     }
+}
+
+/// OTLP/gRPC для nginx-профиля: тот же транспорт, что у TRACE-001, плюс
+/// проверенные metadata заголовки. Ошибка намеренно не раскрывает payload,
+/// URL или значения metadata.
+pub(crate) async fn post_grpc_export(
+    endpoint: &TraceEndpoint,
+    message: Vec<u8>,
+    custom_ca: Option<&TraceCa>,
+    metadata: &[(String, String)],
+) -> Result<(), ()> {
+    post_grpc_metadata(endpoint, message, custom_ca, metadata)
+        .await
+        .map_err(|_| ())
 }
 
 async fn grpc_rpc<IO>(
     io: TokioIo<IO>,
     endpoint: &TraceEndpoint,
     message: Vec<u8>,
+    metadata: &[(String, String)],
 ) -> Result<(), ExportFailure>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -268,7 +292,7 @@ where
         "{scheme}://{}{GRPC_TRACE_EXPORT_PATH}",
         endpoint.host_header()
     );
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(Method::POST)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/grpc")
@@ -280,6 +304,17 @@ where
         )
         .body(Full::new(Bytes::from(framed)))
         .map_err(|_| ExportFailure::permanent("gRPC: некорректный запрос к коллектору"))?;
+    for (name, value) in metadata {
+        let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) else {
+            return Err(ExportFailure::permanent("gRPC: некорректное имя metadata"));
+        };
+        let Ok(value) = hyper::header::HeaderValue::from_str(value) else {
+            return Err(ExportFailure::permanent(
+                "gRPC: некорректное значение metadata",
+            ));
+        };
+        request.headers_mut().insert(name, value);
+    }
     let result = match sender.send_request(request).await {
         Ok(response) => {
             let status = response.status();

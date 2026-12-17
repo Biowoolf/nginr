@@ -12,6 +12,7 @@ mod hist;
 mod http;
 mod mail;
 mod metrics;
+pub mod otel;
 mod proxy;
 mod reply;
 mod server;

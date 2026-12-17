@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::vars::{OtelAttr, Template};
+use crate::vars::Template;
 
 /// Счётчики приёма. `active` — тот же атом, что читает `Server::active`.
 pub struct Live {
@@ -356,13 +356,8 @@ impl Default for Extra {
     }
 }
 
-/// Один span на HTTP-запрос. По умолчанию выключен.
-#[derive(Clone, PartialEq, Eq, Default)]
-pub struct Trace {
-    pub on: bool,
-    pub name: Option<Template>,
-    pub attrs: Vec<OtelAttr>,
-}
+/// Эффективная OTel-конфигурация location'а (http/server/location).
+pub use crate::otel::OtelLevel as Trace;
 
 impl std::fmt::Debug for Extra {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -393,7 +388,7 @@ impl std::fmt::Debug for Extra {
             .field("xslt_params", &self.xslt_params.len())
             .field("xslt_types", &self.xslt_types)
             .field("xslt_last_modified", &self.xslt_last_modified)
-            .field("trace", &self.trace.on)
+            .field("trace", &self.trace)
             .finish()
     }
 }
@@ -417,7 +412,6 @@ pub use self::media::{
 };
 pub use self::referer::referer_blocked;
 pub use self::secure_link::unlock_uri;
-pub use self::span::{emit_span, SpanNote};
 pub use self::stub_status::stub_body;
 pub use self::userid::userid_cookie;
 

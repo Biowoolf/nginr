@@ -127,7 +127,8 @@ impl Grpc {
     ) -> Result<Option<Grpc>, ()> {
         let needs_headers = self.headers.iter().any(|set| set.template.is_some());
         let needs_name = self.name_template.is_some() && self.tls.is_some();
-        if !needs_headers && !needs_name {
+        let injection = req.otel_injection();
+        if !needs_headers && !needs_name && injection.is_none() {
             return Ok(None);
         }
         let mut resolved = self.clone();
@@ -143,6 +144,15 @@ impl Grpc {
                 let text = req.expand(template)?;
                 set.value = HeaderVal::Literal(text);
                 set.template = None;
+            }
+        }
+        if let Some(injection) = injection {
+            for (name, value) in injection.pairs() {
+                resolved.headers.push(SetHeader {
+                    name,
+                    value: HeaderVal::Literal(value),
+                    template: None,
+                });
             }
         }
         Ok(Some(resolved))

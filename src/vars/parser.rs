@@ -1,8 +1,23 @@
 //! Разбор и валидация шаблонов, имён переменных, regex-паттернов и долей split.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 
 use super::template::{Piece, Template};
+
+thread_local! {
+    /// Был ли при разборе шаблонов текущего потока `$otel_*` (для mutual
+    /// exclusion nginx OTel с TRACE-001 на этапе загрузки конфига).
+    static OTEL_VAR_SEEN: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn reset_otel_var_seen() {
+    OTEL_VAR_SEEN.with(|seen| seen.set(false));
+}
+
+pub(crate) fn otel_var_seen() -> bool {
+    OTEL_VAR_SEEN.with(|seen| seen.get())
+}
 
 pub fn parse_template(
     raw: &str,
@@ -95,6 +110,9 @@ fn push_name(
     allow_auth_runtime: bool,
     stream: bool,
 ) -> Result<(), String> {
+    if name.starts_with("otel_") {
+        OTEL_VAR_SEEN.with(|seen| seen.set(true));
+    }
     if !literal.is_empty() {
         pieces.push(Piece::Text(std::mem::take(literal)));
     }
@@ -217,6 +235,10 @@ pub fn is_builtin(name: &str) -> bool {
             | "modern_browser"
             | "ancient_browser"
             | "msie"
+            | "otel_trace_id"
+            | "otel_span_id"
+            | "otel_parent_id"
+            | "otel_parent_sampled"
     ) || name.starts_with("arg_")
         || name.starts_with("http_")
         || name.starts_with("cookie_")

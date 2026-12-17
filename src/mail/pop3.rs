@@ -168,7 +168,7 @@ where
         return fail_line(io, state, session, INVALID).await;
     };
     // Без salt из greeting APOP невозможен (CSPRNG не сработал при greeting).
-    let Some(salt) = state.pop3_salt.clone() else {
+    let Some(salt) = state.salt.clone() else {
         return fail_line(io, state, session, INVALID).await;
     };
     // Digest не пересчитываем и не нормализуем: ровно то, что прислал клиент.
@@ -337,7 +337,7 @@ where
 {
     // Salt берётся из greeting этого же соединения; без него (CSPRNG не
     // сработал) механизм отклоняется, а не получает предсказуемый challenge.
-    let Some(salt) = state.pop3_salt.clone() else {
+    let Some(salt) = state.salt.clone() else {
         return fail_line(io, state, session, INVALID).await;
     };
     let challenge = format!("+ {}\r\n", crate::access::base64_encode(salt.as_bytes()));

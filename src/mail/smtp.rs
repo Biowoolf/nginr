@@ -458,12 +458,12 @@ fn decode_cram_md5(raw: &str) -> Option<(String, String)> {
 /// (как `ngx_mail_salt`, ngx_mail_handler.c:480-497, но random — из
 /// `ring::rand::SystemRandom`, а не ngx_random). Ленивый, один на соединение.
 ///
-/// `State.pop3_salt` — временный общий per-connection слот соли (его уже
-/// использует IMAP в imap.rs); SMTP-сессия не исполняет POP3-команд, поэтому
-/// пересечения нет. При появлении нейтрального `smtp_salt`/`auth_salt` в
-/// `State` (protocol.rs — зона lead'а) достаточно заменить обращения здесь.
+/// `State.salt` — нейтральный per-connection слот (его же использует POP3
+/// greeting/APOP и IMAP в imap.rs); talk возвращает его в `MailClient.salt`
+/// при Upgrade, поэтому после STARTTLS повторный AUTH CRAM-MD5 получает тот же
+/// challenge (nginx `s->salt`).
 fn smtp_cram_salt(state: &mut State, session: &Session) -> Option<String> {
-    if let Some(salt) = &state.pop3_salt {
+    if let Some(salt) = &state.salt {
         return Some(salt.clone());
     }
     use ring::rand::{SecureRandom, SystemRandom};
@@ -485,7 +485,7 @@ fn smtp_cram_salt(state: &mut State, session: &Session) -> Option<String> {
         "nginr"
     };
     let salt = format!("<{nonce}.{now}@{name}>");
-    state.pop3_salt = Some(salt.clone());
+    state.salt = Some(salt.clone());
     Some(salt)
 }
 

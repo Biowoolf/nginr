@@ -322,3 +322,9 @@ RPC; финальный flush и bounded shutdown; нет retry; счётчик�
   [src/nginx_conf.rs](../src/nginx_conf.rs#L13292-L13483),
   [docs/context.md](context.md), [docs/completion-board.md](completion-board.md).
 - `error_log` в актуальной документации: <https://nginx.org/en/docs/ngx_core_module.html#error_log>.
+
+## 9. Статус реализации (2026-12-17)
+
+**OTel parity реализован** новым `src/otel/` (`config/context/sampling/span/otlp/grpc/export/tests`): все 7 директив, `$otel_trace_id`/`$otel_span_id`/`$otel_parent_id`/`$otel_parent_sampled`, W3C strict traceparent/tracestate, modes `ignore|extract|inject|propagate`, head sampling once, standard/user attrs, OTLP protobuf + gRPC exporter, bounded worker. `P2-06` остаётся `[ ]` для прочих частей пакета.
+
+Известные ограничения: embedded users `Server::bind`/`serve` сами вызывают `nginr::otel::init(&config.http_vars.otel)`/`shutdown`; OTel stats только `otel::stats()`, не в Prometheus; custom `otel_span_name`/`otel_span_attr` раскрываются до фактической отправки тела, поэтому `$body_bytes_sent`/`$bytes_sent`/`$request_time` могут быть nonfinal (standard `response_content_length`/time исправляются на `AccessBody::finish`); `otel_log_used` uses mentions_prefix edge templates; новых crates нет. Legacy `extra::SpanNote`/`emit_span` удалены из HTTP path, `extra::span::trace_len` сохранён для image/XSLT. TRACE-001 env semantics не изменены, второй trace worker не создаётся; `NGINR_TRACE_SAMPLE_PERCENT` взаимно исключён с otel-директивами/переменными.

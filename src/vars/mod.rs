@@ -29,7 +29,8 @@ pub use parser::{
     compile_pattern, def_name, is_builtin, is_stream_builtin, parse_auth_template, parse_share,
     parse_stream_template, parse_template, stream_var_known, var_known,
 };
-pub use runtime::{FastcgiPolicy, HttpVars, OtelAttr, OtelExport, OtelUrl, Parts, Req};
+pub(crate) use parser::{otel_var_seen, reset_otel_var_seen};
+pub use runtime::{FastcgiPolicy, HttpVars, Parts, Req};
 pub use script::{run_ops, Cond, Effect, FileTest, Op, ReturnTo, RewriteFlag};
 pub use template::Template;
 

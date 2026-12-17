@@ -599,6 +599,143 @@ async fn smtp_auth_cram_md5_malformed_responses_are_invalid_commands() {
     mock.shutdown().await;
 }
 
+// ---------------------------------------------------------------------------
+// M7 follow-up: SMTP CRAM-MD5 salt один на соединение и переживает STARTTLS
+// (невалидный CRAM → STARTTLS → CRAM с тем же challenge).
+// ---------------------------------------------------------------------------
+
+struct M6Issued {
+    cert_pem: String,
+    key_pem: String,
+    der: Vec<u8>,
+}
+
+fn m6_issue_cert() -> M6Issued {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    let cert = params.self_signed(&key).unwrap();
+    M6Issued {
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+        der: cert.der().to_vec(),
+    }
+}
+
+fn m6_tls_connector(der: Vec<u8>) -> tokio_rustls::TlsConnector {
+    use rustls::pki_types::CertificateDer;
+    use rustls::version::{TLS12, TLS13};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(der)).unwrap();
+    let builder = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+        .with_protocol_versions(&[&TLS12, &TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
+    tokio_rustls::TlsConnector::from(Arc::new(builder.with_no_client_auth()))
+}
+
+#[tokio::test]
+async fn smtp_cram_salt_survives_starttls_after_invalid_attempt() {
+    let mock = Mock::start(AuthCheck::Accept).await;
+    let issued = m6_issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!(
+        "smtp_auth cram-md5;\nstarttls on;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\n",
+        cert.display().to_string().replace('\\', "/"),
+        key.display().to_string().replace('\\', "/"),
+    );
+    let running = Running::boot(&mail_conf(mock.auth_addr, &extra)).await;
+    let mut client = smtp_connect(running.addr).await;
+
+    client.write_all(b"AUTH CRAM-MD5\r\n").await.unwrap();
+    let first = read_line(&mut client).await;
+    let encoded = first
+        .strip_prefix("334 ")
+        .unwrap_or_else(|| panic!("ожидался 334 challenge: {first:?}"))
+        .to_string();
+    let raw_salt =
+        String::from_utf8(crate::access::base64_decode(&encoded).expect("challenge b64")).unwrap();
+    assert!(raw_salt.starts_with('<') && raw_salt.ends_with('>'));
+
+    // Невалидный ответ: AUTH отклонён, соединение и salt живут.
+    client.write_all(b"***\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "500 5.5.1 Invalid command");
+    assert_eq!(mock.hits(), 0, "невалидный CRAM не доходит до auth_http");
+
+    client.write_all(b"STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "220 nginr");
+    let connector = m6_tls_connector(issued.der);
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = timeout(Duration::from_secs(4), connector.connect(name, client))
+        .await
+        .expect("SMTP STARTTLS handshake завис")
+        .expect("SMTP STARTTLS handshake не прошёл");
+
+    // После upgrade SMTP-состояние начинается заново: нужен EHLO.
+    tls.write_all(b"EHLO client\r\n").await.unwrap();
+    loop {
+        let line = read_line(&mut tls).await;
+        assert!(line.starts_with("250"), "EHLO: {line:?}");
+        if line.starts_with("250 ") || line == "250" {
+            break;
+        }
+    }
+    tls.write_all(b"AUTH CRAM-MD5\r\n").await.unwrap();
+    let again = read_line(&mut tls).await;
+    assert_eq!(
+        again, first,
+        "SMTP salt после STARTTLS должен совпадать с salt до upgrade"
+    );
+    assert_eq!(
+        String::from_utf8(
+            crate::access::base64_decode(again.strip_prefix("334 ").expect("334"))
+                .expect("challenge b64")
+        )
+        .unwrap(),
+        raw_salt
+    );
+
+    let digest = cram_md5_hex(PASS, &raw_salt);
+    let response = b64(&format!("alice {digest}"));
+    tls.write_all(format!("{response}\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_line(&mut tls).await, "235 2.0.0 OK");
+    assert_eq!(read_line(&mut tls).await, "READY");
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(header_of(request, "Auth-Method"), Some("cram-md5"));
+    assert_eq!(header_of(request, "Auth-User"), Some("alice"));
+    assert_eq!(
+        header_of(request, "Auth-Salt"),
+        Some(raw_salt.as_str()),
+        "Auth-Salt — тот же raw salt, что был до STARTTLS"
+    );
+    assert_eq!(header_of(request, "Auth-Pass"), Some(digest.as_str()));
+    drop(tls);
+
+    // Новое соединение получает новый salt.
+    let mut other = smtp_connect(running.addr).await;
+    other.write_all(b"AUTH CRAM-MD5\r\n").await.unwrap();
+    let third = read_line(&mut other).await;
+    assert!(third.starts_with("334 "), "{third:?}");
+    assert_ne!(third, first, "новое соединение должно получить новый salt");
+    drop(other);
+
+    running.stop().await;
+    mock.shutdown().await;
+}
+
 #[tokio::test]
 async fn smtp_auth_cram_md5_requires_mask_bit() {
     for extra in [

@@ -49,6 +49,12 @@ impl TraceCa {
     pub(crate) fn roots(&self) -> &RootCertStore {
         &self.roots
     }
+
+    pub(crate) fn from_roots(roots: RootCertStore) -> Self {
+        Self {
+            roots: Arc::new(roots),
+        }
+    }
 }
 
 impl std::fmt::Debug for TraceCa {

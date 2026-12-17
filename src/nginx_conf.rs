@@ -18,31 +18,48 @@ use crate::access::{
     Satisfy, Target as AccessTarget, Zones,
 };
 use crate::extra::{
-    DavMethods, Extra, ImageFilter, IndexFormat, Referers, Trace, Userid, UseridExpiry, UseridMode,
+    DavMethods, Extra, ImageFilter, IndexFormat, Referers, Userid, UseridExpiry, UseridMode,
     XsltParam,
 };
 use crate::mail::{
     AuthEndpoint, AuthHttpHeader, Door as MailDoor, Protocol as MailProtocol,
     Runtime as MailRuntime, Session, StartTls,
 };
+use crate::otel::{OtelExporter, OtelGlobal, OtelLevel, OtelSpanAttr, TraceContextMode};
 use crate::proxy::{
     Balance, CacheTime, CacheZone, Group, HashKey, HeaderVal, HostTarget, MirrorTo, Peer, Proxy,
     RandomTwo, SetHeader, Sticky, Target,
 };
 use crate::stream::{BindAddr, Pass, Runtime, Seat, Spec, StreamSet, StreamVarsCatalog, Virt};
 use crate::vars::{
-    self, Cond, Geo, GeoRange, HttpVars, LogEscape, Map, MapPrefixMask, MapRegex, Op, OtelAttr,
-    OtelExport, OtelUrl, RewriteFlag, Split, SplitArm,
+    self, Cond, Geo, GeoRange, HttpVars, LogEscape, Map, MapPrefixMask, MapRegex, Op, RewriteFlag,
+    Split, SplitArm,
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_INCLUDE_DEPTH: usize = 16;
 
 pub(super) fn load(path: &Path) -> Result<Config, ConfigError> {
+    vars::reset_otel_var_seen();
     let mut stack = HashSet::new();
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let stmts = read_file(path, base, &mut stack, 0)?;
-    build(stmts, base)
+    let config = build(stmts, base)?;
+    if (config.http_vars.otel.present || vars::otel_var_seen()) && trace_env_active() {
+        return Err(ConfigError::Invalid(
+            "выберите TRACE-001 (env) или nginx OTel; установите SAMPLE_PERCENT=0/уберите OTel"
+                .to_string(),
+        ));
+    }
+    Ok(config)
+}
+
+/// TRACE-001 включён только валидным `NGINR_TRACE_SAMPLE_PERCENT` в 1..=100.
+fn trace_env_active() -> bool {
+    std::env::var("NGINR_TRACE_SAMPLE_PERCENT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|percent| (1..=100).contains(&percent))
 }
 
 fn read_file(
@@ -1727,10 +1744,11 @@ fn parse_http(
                 if !args.is_empty() {
                     return Err(placed.invalid("у otel_exporter нет аргументов"));
                 }
-                if inherit.extra.otel_endpoint.is_some() {
+                if inherit.extra.otel_exporter.is_some() {
                     return Err(placed.invalid("otel_exporter повторяется"));
                 }
-                inherit.extra.otel_endpoint = parse_otel_exporter(body)?;
+                inherit.extra.otel_exporter = Some(parse_otel_exporter(body, base, &placed)?);
+                inherit.extra.otel_present = true;
             }
             Stmt::Dir { name, args, .. } if is_extra_directive(name) => {
                 apply_extra(
@@ -1823,14 +1841,35 @@ fn parse_http(
             ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
         })?;
     }
-    http_vars.otel = OtelExport {
-        service: inherit
+    let any_otel_trace = servers.iter().any(|server| {
+        server.extra.otel.trace.is_some()
+            || server
+                .locations
+                .iter()
+                .any(|location| location.extra.otel.trace.is_some())
+    });
+    if any_otel_trace && inherit.extra.otel_exporter.is_none() {
+        return Err(ConfigError::Invalid(
+            "любое явное otel_trace требует otel_exporter в http".to_string(),
+        ));
+    }
+    let otel_present = inherit.extra.otel_present
+        || servers.iter().any(|server| {
+            server.extra.otel_present
+                || server
+                    .locations
+                    .iter()
+                    .any(|location| location.extra.otel.present)
+        });
+    http_vars.otel = OtelGlobal {
+        service_name: inherit
             .extra
             .otel_service
             .clone()
-            .unwrap_or_else(|| "nginr".to_string()),
-        resource: inherit.extra.otel_resource.clone(),
-        endpoint: inherit.extra.otel_endpoint.clone(),
+            .unwrap_or_else(|| crate::otel::config::DEFAULT_SERVICE_NAME.to_string()),
+        resource_attrs: inherit.extra.otel_resource.clone(),
+        exporter: inherit.extra.otel_exporter.clone(),
+        present: otel_present,
     };
     let zones = Arc::new(zones);
     let (endpoints, jobs) = assemble(servers, &upstreams, &issuers, &zones, &caches, limits)?;
@@ -13064,12 +13103,17 @@ struct ExtraDraft {
     xslt_last_modified_local: bool,
     geo_country: Option<MarkedPath>,
     geo_city: Option<MarkedPath>,
-    otel_trace: Option<bool>,
-    otel_name: Option<crate::vars::Template>,
-    otel_attrs: Vec<OtelAttr>,
+    /// Эффективные http/server/location OTel-значения (наследуются клоном).
+    otel: OtelLevel,
+    otel_trace_local: bool,
+    otel_context_local: bool,
+    otel_name_local: bool,
+    otel_attrs_local: bool,
+    /// Http-уровень.
     otel_service: Option<String>,
-    otel_resource: Vec<OtelAttr>,
-    otel_endpoint: Option<OtelUrl>,
+    otel_resource: Vec<(String, String)>,
+    otel_exporter: Option<OtelExporter>,
+    otel_present: bool,
 }
 
 #[derive(Clone)]
@@ -13130,12 +13174,15 @@ fn fresh_extra() -> ExtraDraft {
         xslt_last_modified_local: false,
         geo_country: None,
         geo_city: None,
-        otel_trace: None,
-        otel_name: None,
-        otel_attrs: Vec::new(),
+        otel: OtelLevel::default(),
+        otel_trace_local: false,
+        otel_context_local: false,
+        otel_name_local: false,
+        otel_attrs_local: false,
         otel_service: None,
         otel_resource: Vec::new(),
-        otel_endpoint: None,
+        otel_exporter: None,
+        otel_present: false,
     }
 }
 
@@ -13157,6 +13204,10 @@ fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     child.image_transparency_local = false;
     child.jpeg_quality_local = false;
     child.xslt_last_modified_local = false;
+    child.otel_trace_local = false;
+    child.otel_context_local = false;
+    child.otel_name_local = false;
+    child.otel_attrs_local = false;
     child
 }
 
@@ -13219,11 +13270,7 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
             .clone()
             .unwrap_or_else(|| vec!["text/xml".to_string()]),
         xslt_last_modified: draft.xslt_last_modified.unwrap_or(false),
-        trace: Trace {
-            on: draft.otel_trace.unwrap_or(false),
-            name: draft.otel_name.clone(),
-            attrs: draft.otel_attrs.clone(),
-        },
+        trace: draft.otel.clone(),
     }
 }
 
@@ -13643,17 +13690,87 @@ fn apply_extra(
         "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive" => {
             return Err(placed.invalid(format!("{name}: ещё не принимается")));
         }
-        "otel_trace" => draft.otel_trace = Some(parse_otel_trace(args, placed)?),
-        "otel_trace_context" => parse_otel_context(args, placed)?,
+        "otel_trace" => {
+            if draft.otel_trace_local {
+                return Err(placed.invalid("otel_trace повторяется"));
+            }
+            let text = one_string(args, placed)?;
+            let template =
+                vars::parse_template(&text, false, known).map_err(|err| placed.invalid(err))?;
+            draft.otel.trace = Some(template);
+            draft.otel.present = true;
+            draft.otel_trace_local = true;
+            draft.otel_present = true;
+        }
+        "otel_trace_context" => {
+            if draft.otel_context_local {
+                return Err(placed.invalid("otel_trace_context повторяется"));
+            }
+            let text = one_string(args, placed)?;
+            let mode = TraceContextMode::parse(&text).ok_or_else(|| {
+                placed.invalid("otel_trace_context: ignore, extract, inject или propagate")
+            })?;
+            draft.otel.context = mode;
+            draft.otel.present = true;
+            draft.otel_context_local = true;
+            draft.otel_present = true;
+        }
         "otel_service_name" => {
+            if draft.otel_service.is_some() {
+                return Err(placed.invalid("otel_service_name повторяется"));
+            }
             draft.otel_service = Some(otel_literal(args, placed, name)?);
+            draft.otel_present = true;
         }
         "otel_span_name" => {
+            if draft.otel_name_local {
+                return Err(placed.invalid("otel_span_name повторяется"));
+            }
             let text = one_string(args, placed)?;
-            draft.otel_name = Some(otel_template(&text, placed, known)?);
+            draft.otel.span_name = Some(otel_template(&text, placed, known)?);
+            draft.otel.present = true;
+            draft.otel_name_local = true;
+            draft.otel_present = true;
         }
-        "otel_span_attr" => push_otel_attr(&mut draft.otel_attrs, args, placed, known)?,
-        "otel_resource_attr" => push_otel_attr(&mut draft.otel_resource, args, placed, known)?,
+        "otel_span_attr" => {
+            if !draft.otel_attrs_local {
+                draft.otel.span_attrs.clear();
+                draft.otel_attrs_local = true;
+            }
+            if draft.otel.span_attrs.len() >= crate::otel::config::MAX_SPAN_ATTRS {
+                return Err(placed.invalid("otel_span_attr: больше 64 директив"));
+            }
+            push_otel_attr(
+                &mut draft.otel.span_attrs,
+                args,
+                placed,
+                known,
+                "otel_span_attr",
+            )?;
+            draft.otel.present = true;
+            draft.otel_present = true;
+        }
+        "otel_resource_attr" => {
+            let (attr_name, value) = otel_literals(args, placed, name)?;
+            if draft.otel_resource.len() >= crate::otel::config::MAX_RESOURCE_ATTRS
+                && !draft
+                    .otel_resource
+                    .iter()
+                    .any(|(name, _)| name == &attr_name)
+            {
+                return Err(placed.invalid("otel_resource_attr: больше 64 атрибутов"));
+            }
+            if let Some(slot) = draft
+                .otel_resource
+                .iter_mut()
+                .find(|(existing, _)| existing == &attr_name)
+            {
+                slot.1 = value;
+            } else {
+                draft.otel_resource.push((attr_name, value));
+            }
+            draft.otel_present = true;
+        }
         "otel_exporter" => {
             return Err(placed.invalid("otel_exporter: блок"));
         }
@@ -13722,28 +13839,6 @@ fn mmdb_path(
     })
 }
 
-fn parse_otel_trace(args: &[String], placed: &Placed) -> Result<bool, ConfigError> {
-    let text = one_string(args, placed)?;
-    if text.starts_with('$') {
-        return Err(placed.invalid("otel_trace: ещё не принимается"));
-    }
-    match text.as_str() {
-        "on" => Ok(true),
-        "off" => Ok(false),
-        _ => Err(placed.invalid("otel_trace: on или off")),
-    }
-}
-
-fn parse_otel_context(args: &[String], placed: &Placed) -> Result<(), ConfigError> {
-    match one_string(args, placed)?.as_str() {
-        "ignore" => Ok(()),
-        "extract" | "inject" | "propagate" => {
-            Err(placed.invalid("otel_trace_context: ещё не принимается"))
-        }
-        _ => Err(placed.invalid("otel_trace_context")),
-    }
-}
-
 fn otel_literal(args: &[String], placed: &Placed, name: &str) -> Result<String, ConfigError> {
     let text = one_string(args, placed)?;
     if text.is_empty()
@@ -13764,9 +13859,25 @@ fn otel_template(
     known: &HashSet<String>,
 ) -> Result<crate::vars::Template, ConfigError> {
     if secret_var(text) {
-        return Err(placed.invalid("ещё не принимается"));
+        return Err(placed.invalid("otel_span_name/otel_span_attr: запрещённая переменная"));
     }
     vars::parse_template(text, false, known).map_err(|err| placed.invalid(err))
+}
+
+/// Запрещённые источники секретов/сырого query для `otel_span_name` и
+/// `otel_span_attr` (политика секретов TRACE-001).
+fn otel_forbidden_var(name: &str) -> bool {
+    matches!(
+        name,
+        "http_authorization"
+            | "http_proxy_authorization"
+            | "http_cookie"
+            | "sent_http_set_cookie"
+            | "args"
+            | "query_string"
+            | "request_uri"
+            | "is_args"
+    ) || name.starts_with("arg_")
 }
 
 fn secret_var(text: &str) -> bool {
@@ -13798,7 +13909,7 @@ fn secret_var(text: &str) -> bool {
             }
             &text[start..index]
         };
-        if name == "http_authorization" || name == "http_cookie" {
+        if otel_forbidden_var(name) {
             return true;
         }
     }
@@ -13806,66 +13917,189 @@ fn secret_var(text: &str) -> bool {
 }
 
 fn push_otel_attr(
-    slot: &mut Vec<OtelAttr>,
+    slot: &mut Vec<OtelSpanAttr>,
     args: &[String],
     placed: &Placed,
     known: &HashSet<String>,
+    directive: &str,
 ) -> Result<(), ConfigError> {
     let [name, value] = args else {
-        return Err(placed.invalid("otel_span_attr"));
+        return Err(placed.invalid(directive));
     };
     if !otel_attr_name(name) {
-        return Err(placed.invalid("otel_span_attr"));
+        return Err(placed.invalid(directive));
     }
     let template = otel_template(value, placed, known)?;
-    if let Some(existing) = slot.iter_mut().find(|item| item.name == *name) {
-        existing.value = template;
-    } else {
-        slot.push(OtelAttr {
-            name: name.clone(),
-            value: template,
-        });
-    }
+    // Повторы имени допустимы и сохраняют порядок.
+    slot.push(OtelSpanAttr {
+        name: name.clone(),
+        value: template,
+    });
     Ok(())
 }
 
 fn otel_attr_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
-            chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-')
-                && name.len() <= 64
-        }
-        _ => false,
-    }
+    crate::otel::config::valid_attr_name(name)
 }
 
-fn parse_otel_exporter(body: &[Stmt]) -> Result<Option<OtelUrl>, ConfigError> {
+/// `otel_resource_attr name value`: оба аргумента — литералы; переменные не
+/// раскрываются. Имя и значение проверяются статически.
+fn otel_literals(
+    args: &[String],
+    placed: &Placed,
+    directive: &str,
+) -> Result<(String, String), ConfigError> {
+    let [name, value] = args else {
+        return Err(placed.invalid(directive));
+    };
+    if !otel_attr_name(name)
+        || value.len() > crate::otel::config::MAX_ATTR_VALUE
+        || value
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
+        || value.to_ascii_lowercase().contains("authorization:")
+        || value.to_ascii_lowercase().contains("cookie:")
+        || value.to_ascii_lowercase().contains("bearer ")
+    {
+        return Err(placed.invalid(directive));
+    }
+    Ok((name.clone(), value.clone()))
+}
+
+fn parse_otel_exporter(
+    body: &[Stmt],
+    base: &Path,
+    placed: &Placed,
+) -> Result<OtelExporter, ConfigError> {
     let mut endpoint = None;
+    let mut ca = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut header_bytes = 0usize;
+    let mut interval = crate::otel::config::DEFAULT_INTERVAL;
+    let mut batch_size = crate::otel::config::DEFAULT_BATCH_SIZE;
+    let mut batch_count = crate::otel::config::DEFAULT_BATCH_COUNT;
+    let mut interval_set = false;
+    let mut batch_size_set = false;
+    let mut batch_count_set = false;
     for stmt in body {
         let at = place_of(stmt);
-        match stmt {
-            Stmt::Dir { name, args, .. } if name == "endpoint" => {
+        let Stmt::Dir { name, args, .. } = stmt else {
+            return Err(at.invalid("otel_exporter: неизвестный блок"));
+        };
+        match name.as_str() {
+            "endpoint" => {
                 if endpoint.is_some() {
-                    return Err(at.invalid("endpoint повторяется"));
+                    return Err(at.invalid("otel_exporter: endpoint повторяется"));
                 }
-                endpoint = Some(parse_otel_url(&one_string(args, &at)?, &at)?);
+                endpoint = Some(parse_otel_endpoint(&one_string(args, &at)?, &at)?);
             }
-            Stmt::Dir { name, .. } | Stmt::Block { name, .. } => {
-                return Err(at.invalid(format!("{name}: ещё не принимается")));
+            "trusted_certificate" => {
+                if ca.is_some() {
+                    return Err(at.invalid("otel_exporter: trusted_certificate повторяется"));
+                }
+                let text = one_string(args, &at)?;
+                if text.is_empty() || text.contains('$') {
+                    return Err(at.invalid("otel_exporter: trusted_certificate"));
+                }
+                let raw = Path::new(&text);
+                let path = if raw.is_absolute() {
+                    raw.to_path_buf()
+                } else {
+                    base.join(raw)
+                };
+                ca = Some(
+                    crate::otel::config::load_trusted_certificate(&path)
+                        .map_err(|err| at.invalid(format!("otel_exporter: {err}")))?,
+                );
             }
+            "header" => {
+                let [raw_name, value] = args.as_slice() else {
+                    return Err(at.invalid("otel_exporter: header name value"));
+                };
+                if headers.len() >= crate::otel::config::MAX_HEADERS {
+                    return Err(at.invalid("otel_exporter: больше 16 header"));
+                }
+                let name = raw_name.to_ascii_lowercase();
+                if !crate::otel::config::valid_grpc_header_name(&name)
+                    || !crate::otel::config::valid_grpc_header_value(value)
+                {
+                    return Err(at.invalid("otel_exporter: header"));
+                }
+                header_bytes = header_bytes.saturating_add(value.len());
+                if header_bytes > crate::otel::config::MAX_HEADERS_BYTES {
+                    return Err(at.invalid("otel_exporter: header больше 8192 байт"));
+                }
+                headers.push((name, value.clone()));
+            }
+            "interval" => {
+                if interval_set {
+                    return Err(at.invalid("otel_exporter: interval повторяется"));
+                }
+                let text = one_string(args, &at)?;
+                let value = parse_otel_duration(&text)
+                    .ok_or_else(|| at.invalid("otel_exporter: interval 10ms..3600s"))?;
+                if !(crate::otel::config::MIN_INTERVAL..=crate::otel::config::MAX_INTERVAL)
+                    .contains(&value)
+                {
+                    return Err(at.invalid("otel_exporter: interval 10ms..3600s"));
+                }
+                interval = value;
+                interval_set = true;
+            }
+            "batch_size" => {
+                if batch_size_set {
+                    return Err(at.invalid("otel_exporter: batch_size повторяется"));
+                }
+                let text = one_string(args, &at)?;
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(at.invalid("otel_exporter: batch_size 1..2048"));
+                }
+                let value: usize = text
+                    .parse()
+                    .map_err(|_| at.invalid("otel_exporter: batch_size 1..2048"))?;
+                if !(1..=crate::otel::config::MAX_BATCH_SIZE).contains(&value) {
+                    return Err(at.invalid("otel_exporter: batch_size 1..2048"));
+                }
+                batch_size = value;
+                batch_size_set = true;
+            }
+            "batch_count" => {
+                if batch_count_set {
+                    return Err(at.invalid("otel_exporter: batch_count повторяется"));
+                }
+                let text = one_string(args, &at)?;
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(at.invalid("otel_exporter: batch_count 1..16"));
+                }
+                let value: usize = text
+                    .parse()
+                    .map_err(|_| at.invalid("otel_exporter: batch_count 1..16"))?;
+                if !(1..=crate::otel::config::MAX_BATCH_COUNT).contains(&value) {
+                    return Err(at.invalid("otel_exporter: batch_count 1..16"));
+                }
+                batch_count = value;
+                batch_count_set = true;
+            }
+            other => return Err(at.invalid(format!("otel_exporter: неизвестный ключ {other}"))),
         }
     }
-    Ok(endpoint)
+    let endpoint = endpoint.ok_or_else(|| placed.invalid("otel_exporter: нужен endpoint"))?;
+    Ok(OtelExporter {
+        endpoint,
+        ca,
+        headers,
+        interval,
+        batch_size,
+        batch_count,
+    })
 }
 
-fn parse_otel_url(text: &str, placed: &Placed) -> Result<OtelUrl, ConfigError> {
+fn parse_otel_endpoint(
+    text: &str,
+    placed: &Placed,
+) -> Result<crate::trace::TraceEndpoint, ConfigError> {
     let bad = || placed.invalid("otel_exporter: адрес");
-    if text.is_empty()
-        || text.contains('$')
-        || text.contains('@')
-        || text.bytes().any(|byte| byte.is_ascii_control())
-    {
+    if text.is_empty() || text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(bad());
     }
     let (https, rest) = if let Some(rest) = text.strip_prefix("https://") {
@@ -13873,52 +14107,90 @@ fn parse_otel_url(text: &str, placed: &Placed) -> Result<OtelUrl, ConfigError> {
     } else if let Some(rest) = text.strip_prefix("http://") {
         (false, rest)
     } else {
-        return Err(bad());
+        (false, text)
     };
-    if rest.is_empty() {
+    if rest.is_empty()
+        || rest.contains(['@', '/', '?', '#'])
+        || rest.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return Err(bad());
     }
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, tail)) => (authority, format!("/{tail}")),
-        None => (rest, "/".to_string()),
-    };
-    if authority.is_empty() {
-        return Err(bad());
-    }
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
         let (host, tail) = inner.split_once(']').ok_or_else(bad)?;
-        if host.is_empty() {
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(bad());
         }
-        let port = if let Some(raw) = tail.strip_prefix(':') {
-            parse_port(raw).ok_or_else(bad)?
-        } else if tail.is_empty() {
-            if https {
-                443
-            } else {
-                80
-            }
-        } else {
+        let Some(raw) = tail.strip_prefix(':') else {
             return Err(bad());
         };
-        (host.to_string(), port)
-    } else if let Some((host, raw)) = authority.rsplit_once(':') {
-        if host.is_empty() {
+        (host.to_string(), parse_port(raw).ok_or_else(bad)?)
+    } else {
+        let Some((host, raw)) = rest.rsplit_once(':') else {
+            return Err(bad());
+        };
+        if host.is_empty() || host.contains(':') || host.contains(['[', ']']) || raw.is_empty() {
             return Err(bad());
         }
         (host.to_string(), parse_port(raw).ok_or_else(bad)?)
-    } else {
-        (authority.to_string(), if https { 443 } else { 80 })
     };
-    if host.is_empty() || path.contains(' ') {
+    if host.is_empty() || host.len() > 255 {
         return Err(bad());
     }
-    Ok(OtelUrl {
+    Ok(crate::trace::TraceEndpoint {
         https,
         host,
         port,
-        path,
+        // Для OTLP/gRPC путь фиксирован в trace::transport; endpoint.path
+        // транспортным helper'ом не используется.
+        path: String::new(),
     })
+}
+
+/// nginx-время для `otel_exporter { interval ...; }`: один или несколько
+/// компонентов (`10ms`, `5s`, `1h30m`); без единицы — секунды.
+fn parse_otel_duration(text: &str) -> Option<Duration> {
+    if text.is_empty() || !text.is_ascii() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut millis: u128 = 0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if start == index {
+            return None;
+        }
+        let number: u128 = text[start..index].parse().ok()?;
+        let factor: u128 = if text[index..].starts_with("ms") {
+            index += 2;
+            1
+        } else if index < bytes.len() {
+            let unit = bytes[index];
+            index += 1;
+            match unit {
+                b's' => 1_000,
+                b'm' => 60_000,
+                b'h' => 3_600_000,
+                b'd' => 86_400_000,
+                b'w' => 604_800_000,
+                b'M' => 2_592_000_000,
+                b'y' => 31_536_000_000,
+                _ => return None,
+            }
+        } else {
+            // Как в nginx: число без суффикса — секунды.
+            1_000
+        };
+        millis = millis.checked_add(number.checked_mul(factor)?)?;
+        if millis > u128::from(u64::MAX) {
+            return None;
+        }
+    }
+    let millis = u64::try_from(millis).ok()?;
+    Some(Duration::from_millis(millis))
 }
 
 fn parse_port(text: &str) -> Option<u16> {
@@ -15318,6 +15590,104 @@ mod tests {
             text_config("http { server { listen 127.0.0.1:9; root t; location ~ '(a)\\1' { } } }")
                 .unwrap_err();
         assert!(backref.to_string().contains("обратная ссылка"), "{backref}");
+    }
+
+    #[test]
+    fn otel_directives_parse_inherit_and_keep_local_overrides() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                otel_exporter {
+                    endpoint 127.0.0.1:4317;
+                    header X-Token token-value;
+                    interval 30m30s;
+                    batch_size 4;
+                    batch_count 2;
+                }
+                otel_service_name svc;
+                otel_resource_attr env prod;
+                otel_resource_attr env stage;
+                otel_resource_attr service.name wrong;
+                otel_trace $otel_parent_sampled;
+                otel_trace_context propagate;
+                otel_span_name "$request_method $uri";
+                otel_span_attr http.route "$uri";
+                otel_span_attr http.route "$uri";
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    location /a {
+                        otel_trace on;
+                        otel_trace_context inject;
+                        otel_span_name custom;
+                        otel_span_attr local.attr local;
+                    }
+                    location /b { }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(config.http_vars.otel.present);
+        assert_eq!(config.http_vars.otel.service_name, "svc");
+        assert_eq!(
+            config.http_vars.otel.resource_attrs,
+            vec![
+                ("env".to_string(), "stage".to_string()),
+                ("service.name".to_string(), "wrong".to_string()),
+            ]
+        );
+        let exporter = config.http_vars.otel.exporter.as_ref().unwrap();
+        assert_eq!(exporter.interval, Duration::from_secs(30 * 60 + 30));
+        assert_eq!(exporter.batch_size, 4);
+        assert_eq!(exporter.batch_count, 2);
+        assert_eq!(
+            exporter.headers,
+            vec![("x-token".to_string(), "token-value".to_string())]
+        );
+        let a = &config.sites[0].locations[0].extra.trace;
+        assert_eq!(a.trace.as_ref().and_then(|t| t.as_static()), Some("on"));
+        assert_eq!(a.context, TraceContextMode::Inject);
+        assert_eq!(
+            a.span_name.as_ref().and_then(|t| t.as_static()),
+            Some("custom")
+        );
+        assert_eq!(a.span_attrs.len(), 1);
+        let b = &config.sites[0].locations[1].extra.trace;
+        // Шаблон с переменной не является статическим литералом;
+        // проверяем, что директива разобрана именно как $otel_parent_sampled.
+        let b_trace = b.trace.as_ref().expect("otel_trace унаследован");
+        assert!(b_trace.mentions("otel_parent_sampled"));
+        assert_eq!(b.context, TraceContextMode::Propagate);
+        assert_eq!(b.span_attrs.len(), 2);
+    }
+
+    #[test]
+    fn otel_directives_reject_invalid_configs() {
+        let bad = [
+            "http { otel_exporter { } server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_exporter { endpoint host; } server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_exporter { endpoint http://127.0.0.1:4317/v1/traces; } server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_exporter { endpoint host:1; unknown x; } server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_exporter { endpoint host:1; } otel_exporter { endpoint host:2; } server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_trace on; server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_exporter { endpoint host:1; } otel_trace on; otel_trace off; server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_trace_context invalid; server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_service_name a; otel_service_name b; server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_exporter { endpoint host:1; } otel_span_name $request_uri; server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_exporter { endpoint host:1; } otel_span_name $otel_trace; server { listen 127.0.0.1:9; root t; } }",
+            "http { otel_resource_attr a b; server { listen 127.0.0.1:9; root t; otel_resource_attr c d; } }",
+            "http { otel_exporter { endpoint host:1; } server { listen 127.0.0.1:9; root t; location / { otel_span_attr http.cookie $http_cookie; } } }",
+        ];
+        for text in bad {
+            assert!(text_config(text).is_err(), "должен быть отклонён: {text}");
+        }
+        let allowed = text_config(
+            "events {} http { otel_exporter { endpoint host:4317; } server { listen 127.0.0.1:9; root t; otel_trace off; location / { otel_trace_context extract; } } }",
+        )
+        .unwrap();
+        assert!(allowed.http_vars.otel.present);
     }
 
     #[test]

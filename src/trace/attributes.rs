@@ -88,6 +88,7 @@ pub const ALLOWED_ATTRIBUTE_KEYS: &[&str] = &[
     "http.response.body.size",
     "http.response.status_code",
     "http.status_code",
+    "http.user_agent",
     "in_bytes",
     "includes",
     "limit.active",

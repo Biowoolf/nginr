@@ -3731,7 +3731,7 @@ async fn geoip_resolves_a_known_address_and_leaves_unknown_empty() {
 }
 
 #[test]
-fn geoip_url_and_bad_file_and_otel_context_do_not_start() {
+fn geoip_url_and_bad_file_do_not_start() {
     let dir = tempfile::tempdir().unwrap();
     let root = slash(dir.path());
     write_conf(
@@ -3751,12 +3751,6 @@ fn geoip_url_and_bad_file_and_otel_context_do_not_start() {
     );
     let err = crate::config::load(dir.path().join("nginx.conf")).unwrap_err();
     assert!(err.to_string().contains("нужен файл mmdb"), "{err}");
-    write_conf(
-        dir.path(),
-        &format!("otel_trace_context propagate; server {{ listen 127.0.0.1:9; root \"{root}\"; }}"),
-    );
-    let err = crate::config::load(dir.path().join("nginx.conf")).unwrap_err();
-    assert!(err.to_string().contains("ещё не принимается"), "{err}");
     std::fs::write(
         dir.path().join("nginx.conf"),
         "events { worker_connections 8; } stream { geoip_country a.mmdb; server { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; } }\n",
@@ -3764,106 +3758,6 @@ fn geoip_url_and_bad_file_and_otel_context_do_not_start() {
     .unwrap();
     let err = crate::config::load(dir.path().join("nginx.conf")).unwrap_err();
     assert!(err.to_string().contains("ещё не принимается"), "{err}");
-}
-
-#[tokio::test]
-async fn otel_on_posts_status_without_authorization_or_body() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-    tokio::spawn(async move {
-        let mut first = true;
-        loop {
-            let wait = if first {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_millis(250)
-            };
-            first = false;
-            let next = timeout(wait, listener.accept()).await;
-            let Ok(Ok((mut socket, _))) = next else {
-                break;
-            };
-            let body = read_posted(&mut socket).await;
-            let _ = tx.send(body).await;
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-        }
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let root = slash(dir.path());
-    write_conf(
-        dir.path(),
-        &format!(
-            "otel_trace on; otel_exporter {{ endpoint http://127.0.0.1:{port}/v1/traces; }} server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ return 200 ok; }} }}"
-        ),
-    );
-    let running = Running::boot(dir.path()).await;
-    let request = "POST / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer AUTHTOKEN-9f3c\r\nContent-Length: 14\r\n\r\nBODYTOKEN-9f3c";
-    let response = ask(running.addr, request).await;
-    assert!(response.contains("200"), "{response}");
-    let posted = timeout(Duration::from_secs(2), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let text = String::from_utf8_lossy(&posted);
-    let value: serde_json::Value = serde_json::from_slice(&posted).unwrap();
-    assert_eq!(value["status"], 200, "{text}");
-    assert!(!text.contains("AUTHTOKEN-9f3c"), "{text}");
-    assert!(!text.contains("BODYTOKEN-9f3c"), "{text}");
-    if let Ok(Some(extra)) = timeout(Duration::from_millis(600), rx.recv()).await {
-        panic!("второй POST {extra:?}");
-    }
-    running.stop().await;
-}
-
-#[tokio::test]
-async fn otel_off_performs_no_post() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let dir = tempfile::tempdir().unwrap();
-    let root = slash(dir.path());
-    write_conf(
-        dir.path(),
-        &format!(
-            "otel_trace off; otel_exporter {{ endpoint http://127.0.0.1:{port}/v1/traces; }} server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ return 200 ok; }} }}"
-        ),
-    );
-    let running = Running::boot(dir.path()).await;
-    let response = ask(running.addr, &get("/", &[])).await;
-    assert!(response.contains("200"), "{response}");
-    let accepted = timeout(Duration::from_millis(400), listener.accept()).await;
-    assert!(accepted.is_err(), "otel_trace off отправил POST");
-    running.stop().await;
-}
-
-async fn read_posted(socket: &mut TcpStream) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 1024];
-    loop {
-        let n = socket.read(&mut tmp).await.unwrap();
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(end) = buf.windows(4).position(|item| item == b"\r\n\r\n") {
-            let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-            let mut length = 0usize;
-            for line in headers.lines() {
-                if let Some(value) = line.strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap_or(0);
-                }
-            }
-            let start = end + 4;
-            if buf.len() >= start + length {
-                return buf[start..start + length].to_vec();
-            }
-        }
-    }
-    buf
 }
 
 struct MmdbNode {

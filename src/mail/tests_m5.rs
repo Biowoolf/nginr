@@ -838,3 +838,131 @@ async fn imap_auth_rejects_malformed_abort_and_unknown_mechanisms() {
     r.stop().await;
     h.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// M7 follow-up: salt/challenge один на соединение и переживает STARTTLS.
+// ---------------------------------------------------------------------------
+
+struct M5Issued {
+    cert_pem: String,
+    key_pem: String,
+    der: Vec<u8>,
+}
+
+fn m5_issue_cert() -> M5Issued {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    let cert = params.self_signed(&key).unwrap();
+    M5Issued {
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+        der: cert.der().to_vec(),
+    }
+}
+
+fn m5_tls_connector(der: Vec<u8>) -> tokio_rustls::TlsConnector {
+    use rustls::pki_types::CertificateDer;
+    use rustls::version::{TLS12, TLS13};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(der)).unwrap();
+    let builder = rustls::ClientConfig::builder_with_provider(crate::tls::ring_provider())
+        .with_protocol_versions(&[&TLS12, &TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
+    tokio_rustls::TlsConnector::from(Arc::new(builder.with_no_client_auth()))
+}
+
+#[tokio::test]
+async fn imap_cram_salt_survives_starttls_and_new_connection_gets_new_salt() {
+    let h = Harness5::open().await;
+    let issued = m5_issue_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &issued.cert_pem).unwrap();
+    std::fs::write(&key, &issued.key_pem).unwrap();
+    let extra = format!(
+        "imap_auth cram-md5;\nstarttls on;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\n",
+        cert.display().to_string().replace('\\', "/"),
+        key.display().to_string().replace('\\', "/"),
+    );
+    let r = Running5::boot(&mail_conf("imap", h.auth_addr, &extra)).await;
+    let mut client = imap_connect(&r).await;
+
+    // Challenge до STARTTLS.
+    client
+        .write_all(b"c1 AUTHENTICATE CRAM-MD5\r\n")
+        .await
+        .unwrap();
+    let first = read_line(&mut client).await;
+    let encoded = first
+        .strip_prefix("+ ")
+        .unwrap_or_else(|| panic!("ожидался challenge: {first:?}"))
+        .to_string();
+    let raw_salt = String::from_utf8(imap_b64(&encoded).expect("salt — strict base64")).unwrap();
+    // Неудачная попытка не меняет salt соединения.
+    client.write_all(b"!!!\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "c1 BAD");
+
+    client.write_all(b"c2 STARTTLS\r\n").await.unwrap();
+    assert_eq!(read_line(&mut client).await, "c2 OK");
+    let connector = m5_tls_connector(issued.der);
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = timeout(Duration::from_secs(4), connector.connect(name, client))
+        .await
+        .expect("IMAP STARTTLS handshake завис")
+        .expect("IMAP STARTTLS handshake не прошёл");
+
+    // M7 follow-up: после upgrade тот же challenge (salt — один на соединение).
+    tls.write_all(b"c3 AUTHENTICATE CRAM-MD5\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_line(&mut tls).await,
+        first,
+        "IMAP salt после STARTTLS должен совпадать с salt до upgrade"
+    );
+    let digest = hmac_md5_hex(b"s3cret-mail", raw_salt.as_bytes());
+    let response = imap_b64_encode(format!("alice {digest}").as_bytes());
+    tls.write_all(format!("{response}\r\n").as_bytes())
+        .await
+        .unwrap();
+    // Harness5 не присылает Auth-Pass: M7 fail-closed внутренняя ошибка.
+    assert_eq!(read_line(&mut tls).await, "* BAD internal server error");
+    wait_for(|| h.requests().len() == 1).await;
+    let request = h.requests()[0].clone();
+    assert_eq!(header_of(&request, "Auth-Method"), Some("cram-md5"));
+    assert_eq!(header_of(&request, "Auth-User"), Some("alice"));
+    assert_eq!(
+        header_of(&request, "Auth-Salt"),
+        Some(raw_salt.as_str()),
+        "Auth-Salt — тот же raw salt, что был до STARTTLS"
+    );
+    assert_eq!(header_of(&request, "Auth-Pass"), Some(digest.as_str()));
+    drop(tls);
+
+    // Новое соединение получает новый salt.
+    let mut other = imap_connect(&r).await;
+    other
+        .write_all(b"d1 AUTHENTICATE CRAM-MD5\r\n")
+        .await
+        .unwrap();
+    let second = read_line(&mut other).await;
+    assert!(second.starts_with("+ "), "{second:?}");
+    assert_ne!(second, first, "новое соединение должно получить новый salt");
+    other.write_all(b"*\r\n").await.unwrap();
+    assert_eq!(read_line(&mut other).await, "d1 BAD");
+    assert_eq!(
+        h.requests().len(),
+        1,
+        "аборт не должен обращаться к auth_http"
+    );
+
+    r.stop().await;
+    h.stop().await;
+}

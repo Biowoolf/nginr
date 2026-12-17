@@ -15,9 +15,10 @@ pub(super) struct State {
     pub(super) smtp_from: Option<String>,
     pub(super) smtp_to: Option<String>,
     pub(super) pop_user: Option<String>,
-    /// Salt POP3, сгенерированный для greeting этого соединения. Переживает
-    /// STARTTLS: тот же challenge используется для APOP/AUTH CRAM-MD5.
-    pub(super) pop3_salt: Option<String>,
+    /// Нейтральный salt/challenge текущего соединения (POP3 greeting/APOP,
+    /// SMTP и IMAP CRAM-MD5, digest-challenge). Один на соединение; переживает
+    /// STARTTLS через `MailClient.salt` (nginx `s->salt`).
+    pub(super) salt: Option<String>,
     /// PEM листового сертификата, предъявленного клиентом в TLS этого
     /// соединения (доступен только при `ssl_verify_client on|optional`).
     pub(super) client_cert_pem: Option<Vec<u8>>,
@@ -31,8 +32,9 @@ pub(super) struct State {
 pub(super) struct MailClient {
     pub(super) peer: SocketAddr,
     pub(super) local_addr: Option<SocketAddr>,
-    /// Один POP3 challenge на всё соединение, включая продолжение после STARTTLS.
-    pub(super) pop3_salt: Option<String>,
+    /// Один salt/challenge на всё соединение (POP3 greeting, SMTP/IMAP
+    /// CRAM-MD5 и прочие digest-challenge), включая продолжение после STARTTLS.
+    pub(super) salt: Option<String>,
 }
 
 pub(super) enum Command {
@@ -109,7 +111,7 @@ where
         let mut greeting = trace::start_child("mail.greeting", SpanKind::Internal);
         let greeting_text = match session.protocol {
             Protocol::Smtp => smtp_greeting(session.server_name.as_deref()),
-            Protocol::Pop3 => pop3_greeting(session, &mut client.pop3_salt),
+            Protocol::Pop3 => pop3_greeting(session, &mut client.salt),
             other => other.greeting().to_string(),
         };
         let sent = send(io, &greeting_text, session.command_timeout).await;
@@ -130,7 +132,7 @@ where
         smtp_from: None,
         smtp_to: None,
         pop_user: None,
-        pop3_salt: client.pop3_salt.clone(),
+        salt: client.salt.clone(),
         client_cert_pem,
         local_addr: client.local_addr,
     };
@@ -154,7 +156,14 @@ where
         .await
         {
             Action::Continue => {}
-            Action::Upgrade => return Talk::Upgrade,
+            Action::Upgrade => {
+                // Salt, сгенерированный SMTP/IMAP/«digest» challenge внутри
+                // этого State, должен пережить STARTTLS (nginx `s->salt`):
+                // возвращаем его в общий на соединение MailClient до того,
+                // как talk будет вызван заново уже поверх TLS.
+                client.salt = state.salt.clone();
+                return Talk::Upgrade;
+            }
             Action::Stop(end) => return Talk::Stop(end),
         }
     }

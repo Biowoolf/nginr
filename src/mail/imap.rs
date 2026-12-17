@@ -318,13 +318,11 @@ pub(super) fn imap_b64_encode(input: &[u8]) -> String {
 /// лениво при первой команде CRAM-MD5 и переиспользуется для всех
 /// последующих попыток этого соединения.
 ///
-/// Поля `imap_salt` в общем `State` пока нет (protocol.rs — shared-зона
-/// lead'а). Временно используем `pop3_salt`: это per-connection слот соли,
-/// который заполняет только POP3-greeting, а IMAP-сессия POP3-команд не
-/// исполняет, поэтому пересечения по протоколу нет. При добавлении
-/// `imap_salt: Option<String>` в State достаточно заменить обращения здесь.
+/// Хранится в нейтральном per-connection слоте `State.salt`; talk возвращает
+/// его в `MailClient.salt` при Upgrade, поэтому после STARTTLS повторный
+/// CRAM-MD5/иная попытка получает тот же challenge (nginx `s->salt`).
 fn imap_cram_salt(state: &mut State, session: &Session) -> Option<String> {
-    if let Some(salt) = &state.pop3_salt {
+    if let Some(salt) = &state.salt {
         return Some(salt.clone());
     }
     let mut random = [0u8; 16];
@@ -346,7 +344,7 @@ fn imap_cram_salt(state: &mut State, session: &Session) -> Option<String> {
     if !header_safe(&salt) {
         return None;
     }
-    state.pop3_salt = Some(salt.clone());
+    state.salt = Some(salt.clone());
     Some(salt)
 }
 

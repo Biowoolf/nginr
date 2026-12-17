@@ -25,7 +25,7 @@ pub struct HttpVars {
     pub geos: Vec<Geo>,
     pub splits: Vec<Split>,
     pub geoip: GeoIp,
-    pub otel: OtelExport,
+    pub otel: crate::otel::OtelGlobal,
 }
 
 impl std::fmt::Debug for HttpVars {
@@ -139,51 +139,6 @@ where
         Ok(Some(row)) => pick(row).unwrap_or_default(),
         _ => String::new(),
     }
-}
-
-/// Куда отправить один span. Без endpoint сеть не открывается.
-#[derive(Clone)]
-pub struct OtelExport {
-    pub service: String,
-    pub resource: Vec<OtelAttr>,
-    pub endpoint: Option<OtelUrl>,
-}
-
-impl Default for OtelExport {
-    fn default() -> Self {
-        Self {
-            service: "nginr".to_string(),
-            resource: Vec::new(),
-            endpoint: None,
-        }
-    }
-}
-
-impl std::fmt::Debug for OtelExport {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("OtelExport")
-            .field("service", &self.service)
-            .field("resource", &self.resource.len())
-            .field("endpoint", &self.endpoint.is_some())
-            .finish()
-    }
-}
-
-/// Имя и значение атрибута. Значение — литерал или уже известная переменная.
-#[derive(Clone, PartialEq, Eq)]
-pub struct OtelAttr {
-    pub name: String,
-    pub value: Template,
-}
-
-/// Адрес сборщика. Схема только http или https, хост обязателен.
-#[derive(Clone, PartialEq, Eq)]
-pub struct OtelUrl {
-    pub https: bool,
-    pub host: String,
-    pub port: u16,
-    pub path: String,
 }
 
 #[derive(Default, Clone)]
@@ -301,6 +256,8 @@ pub struct Req<'a> {
     referers: Option<Referers>,
     /// Действующая конфигурация browser-модуля текущего контекста.
     browser: Browser,
+    /// Ленивое состояние nginx OTel текущего запроса (не TRACE-001).
+    otel: crate::otel::context::RequestState,
 }
 
 impl<'a> Req<'a> {
@@ -343,6 +300,7 @@ impl<'a> Req<'a> {
             upstream_status: None,
             referers: None,
             browser: Browser::default(),
+            otel: crate::otel::context::RequestState::default(),
         }
     }
 
@@ -354,6 +312,86 @@ impl<'a> Req<'a> {
             self.browser = extra.browser.clone();
             self.computed.clear();
         }
+        self.otel.set_level(&extra.trace);
+    }
+
+    /// Зафиксировать effective `otel_trace` на первом подходящем rewrite-проходе.
+    /// Явный `otel_trace off` тоже фиксирует решение; отсутствие директивы —
+    /// нет, чтобы location ниже мог задать свой `otel_trace`.
+    pub fn otel_begin_rewrite(&mut self) {
+        if !self.otel.decided() {
+            if let Some(template) = self.otel.level().trace.clone() {
+                let value = self.expand(&template);
+                let sampled = crate::otel::sampling::sampled(value.as_deref().map_err(|_| ()));
+                self.otel.decide(sampled);
+            }
+        }
+        // sampled=true сам по себе не заставляет генерировать ID здесь:
+        // контекст понадобится только для инъекции или финального span'а.
+        // Так location может уточнить `otel_trace_context` до первого
+        // фактического создания контекста.
+        if self.otel.level().context != crate::otel::TraceContextMode::Ignore {
+            self.otel_ensure_context();
+        }
+    }
+
+    /// Восстановить сохранённое состояние (лог-фаза/финальный snapshot).
+    pub fn otel_restore(&mut self, state: crate::otel::context::RequestState) {
+        self.otel = state;
+    }
+
+    pub fn otel_state(&self) -> &crate::otel::context::RequestState {
+        &self.otel
+    }
+
+    /// Создать контекст, если его ещё нет; вне OTel-сценариев не вызывается.
+    pub fn otel_ensure_context(&mut self) {
+        if self.otel.has_context() {
+            return;
+        }
+        let mode = self.otel.level().context;
+        let context = crate::otel::context::create_context(&self.headers, mode);
+        self.otel.set_context(context);
+    }
+
+    /// Заголовки для исходящего proxy/gRPC только в режимах inject/propagate.
+    pub fn otel_injection(&mut self) -> Option<crate::otel::context::Injection> {
+        let mode = self.otel.level().context;
+        if !matches!(
+            mode,
+            crate::otel::TraceContextMode::Inject | crate::otel::TraceContextMode::Propagate
+        ) {
+            return None;
+        }
+        self.otel_ensure_context();
+        let context = self.otel.context()?.clone();
+        let sampled = self.otel.sampled();
+        let tracestate = if mode == crate::otel::TraceContextMode::Propagate {
+            context.tracestate.clone()
+        } else {
+            None
+        };
+        Some(crate::otel::context::Injection {
+            traceparent: context.traceparent(sampled),
+            tracestate,
+        })
+    }
+
+    fn otel_builtin(&mut self, name: &str) -> Option<String> {
+        if !matches!(
+            name,
+            "otel_trace_id" | "otel_span_id" | "otel_parent_id" | "otel_parent_sampled"
+        ) {
+            return None;
+        }
+        self.otel_ensure_context();
+        let context = self.otel.context()?;
+        Some(match name {
+            "otel_trace_id" => context.trace_id_hex(),
+            "otel_span_id" => context.span_id_hex(),
+            "otel_parent_id" => context.parent_id_hex(),
+            _ => context.parent_sampled_value().to_string(),
+        })
     }
 
     /// Подставить итоговые величины ответа/тела (лог-фаза).
@@ -455,6 +493,7 @@ impl<'a> Req<'a> {
             upstream_status: upstream.then_some(status),
             referers: self.referers.clone(),
             browser: self.browser.clone(),
+            otel: self.otel.clone(),
         };
         for set in sets {
             let value = sub.expand(&set.value)?;
@@ -486,6 +525,9 @@ impl<'a> Req<'a> {
     pub fn get(&mut self, name: &str) -> String {
         if let Some(value) = self.assigned.get(name) {
             return value.clone();
+        }
+        if let Some(value) = self.otel_builtin(name) {
+            return value;
         }
         if name == "secure_link" {
             self.ensure_secure();

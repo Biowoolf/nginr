@@ -118,6 +118,7 @@ mod transport;
 mod util;
 
 pub use attributes::{is_allowed_attribute, ALLOWED_ATTRIBUTE_KEYS};
+pub(crate) use config::TraceCa;
 pub use config::{TraceConfig, TraceEndpoint, TraceProtocol, TraceTail};
 pub use export::{buffered_batches, init, shutdown, stats, TraceStats};
 pub use model::{
@@ -130,6 +131,7 @@ pub use propagation::{
     baggage_iter, baggage_value, decode_baggage_value, merge_tracestate, parse_traceparent,
     validate_baggage, validate_tracestate, validate_tracestate_vendor, BaggageEntry, RemoteState,
 };
+pub(crate) use transport::post_grpc_export;
 
 #[cfg(test)]
 pub(crate) use export::{
