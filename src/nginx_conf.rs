@@ -13217,6 +13217,8 @@ struct ExtraDraft {
     xslt_types: Option<Vec<String>>,
     xslt_last_modified: Option<bool>,
     xslt_last_modified_local: bool,
+    xml_entities: Option<String>,
+    xml_entities_local: bool,
     geo_country: Option<MarkedPath>,
     geo_city: Option<MarkedPath>,
     /// Эффективные http/server/location OTel-значения (наследуются клоном).
@@ -13288,6 +13290,8 @@ fn fresh_extra() -> ExtraDraft {
         xslt_types: None,
         xslt_last_modified: None,
         xslt_last_modified_local: false,
+        xml_entities: None,
+        xml_entities_local: false,
         geo_country: None,
         geo_city: None,
         otel: OtelLevel::default(),
@@ -13320,6 +13324,7 @@ fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     child.image_transparency_local = false;
     child.jpeg_quality_local = false;
     child.xslt_last_modified_local = false;
+    child.xml_entities_local = false;
     child.otel_trace_local = false;
     child.otel_context_local = false;
     child.otel_name_local = false;
@@ -13386,6 +13391,7 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
             .clone()
             .unwrap_or_else(|| vec!["text/xml".to_string()]),
         xslt_last_modified: draft.xslt_last_modified.unwrap_or(false),
+        xml_entities: draft.xml_entities.clone(),
         trace: draft.otel.clone(),
     }
 }
@@ -13783,7 +13789,12 @@ fn apply_extra(
             }
         }
         "xml_entities" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            if draft.xml_entities_local {
+                return Err(placed.invalid("xml_entities повторяется"));
+            }
+            let path = one_string(args, placed)?;
+            draft.xml_entities = Some(xml_entities_file(base, &path, placed)?);
+            draft.xml_entities_local = true;
         }
         "geoip_country" => {
             draft.geo_country = Some(mmdb_path(
@@ -14394,6 +14405,60 @@ fn stylesheet_file(base: &Path, text: &str, placed: &Placed) -> Result<PathBuf, 
         return Err(bad());
     }
     Ok(canon)
+}
+
+const XML_ENTITIES_CAP: u64 = 1024 * 1024;
+
+fn xml_entities_file(base: &Path, text: &str, placed: &Placed) -> Result<String, ConfigError> {
+    let bad = || placed.invalid("xml_entities: путь");
+    if text.is_empty()
+        || text.bytes().any(|byte| byte == 0)
+        || text.contains('$')
+        || text.contains("://")
+    {
+        return Err(bad());
+    }
+    let raw = Path::new(text);
+    if raw
+        .components()
+        .any(|item| matches!(item, Component::ParentDir))
+    {
+        return Err(bad());
+    }
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    if joined
+        .components()
+        .any(|item| matches!(item, Component::ParentDir))
+    {
+        return Err(bad());
+    }
+    let root = std::fs::canonicalize(base).map_err(|_| bad())?;
+    let canon = std::fs::canonicalize(&joined).map_err(|_| bad())?;
+    if !canon.is_file() || !canon.starts_with(&root) {
+        return Err(bad());
+    }
+    let meta = std::fs::metadata(&canon).map_err(|_| bad())?;
+    if meta.len() > XML_ENTITIES_CAP {
+        return Err(placed.invalid("xml_entities: файл больше 1 МиБ"));
+    }
+    let bytes =
+        std::fs::read(&canon).map_err(|_| placed.invalid("xml_entities: файл не читается"))?;
+    if bytes.len() as u64 > XML_ENTITIES_CAP {
+        return Err(placed.invalid("xml_entities: файл больше 1 МиБ"));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| placed.invalid("xml_entities: нужен UTF-8 DTD"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if !crate::extra::xml_entities_valid(text) {
+        return Err(
+            placed.invalid("xml_entities: только внутренние ENTITY-объявления без SYSTEM/PUBLIC")
+        );
+    }
+    Ok(text.to_string())
 }
 
 fn parse_xslt_param(

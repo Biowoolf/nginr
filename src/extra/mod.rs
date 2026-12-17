@@ -319,6 +319,7 @@ pub struct Extra {
     pub xslt_params: Vec<XsltParam>,
     pub xslt_types: Vec<String>,
     pub xslt_last_modified: bool,
+    pub xml_entities: Option<String>,
     pub trace: Trace,
 }
 
@@ -351,6 +352,7 @@ impl Default for Extra {
             xslt_params: Vec::new(),
             xslt_types: vec!["text/xml".to_string()],
             xslt_last_modified: false,
+            xml_entities: None,
             trace: Trace::default(),
         }
     }
@@ -388,6 +390,7 @@ impl std::fmt::Debug for Extra {
             .field("xslt_params", &self.xslt_params.len())
             .field("xslt_types", &self.xslt_types)
             .field("xslt_last_modified", &self.xslt_last_modified)
+            .field("xml_entities", &self.xml_entities.as_ref().map(|_| "задан"))
             .field("trace", &self.trace)
             .finish()
     }
@@ -421,7 +424,9 @@ pub(crate) use self::secure_link::{base64url_decode, md5_digest};
 
 #[allow(unused_imports)]
 pub(crate) use self::secure_link::base64url;
-pub(crate) use self::xslt::{transform_xml_blocking, xslt_values};
+pub(crate) use self::xslt::{
+    transform_xml_blocking, transform_xml_blocking_with_entities, xml_entities_valid, xslt_values,
+};
 
 #[allow(unused_imports)]
 pub(crate) use self::image_filter::ImageFail;

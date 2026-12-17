@@ -5476,7 +5476,13 @@ async fn transformed_file(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let params = params.to_vec();
-    let outcome = extra::transform_xml_blocking(dir, sheet, doc, params).await;
+    let outcome = match spec.xml_entities.clone() {
+        Some(entities) => {
+            extra::transform_xml_blocking_with_entities(dir, sheet, doc, params, Some(entities))
+                .await
+        }
+        None => extra::transform_xml_blocking(dir, sheet, doc, params).await,
+    };
     match outcome {
         Ok(Ok(out)) => {
             let mut response = bytes_response(

@@ -2389,6 +2389,26 @@ async fn loader_pause(duration: Duration, shutdown: &CancellationToken) -> bool 
     }
 }
 
+/// Итог фонового loader-таска для `background.task` span'а. Только безопасные
+/// статические исходы и счётчик импортированных байт; имена файлов/ключи сюда
+/// не попадают.
+struct LoaderTaskSummary {
+    outcome: &'static str,
+    reason: &'static str,
+    imported_bytes: u64,
+}
+
+fn annotate_loader_summary(span: &mut crate::trace::Span, summary: &LoaderTaskSummary) {
+    if !span.is_recording() {
+        return;
+    }
+    span.set_str("reason", summary.reason);
+    span.set_i64(
+        "bytes",
+        i64::try_from(summary.imported_bytes).unwrap_or(i64::MAX),
+    );
+}
+
 impl CacheZone {
     pub(super) async fn ensure_index(&self) {
         // Зона с loader'ом: полный обход в запросном пути не запускаем.
@@ -2561,46 +2581,67 @@ impl CacheZone {
     /// Фоновый loader зоны: один порционный обход, запускается из
     /// `server::background::spawn`. Отмена прерывает и шаг, и сон.
     pub(crate) async fn run_loader(self: Arc<Self>, shutdown: CancellationToken) {
-        let mut loader = CacheLoader::new(&self);
-        let mut cancelled = false;
-        let mut capacity_reached = false;
-        loop {
-            if shutdown.is_cancelled() {
-                cancelled = true;
-                break;
-            }
-            match loader.step().await {
-                LoaderStep::Finished => {
-                    capacity_reached = loader.capacity_reached;
+        let mut span = crate::trace::start_root("background.task", 0);
+        if span.is_recording() {
+            span.set_bool("background", true);
+            span.set_str("operation", "cache.loader");
+        }
+        let context = span.context();
+        let summary = crate::trace::in_context(context, async move {
+            let mut loader = CacheLoader::new(&self);
+            let mut cancelled = false;
+            let mut capacity_reached = false;
+            let mut reason = "complete";
+            loop {
+                if shutdown.is_cancelled() {
+                    cancelled = true;
+                    reason = "shutdown";
                     break;
                 }
-                LoaderStep::Paused => {
-                    if !loader_pause(self.loader_sleep, &shutdown).await {
-                        cancelled = true;
+                match loader.step().await {
+                    LoaderStep::Finished => {
+                        capacity_reached = loader.capacity_reached;
+                        if capacity_reached {
+                            reason = "capacity";
+                        }
                         break;
+                    }
+                    LoaderStep::Paused => {
+                        if !loader_pause(self.loader_sleep, &shutdown).await {
+                            cancelled = true;
+                            reason = "shutdown";
+                            break;
+                        }
                     }
                 }
             }
-        }
-        self.finish_loader();
-        if cancelled {
-            return;
-        }
-        if capacity_reached {
-            tracing::warn!(
-                target: "cache",
-                zone = %self.name,
-                limit = CACHE_INDEX_MAX_ENTRIES,
-                "cache loader: достигнут потолок записей индекса, импорт остановлен"
-            );
-        }
-        tracing::info!(
-            target: "cache",
-            "cache loader: {}: files {}, bytes {}",
-            self.name,
-            loader.imported_files,
-            loader.imported_bytes
-        );
+            self.finish_loader();
+            if !cancelled {
+                if capacity_reached {
+                    tracing::warn!(
+                        target: "cache",
+                        zone = %self.name,
+                        limit = CACHE_INDEX_MAX_ENTRIES,
+                        "cache loader: достигнут потолок записей индекса, импорт остановлен"
+                    );
+                }
+                tracing::info!(
+                    target: "cache",
+                    "cache loader: {}: files {}, bytes {}",
+                    self.name,
+                    loader.imported_files,
+                    loader.imported_bytes
+                );
+            }
+            LoaderTaskSummary {
+                outcome: if cancelled { "aborted" } else { "complete" },
+                reason,
+                imported_bytes: loader.imported_bytes,
+            }
+        })
+        .await;
+        annotate_loader_summary(&mut span, &summary);
+        span.finish_with(summary.outcome);
     }
 
     pub(super) fn lookup_hot(&self, path: &Path, want_body: bool) -> Option<Found> {
@@ -3488,5 +3529,52 @@ mod cache_policy_unit_tests {
             (zone.loader_files, zone.loader_sleep, zone.loader_threshold),
             (0, zero, zero)
         );
+    }
+
+    #[test]
+    fn loader_background_task_span_records_operation_bytes_reason_and_outcome() {
+        let (mut span, capture) =
+            crate::trace::build_test_root("background.task", 0, None, true, 1_000, 8);
+        span.set_bool("background", true);
+        span.set_str("operation", "cache.loader");
+        let summary = LoaderTaskSummary {
+            outcome: "aborted",
+            reason: "shutdown",
+            imported_bytes: 42,
+        };
+        annotate_loader_summary(&mut span, &summary);
+        span.finish_with(summary.outcome);
+        let spans: Vec<crate::trace::SpanData> = capture
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.spans.iter().cloned())
+            .collect();
+        assert_eq!(spans.len(), 1);
+        let recorded = &spans[0];
+        assert_eq!(recorded.name, "background.task");
+        assert_eq!(recorded.outcome, "aborted");
+        let attr = |key: &str| {
+            recorded
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key == key)
+                .map(|attribute| &attribute.value)
+        };
+        assert_eq!(
+            attr("background"),
+            Some(&crate::trace::AttributeValue::Bool(true))
+        );
+        assert_eq!(
+            attr("operation"),
+            Some(&crate::trace::AttributeValue::Str(
+                "cache.loader".to_string()
+            ))
+        );
+        assert_eq!(
+            attr("reason"),
+            Some(&crate::trace::AttributeValue::Str("shutdown".to_string()))
+        );
+        assert_eq!(attr("bytes"), Some(&crate::trace::AttributeValue::Int(42)));
     }
 }

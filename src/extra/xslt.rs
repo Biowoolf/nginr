@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use oxixml_infoset::{AtomicValue, Tree};
+use oxixml_infoset::{
+    AtomicValue, ExternalEntity, ExternalEntityError, ExternalEntityResolver, ParseOptions, Tree,
+    EXTERNAL_SUBSET_NAME,
+};
 use oxixml_xslt::{Parameters, Stylesheet};
 
 use crate::trace;
@@ -48,7 +51,7 @@ pub(crate) fn transform_xml(
     doc: &str,
     params: &[(String, String)],
 ) -> Result<XsltOut, XsltFail> {
-    transform_xml_observed(sheet_dir, sheet, doc, params, None)
+    transform_xml_observed(sheet_dir, sheet, doc, params, None, None)
 }
 
 /// Вариант для `spawn_blocking` с захватом `CURRENT` до перехода в
@@ -59,9 +62,37 @@ pub(crate) async fn transform_xml_blocking(
     doc: String,
     params: Vec<(String, String)>,
 ) -> Result<Result<XsltOut, XsltFail>, tokio::task::JoinError> {
+    transform_xml_blocking_inner(sheet_dir, sheet, doc, params, None).await
+}
+
+/// Вариант с заранее проверенным DTD из `xml_entities`.
+pub(crate) async fn transform_xml_blocking_with_entities(
+    sheet_dir: PathBuf,
+    sheet: String,
+    doc: String,
+    params: Vec<(String, String)>,
+    entities: Option<String>,
+) -> Result<Result<XsltOut, XsltFail>, tokio::task::JoinError> {
+    transform_xml_blocking_inner(sheet_dir, sheet, doc, params, entities).await
+}
+
+async fn transform_xml_blocking_inner(
+    sheet_dir: PathBuf,
+    sheet: String,
+    doc: String,
+    params: Vec<(String, String)>,
+    entities: Option<String>,
+) -> Result<Result<XsltOut, XsltFail>, tokio::task::JoinError> {
     let parent = trace::current();
     tokio::task::spawn_blocking(move || {
-        transform_xml_observed(&sheet_dir, &sheet, &doc, &params, parent.as_ref())
+        transform_xml_observed(
+            &sheet_dir,
+            &sheet,
+            &doc,
+            &params,
+            entities.as_deref(),
+            parent.as_ref(),
+        )
     })
     .await
 }
@@ -71,6 +102,7 @@ fn transform_xml_observed(
     sheet: &str,
     doc: &str,
     params: &[(String, String)],
+    entities: Option<&str>,
     parent: Option<&trace::TraceContext>,
 ) -> Result<XsltOut, XsltFail> {
     let mut span = match parent {
@@ -85,7 +117,7 @@ fn transform_xml_observed(
         span.set_i64("stylesheet_bytes", trace_len(sheet.len()));
         span.set_i64("params_count", trace_len(params.len()));
     }
-    let result = transform_xml_core(sheet_dir, sheet, doc, params);
+    let result = transform_xml_core(sheet_dir, sheet, doc, params, entities);
     match &result {
         Ok(out) => {
             if recording {
@@ -116,14 +148,30 @@ fn transform_xml_core(
     sheet: &str,
     doc: &str,
     params: &[(String, String)],
+    entities: Option<&str>,
 ) -> Result<XsltOut, XsltFail> {
     let sheet = sheet.strip_prefix('\u{feff}').unwrap_or(sheet);
     let doc = doc.strip_prefix('\u{feff}').unwrap_or(doc);
-    if xml_asks_outside(sheet) || xml_asks_outside(doc) || stylesheet_outside(sheet, sheet_dir) {
+    if xml_asks_outside(sheet) || stylesheet_outside(sheet, sheet_dir) {
+        return Err(XsltFail::Outside);
+    }
+    if entities.is_none() && xml_asks_outside(doc) {
         return Err(XsltFail::Outside);
     }
     let compiled = Stylesheet::compile_str(sheet).map_err(|_| XsltFail::Bad)?;
-    let source = Tree::parse_str(doc).map_err(|_| XsltFail::Bad)?;
+    let source = match entities {
+        Some(dtd) => {
+            let prepared = add_configured_external_subset(doc);
+            let mut resolver = ConfiguredDtd { text: dtd };
+            Tree::parse_str_with_resolver(
+                prepared.as_deref().unwrap_or(doc),
+                ParseOptions::default().read_external_subset(true),
+                &mut resolver,
+            )
+            .map_err(|_| XsltFail::Bad)?
+        }
+        None => Tree::parse_str(doc).map_err(|_| XsltFail::Bad)?,
+    };
     let mut parameters = Parameters::new().with_step_limit(100_000);
     for (name, value) in params {
         parameters = parameters.with_parameter(name.as_str(), AtomicValue::string(value.as_str()));
@@ -136,6 +184,179 @@ fn transform_xml_core(
         content_type,
         body: result.into_string(),
     })
+}
+
+const CONFIGURED_DTD_URI: &str = "urn:nginr:xml_entities";
+
+/// Отдаёт настроенный DTD только как external subset. Внешние general-сущности
+/// не разрешаются: резолвер для них возвращает `None`, поэтому файл или сеть
+/// через исходный XML не читаются.
+struct ConfiguredDtd<'a> {
+    text: &'a str,
+}
+
+impl ExternalEntityResolver for ConfiguredDtd<'_> {
+    fn resolve(
+        &mut self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ExternalEntityError> {
+        if entity.name == EXTERNAL_SUBSET_NAME {
+            Ok(Some(self.text.to_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// `xml_entities` принимает только комментарии и внутренние объявления общих
+/// сущностей (`<!ENTITY name "value">`). Внешние ID, parameter entities и
+/// описания структуры отвергаются до запуска.
+pub(crate) fn xml_entities_valid(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = if let Some(rest) = text.strip_prefix("<?xml") {
+        if rest.is_empty() || !rest.as_bytes()[0].is_ascii_whitespace() {
+            return false;
+        }
+        let Some(end) = rest.find("?>") else {
+            return false;
+        };
+        &rest[end + 2..]
+    } else {
+        text
+    };
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut declarations = 0usize;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if text[index..].starts_with("<!--") {
+            let Some(end) = text[index + 4..].find("-->") else {
+                return false;
+            };
+            index += 4 + end + 3;
+            continue;
+        }
+        if text[index..].starts_with("<!ENTITY") {
+            let after = index + "<!ENTITY".len();
+            if after >= bytes.len() || !bytes[after].is_ascii_whitespace() {
+                return false;
+            }
+            let mut cursor = after;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() || bytes[cursor] == b'%' {
+                return false;
+            }
+            let name_start = cursor;
+            while cursor < bytes.len()
+                && !bytes[cursor].is_ascii_whitespace()
+                && !matches!(
+                    bytes[cursor],
+                    b'"' | b'\'' | b'>' | b'<' | b'&' | b'%' | b'[' | b']'
+                )
+            {
+                cursor += 1;
+            }
+            if cursor == name_start {
+                return false;
+            }
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() || !matches!(bytes[cursor], b'"' | b'\'') {
+                return false;
+            }
+            let quote = bytes[cursor];
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor] != quote {
+                if bytes[cursor] == b'%' {
+                    return false;
+                }
+                cursor += 1;
+            }
+            if cursor >= bytes.len() {
+                return false;
+            }
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() || bytes[cursor] != b'>' {
+                return false;
+            }
+            index = cursor + 1;
+            declarations += 1;
+            continue;
+        }
+        return false;
+    }
+    if declarations == 0 {
+        return false;
+    }
+    let wrapped = format!("<!DOCTYPE nginr_entities [ {text} ]><nginr_entities/>");
+    Tree::parse_str(&wrapped).is_ok()
+}
+
+/// У DOCTYPE без external ID добавляет синтетический SYSTEM ID: его содержимое
+/// всё равно подменяет резолвер, а исходный internal subset сохраняется.
+fn add_configured_external_subset(doc: &str) -> Option<String> {
+    let bytes = doc.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if doc[index..].starts_with("<!--") {
+            let end = doc[index + 4..].find("-->")?;
+            index += 4 + end + 3;
+            continue;
+        }
+        if doc[index..].starts_with("<?") {
+            let end = doc[index + 2..].find("?>")?;
+            index += 2 + end + 2;
+            continue;
+        }
+        if !doc[index..].starts_with("<!DOCTYPE") {
+            return None;
+        }
+        let mut cursor = index + "<!DOCTYPE".len();
+        if cursor >= bytes.len() || !bytes[cursor].is_ascii_whitespace() {
+            return None;
+        }
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && !bytes[cursor].is_ascii_whitespace()
+            && !matches!(bytes[cursor], b'[' | b'>')
+        {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            return None;
+        }
+        let after_name = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && matches!(bytes[cursor], b'[' | b'>') {
+            let mut out = String::with_capacity(doc.len() + 48);
+            out.push_str(&doc[..after_name]);
+            out.push_str(" SYSTEM \"");
+            out.push_str(CONFIGURED_DTD_URI);
+            out.push('"');
+            out.push_str(&doc[after_name..]);
+            return Some(out);
+        }
+        return None;
+    }
+    None
 }
 
 fn media_type(raw: &str) -> String {

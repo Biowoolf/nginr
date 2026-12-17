@@ -2989,12 +2989,9 @@ fn image_and_xslt_directives_fail_closed() {
         "{entities}"
     );
     let xml_entities = load_err(
-        "events { worker_connections 8; } http { xml_entities /tmp/a.dtd; server { listen 127.0.0.1:9; } }\n",
+        "events { worker_connections 8; } http { xml_entities ../a.dtd; server { listen 127.0.0.1:9; } }\n",
     );
-    assert!(
-        xml_entities.contains("ещё не принимается"),
-        "{xml_entities}"
-    );
+    assert!(xml_entities.contains("xml_entities"), "{xml_entities}");
     let modified = load_err(
         "events { worker_connections 8; } http { xslt_last_modified maybe; server { listen 127.0.0.1:9; } }\n",
     );
@@ -3301,6 +3298,173 @@ fn xslt_last_modified_parses_defaults_inheritance_overrides_and_rejects_bad_valu
         ));
         assert!(err.contains("нужен один аргумент"), "{directive}: {err}");
     }
+}
+
+#[test]
+fn xml_entities_parses_inherits_overrides_and_rejects_unsafe_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let entities =
+        "<!ENTITY greeting \"hello\">\n<!-- comment -->\n<!ENTITY nested \"&greeting;!\">\n";
+    let other = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!ENTITY other \"world\">\n";
+    for (name, text) in [
+        ("entities.dtd", entities),
+        ("other.dtd", other),
+        (
+            "bad_external.dtd",
+            "<!ENTITY secret SYSTEM \"file:///etc/passwd\">\n",
+        ),
+        ("bad_parameter.dtd", "<!ENTITY % pe \"x\">\n"),
+        ("bad_element.dtd", "<!ELEMENT note ANY>\n"),
+        ("empty.dtd", "<!-- only a comment -->\n"),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    std::fs::create_dir(dir.path().join("subdir")).unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_file = outside_dir.path().join("outside.dtd");
+    std::fs::write(&outside_file, other).unwrap();
+    let outside = slash(&outside_file);
+
+    let parse = |text: &str| -> crate::config::Config {
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        crate::config::load(path).unwrap()
+    };
+    let load_err_here = |text: &str| -> String {
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        crate::config::load(path).unwrap_err().to_string()
+    };
+    fn named<'a>(config: &'a crate::config::Config, name: &str) -> &'a crate::config::Site {
+        config
+            .sites
+            .iter()
+            .find(|site| site.names.iter().any(|item| item == name))
+            .unwrap_or_else(|| panic!("нет server {name}"))
+    }
+    let location = |site: &crate::config::Site, path: &str| -> Extra {
+        site.locations
+            .iter()
+            .find(|location| {
+                matches!(
+                    &location.kind,
+                    crate::config::LocationKind::Prefix { path: prefix, .. }
+                        if prefix == path
+                )
+            })
+            .unwrap_or_else(|| panic!("нет location {path}"))
+            .extra
+            .clone()
+    };
+
+    let defaults = parse(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; server_name plain; root /tmp; location / { } } }\n",
+    );
+    assert!(named(&defaults, "plain").extra.xml_entities.is_none());
+    assert!(location(named(&defaults, "plain"), "/")
+        .xml_entities
+        .is_none());
+
+    let config = parse(concat!(
+        "events { worker_connections 8; } http {",
+        "xml_entities entities.dtd;",
+        "server { listen 127.0.0.1:9; server_name inherited; root /tmp;",
+        " location /inherit/ { }",
+        " location /override/ { xml_entities other.dtd; }",
+        "}",
+        "server { listen 127.0.0.1:9; server_name overridden; root /tmp; xml_entities other.dtd;",
+        " location /inherit-other/ { }",
+        " location /override-first/ { xml_entities entities.dtd; }",
+        "}",
+        "}",
+    ));
+    let inherited = named(&config, "inherited");
+    assert_eq!(
+        inherited.extra.xml_entities.as_deref(),
+        Some(entities),
+        "http → server"
+    );
+    assert_eq!(
+        location(inherited, "/inherit/").xml_entities.as_deref(),
+        Some(entities),
+        "server → location"
+    );
+    assert_eq!(
+        location(inherited, "/override/").xml_entities.as_deref(),
+        Some(other)
+    );
+    let overridden = named(&config, "overridden");
+    assert_eq!(overridden.extra.xml_entities.as_deref(), Some(other));
+    assert_eq!(
+        location(overridden, "/inherit-other/")
+            .xml_entities
+            .as_deref(),
+        Some(other)
+    );
+    assert_eq!(
+        location(overridden, "/override-first/")
+            .xml_entities
+            .as_deref(),
+        Some(entities)
+    );
+
+    let absolute_inside = slash(&dir.path().join("entities.dtd"));
+    let absolute = parse(&format!(
+        "events {{ worker_connections 8; }} http {{ xml_entities \"{absolute_inside}\"; server {{ listen 127.0.0.1:9; server_name absolute; root /tmp; }} }}\n"
+    ));
+    assert_eq!(
+        named(&absolute, "absolute").extra.xml_entities.as_deref(),
+        Some(entities)
+    );
+
+    for text in [
+        "events { worker_connections 8; } http { xml_entities entities.dtd; xml_entities other.dtd; server { listen 127.0.0.1:9; } }\n",
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; xml_entities entities.dtd; xml_entities other.dtd; } }\n",
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { xml_entities entities.dtd; xml_entities other.dtd; } } }\n",
+    ] {
+        let err = load_err_here(text);
+        assert!(err.contains("xml_entities"), "{err}");
+        assert!(err.contains("повторяется"), "{err}");
+    }
+
+    for directive in [
+        "xml_entities missing.dtd",
+        "xml_entities ../outside.dtd",
+        "xml_entities http://example.invalid/entities.dtd",
+        "xml_entities $dtd",
+        "xml_entities subdir",
+    ] {
+        let err = load_err_here(&format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ {directive}; }} }} }}\n"
+        ));
+        assert!(err.contains("xml_entities"), "{directive}: {err}");
+    }
+    let err = load_err_here(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ xml_entities \"{outside}\"; }} }} }}\n"
+    ));
+    assert!(err.contains("xml_entities"), "absolute outside: {err}");
+
+    for name in [
+        "bad_external.dtd",
+        "bad_parameter.dtd",
+        "bad_element.dtd",
+        "empty.dtd",
+    ] {
+        let err = load_err_here(&format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ xml_entities {name}; }} }} }}\n"
+        ));
+        assert!(err.contains("xml_entities"), "{name}: {err}");
+    }
+    for directive in ["xml_entities", "xml_entities entities.dtd other.dtd"] {
+        let err = load_err_here(&format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ {directive}; }} }} }}\n"
+        ));
+        assert!(err.contains("нужен один аргумент"), "{directive}: {err}");
+    }
+    let wrong_context = load_err_here(
+        "events { worker_connections 8; xml_entities entities.dtd; } http { server { listen 127.0.0.1:9; } }\n",
+    );
+    assert!(wrong_context.contains("xml_entities"), "{wrong_context}");
 }
 
 #[tokio::test]
@@ -3682,6 +3846,117 @@ async fn xslt_last_modified_controls_validators_and_conditionals() {
         );
     }
 
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn xml_entities_substitutes_entities_and_blocks_external_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    for name in [
+        "external",
+        "internal",
+        "override",
+        "on",
+        "xxe",
+        "no-doctype",
+        "precedence",
+    ] {
+        std::fs::create_dir_all(jail.join(name)).unwrap();
+    }
+    let entities = "<!ENTITY greeting \"hello from entities\">\n<!ENTITY nested \"&greeting;!\">\n<!ENTITY markup \"<em>entity</em>\">\n";
+    let other = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!ENTITY other \"other value\">\n";
+    std::fs::write(dir.path().join("entities.dtd"), entities).unwrap();
+    std::fs::write(dir.path().join("other.dtd"), other).unwrap();
+    std::fs::write(dir.path().join("sheet.xsl"), NOTE_SHEET).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "SECRET-ENTITY-MARKER").unwrap();
+    let secret_id = slash(&secret);
+
+    std::fs::write(
+        jail.join("external").join("page.xml"),
+        "<!DOCTYPE note SYSTEM \"http://127.0.0.1:1/ignored.dtd\"><note>&greeting; | &nested; | &markup;</note>",
+    )
+    .unwrap();
+    std::fs::write(
+        jail.join("internal").join("page.xml"),
+        "<!DOCTYPE note [<!ENTITY local \"local\">]><note>&local; | &greeting;</note>",
+    )
+    .unwrap();
+    std::fs::write(
+        jail.join("override").join("page.xml"),
+        "<!DOCTYPE note SYSTEM \"ignored.dtd\"><note>&other;</note>",
+    )
+    .unwrap();
+    std::fs::write(
+        jail.join("on").join("page.xml"),
+        "<!DOCTYPE note SYSTEM \"ignored.dtd\"><note>&greeting;</note>",
+    )
+    .unwrap();
+    std::fs::write(
+        jail.join("xxe").join("page.xml"),
+        format!("<!DOCTYPE note [<!ENTITY secret SYSTEM \"{secret_id}\">]><note>&secret;</note>"),
+    )
+    .unwrap();
+    std::fs::write(
+        jail.join("no-doctype").join("page.xml"),
+        "<note>&greeting;</note>",
+    )
+    .unwrap();
+    std::fs::write(
+        jail.join("precedence").join("page.xml"),
+        "<!DOCTYPE note [<!ENTITY greeting \"local wins\">]><note>&greeting;</note>",
+    )
+    .unwrap();
+    let root = slash(&jail);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; xml_entities entities.dtd; \
+             location /external/ {{ xslt_stylesheet sheet.xsl; }} \
+             location /internal/ {{ xslt_stylesheet sheet.xsl; }} \
+             location /override/ {{ xslt_stylesheet sheet.xsl; xml_entities other.dtd; }} \
+             location /on/ {{ xslt_stylesheet sheet.xsl; xslt_last_modified on; }} \
+             location /xxe/ {{ xslt_stylesheet sheet.xsl; }} \
+             location /no-doctype/ {{ xslt_stylesheet sheet.xsl; }} \
+             location /precedence/ {{ xslt_stylesheet sheet.xsl; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let addr = running.addr;
+
+    let external = ask(addr, &get("/external/page.xml", &[])).await;
+    assert!(external.contains("200"), "{external}");
+    assert!(
+        body_of(&external).contains("hello from entities | hello from entities! | entity"),
+        "{external}"
+    );
+    let internal = ask(addr, &get("/internal/page.xml", &[])).await;
+    assert!(internal.contains("200"), "{internal}");
+    assert!(
+        body_of(&internal).contains("local | hello from entities"),
+        "{internal}"
+    );
+    let overridden = ask(addr, &get("/override/page.xml", &[])).await;
+    assert!(overridden.contains("200"), "{overridden}");
+    assert!(body_of(&overridden).contains("other value"), "{overridden}");
+    let precedence = ask(addr, &get("/precedence/page.xml", &[])).await;
+    assert!(precedence.contains("200"), "{precedence}");
+    assert!(body_of(&precedence).contains("local wins"), "{precedence}");
+
+    let on = ask(addr, &get("/on/page.xml", &[])).await;
+    assert!(on.contains("200"), "{on}");
+    assert!(body_of(&on).contains("hello from entities"), "{on}");
+    let head = header_block(on.as_bytes());
+    assert!(head.contains("last-modified:"), "{head}");
+    assert!(head.contains("etag: w/"), "{head}");
+
+    let xxe = ask(addr, &get("/xxe/page.xml", &[])).await;
+    assert!(xxe.contains("500"), "{xxe}");
+    assert!(!xxe.contains("SECRET-ENTITY-MARKER"), "{xxe}");
+    let no_doctype = ask(addr, &get("/no-doctype/page.xml", &[])).await;
+    assert!(no_doctype.contains("500"), "{no_doctype}");
     running.stop().await;
 }
 

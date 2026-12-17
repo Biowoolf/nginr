@@ -395,24 +395,98 @@ impl CacheZone {
     /// синхронный busy-loop. По завершении (в том числе по отмене) снимает
     /// `manager_running`, чтобы следующий `serve()` мог поднять manager снова.
     pub(crate) async fn run_manager(self: Arc<Self>, shutdown: CancellationToken) {
-        let manager = CacheManager::new(Arc::clone(&self));
-        loop {
-            if shutdown.is_cancelled() {
-                break;
-            }
-            let next = manager
-                .step(Instant::now(), |path| {
-                    crate::proxy::cache_fs::available_space(path)
-                })
-                .await;
-            let wait = next
-                .min(CACHE_MANAGER_MAX_WAIT)
-                .max(Duration::from_millis(1));
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tokio::time::sleep(wait) => {}
-            }
+        let mut span = crate::trace::start_root("background.task", 0);
+        if span.is_recording() {
+            span.set_bool("background", true);
+            span.set_str("operation", "cache.manager");
         }
-        self.finish_manager();
+        let context = span.context();
+        let reason = crate::trace::in_context(context, async move {
+            let manager = CacheManager::new(Arc::clone(&self));
+            loop {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let next = manager
+                    .step(Instant::now(), |path| {
+                        crate::proxy::cache_fs::available_space(path)
+                    })
+                    .await;
+                let wait = next
+                    .min(CACHE_MANAGER_MAX_WAIT)
+                    .max(Duration::from_millis(1));
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            self.finish_manager();
+            "shutdown"
+        })
+        .await;
+        annotate_manager_summary(&mut span, reason);
+        span.finish_with(if reason == "shutdown" {
+            "aborted"
+        } else {
+            "complete"
+        });
+    }
+}
+
+/// Manager завершается штатно только по отмене serve(); других исходов у
+/// долгоживущего task'а нет, поэтому причина статическая и не содержит имён
+/// зон/файлов.
+fn annotate_manager_summary(span: &mut crate::trace::Span, reason: &'static str) {
+    if span.is_recording() {
+        span.set_str("reason", reason);
+    }
+}
+
+#[cfg(test)]
+mod manager_span_tests {
+    use super::*;
+
+    fn attr<'a>(
+        span: &'a crate::trace::SpanData,
+        key: &str,
+    ) -> Option<&'a crate::trace::AttributeValue> {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key == key)
+            .map(|attribute| &attribute.value)
+    }
+
+    #[test]
+    fn manager_background_task_span_has_bounded_attributes_and_aborted_outcome() {
+        let (mut span, capture) =
+            crate::trace::build_test_root("background.task", 0, None, true, 1_000, 8);
+        span.set_bool("background", true);
+        span.set_str("operation", "cache.manager");
+        annotate_manager_summary(&mut span, "shutdown");
+        span.finish_with("aborted");
+        let spans: Vec<crate::trace::SpanData> = capture
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.spans.iter().cloned())
+            .collect();
+        assert_eq!(spans.len(), 1);
+        let recorded = &spans[0];
+        assert_eq!(recorded.name, "background.task");
+        assert_eq!(recorded.outcome, "aborted");
+        assert_eq!(
+            attr(recorded, "background"),
+            Some(&crate::trace::AttributeValue::Bool(true))
+        );
+        assert_eq!(
+            attr(recorded, "operation"),
+            Some(&crate::trace::AttributeValue::Str(
+                "cache.manager".to_string()
+            ))
+        );
+        assert_eq!(
+            attr(recorded, "reason"),
+            Some(&crate::trace::AttributeValue::Str("shutdown".to_string()))
+        );
     }
 }
