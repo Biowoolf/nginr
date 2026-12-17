@@ -120,7 +120,10 @@ pub async fn serve_connection<IO>(
         async move {
             let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
             let request_id = live.request();
-            let work = handle(
+            // Box: в debug-сборке состояние await-цепочки H1-запроса
+            // (handle → route → auth_request) слишком велико для стека
+            // рабочего потока; упаковка не меняет семантику (как в serve_h2).
+            let work = Box::pin(handle(
                 request,
                 Call {
                     request_id,
@@ -143,9 +146,9 @@ pub async fn serve_connection<IO>(
                     live: &live,
                     tls_parent,
                 },
-            );
+            ));
             let response = match connection_proxy {
-                Some(info) => crate::server::proxy_protocol::scope(info, Box::pin(work)).await,
+                Some(info) => crate::server::proxy_protocol::scope(info, work).await,
                 None => work.await,
             };
             Ok::<_, std::convert::Infallible>(response)

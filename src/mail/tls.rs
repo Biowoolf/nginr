@@ -252,7 +252,10 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
         span.set_str("client.addr", peer.to_string());
     }
     let context = span.context();
-    let run = async move {
+    // Box: в debug-сборке состояние await-цепочки mail-сессии
+    // (drive → in_context → talk/accept_tls) слишком велико для стека
+    // рабочего потока; упаковка не меняет семантику (как в serve_h2/H1).
+    let run = Box::pin(async move {
         // Хвост после PROXY-заголовка (начало ClientHello или команды)
         // возвращается потоку через Prefixed без потерь.
         let mut socket = Prefixed {
@@ -360,7 +363,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
             (end, starttls, tls_used)
         })
         .await
-    };
+    });
     // Данные PROXY-заголовка живут в task-local на всё соединение: из них
     // auth_http добавляет Proxy-Protocol-* независимо от доверия realip.
     let (end, starttls, tls_used) = match proxy {
