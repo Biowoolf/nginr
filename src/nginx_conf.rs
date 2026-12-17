@@ -8155,7 +8155,7 @@ fn apply_app(
             draft.keep_conn_local = true;
             Ok(())
         }
-        "buffering" if family == "fastcgi" => app_flag_once(
+        "buffering" if family == "fastcgi" || family == "scgi" || family == "uwsgi" => app_flag_once(
             &mut draft.buffering,
             &mut draft.buffering_local,
             name,
@@ -20929,22 +20929,61 @@ mod tests {
             assert!(!error.to_string().is_empty(), "{location}");
         }
 
-        // Valid in http/server/location, not in upstream or the other app
-        // families (those keep their previous unsupported-directive error).
+        // Valid in http/server/location, not inside upstream. scgi_buffering
+        // and uwsgi_buffering are the same flag on their own ProtoDraft.
+        // memcached_buffering stays unsupported.
         assert!(text_config(
             "events {} http { upstream u { server 127.0.0.1:9; fastcgi_buffering off; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
         )
         .is_err());
-        assert!(
+        let scgi_off =
             config_with_location("location /a { scgi_pass 127.0.0.1:9; scgi_buffering off; }")
-                .is_err()
-        );
-        assert!(config_with_location(
-            "location /a { uwsgi_pass 127.0.0.1:9; uwsgi_buffering off; }"
-        )
-        .is_err());
+                .unwrap();
+        assert!(!scgi_off.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
+        let uwsgi_off =
+            config_with_location("location /a { uwsgi_pass 127.0.0.1:9; uwsgi_buffering off; }")
+                .unwrap();
+        assert!(!uwsgi_off.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
         assert!(config_with_location(
             "location /a { memcached_pass 127.0.0.1:9; memcached_buffering off; }"
+        )
+        .is_err());
+
+        // http scgi_buffering off reaches the location; a location directive
+        // replaces it. fastcgi_buffering does not touch the scgi draft.
+        let scgi_inherit = text_config(
+            "events {} http { scgi_buffering off; server { listen 127.0.0.1:9; root t; location /off { scgi_pass 127.0.0.1:9; } location /on { scgi_buffering on; scgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        assert!(!scgi_inherit.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
+        assert!(scgi_inherit.sites[0].locations[1]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
+        let fastcgi_does_not_affect_scgi = text_config(
+            "events {} http { fastcgi_buffering off; server { listen 127.0.0.1:9; root t; location /a { scgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        assert!(fastcgi_does_not_affect_scgi.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
+        assert!(config_with_location(
+            "location /a { scgi_pass 127.0.0.1:9; scgi_buffering off; scgi_buffering off; }"
         )
         .is_err());
     }

@@ -13,6 +13,8 @@
 - Несколько `xslt_stylesheet`: список на уровень, цепочка преобразований, ошибка середины даёт 500. Ревью принято, тесты цепочки прошли.
 - `auth_http` `Client-Host` сразу после `Client-IP`: непустое `header_safe` имя сервера, иначе `nginr`. Пробел в имени допустим. Ранний отказ без пароля остаётся.
 - `sticky route`: `$request_uri`, `$uri`, `$remote_addr`, `$arg_имя`, `$cookie_имя`. Совпадение только с `route=` сервера, без `Set-Cookie`. `sticky learn` остаётся отклонённым. Ревью принято, тесты выбора и разбора прошли.
+- `scgi_buffering` и `uwsgi_buffering`: тот же смысл, что у `fastcgi_buffering`, но без пула. `on` требует `Content-Length` и режет тело длиннее 8 МиБ. `off` стримит, в том числе без длины. `memcached_buffering` остаётся ошибкой. Ревью принято, тесты прошли.
+- Stream `access_log syslog:` уже принимается общим разбором и пишется в датаграмму. Тест `stream_access_log_reuses_syslog_destination`. Новый срез не нужен.
 
 Родители P2-02 и P2-04 из-за этого не закрываются целиком: у stream остаются динамический bind и GeoIP. `image_filter_interlace on` и `image_filter_transparency on` по-прежнему отвергает парсер, поэтому этот срез не идёт параллельно с владельцем `nginx_conf.rs`.
 
@@ -35,9 +37,7 @@
 
 Тоже по одному, каждый закрывает кусок уже существующего модуля.
 
-1. **P2-03 `scgi_buffering` и `uwsgi_buffering`.** Тот же контракт, что у `fastcgi_buffering`: `on` буферизует, `off` отдаёт поток, повтор только до заголовка. Файлы: `src/nginx_conf.rs`, `src/apps/`. Кэш FastCGI — отдельный большой срез после этого, не вместе с правками `upstream.rs`.
-2. **P2-06 stream `access_log syslog:`.** HTTP syslog уже есть, переиспользовать разбор. Файлы: `src/nginx_conf.rs`, `src/stream/`. Не вместе с другим владельцем `src/stream/`.
-3. **P2-07 `ssl_stapling_file`.** Только файл ответа OCSP, без сети на рукопожатии. Файлы: `src/nginx_conf.rs`, `src/tls/`. Responder и кэш — следующий крупный срез.
+1. **P2-07 `ssl_stapling_file`.** Только файл ответа OCSP, без сети на рукопожатии. Файлы: `src/nginx_conf.rs`, `src/tls/`. Responder и кэш — следующий крупный срез.
 
 ## Волна 3. Новые крупные компоненты
 

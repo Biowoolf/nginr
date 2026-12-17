@@ -6260,3 +6260,4 @@ async fn fastcgi_unix_upstream_keepalive_pool_reuses_connection_and_applies_limi
 }
 
 include!("tests_fastcgi_buffering.rs");
+include!("tests_app_buffering.rs");

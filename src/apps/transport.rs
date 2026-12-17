@@ -23,7 +23,10 @@ use super::observe::{
     finish_traced, outcome_for_failure, outcome_for_io_fail, usize_i64, AppOutcome, AttemptTrace,
     ResponseTrace,
 };
-use super::response::{bytes_response, parse_response_head, read_http, stream_response};
+use super::response::{
+    bytes_response, http_stream_body, parse_response_head, read_http, read_http_head,
+    stream_http_body, stream_response,
+};
 use super::{App, Endpoint, Kind};
 
 pub(super) const MAX_HEADER: usize = 64 * 1024;
@@ -499,45 +502,123 @@ pub(super) async fn try_one(
                 }
             }
             Kind::Scgi | Kind::Uwsgi => {
-                match read_http(
-                    &mut conn.stream,
-                    read_deadline,
-                    &app.hide,
-                    &mut response_trace,
-                )
-                .await
-                {
-                    Ok((head, body)) => match parse_response_head(&head, &app.hide) {
-                        Ok((status, headers)) => {
+                if app.buffering {
+                    match read_http(
+                        &mut conn.stream,
+                        read_deadline,
+                        &app.hide,
+                        &mut response_trace,
+                    )
+                    .await
+                    {
+                        Ok((head, body)) => match parse_response_head(&head, &app.hide) {
+                            Ok((status, headers)) => {
+                                drop(conn);
+                                let bytes = body.len();
+                                attempt.record_response(status, bytes);
+                                response_trace.finish(
+                                    AppOutcome::Complete,
+                                    Some(status),
+                                    Some(bytes),
+                                );
+                                attempt.finish(AppOutcome::Complete);
+                                Ok(bytes_response(status, headers, Bytes::from(body)))
+                            }
+                            Err(()) => {
+                                drop(conn);
+                                let outcome = AppOutcome::Error("protocol");
+                                response_trace.finish(outcome, None, None);
+                                attempt.finish(outcome);
+                                Err(Miss {
+                                    fail: Fail::InvalidHeader,
+                                    sent: body_sent,
+                                    saw_response: false,
+                                })
+                            }
+                        },
+                        Err((error, saw_response)) => {
                             drop(conn);
-                            let bytes = body.len();
-                            attempt.record_response(status, bytes);
-                            response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
-                            attempt.finish(AppOutcome::Complete);
-                            Ok(bytes_response(status, headers, Bytes::from(body)))
-                        }
-                        Err(()) => {
-                            drop(conn);
-                            let outcome = AppOutcome::Error("protocol");
+                            let outcome = outcome_for_failure(error.fail, error.kind);
                             response_trace.finish(outcome, None, None);
                             attempt.finish(outcome);
                             Err(Miss {
-                                fail: Fail::InvalidHeader,
+                                fail: error.fail,
                                 sent: body_sent,
-                                saw_response: false,
+                                saw_response,
                             })
                         }
-                    },
-                    Err((error, saw_response)) => {
-                        drop(conn);
-                        let outcome = outcome_for_failure(error.fail, error.kind);
-                        response_trace.finish(outcome, None, None);
-                        attempt.finish(outcome);
-                        Err(Miss {
-                            fail: error.fail,
-                            sent: body_sent,
-                            saw_response,
-                        })
+                    }
+                } else {
+                    match read_http_head(
+                        &mut conn.stream,
+                        read_deadline,
+                        &app.hide,
+                        &mut response_trace,
+                    )
+                    .await
+                    {
+                        Ok((head, first, content_length)) => {
+                            match parse_response_head(&head, &app.hide) {
+                                Ok((status, headers)) => {
+                                    let (tx, rx) = tokio::sync::mpsc::channel::<
+                                        Result<Bytes, std::io::Error>,
+                                    >(2);
+                                    let response =
+                                        stream_response(status, headers, http_stream_body(rx));
+                                    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                                        drop(conn);
+                                        let outcome = AppOutcome::Error("runtime");
+                                        response_trace.finish(outcome, Some(status), None);
+                                        attempt.finish(outcome);
+                                        return Ok(text_response(StatusCode::BAD_GATEWAY));
+                                    };
+                                    let discard = matches!(
+                                        status,
+                                        StatusCode::NO_CONTENT
+                                            | StatusCode::NOT_MODIFIED
+                                            | StatusCode::RESET_CONTENT
+                                    );
+                                    let context = crate::trace::current();
+                                    handle.spawn(with_optional_context(
+                                        context,
+                                        stream_http_body(
+                                            conn,
+                                            first,
+                                            content_length,
+                                            app.read_timeout,
+                                            tx,
+                                            response_trace,
+                                            attempt,
+                                            status,
+                                            discard,
+                                        ),
+                                    ));
+                                    Ok(response)
+                                }
+                                Err(()) => {
+                                    drop(conn);
+                                    let outcome = AppOutcome::Error("protocol");
+                                    response_trace.finish(outcome, None, None);
+                                    attempt.finish(outcome);
+                                    Err(Miss {
+                                        fail: Fail::InvalidHeader,
+                                        sent: body_sent,
+                                        saw_response: false,
+                                    })
+                                }
+                            }
+                        }
+                        Err((error, saw_response)) => {
+                            drop(conn);
+                            let outcome = outcome_for_failure(error.fail, error.kind);
+                            response_trace.finish(outcome, None, None);
+                            attempt.finish(outcome);
+                            Err(Miss {
+                                fail: error.fail,
+                                sent: body_sent,
+                                saw_response,
+                            })
+                        }
                     }
                 }
             }

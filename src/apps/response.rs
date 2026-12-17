@@ -1,13 +1,21 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
 use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 use tokio::time::{timeout, Instant};
 
 use crate::http::RespBody;
 
-use super::observe::ResponseTrace;
+use super::observe::{AppOutcome, AttemptTrace, ResponseTrace};
+use super::pool::Pooled;
 use super::transport::{read_failure, Fail, ReadFailure, Stream, MAX_HEADER, MAX_REPLY};
 
 pub(super) async fn read_http(
@@ -82,6 +90,281 @@ pub(super) async fn read_http(
     body.truncate(need);
     trace.body_ready(body.len());
     Ok((head, body))
+}
+
+/// Заголовок HTTP-ответа SCGI/uWSGI без требования Content-Length и без
+/// предела `MAX_REPLY`. Уже прочитанный кусок тела после разделителя
+/// возвращается как есть. Если Content-Length есть и этот кусок длиннее
+/// него, заголовок считается битым (`invalid_header`, повтор возможен).
+pub(super) async fn read_http_head(
+    stream: &mut Stream,
+    deadline: Instant,
+    hide: &[String],
+    trace: &mut ResponseTrace,
+) -> Result<(Vec<u8>, Vec<u8>, Option<usize>), (ReadFailure, bool)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let (head_end, body_at) = loop {
+        if buf.len() > MAX_HEADER {
+            return Err((ReadFailure::protocol(), true));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err((read_failure(Fail::Timeout), !buf.is_empty()));
+        }
+        match timeout(left, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => {
+                return Err((read_failure(Fail::Error), !buf.is_empty()));
+            }
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+            Ok(Err(_)) => return Err((read_failure(Fail::Error), !buf.is_empty())),
+            Err(_) => return Err((read_failure(Fail::Timeout), !buf.is_empty())),
+        }
+        if let Some(split) = find_split(&buf) {
+            break split;
+        }
+    };
+    let head = buf[..head_end].to_vec();
+    let body = buf[body_at..].to_vec();
+    if parse_response_head(&head, &[]).is_err() {
+        return Err((
+            ReadFailure {
+                fail: Fail::InvalidHeader,
+                kind: "protocol",
+            },
+            false,
+        ));
+    }
+    let content_length = content_length_header(&head);
+    if let Some(need) = content_length {
+        if body.len() > need {
+            return Err((
+                ReadFailure {
+                    fail: Fail::InvalidHeader,
+                    kind: "protocol",
+                },
+                false,
+            ));
+        }
+    }
+    let status = if trace.is_recording() {
+        parse_response_head(&head, hide)
+            .ok()
+            .map(|(status, _)| status)
+    } else {
+        None
+    };
+    trace.headers_ready(status, body_at);
+    Ok((head, body, content_length))
+}
+
+struct HttpStreamBody {
+    receiver: mpsc::Receiver<Result<Bytes, io::Error>>,
+    done: bool,
+}
+
+impl HttpStreamBody {
+    fn new(receiver: mpsc::Receiver<Result<Bytes, io::Error>>) -> Self {
+        Self {
+            receiver,
+            done: false,
+        }
+    }
+}
+
+impl Body for HttpStreamBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            match this.receiver.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(bytes))));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    this.done = true;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn http_stream_body(
+    receiver: mpsc::Receiver<Result<Bytes, io::Error>>,
+) -> RespBody {
+    HttpStreamBody::new(receiver).boxed()
+}
+
+/// Потоковое тело SCGI/uWSGI (`buffering off`). Content-Length клиенту не
+/// ставится. Соединение не возвращается в пул: в конце всегда закрывается.
+/// `discard` — 204/304/205: тело дочитывается по тем же правилам и выбрасывается.
+pub(super) async fn stream_http_body(
+    mut conn: Pooled,
+    first: Vec<u8>,
+    content_length: Option<usize>,
+    read_timeout: Duration,
+    tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    response_trace: ResponseTrace,
+    mut attempt: AttemptTrace,
+    status: StatusCode,
+    discard: bool,
+) {
+    let mut total = 0usize;
+    if let Err(outcome) = forward_http_body(
+        &mut conn.stream,
+        first,
+        content_length,
+        read_timeout,
+        &tx,
+        discard,
+        &mut total,
+    )
+    .await
+    {
+        if !matches!(outcome, AppOutcome::Error("client")) {
+            let _ = tx
+                .send(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upstream response failed",
+                )))
+                .await;
+        }
+        attempt.record_response(status, total);
+        response_trace.finish(outcome, Some(status), Some(total));
+        attempt.finish(outcome);
+        drop(conn);
+        return;
+    }
+    attempt.record_response(status, total);
+    response_trace.finish(AppOutcome::Complete, Some(status), Some(total));
+    attempt.finish(AppOutcome::Complete);
+    drop(conn);
+}
+
+async fn forward_http_body(
+    stream: &mut Stream,
+    first: Vec<u8>,
+    content_length: Option<usize>,
+    read_timeout: Duration,
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    discard: bool,
+    total: &mut usize,
+) -> Result<(), AppOutcome> {
+    match content_length {
+        Some(need) => {
+            let have = first.len();
+            if !discard {
+                send_body_chunk(tx, first, total).await?;
+            } else {
+                *total = total.saturating_add(have);
+            }
+            let mut left = need.saturating_sub(have);
+            let mut tmp = [0u8; 8192];
+            while left > 0 {
+                let chunk = left.min(tmp.len());
+                let n = read_body_chunk(
+                    stream,
+                    &mut tmp[..chunk],
+                    read_timeout,
+                    tx,
+                    discard,
+                )
+                .await?;
+                if n == 0 {
+                    return Err(AppOutcome::Error("io"));
+                }
+                left -= n;
+                if discard {
+                    *total = total.saturating_add(n);
+                } else {
+                    send_body_chunk(tx, tmp[..n].to_vec(), total).await?;
+                }
+            }
+            Ok(())
+        }
+        None => {
+            if !discard {
+                send_body_chunk(tx, first, total).await?;
+            } else {
+                *total = total.saturating_add(first.len());
+            }
+            let mut tmp = [0u8; 8192];
+            loop {
+                let n = read_body_chunk(stream, &mut tmp, read_timeout, tx, discard).await?;
+                if n == 0 {
+                    return Ok(());
+                }
+                if discard {
+                    *total = total.saturating_add(n);
+                } else {
+                    send_body_chunk(tx, tmp[..n].to_vec(), total).await?;
+                }
+            }
+        }
+    }
+}
+
+async fn send_body_chunk(
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    bytes: Vec<u8>,
+    total: &mut usize,
+) -> Result<(), AppOutcome> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    *total = total.saturating_add(bytes.len());
+    if tx.send(Ok(Bytes::from(bytes))).await.is_err() {
+        Err(AppOutcome::Error("client"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Очередное чтение тела со свежим `read_timeout`. `Ok(0)` — чистый EOF.
+/// Закрытый канал (клиент ушёл) прерывает чтение, кроме режима `discard`,
+/// где тело всё равно нужно дочитать и выбросить.
+async fn read_body_chunk(
+    stream: &mut Stream,
+    buf: &mut [u8],
+    read_timeout: Duration,
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    discard: bool,
+) -> Result<usize, AppOutcome> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let read = timeout(read_timeout, stream.read(buf));
+    let result = if discard {
+        read.await
+    } else {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => return Err(AppOutcome::Error("client")),
+            result = read => result,
+        }
+    };
+    match result {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(_)) => Err(AppOutcome::Error("io")),
+        Err(_) => Err(AppOutcome::Timeout("timeout")),
+    }
 }
 
 fn content_length_header(head: &[u8]) -> Option<usize> {
