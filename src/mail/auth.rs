@@ -385,6 +385,15 @@ pub(super) fn auth_request(
     push_line(&mut out, &format!("Auth-Protocol: {}", attempt.protocol));
     push_line(&mut out, "Auth-Login-Attempt: 1");
     push_line(&mut out, &format!("Client-IP: {}", peer.ip()));
+    // Client-Host — server_name этого mail server, как в SMTP-приветствии:
+    // непустое имя, прошедшее header_safe, иначе литерал nginr. Это не PTR
+    // и не HELO. Пробел header_safe пропускает. Небезопасное имя не отменяет
+    // весь auth_request.
+    let client_host = match session.server_name.as_deref() {
+        Some(name) if !name.is_empty() && header_safe(name) => name,
+        _ => "nginr",
+    };
+    push_line(&mut out, &format!("Client-Host: {client_host}"));
     // Заголовок PROXY protocol этого соединения (если был разобран): четыре
     // поля отправляются независимо от доверия set_real_ip_from, поскольку
     // описывают сам факт заголовка. Для UNKNOWN/LOCAL/UNIX/UNSPEC полей нет.

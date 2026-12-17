@@ -4430,7 +4430,7 @@ async fn open_mapped_inner(
         return filtered_file(&file, spec, head, max_body).await;
     }
     let content_kind = content_type(&file, &reply.types);
-    if spec.xslt.is_some() && type_matches(content_kind, &spec.xslt_types) {
+    if !spec.xslt.is_empty() && type_matches(content_kind, &spec.xslt_types) {
         return transformed_file(&file, spec, xslt, head, max_body, reply, headers).await;
     }
     file_response(&base, file, head, StatusCode::OK, reply, headers).await
@@ -5421,9 +5421,9 @@ async fn transformed_file(
     reply: &Reply,
     request_headers: &HeaderMap,
 ) -> Response<RespBody> {
-    let Some(sheet_path) = spec.xslt.clone() else {
+    if spec.xslt.is_empty() {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
-    };
+    }
     let meta = match tokio::fs::metadata(path).await {
         Ok(meta) => meta,
         Err(err) => {
@@ -5461,41 +5461,56 @@ async fn transformed_file(
         Ok(bytes) => bytes,
         Err(status) => return text_response(status),
     };
-    let sheet = match read_capped(&sheet_path, STYLESHEET_CAP).await {
-        Ok(bytes) => bytes,
-        Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    let Ok(doc) = String::from_utf8(doc) else {
+    let Ok(mut doc) = String::from_utf8(doc) else {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let Ok(sheet) = String::from_utf8(sheet) else {
-        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
-    };
-    let dir = sheet_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let params = params.to_vec();
-    let outcome = match spec.xml_entities.clone() {
-        Some(entities) => {
-            extra::transform_xml_blocking_with_entities(dir, sheet, doc, params, Some(entities))
+    let mut last = None;
+    for sheet_path in &spec.xslt {
+        let sheet = match read_capped(sheet_path, STYLESHEET_CAP).await {
+            Ok(bytes) => bytes,
+            Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let Ok(sheet) = String::from_utf8(sheet) else {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let dir = sheet_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let outcome = match spec.xml_entities.clone() {
+            Some(entities) => {
+                extra::transform_xml_blocking_with_entities(
+                    dir,
+                    sheet,
+                    doc.clone(),
+                    params.to_vec(),
+                    Some(entities),
+                )
                 .await
+            }
+            None => {
+                extra::transform_xml_blocking(dir, sheet, doc.clone(), params.to_vec()).await
+            }
+        };
+        match outcome {
+            Ok(Ok(out)) => {
+                doc = out.body.clone();
+                last = Some(out);
+            }
+            Ok(Err(_)) | Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
         }
-        None => extra::transform_xml_blocking(dir, sheet, doc, params).await,
-    };
-    match outcome {
-        Ok(Ok(out)) => {
-            let mut response = bytes_response(
-                StatusCode::OK,
-                &out.content_type,
-                out.body.into_bytes(),
-                false,
-            );
-            set_xslt_validators(response.headers_mut(), spec, reply, modified, len);
-            response
-        }
-        Ok(Err(_)) | Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR),
     }
+    let Some(out) = last else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let mut response = bytes_response(
+        StatusCode::OK,
+        &out.content_type,
+        out.body.into_bytes(),
+        false,
+    );
+    set_xslt_validators(response.headers_mut(), spec, reply, modified, len);
+    response
 }
 
 /// Условия запроса для XSLT-ответа по исходному файлу, как в

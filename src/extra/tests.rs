@@ -3301,6 +3301,52 @@ fn xslt_last_modified_parses_defaults_inheritance_overrides_and_rejects_bad_valu
 }
 
 #[test]
+fn xslt_stylesheet_appends_in_order_and_replaces_inherited_list() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.xsl", "b.xsl", "loc.xsl"] {
+        std::fs::write(dir.path().join(name), b"<xsl/>").unwrap();
+    }
+    let canon = |name: &str| std::fs::canonicalize(dir.path().join(name)).unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(
+        &path,
+        "events { worker_connections 8; } http { xslt_stylesheet a.xsl; server { listen 127.0.0.1:9; server_name sheets; root /tmp; location /keep/ { } location /two/ { xslt_stylesheet a.xsl; xslt_stylesheet b.xsl; } location /own/ { xslt_stylesheet loc.xsl; } } }\n",
+    )
+    .unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let site = config
+        .sites
+        .iter()
+        .find(|site| site.names.iter().any(|item| item == "sheets"))
+        .unwrap();
+    let location = |prefix: &str| -> Extra {
+        site.locations
+            .iter()
+            .find(|location| {
+                matches!(
+                    &location.kind,
+                    crate::config::LocationKind::Prefix { path, .. } if path == prefix
+                )
+            })
+            .unwrap()
+            .extra
+            .clone()
+    };
+    let two = location("/two/");
+    assert_eq!(two.xslt, vec![canon("a.xsl"), canon("b.xsl")]);
+    let keep = location("/keep/");
+    assert_eq!(keep.xslt, vec![canon("a.xsl")]);
+    let own = location("/own/");
+    assert_eq!(own.xslt.len(), 1);
+    assert_eq!(own.xslt, vec![canon("loc.xsl")]);
+
+    let err = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { xslt_stylesheet a.xsl b.xsl; } } }\n",
+    );
+    assert!(err.contains("нужен один аргумент"), "{err}");
+}
+
+#[test]
 fn xml_entities_parses_inherits_overrides_and_rejects_unsafe_files() {
     let dir = tempfile::tempdir().unwrap();
     let entities =
@@ -3664,6 +3710,40 @@ async fn xslt_transforms_and_does_not_read_outside() {
     let again = ask(running.addr, &get("/note/page.xml", &[])).await;
     assert!(again.contains("200"), "{again}");
     assert!(body_of(&again).contains("hello"), "{again}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn xslt_stylesheets_chain_in_source_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    std::fs::create_dir_all(jail.join("chain")).unwrap();
+    std::fs::create_dir_all(jail.join("one")).unwrap();
+    std::fs::write(jail.join("chain").join("page.xml"), b"<note>hi</note>").unwrap();
+    std::fs::write(jail.join("one").join("page.xml"), b"<note>hi</note>").unwrap();
+    let sheet_one = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><one><xsl:value-of select="note"/></one></xsl:template></xsl:stylesheet>"#;
+    let sheet_two = r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><two><xsl:value-of select="one"/></two></xsl:template></xsl:stylesheet>"#;
+    std::fs::write(dir.path().join("one.xsl"), sheet_one).unwrap();
+    std::fs::write(dir.path().join("two.xsl"), sheet_two).unwrap();
+    let root = slash(&jail);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; location /chain/ {{ xslt_stylesheet one.xsl; xslt_stylesheet two.xsl; }} location /one/ {{ xslt_stylesheet one.xsl; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let chained = ask(running.addr, &get("/chain/page.xml", &[])).await;
+    assert!(chained.contains("200"), "{chained}");
+    let chained_body = body_of(&chained);
+    assert!(chained_body.contains("<two>"), "{chained}");
+    assert!(chained_body.contains("hi"), "{chained}");
+    let single = ask(running.addr, &get("/one/page.xml", &[])).await;
+    assert!(single.contains("200"), "{single}");
+    let single_body = body_of(&single);
+    assert!(single_body.contains("<one>"), "{single}");
+    assert!(single_body.contains("hi"), "{single}");
+    assert!(!single_body.contains("<two>"), "{single}");
     running.stop().await;
 }
 

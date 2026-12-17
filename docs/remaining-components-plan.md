@@ -9,9 +9,11 @@
 - Stream `split_clients` на уровне `stream`: те же правила, что HTTP и соседние `map`/`geo`. Тесты `stream_split_clients_accepts_stream_names_and_rejects_conflicts` и `stream_split_clients_selects_stable_arms_from_remote_addr`.
 - SSI `if`/`elif`: `&&` и `||`, одинаковый приоритет, слева направо, короткое замыкание. Тест `if_and_or_are_left_associative_and_short_circuit`. `~` и арифметика остаются вне контракта.
 - Stream `proxy_requests` / `proxy_responses`: UDP-сокет на адрес и порт клиента, лимит датаграмм клиента и лимит ответов. Пропущенный `proxy_responses` читает ровно один ответ. TCP директивы принимает и игнорирует. Ревью принято, 12 тестов прошли.
-- Почтовый `XCLIENT NAME` через PTR и прямое подтверждение адреса. Без резолвера остаётся `[UNAVAILABLE]`. Ревью принято, тесты PTR и диалога прошли. `Client-Host` и ранний отказ без пароля остаются.
+- Почтовый `XCLIENT NAME` через PTR и прямое подтверждение адреса. Без резолвера остаётся `[UNAVAILABLE]`. Ревью принято, тесты PTR и диалога прошли.
+- Несколько `xslt_stylesheet`: список на уровень, цепочка преобразований, ошибка середины даёт 500. Ревью принято, тесты цепочки прошли.
+- `auth_http` `Client-Host` сразу после `Client-IP`: непустое `header_safe` имя сервера, иначе `nginr`. Пробел в имени допустим. Ранний отказ без пароля остаётся.
 
-Родители P2-02 и P2-04 из-за этого не закрываются целиком: у XSLT ещё несколько стилей, у stream остаются динамический bind и GeoIP. `image_filter_interlace on` и `image_filter_transparency on` по-прежнему отвергает парсер, поэтому этот срез не идёт параллельно с владельцем `nginx_conf.rs`.
+Родители P2-02 и P2-04 из-за этого не закрываются целиком: у stream остаются динамический bind и GeoIP. `image_filter_interlace on` и `image_filter_transparency on` по-прежнему отвергает парсер, поэтому этот срез не идёт параллельно с владельцем `nginx_conf.rs`.
 
 ## Как вести работу
 
@@ -23,7 +25,6 @@
 
 | Срез | Зачем | Файлы | Параллельно с парсером |
 |---|---|---|---|
-| Несколько `xslt_stylesheet` | Единственный крупный остаток XSLT после `xslt_last_modified` и `xml_entities` | `src/nginx_conf.rs`, `src/extra/xslt.rs`, `src/http.rs` | нет, общий парсер; `http.rs` не вместе с HTTP/3-прокси |
 | Interlace и transparency `image_filter` | `off` уже принимается. `on` отвергает парсер, пока нет честного энкодера; WebP не входит | `src/nginx_conf.rs`, `src/extra/image_filter.rs` | нет, общий парсер |
 | AUTH-04 | Сначала зафиксировать 2–3 недостающие комбинации `secure_link` и негативные тесты, legacy `secure_link_secret` не трогать | `src/nginx_conf.rs`, `src/extra/secure_link.rs`, `src/vars/` | нет |
 
@@ -47,7 +48,7 @@
 - **P2-03 кэш приложений.** `fastcgi_cache*` на общем слое кэша. Не вместе с `sticky route`.
 - **DNS-04 SRV.** Сначала дизайн весов и порта, потом один `server hostname service=... resolve`. Не вместе с `upstream.rs`.
 - **P2-08 TLS-ALPN-01.** Challenge на рукопожатии, без DNS-01. Не вместе с OCSP: общий `src/tls/`.
-- **P2-04 остаток.** `proxy_bind_dynamic` / transparent и stream GeoIP MMDB. PTR для `XCLIENT NAME` закрыт. `Client-Host` и ранний отказ без пароля — отдельные мелкие срезы `src/mail/`, их можно вести, когда парсер занят другим.
+- **P2-04 остаток.** `proxy_bind_dynamic` / transparent и stream GeoIP MMDB. PTR для `XCLIENT NAME` и `Client-Host` в `auth_http` закрыты. Ранний отказ без пароля — отдельный мелкий срез `src/mail/`, его можно вести, когда парсер занят другим.
 
 Наблюдаемость без парсера, в любое окно кроме общего каталога:
 

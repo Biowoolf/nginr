@@ -315,7 +315,7 @@ pub struct Extra {
     pub image: ImageFilter,
     pub image_sharpen: u32,
     pub jpeg_quality: u8,
-    pub xslt: Option<PathBuf>,
+    pub xslt: Vec<PathBuf>,
     pub xslt_params: Vec<XsltParam>,
     pub xslt_types: Vec<String>,
     pub xslt_last_modified: bool,
@@ -348,7 +348,7 @@ impl Default for Extra {
             image: ImageFilter::Off,
             image_sharpen: 0,
             jpeg_quality: 75,
-            xslt: None,
+            xslt: Vec::new(),
             xslt_params: Vec::new(),
             xslt_types: vec!["text/xml".to_string()],
             xslt_last_modified: false,
@@ -386,7 +386,7 @@ impl std::fmt::Debug for Extra {
             .field("image", &self.image)
             .field("image_sharpen", &self.image_sharpen)
             .field("jpeg_quality", &self.jpeg_quality)
-            .field("xslt", &self.xslt.as_ref().map(|_| "задан"))
+            .field("xslt", &self.xslt.len())
             .field("xslt_params", &self.xslt_params.len())
             .field("xslt_types", &self.xslt_types)
             .field("xslt_last_modified", &self.xslt_last_modified)

@@ -13255,7 +13255,8 @@ struct ExtraDraft {
     image_transparency_local: bool,
     jpeg_quality: Option<u8>,
     jpeg_quality_local: bool,
-    xslt: Option<PathBuf>,
+    xslt: Vec<PathBuf>,
+    xslt_local: bool,
     xslt_params: Vec<XsltParam>,
     xslt_types: Option<Vec<String>>,
     xslt_last_modified: Option<bool>,
@@ -13328,7 +13329,8 @@ fn fresh_extra() -> ExtraDraft {
         image_transparency_local: false,
         jpeg_quality: None,
         jpeg_quality_local: false,
-        xslt: None,
+        xslt: Vec::new(),
+        xslt_local: false,
         xslt_params: Vec::new(),
         xslt_types: None,
         xslt_last_modified: None,
@@ -13366,6 +13368,7 @@ fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     child.image_interlace_local = false;
     child.image_transparency_local = false;
     child.jpeg_quality_local = false;
+    child.xslt_local = false;
     child.xslt_last_modified_local = false;
     child.xml_entities_local = false;
     child.otel_trace_local = false;
@@ -13797,7 +13800,12 @@ fn apply_extra(
             ));
         }
         "xslt_stylesheet" => {
-            draft.xslt = Some(stylesheet_file(base, &one_string(args, placed)?, placed)?);
+            let path = stylesheet_file(base, &one_string(args, placed)?, placed)?;
+            if !draft.xslt_local {
+                draft.xslt.clear();
+                draft.xslt_local = true;
+            }
+            draft.xslt.push(path);
         }
         "xslt_param" | "xslt_string_param" => {
             let (param_name, value) = parse_xslt_param(args, placed, known)?;

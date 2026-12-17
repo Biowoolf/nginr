@@ -5939,7 +5939,7 @@ async fn mail_proxy_protocol_v1_imap_tail_is_replayed_and_effective_peer_is_repo
     assert_eq!(lab.seen.text(&lab.seen.protocol), "imap");
     assert_eq!(lab.seen.text(&lab.seen.client_ip), "203.0.113.9");
     let raw = lab.seen.text(&lab.seen.raw_request);
-    let expected = "Client-IP: 203.0.113.9\r\nProxy-Protocol-Addr: 203.0.113.9\r\nProxy-Protocol-Port: 12345\r\nProxy-Protocol-Server-Addr: 198.51.100.5\r\nProxy-Protocol-Server-Port: 143\r\n";
+    let expected = "Client-IP: 203.0.113.9\r\nClient-Host: nginr\r\nProxy-Protocol-Addr: 203.0.113.9\r\nProxy-Protocol-Port: 12345\r\nProxy-Protocol-Server-Addr: 198.51.100.5\r\nProxy-Protocol-Server-Port: 143\r\n";
     assert!(raw.contains(expected), "{raw}");
     running.stop().await;
     lab.shutdown().await;
@@ -6423,6 +6423,48 @@ fn mail_auth_method_names_and_request_escaping_match_nginx() {
         !text.contains("a b%c") && !text.contains("p+a s%"),
         "{text}"
     );
+}
+
+#[test]
+fn auth_request_client_host_uses_safe_server_name() {
+    let config = load_ok(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol smtp; server_name mail.example; auth_http http://127.0.0.1:9/a; } }\n",
+    );
+    let session = &config.mail.doors[0].session;
+    let attempt = Attempt::plain("u".into(), "p".into(), "smtp", None, None);
+    let request = auth_request(session, "203.0.113.9:12345".parse().unwrap(), &attempt).unwrap();
+    let text = String::from_utf8(request).unwrap();
+    assert!(text.contains("Client-Host: mail.example\r\n"), "{text}");
+    assert!(text.contains("Client-IP:"), "{text}");
+}
+
+#[test]
+fn auth_request_client_host_falls_back_when_server_name_is_unsafe() {
+    let mut config = load_ok(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; } }\n",
+    );
+    let door = config.mail.doors.remove(0);
+    let mut session = Arc::try_unwrap(door.session).expect("session arc is unique");
+    session.server_name = Some("bad\nname".into());
+    let attempt = Attempt::plain("u".into(), "p".into(), "smtp", None, None);
+    let request = auth_request(&session, "203.0.113.9:12345".parse().unwrap(), &attempt);
+    let request = request.expect("unsafe server_name still yields a request");
+    let text = String::from_utf8(request).unwrap();
+    assert!(text.contains("Client-Host: nginr\r\n"), "{text}");
+}
+
+#[test]
+fn auth_request_client_host_keeps_a_space_in_server_name() {
+    let mut config = load_ok(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; } }\n",
+    );
+    let door = config.mail.doors.remove(0);
+    let mut session = Arc::try_unwrap(door.session).expect("session arc is unique");
+    session.server_name = Some("bad name".into());
+    let attempt = Attempt::plain("u".into(), "p".into(), "smtp", None, None);
+    let request = auth_request(&session, "203.0.113.9:12345".parse().unwrap(), &attempt).unwrap();
+    let text = String::from_utf8(request).unwrap();
+    assert!(text.contains("Client-Host: bad name\r\n"), "{text}");
 }
 
 #[tokio::test]
