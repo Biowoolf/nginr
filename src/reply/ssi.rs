@@ -1,7 +1,95 @@
+//! Runtime for the SSI subset available without extra configuration directives.
+//!
+//! The config parser already accepts `ssi`, `ssi_types` and `ssi_value_length`.
+//! This module keeps the original reduced `include` path handling and adds the
+//! commands that need no new configuration surface: `echo`, `set`, `if`/`elif`/
+//! `else`/`endif`, `config`, `block`/`endblock`, and `include stub=`.
+//!
+//! Deliberate limits of this runtime:
+//! * SSI variables are page-local (`set`, regex captures, `date_gmt`/
+//!   `date_local`), not nginx request variables. The body filter is not passed a
+//!   request variable context; `$uri`, `$args`, `$http_*` and friends therefore
+//!   remain unknown and expand to an empty string.
+//! * `if` uses nginx SSI's operators: bare truthiness, `=`/`!=`, and `/regex/`
+//!   right-hand sides. There is no `~`, `&&`, `||` or arithmetic. Regex uses
+//!   Rust's linear-time `regex` crate (no look-around/backreferences), with
+//!   bounded compiled-program size. Named captures and `$0`..`$9` are bound.
+//!   Text operands are verbatim after variable expansion, so use
+//!   `expr="$name = Bob"` (nginx does not strip quotes inside `expr`).
+//! * Nested `if` is supported with an explicit depth bound (nginx's SSI module
+//!   rejects nesting). Elif/else matching is frame-based.
+//! * `echo` defaults to HTML entity encoding (`<`, `>`, `&`, `"`), supports
+//!   `entity`, `url` and `none`, and retains the encoding between commands like
+//!   nginx. Missing variables with no `default` are omitted instead of emitting
+//!   nginx's `(none)`; this preserves the existing reduced-SSI behaviour where
+//!   an unknown `echo` produced no output.
+//! * `config timefmt` drives `date_gmt`/`date_local`; the formatter implements a
+//!   documented strftime subset and leaves unknown `%` sequences literal.
+//! * Blocks capture already rendered bytes at definition time and `stub=` uses
+//!   them only when an include misses. This is a useful subset of nginx blocks,
+//!   not a reimplementation of its deferred block buffers.
+//! * `include wait=`, `include set=` and `wait=` with `file=` remain accepted
+//!   and length-checked (as before) but have no effect. Includes stay raw-byte
+//!   insertion: included bytes are not recursively filtered.
+//! * Runtime work is bounded by constant expansion/variable/nesting/block caps
+//!   and never rescans emitted output. Invalid commands that used to disappear
+//!   in the reduced runtime still disappear; `config errmsg` is emitted only
+//!   for errors in the newly implemented command evaluator.
+
+use regex::{Regex, RegexBuilder};
+use time::{OffsetDateTime, UtcOffset};
+
 use crate::config::BodyEdit;
 
 use super::files::{locate_ssi_file, locate_uri, read_capped};
 use super::util::find_bytes;
+
+const DEFAULT_ERRMSG: &str = "[an error occurred while processing the directive]";
+const DEFAULT_TIMEFMT: &str = "%A, %d-%b-%Y %H:%M:%S %Z";
+/// Hard cap for variable substitution in `set` and in condition operands.
+const MAX_EXPANDED_BYTES: usize = 64 * 1024;
+/// Hard cap for the number of distinct SSI variables in one document.
+const MAX_SSI_VARIABLES: usize = 1024;
+/// Maximum number of open `if` frames. Deeper `if` commands are skipped until
+/// their matching `endif`, without growing the frame vector.
+const MAX_CONDITIONAL_DEPTH: usize = 64;
+/// Maximum number of open `block` captures.
+const MAX_BLOCK_DEPTH: usize = 32;
+/// Maximum number of stored block definitions in one document.
+const MAX_BLOCKS: usize = 128;
+/// Maximum rendered bytes captured by one block.
+const MAX_BLOCK_BYTES: usize = 64 * 1024;
+/// Bounds handed to the regex compiler's NFA/DFA program builders.
+const REGEX_SIZE_LIMIT: usize = 64 * 1024;
+const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
+
+const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+const WEEKDAYS_ABBR: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const MONTHS_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 #[derive(Default)]
 pub(super) struct SsiStats {
@@ -10,9 +98,15 @@ pub(super) struct SsiStats {
     pub(super) misses: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SsiError {
+    Invalid,
+}
+
+type SsiResult<T> = Result<T, SsiError>;
+
 enum SsiInclude {
-    NotInclude,
-    Miss,
+    Miss { stub: Option<String> },
     Hit(Vec<u8>),
 }
 
@@ -22,43 +116,964 @@ enum SsiAttr {
     TooLong,
 }
 
-pub(super) async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> (Vec<u8>, SsiStats) {
-    let mut stats = SsiStats::default();
-    let mut out = Vec::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(pos) = find_bytes(rest, b"<!--#") {
-        out.extend_from_slice(&rest[..pos]);
-        let after = &rest[pos + 5..];
-        let Some(end) = find_bytes(after, b"-->") else {
-            out.extend_from_slice(&rest[pos..]);
-            return (out, stats);
-        };
-        stats.directives += 1;
-        match ssi_include(&after[..end], edit, max_body).await {
-            SsiInclude::Hit(bytes) => {
-                stats.includes += 1;
-                out.extend_from_slice(&bytes);
-            }
-            SsiInclude::Miss => stats.misses += 1,
-            SsiInclude::NotInclude => {}
-        };
-        rest = &after[end + 3..];
-    }
-    out.extend_from_slice(rest);
-    (out, stats)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Entity,
+    Url,
+    None,
 }
 
-async fn ssi_include(inner: &[u8], edit: &BodyEdit, max_body: u64) -> SsiInclude {
-    let Some(text) = std::str::from_utf8(inner).ok().map(str::trim) else {
-        return SsiInclude::NotInclude;
-    };
-    let Some(cmd) = text.split_whitespace().next() else {
-        return SsiInclude::NotInclude;
-    };
-    if cmd != "include" {
-        return SsiInclude::NotInclude;
+struct Conditional {
+    parent_visible: bool,
+    active: bool,
+    taken: bool,
+    in_else: bool,
+}
+
+struct BlockCapture {
+    name: String,
+    active: bool,
+    buf: Vec<u8>,
+    overflow: bool,
+}
+
+enum DirectiveOutcome {
+    Neutral,
+    IncludeHit,
+    IncludeMiss,
+}
+
+struct SsiRuntime {
+    vars: Vec<(String, String)>,
+    captures: Vec<Option<String>>,
+    frames: Vec<Conditional>,
+    inert_if_depth: usize,
+    encoding: Encoding,
+    errmsg: String,
+    timefmt: String,
+    blocks: Vec<(String, Vec<u8>)>,
+    block_captures: Vec<BlockCapture>,
+    inert_block_depth: usize,
+    out: Vec<u8>,
+    value_limit: usize,
+}
+
+pub(super) async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> (Vec<u8>, SsiStats) {
+    let mut stats = SsiStats::default();
+    let mut runtime = SsiRuntime::new(edit.ssi_value_length);
+    let mut rest = body;
+    while let Some(pos) = find_bytes(rest, b"<!--#") {
+        runtime.emit_literal(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        let Some(end) = find_bytes(after, b"-->") else {
+            runtime.emit_literal(&rest[pos..]);
+            return (runtime.finish(), stats);
+        };
+        stats.directives += 1;
+        match runtime.directive(&after[..end], edit, max_body).await {
+            DirectiveOutcome::IncludeHit => stats.includes += 1,
+            DirectiveOutcome::IncludeMiss => stats.misses += 1,
+            DirectiveOutcome::Neutral => {}
+        }
+        rest = &after[end + 3..];
     }
-    let rest = text[cmd.len()..].trim();
+    runtime.emit_literal(rest);
+    (runtime.finish(), stats)
+}
+
+impl SsiRuntime {
+    fn new(value_limit: usize) -> Self {
+        Self {
+            vars: Vec::new(),
+            captures: Vec::new(),
+            frames: Vec::new(),
+            inert_if_depth: 0,
+            encoding: Encoding::Entity,
+            errmsg: DEFAULT_ERRMSG.to_string(),
+            timefmt: DEFAULT_TIMEFMT.to_string(),
+            blocks: Vec::new(),
+            block_captures: Vec::new(),
+            inert_block_depth: 0,
+            out: Vec::new(),
+            value_limit,
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        // Bytes captured by an unclosed block are intentionally discarded.
+        self.out
+    }
+
+    fn visible(&self) -> bool {
+        if self.inert_if_depth > 0 {
+            return false;
+        }
+        match self.frames.last() {
+            Some(frame) => frame.parent_visible && frame.active,
+            None => true,
+        }
+    }
+
+    fn emit(&mut self, data: &[u8]) {
+        if let Some(capture) = self.block_captures.last_mut() {
+            if !capture.active || capture.overflow {
+                return;
+            }
+            if capture.buf.len().saturating_add(data.len()) > MAX_BLOCK_BYTES {
+                capture.overflow = true;
+                capture.buf.clear();
+                return;
+            }
+            capture.buf.extend_from_slice(data);
+        } else {
+            self.out.extend_from_slice(data);
+        }
+    }
+
+    /// Literal document bytes are visible only inside the active branch. The
+    /// raw `emit` above is also used by command handlers that deliberately
+    /// report errors (for example a failing `elif` whose preceding frame is
+    /// currently inactive) after deciding that their output belongs to an
+    /// enclosing visible scope.
+    fn emit_literal(&mut self, data: &[u8]) {
+        if self.visible() {
+            self.emit(data);
+        }
+    }
+
+    /// Emit the currently configured error text. Callers decide whether the
+    /// command's surrounding conditional scope makes that error visible.
+    fn fail(&mut self) {
+        let msg = self.errmsg.clone();
+        self.emit(msg.as_bytes());
+    }
+
+    async fn directive(
+        &mut self,
+        inner: &[u8],
+        edit: &BodyEdit,
+        max_body: u64,
+    ) -> DirectiveOutcome {
+        let Ok(text) = std::str::from_utf8(inner) else {
+            return DirectiveOutcome::Neutral;
+        };
+        let text = text.trim();
+        let Some(command) = text.split_whitespace().next() else {
+            return DirectiveOutcome::Neutral;
+        };
+        // `text` was trimmed, so the first command starts at byte zero.
+        let rest = text[command.len()..].trim();
+        match command {
+            "if" => {
+                self.command_if(rest);
+                DirectiveOutcome::Neutral
+            }
+            "elif" => {
+                self.command_elif(rest);
+                DirectiveOutcome::Neutral
+            }
+            "else" => {
+                self.command_else(rest);
+                DirectiveOutcome::Neutral
+            }
+            "endif" => {
+                self.command_endif(rest);
+                DirectiveOutcome::Neutral
+            }
+            "block" => {
+                self.command_block(rest);
+                DirectiveOutcome::Neutral
+            }
+            "endblock" => {
+                self.command_endblock(rest);
+                DirectiveOutcome::Neutral
+            }
+            "include" => {
+                if !self.visible() {
+                    return DirectiveOutcome::Neutral;
+                }
+                match ssi_include(rest, edit, max_body, self).await {
+                    SsiInclude::Hit(bytes) => {
+                        self.emit(&bytes);
+                        DirectiveOutcome::IncludeHit
+                    }
+                    SsiInclude::Miss { stub } => {
+                        let block = stub.and_then(|name| {
+                            self.blocks
+                                .iter()
+                                .find(|(block_name, _)| block_name == &name)
+                                .map(|(_, bytes)| bytes.clone())
+                        });
+                        if let Some(bytes) = block {
+                            self.emit(&bytes);
+                            DirectiveOutcome::IncludeHit
+                        } else {
+                            DirectiveOutcome::IncludeMiss
+                        }
+                    }
+                }
+            }
+            "echo" => {
+                if self.visible() {
+                    self.command_echo(rest);
+                }
+                DirectiveOutcome::Neutral
+            }
+            "set" => {
+                if self.visible() {
+                    self.command_set(rest);
+                }
+                DirectiveOutcome::Neutral
+            }
+            "config" => {
+                if self.visible() {
+                    self.command_config(rest);
+                }
+                DirectiveOutcome::Neutral
+            }
+            // Unknown commands, `exec` included, stay removed exactly as in
+            // the reduced SSI runtime: no command is ever handed to a shell.
+            _ => DirectiveOutcome::Neutral,
+        }
+    }
+
+    fn command_echo(&mut self, rest: &str) {
+        let params = match parse_params(rest, &["var", "default", "encoding"], self.value_limit) {
+            Ok(params) => params,
+            Err(_) => {
+                self.fail();
+                return;
+            }
+        };
+        let Some(var) = param(&params, "var") else {
+            self.fail();
+            return;
+        };
+        let value = match self.variable(var) {
+            Some(value) => value,
+            None => match param(&params, "default") {
+                Some(default) => default.to_string(),
+                // Compatibility with the pre-existing reduced runtime: an
+                // unknown variable without a default produces no bytes rather
+                // than nginx's "(none)".
+                None => return,
+            },
+        };
+        if value.is_empty() {
+            return;
+        }
+        if let Some(enc) = param(&params, "encoding") {
+            match enc {
+                "none" => self.encoding = Encoding::None,
+                "url" => self.encoding = Encoding::Url,
+                "entity" => self.encoding = Encoding::Entity,
+                // nginx logs an unknown encoding but neither fails the command
+                // nor resets the encoding selected by an earlier `echo`.
+                _ => {}
+            }
+        }
+        let encoded = match self.encoding {
+            Encoding::Entity => escape_entity(&value),
+            Encoding::Url => escape_url_html(&value),
+            Encoding::None => value,
+        };
+        self.emit(encoded.as_bytes());
+    }
+
+    fn command_set(&mut self, rest: &str) {
+        let params = match parse_params(rest, &["var", "value"], self.value_limit) {
+            Ok(params) => params,
+            Err(_) => {
+                self.fail();
+                return;
+            }
+        };
+        let (Some(name), Some(value)) = (param(&params, "var"), param(&params, "value")) else {
+            self.fail();
+            return;
+        };
+        let expanded = match self.expand(value, MAX_EXPANDED_BYTES) {
+            Ok(expanded) => expanded,
+            Err(_) => {
+                self.fail();
+                return;
+            }
+        };
+        if !self.put_variable(name.to_string(), expanded) {
+            self.fail();
+        }
+    }
+
+    fn command_config(&mut self, rest: &str) {
+        let params = match parse_params(rest, &["errmsg", "timefmt"], self.value_limit) {
+            Ok(params) => params,
+            Err(_) => {
+                self.fail();
+                return;
+            }
+        };
+        if let Some(errmsg) = param(&params, "errmsg") {
+            self.errmsg = errmsg.to_string();
+        }
+        if let Some(timefmt) = param(&params, "timefmt") {
+            self.timefmt = timefmt.to_string();
+        }
+    }
+
+    fn command_if(&mut self, rest: &str) {
+        let parent_visible = self.visible();
+        if self.inert_if_depth > 0 {
+            self.inert_if_depth += 1;
+            return;
+        }
+        if self.frames.len() >= MAX_CONDITIONAL_DEPTH {
+            self.inert_if_depth = 1;
+            if parent_visible {
+                self.fail();
+            }
+            return;
+        }
+        let mut active = false;
+        if parent_visible {
+            match parse_params(rest, &["expr"], self.value_limit) {
+                Ok(params) => match param(&params, "expr") {
+                    Some(expr) => match self.eval_condition(expr) {
+                        Ok(value) => active = value,
+                        Err(_) => self.fail(),
+                    },
+                    None => self.fail(),
+                },
+                Err(_) => self.fail(),
+            }
+        }
+        let taken = if parent_visible { active } else { true };
+        self.frames.push(Conditional {
+            parent_visible,
+            active,
+            taken,
+            in_else: false,
+        });
+    }
+
+    fn command_elif(&mut self, rest: &str) {
+        if self.inert_if_depth > 0 {
+            return;
+        }
+        let (parent_visible, taken, in_else) = match self.frames.last() {
+            Some(frame) => (frame.parent_visible, frame.taken, frame.in_else),
+            None => {
+                if self.visible() {
+                    self.fail();
+                }
+                return;
+            }
+        };
+        if in_else {
+            if parent_visible {
+                self.fail();
+            }
+            return;
+        }
+        if !parent_visible || taken {
+            if let Some(frame) = self.frames.last_mut() {
+                frame.active = false;
+            }
+            return;
+        }
+        let mut active = false;
+        match parse_params(rest, &["expr"], self.value_limit) {
+            Ok(params) => match param(&params, "expr") {
+                Some(expr) => match self.eval_condition(expr) {
+                    Ok(value) => active = value,
+                    Err(_) => self.fail(),
+                },
+                None => self.fail(),
+            },
+            Err(_) => self.fail(),
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            frame.active = active;
+            if active {
+                frame.taken = true;
+            }
+        }
+    }
+
+    fn command_else(&mut self, rest: &str) {
+        if self.inert_if_depth > 0 {
+            return;
+        }
+        let (parent_visible, taken, in_else) = match self.frames.last() {
+            Some(frame) => (frame.parent_visible, frame.taken, frame.in_else),
+            None => {
+                if self.visible() {
+                    self.fail();
+                }
+                return;
+            }
+        };
+        if in_else {
+            if parent_visible {
+                self.fail();
+            }
+            return;
+        }
+        if !params_empty(rest) && parent_visible {
+            // `else` takes no parameters. Keep the frame balanced, but report
+            // the malformed command before choosing the branch.
+            self.fail();
+        }
+        let active = parent_visible && !taken;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.in_else = true;
+            frame.active = active;
+            if active {
+                frame.taken = true;
+            }
+        }
+    }
+
+    fn command_endif(&mut self, rest: &str) {
+        if self.inert_if_depth > 0 {
+            self.inert_if_depth -= 1;
+            return;
+        }
+        let Some(frame) = self.frames.pop() else {
+            if self.visible() {
+                self.fail();
+            }
+            return;
+        };
+        if !params_empty(rest) && frame.parent_visible {
+            self.fail();
+        }
+    }
+
+    fn command_block(&mut self, rest: &str) {
+        let active = self.visible();
+        if self.inert_block_depth > 0 {
+            self.inert_block_depth += 1;
+            return;
+        }
+        if self.block_captures.len() >= MAX_BLOCK_DEPTH {
+            self.inert_block_depth = 1;
+            if active {
+                self.fail();
+            }
+            return;
+        }
+        let name = match parse_params(rest, &["name"], self.value_limit) {
+            Ok(params) => param(&params, "name").map(str::to_string),
+            Err(_) => None,
+        };
+        match name {
+            Some(name) => self.block_captures.push(BlockCapture {
+                name,
+                active,
+                buf: Vec::new(),
+                overflow: false,
+            }),
+            None => {
+                if active {
+                    self.fail();
+                }
+                // Keep endblock pairing stable after a malformed block command.
+                self.block_captures.push(BlockCapture {
+                    name: String::new(),
+                    active: false,
+                    buf: Vec::new(),
+                    overflow: false,
+                });
+            }
+        }
+    }
+
+    fn command_endblock(&mut self, rest: &str) {
+        if self.inert_block_depth > 0 {
+            self.inert_block_depth -= 1;
+            return;
+        }
+        let Some(capture) = self.block_captures.pop() else {
+            if self.visible() {
+                self.fail();
+            }
+            return;
+        };
+        if !params_empty(rest) && self.visible() {
+            self.fail();
+        }
+        if !capture.active {
+            return;
+        }
+        if capture.overflow {
+            if self.visible() {
+                self.fail();
+            }
+            return;
+        }
+        if self.blocks.iter().any(|(name, _)| name == &capture.name) {
+            // nginx looks block names up from the start; the first definition
+            // wins. Still consume later definitions so nesting stays balanced.
+            return;
+        }
+        if self.blocks.len() >= MAX_BLOCKS {
+            if self.visible() {
+                self.fail();
+            }
+            return;
+        }
+        self.blocks.push((capture.name, capture.buf));
+    }
+
+    fn variable(&self, name: &str) -> Option<String> {
+        if name.len() == 1 {
+            let byte = name.as_bytes()[0];
+            if byte.is_ascii_digit() {
+                let index = usize::from(byte - b'0');
+                if let Some(capture) = self.captures.get(index) {
+                    return Some(capture.clone().unwrap_or_default());
+                }
+            }
+        }
+        if let Some((_, value)) = self.vars.iter().find(|(key, _)| key.as_str() == name) {
+            return Some(value.clone());
+        }
+        match name {
+            "date_gmt" => Some(self.date_value(true)),
+            "date_local" => Some(self.date_value(false)),
+            _ => None,
+        }
+    }
+
+    fn put_variable(&mut self, name: String, value: String) -> bool {
+        if let Some((_, slot)) = self.vars.iter_mut().find(|(key, _)| key == &name) {
+            *slot = value;
+            return true;
+        }
+        if self.vars.len() >= MAX_SSI_VARIABLES {
+            return false;
+        }
+        self.vars.push((name, value));
+        true
+    }
+
+    fn date_value(&self, gmt: bool) -> String {
+        let utc = OffsetDateTime::now_utc();
+        if gmt {
+            format_ssi_time(utc, &self.timefmt, true)
+        } else {
+            let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+            format_ssi_time(utc.to_offset(offset), &self.timefmt, false)
+        }
+    }
+
+    /// Expand SSI variables in a command value/expression operand. Unknown
+    /// variables become empty, as nginx's SSI variable lookup does. A single
+    /// pass is made and expanded variable values are never rescanned.
+    fn expand(&self, text: &str, max: usize) -> SsiResult<String> {
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' {
+                if index + 1 >= bytes.len() {
+                    // nginx consumes a dangling backslash as an unfinished
+                    // escape rather than emitting it.
+                    index += 1;
+                    continue;
+                }
+                let ch = text[index + 1..].chars().next().ok_or(SsiError::Invalid)?;
+                if matches!(ch, '\\' | '\'' | '"' | '$') {
+                    push_char_limited(&mut out, ch, max)?;
+                } else {
+                    push_char_limited(&mut out, '\\', max)?;
+                    push_char_limited(&mut out, ch, max)?;
+                }
+                index += 1 + ch.len_utf8();
+                continue;
+            }
+            if bytes[index] == b'$' {
+                let start = index + 1;
+                if start >= bytes.len() {
+                    return Err(SsiError::Invalid);
+                }
+                let (name, next) = if bytes[start] == b'{' {
+                    let mut end = start + 1;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end == start + 1 || end >= bytes.len() || bytes[end] != b'}' {
+                        return Err(SsiError::Invalid);
+                    }
+                    (&text[start + 1..end], end + 1)
+                } else {
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end == start {
+                        return Err(SsiError::Invalid);
+                    }
+                    (&text[start..end], end)
+                };
+                let value = self.variable(name).unwrap_or_default();
+                if out.len().saturating_add(value.len()) > max {
+                    return Err(SsiError::Invalid);
+                }
+                out.push_str(&value);
+                index = next;
+                continue;
+            }
+            let ch = text[index..].chars().next().ok_or(SsiError::Invalid)?;
+            push_char_limited(&mut out, ch, max)?;
+            index += ch.len_utf8();
+        }
+        Ok(out)
+    }
+
+    fn install_captures(&mut self, regex: &Regex, captures: &regex::Captures<'_>) {
+        let mut values = Vec::with_capacity(captures.len());
+        for index in 0..captures.len() {
+            values.push(captures.get(index).map(|found| found.as_str().to_string()));
+        }
+        self.captures = values;
+        for name in regex.capture_names().flatten() {
+            let value = captures
+                .name(name)
+                .map(|found| found.as_str())
+                .unwrap_or("");
+            self.put_variable(name.to_string(), value.to_string());
+        }
+    }
+
+    /// nginx SSI expression subset, evaluated left to right:
+    /// `left`, `left = right`, `left != right`, with `/.../` making the right
+    /// operand a regex. There is no precedence problem because there are no
+    /// boolean or arithmetic operators to combine.
+    fn eval_condition(&mut self, expr: &str) -> SsiResult<bool> {
+        let bytes = expr.as_bytes();
+        let len = bytes.len();
+        let mut pos = 0usize;
+        while pos < len {
+            let byte = bytes[pos];
+            if byte.is_ascii_uppercase()
+                || byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'$' | b'{' | b'}' | b'_' | b'"' | b'\'')
+            {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        // nginx lowercases only the left operand region before expanding it;
+        // variable values and the right operand keep their case.
+        let left_raw = expr[..pos].to_ascii_lowercase();
+        let left = self.expand(&left_raw, MAX_EXPANDED_BYTES)?;
+        while pos < len && bytes[pos] == b' ' {
+            pos += 1;
+        }
+        if pos == len {
+            return Ok(!left.is_empty());
+        }
+        let negative = if bytes[pos] == b'=' {
+            pos += 1;
+            false
+        } else if pos + 1 < len && bytes[pos] == b'!' && bytes[pos + 1] == b'=' {
+            pos += 2;
+            true
+        } else {
+            return Err(SsiError::Invalid);
+        };
+        while pos < len && bytes[pos] == b' ' {
+            pos += 1;
+        }
+        let regex_operand;
+        let mut right_end = len;
+        if pos + 1 < len && bytes[pos] == b'/' {
+            if bytes[len - 1] != b'/' {
+                return Err(SsiError::Invalid);
+            }
+            regex_operand = true;
+            pos += 1;
+            right_end = len - 1;
+        } else {
+            regex_operand = false;
+            if pos + 1 < len && bytes[pos] == b'\\' && bytes[pos + 1] == b'/' {
+                pos += 1;
+            }
+        }
+        let right = self.expand(&expr[pos..right_end], MAX_EXPANDED_BYTES)?;
+        let matched = if regex_operand {
+            let regex = RegexBuilder::new(&right)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                .build()
+                .map_err(|_| SsiError::Invalid)?;
+            if let Some(captures) = regex.captures(&left) {
+                self.install_captures(&regex, &captures);
+                true
+            } else {
+                false
+            }
+        } else {
+            left == right
+        };
+        Ok(matched != negative)
+    }
+}
+
+fn params_empty(rest: &str) -> bool {
+    rest.trim().is_empty()
+}
+
+fn param<'a>(params: &'a [(&'static str, String)], name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// Strict parameter parser for the extended commands. nginx rejects duplicate
+/// and unknown parameters, unterminated/dangling quoted values, junk after a
+/// closing quote, and values whose decoded byte length exceeds `value_len`.
+fn parse_params(
+    rest: &str,
+    allowed: &[&'static str],
+    limit: usize,
+) -> SsiResult<Vec<(&'static str, String)>> {
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+    let mut params: Vec<(&'static str, String)> = Vec::new();
+    let mut index = 0usize;
+    loop {
+        while index < len && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= len {
+            break;
+        }
+        let key_start = index;
+        while index < len && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+            index += 1;
+        }
+        if index == key_start || index >= len || bytes[index] != b'=' {
+            return Err(SsiError::Invalid);
+        }
+        let key = &rest[key_start..index];
+        index += 1;
+        let Some(name) = allowed.iter().copied().find(|name| *name == key) else {
+            return Err(SsiError::Invalid);
+        };
+        if params.iter().any(|(existing, _)| *existing == name) {
+            return Err(SsiError::Invalid);
+        }
+        let mut value = String::new();
+        if index < len && (bytes[index] == b'"' || bytes[index] == b'\'') {
+            let quote = bytes[index];
+            index += 1;
+            loop {
+                if index >= len {
+                    return Err(SsiError::Invalid);
+                }
+                if bytes[index] == quote {
+                    index += 1;
+                    break;
+                }
+                let ch = rest[index..].chars().next().ok_or(SsiError::Invalid)?;
+                let (decoded, next) = if ch == '\\' {
+                    let after = index + 1;
+                    if after >= len {
+                        return Err(SsiError::Invalid);
+                    }
+                    let escaped = rest[after..].chars().next().ok_or(SsiError::Invalid)?;
+                    (escaped, after + escaped.len_utf8())
+                } else {
+                    (ch, index + ch.len_utf8())
+                };
+                if value.len().saturating_add(decoded.len_utf8()) > limit {
+                    return Err(SsiError::Invalid);
+                }
+                value.push(decoded);
+                index = next;
+            }
+            if index < len && !bytes[index].is_ascii_whitespace() {
+                return Err(SsiError::Invalid);
+            }
+        } else {
+            let value_start = index;
+            while index < len && !bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if index == value_start {
+                return Err(SsiError::Invalid);
+            }
+            let raw = &rest[value_start..index];
+            if raw.len() > limit {
+                return Err(SsiError::Invalid);
+            }
+            value.push_str(raw);
+        }
+        params.push((name, value));
+    }
+    Ok(params)
+}
+
+fn push_char_limited(out: &mut String, ch: char, max: usize) -> SsiResult<()> {
+    if out.len().saturating_add(ch.len_utf8()) > max {
+        return Err(SsiError::Invalid);
+    }
+    out.push(ch);
+    Ok(())
+}
+
+/// nginx `ngx_escape_html`: entity-encode the four characters relevant in HTML
+/// text/attribute values. Apostrophes are deliberately not changed.
+fn escape_entity(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// SSI `echo encoding="url"` uses nginx `NGX_ESCAPE_HTML` percent encoding: the
+/// set below is the HTML URI bitmap from ngx_string.c, not query-argument
+/// encoding.
+fn escape_url_html(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        let escape = !(0x20..0x7f).contains(&byte)
+            || matches!(
+                byte,
+                b' ' | b'"'
+                    | b'#'
+                    | b'%'
+                    | b'\''
+                    | b'<'
+                    | b'>'
+                    | b'\\'
+                    | b'^'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+            );
+        if escape {
+            out.push('%');
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0f)] as char);
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+/// Small, deterministic `strftime` subset used by `date_gmt`/`date_local`.
+/// Supported: `%A %a %B %b %h %d %e %m %Y %y %H %I %M %S %p %s %Z %z %j %u %w
+/// %F %T %R %D %n %t %%`. Other `%` sequences are copied literally. `%Z`
+/// yields GMT/UTC or the numeric local offset because this runtime has no
+/// timezone-name database.
+pub(super) fn format_ssi_time(dt: OffsetDateTime, format: &str, gmt: bool) -> String {
+    let weekday = usize::from(dt.weekday().number_days_from_monday());
+    let month = usize::from(u8::from(dt.month())) - 1;
+    let offset = dt.offset().whole_seconds();
+    let sign = if offset < 0 { '-' } else { '+' };
+    let absolute = offset.unsigned_abs();
+    let offset_plain = format!("{sign}{:02}{:02}", absolute / 3600, (absolute % 3600) / 60);
+    let offset_colon = format!("{sign}{:02}:{:02}", absolute / 3600, (absolute % 3600) / 60);
+    let year = dt.year();
+    let month_number = month + 1;
+    let day = dt.day();
+    let hour = dt.hour();
+    let minute = dt.minute();
+    let second = dt.second();
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        match spec {
+            '%' => out.push('%'),
+            'A' => out.push_str(WEEKDAYS[weekday]),
+            'a' => out.push_str(WEEKDAYS_ABBR[weekday]),
+            'B' => out.push_str(MONTHS[month]),
+            'b' | 'h' => out.push_str(MONTHS_ABBR[month]),
+            'd' => out.push_str(&format!("{day:02}")),
+            'e' => out.push_str(&format!("{day:2}")),
+            'm' => out.push_str(&format!("{month_number:02}")),
+            'Y' => out.push_str(&format!("{year:04}")),
+            'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            'H' => out.push_str(&format!("{hour:02}")),
+            'I' => {
+                let hour12 = if hour.is_multiple_of(12) {
+                    12
+                } else {
+                    hour % 12
+                };
+                out.push_str(&format!("{hour12:02}"));
+            }
+            'M' => out.push_str(&format!("{minute:02}")),
+            'S' => out.push_str(&format!("{second:02}")),
+            'p' => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            's' => out.push_str(&dt.unix_timestamp().to_string()),
+            'Z' => {
+                if gmt {
+                    out.push_str("GMT");
+                } else if offset == 0 {
+                    out.push_str("UTC");
+                } else {
+                    out.push_str(&offset_colon);
+                }
+            }
+            'z' => out.push_str(&offset_plain),
+            'j' => out.push_str(&format!("{:03}", dt.ordinal())),
+            'u' => out.push_str(&format!("{}", weekday + 1)),
+            'w' => out.push_str(&format!("{}", dt.weekday().number_days_from_sunday())),
+            'F' => out.push_str(&format!("{year:04}-{month_number:02}-{day:02}")),
+            'T' => out.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
+            'R' => out.push_str(&format!("{hour:02}:{minute:02}")),
+            'D' => out.push_str(&format!(
+                "{:02}/{:02}/{:02}",
+                year.rem_euclid(100),
+                month_number,
+                day
+            )),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+async fn ssi_include(
+    rest: &str,
+    edit: &BodyEdit,
+    max_body: u64,
+    runtime: &SsiRuntime,
+) -> SsiInclude {
     let limit = edit.ssi_value_length;
     let file = ssi_attr(rest, "file", limit);
     let virtual_file = ssi_attr(rest, "virtual", limit);
@@ -70,35 +1085,45 @@ async fn ssi_include(inner: &[u8], edit: &BodyEdit, max_body: u64) -> SsiInclude
         too_long |= matches!(ssi_attr(rest, name, limit), SsiAttr::TooLong);
     }
     if too_long {
-        return SsiInclude::Miss;
+        return SsiInclude::Miss { stub: None };
     }
+    let stub = match ssi_attr(rest, "stub", limit) {
+        SsiAttr::Value(value) => Some(value),
+        _ => None,
+    };
     let Some((spec, virtual_path)) = (match (file, virtual_file) {
         (SsiAttr::Value(value), _) => Some((value, false)),
         (SsiAttr::Missing, SsiAttr::Value(value)) => Some((value, true)),
         _ => None,
     }) else {
-        return SsiInclude::Miss;
+        return SsiInclude::Miss { stub };
+    };
+    // SSI variables may build an include path. Unknown variables become empty
+    // just as in nginx's `ngx_http_ssi_evaluate_string`; the resulting path is
+    // then subjected to the same URI/file jail as before.
+    let Ok(spec) = runtime.expand(&spec, MAX_EXPANDED_BYTES) else {
+        return SsiInclude::Miss { stub };
     };
     let Some(jail) = edit.jail.as_ref() else {
-        return SsiInclude::Miss;
+        return SsiInclude::Miss { stub };
     };
     let path = if virtual_path {
         if !spec.starts_with('/') {
-            return SsiInclude::Miss;
+            return SsiInclude::Miss { stub };
         }
         match locate_uri(jail, &spec).await {
             Some(path) => path,
-            None => return SsiInclude::Miss,
+            None => return SsiInclude::Miss { stub },
         }
     } else {
         match locate_ssi_file(jail, &edit.doc_uri, &spec).await {
             Some(path) => path,
-            None => return SsiInclude::Miss,
+            None => return SsiInclude::Miss { stub },
         }
     };
     match read_capped(&path, max_body).await {
         Some(bytes) => SsiInclude::Hit(bytes),
-        None => SsiInclude::Miss,
+        None => SsiInclude::Miss { stub },
     }
 }
 

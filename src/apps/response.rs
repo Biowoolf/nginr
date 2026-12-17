@@ -193,3 +193,18 @@ pub(super) fn bytes_response(
 pub(super) fn full_body(bytes: Bytes) -> RespBody {
     Full::new(bytes).map_err(|err| match err {}).boxed()
 }
+
+/// Ответ с потоковым телом (`fastcgi_buffering off`). Content-Length и
+/// Transfer-Encoding апстрима уже удалены `parse_response_head`; отсутствие
+/// Content-Length заставляет hyper отдать HTTP/1.1-тело chunked, а
+/// HTTP/2/3 — DATA-фреймами без объявленной длины.
+pub(super) fn stream_response(
+    status: StatusCode,
+    headers: HeaderMap,
+    body: RespBody,
+) -> Response<RespBody> {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}

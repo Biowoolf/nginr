@@ -1,0 +1,336 @@
+//! Runtime SSI command tests for the extended, configuration-free subset.
+//!
+//! This sibling module is self-contained and only uses `super::ssi` plus the
+//! public body-edit model; it does not rely on helpers from `reply::tests`.
+
+use time::OffsetDateTime;
+
+use super::ssi::{format_ssi_time, ssi_bytes, SsiStats};
+use crate::config::{BodyEdit, BodyJail, FileBase, LocationKind};
+
+const ERROR: &str = "[an error occurred while processing the directive]";
+
+fn edit_with_limit(limit: usize) -> BodyEdit {
+    BodyEdit {
+        ssi: true,
+        ssi_value_length: limit,
+        doc_uri: "/page.html".to_string(),
+        ..BodyEdit::default()
+    }
+}
+
+async fn render_with(edit: &BodyEdit, body: &str) -> (String, SsiStats) {
+    let (out, stats) = ssi_bytes(body.as_bytes(), edit, 1 << 20).await;
+    (
+        String::from_utf8(out).expect("SSI output must stay valid UTF-8"),
+        stats,
+    )
+}
+
+async fn render(body: &str) -> (String, SsiStats) {
+    render_with(&edit_with_limit(255), body).await
+}
+
+#[tokio::test]
+async fn echo_defaults_escape_and_encoding_is_sticky() {
+    let page = concat!(
+        r#"<!--# set var=v value='<b>&"x"</b>' -->"#,
+        r#"<!--# echo var=v -->|"#,
+        r#"<!--# echo var=missing default="<i>&\"q\"</i>" -->|"#,
+        r#"<!--# echo var=v encoding=none -->|"#,
+        r#"<!--# echo var=v -->|"#,
+        r#"<!--# echo var=v encoding=url -->|"#,
+        r#"<!--# echo var=v -->|"#,
+        r#"<!--# echo var=missing -->|"#,
+        r#"<!--# echo var=v encoding=bogus -->|"#,
+        r#"<!--# echo var=v -->"#,
+    );
+    let (out, stats) = render(page).await;
+    let entity = "&lt;b&gt;&amp;&quot;x&quot;&lt;/b&gt;";
+    let default_entity = "&lt;i&gt;&amp;&quot;q&quot;&lt;/i&gt;";
+    let raw = r#"<b>&"x"</b>"#;
+    let url = "%3Cb%3E&%22x%22%3C/b%3E";
+    assert_eq!(
+        out,
+        format!("{entity}|{default_entity}|{raw}|{raw}|{url}|{url}||{url}|{url}")
+    );
+    assert_eq!(stats.directives, 10);
+    assert_eq!(stats.includes, 0);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn set_expands_variables_once_and_echo_default_is_literal() {
+    let page = concat!(
+        "<!--# set var=who value=World -->",
+        r#"<!--# set var=greeting value="Hello $who" -->"#,
+        "<!--# echo var=greeting -->|",
+        "<!--# set var=who value=Bob -->",
+        "<!--# echo var=greeting -->|",
+        r#"<!--# set var=greeting value="${who}, $who!" -->"#,
+        "<!--# echo var=greeting -->|",
+        r#"<!--# echo var=missing default="$who" -->|"#,
+        "<!--# echo var=missing default=Fallback -->|",
+        "<!--# set var=Mixed value=Upper -->",
+        "<!--# echo var=mixed default=lower -->",
+    );
+    let (out, _) = render(page).await;
+    assert_eq!(out, "Hello World|Hello World|Bob, Bob!|$who|Fallback|lower");
+}
+
+#[tokio::test]
+async fn if_comparisons_elif_else_truthiness_and_variables() {
+    let page = concat!(
+        "<!--# set var=name value=Bob -->",
+        "<!--# set var=age value=7 -->",
+        r#"<!--# if expr="$name = Bob" -->eq"#,
+        r#"<!--# elif expr="1 = 1" -->late"#,
+        r#"<!--# else -->wrong"#,
+        "<!--# endif -->|",
+        r#"<!--# if expr="$name != Alice" -->ne<!--# else -->wrong<!--# endif -->|"#,
+        r#"<!--# if expr="$age = 07" -->wrong<!--# else -->leading-zero-is-literal<!--# endif -->|"#,
+        r#"<!--# if expr="$missing" -->wrong<!--# else -->empty-is-false<!--# endif -->|"#,
+        r#"<!--# if expr="$name" -->nonempty-is-true<!--# endif -->|"#,
+        r#"<!--# if expr="$name = bob" -->wrong<!--# else -->case-sensitive<!--# endif -->|"#,
+        r#"<!--# if expr="$name = $age" -->wrong<!--# else -->right-side-variable<!--# endif -->|"#,
+        r#"<!--# if expr="$age=8" -->wrong<!--# elif expr="$name = Bob" -->elif-hit"#,
+        r#"<!--# elif expr="1=1" -->late<!--# else -->wrong<!--# endif -->|"#,
+        r#"<!--# if expr="$age = 8" -->wrong<!--# else -->else-hit<!--# endif -->|"#,
+        r#"<!--# if expr="$age=7" -->spaces-are-optional<!--# endif -->"#,
+    );
+    let (out, _) = render(page).await;
+    assert_eq!(
+        out,
+        concat!(
+            "eq|ne|leading-zero-is-literal|empty-is-false|nonempty-is-true|",
+            "case-sensitive|right-side-variable|elif-hit|else-hit|spaces-are-optional"
+        )
+    );
+}
+
+#[tokio::test]
+async fn regex_if_binds_numeric_and_named_captures_and_keeps_them_on_miss() {
+    let page = concat!(
+        "<!--# set var=path value=api/v2/users -->",
+        r#"<!--# if expr='$path = /^api[/]v([0-9]+)[/]/' -->version-<!--# echo var=1 -->:<!--# echo var=1 -->"#,
+        "<!--# else -->no<!--# endif -->|",
+        "<!--# set var=path value=api/v7/orders -->",
+        r#"<!--# if expr='$path = /^api[/]v([0-9]+)[/]/' -->v<!--# echo var=1 -->-ok"#,
+        r#"<!--# elif expr='$path = /[/]/' -->slash-elif"#,
+        "<!--# else -->no<!--# endif -->|",
+        r#"<!--# if expr='$path != /^admin[/]/' -->not-admin<!--# endif -->|"#,
+        r#"<!--# if expr='$path = /^api[/]v(?<ver>[0-9]+)[/]/' -->named-<!--# echo var=ver --><!--# endif -->|"#,
+        "<!--# set var=path value=other -->",
+        r#"<!--# if expr='$path = /^api[/]/' -->no<!--# else -->regex-miss-keeps-<!--# echo var=1 --><!--# endif -->"#,
+    );
+    let (out, _) = render(page).await;
+    assert_eq!(
+        out,
+        "version-2:2|v7-ok|not-admin|named-7|regex-miss-keeps-7"
+    );
+}
+
+#[tokio::test]
+async fn nested_if_elif_else_do_not_leak_from_hidden_branches() {
+    let page = concat!(
+        "<!--# set var=outer value=yes -->",
+        "<!--# set var=inner value=no -->",
+        r#"A<!--# if expr="$outer" -->O"#,
+        r#"<!--# if expr="$inner = yes" -->I1<!--# elif expr="$inner = no" -->I0<!--# else -->IB<!--# endif -->"#,
+        "<!--# else -->",
+        r#"<!--# if expr="1 = 1" -->hidden-nested-true<!--# else -->hidden-nested-else<!--# endif -->"#,
+        "<!--# endif -->Z",
+        r#"<!--# if expr="$outer = no" -->"#,
+        r#"<!--# if expr="1 = 1" -->hidden-in-false<!--# endif -->"#,
+        "<!--# else -->E",
+        r#"<!--# if expr="1 = 1" -->T<!--# endif -->"#,
+        "<!--# endif -->",
+    );
+    let (out, _) = render(page).await;
+    assert_eq!(out, "AOI0ZET");
+}
+
+#[tokio::test]
+async fn config_errmsg_timefmt_and_legacy_silent_commands() {
+    let page = concat!(
+        r#"<!--# config errmsg="<ERR>" -->"#,
+        r#"<!--# if expr="$x ~~ 1" -->never<!--# endif -->"#,
+        r#"<!--# if expr="$x = /[/" -->never<!--# endif -->"#,
+        r#"<!--# exec cmd="echo must-not-run" -->"#,
+        r#"<!--# include virtual="/../secret" -->"#,
+        "<!--# echo var=missing -->",
+        r#"<!--# config errmsg="E2" -->"#,
+        "<!--# echo default=missing-var -->",
+        r#"<!--# config timefmt="%Y" errmsg=Y -->"#,
+        "<!--# echo var=date_gmt default=no-date -->",
+        "<!--# config errmsg=LAST -->",
+        "<!--# echo var=still-missing -->",
+    );
+    let (out, stats) = render(page).await;
+    let year = OffsetDateTime::now_utc().year();
+    assert_eq!(out, format!("<ERR><ERR>E2{year}"));
+    assert_eq!(stats.directives, 14);
+    assert_eq!(stats.includes, 0);
+    // Only the real include attempt is a miss; evaluator errors are not
+    // include statistics, and the invalid traversal never reads a file.
+    assert_eq!(stats.misses, 1);
+}
+
+#[tokio::test]
+async fn expansion_cap_and_nesting_cap_bound_runtime_work() {
+    let mut page = String::from("<!--# set var=a value=abcd -->");
+    for _ in 0..20 {
+        page.push_str(r#"<!--# set var=a value="$a$a" -->"#);
+    }
+    page.push_str(r#"<!--# echo var=a -->|<!--# echo var=b default=tail -->"#);
+    let (out, stats) = render(&page).await;
+    // 4 -> 8 -> ... -> 65536 succeeds (14 doublings); 20 - 14 = 6 commands
+    // exceed the expansion cap and leave the previous value unchanged.
+    assert_eq!(out.matches(ERROR).count(), 6);
+    let cleaned = out.replace(ERROR, "");
+    let (value, tail) = cleaned.split_once('|').expect("echo separator");
+    assert_eq!(value.len(), 64 * 1024);
+    assert!(value.starts_with("abcdabcd"));
+    assert_eq!(tail, "tail");
+    assert_eq!(stats.directives, 23);
+
+    let mut nested = String::new();
+    for _ in 0..70 {
+        nested.push_str(r#"<!--# if expr="1 = 1" -->"#);
+    }
+    nested.push('X');
+    for _ in 0..70 {
+        nested.push_str("<!--# endif -->");
+    }
+    nested.push_str("TAIL");
+    let (out, _) = render(&nested).await;
+    // The 65th open if is skipped (with one error); all deeper content is
+    // hidden, the extra endif commands pair with the inert frames, and the
+    // outer 64 frames pop cleanly before TAIL.
+    assert_eq!(out, format!("{ERROR}TAIL"));
+}
+
+#[tokio::test]
+async fn unbalanced_control_commands_emit_bounded_errors_and_do_not_panic() {
+    let page = r#"A<!--# endif --><!--# else --><!--# elif expr="1=1" --><!--# endif -->B"#;
+    let (out, stats) = render(page).await;
+    assert_eq!(out, format!("A{ERROR}{ERROR}{ERROR}{ERROR}B"));
+    assert_eq!(stats.directives, 4);
+
+    let (out, _) = render("A<!--# endif -->").await;
+    assert_eq!(out, format!("A{ERROR}"));
+}
+
+struct IncludeFixture {
+    _dir: tempfile::TempDir,
+    edit: BodyEdit,
+}
+
+fn include_fixture(limit: usize) -> IncludeFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let www = dir.path().join("www");
+    std::fs::create_dir_all(www.join("sub")).unwrap();
+    std::fs::write(www.join("virtual.txt"), b"VIRTUAL").unwrap();
+    std::fs::write(www.join("longvirtual.txt"), b"LONG").unwrap();
+    std::fs::write(www.join("sub/local.txt"), b"LOCAL").unwrap();
+    std::fs::write(www.join("s.txt"), b"SECRET").unwrap();
+    let mut edit = edit_with_limit(limit);
+    edit.doc_uri = "/sub/page.html".to_string();
+    edit.jail = Some(BodyJail {
+        base: FileBase::Root(www),
+        kind: LocationKind::Prefix {
+            path: "/".to_string(),
+            skip_regex: false,
+        },
+    });
+    IncludeFixture { _dir: dir, edit }
+}
+
+#[tokio::test]
+async fn existing_include_file_virtual_jail_and_value_limit_still_work() {
+    let fixture = include_fixture(12);
+    let page = concat!(
+        r#"A<!--# include file="local.txt" -->"#,
+        r#"B<!--# include virtual="/virtual.txt" -->"#,
+        r#"C<!--# include virtual="/longvirtual.txt" -->"#,
+        r#"D<!--# include file="../s.txt" -->"#,
+        r#"E<!--# include virtual="/../s.txt" -->F"#,
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(out, "ALOCALBVIRTUALCDEF");
+    assert!(!out.contains("SECRET"));
+    assert!(!out.contains("LONG"));
+    assert!(!out.contains("<!--#"));
+    assert_eq!(stats.directives, 5);
+    assert_eq!(stats.includes, 2);
+    // The 16-byte virtual value is over the 12-byte limit: the whole command
+    // is rejected without truncation or a read. Two jail escapes also miss.
+    assert_eq!(stats.misses, 3);
+}
+
+#[tokio::test]
+async fn include_paths_can_use_ssi_variables_after_the_old_length_check() {
+    let fixture = include_fixture(255);
+    let page = concat!(
+        "<!--# set var=target value=/virtual.txt -->",
+        r#"<!--# include virtual="$target" -->"#,
+        "<!--# set var=target value=/absent.txt -->",
+        r#"A<!--# include virtual="$target" stub=missing -->B"#,
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(out, "VIRTUALAB");
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 1);
+}
+
+#[tokio::test]
+async fn block_stub_include_renders_at_definition_and_first_definition_wins() {
+    let fixture = include_fixture(255);
+    let page = concat!(
+        r#"<!--# block name="fallback" --><em>missing</em>"#,
+        "<!--# set var=who value=block --><!--# echo var=who --><!--# endblock -->",
+        r#"[<!--# include virtual="/absent.html" stub="fallback" -->]"#,
+        r#"[<!--# include virtual="/virtual.txt" stub="fallback" -->]"#,
+        r#"<!--# block name="fallback" -->SECOND<!--# endblock -->"#,
+        r#"[<!--# include file="absent-local.txt" stub="fallback" -->]"#,
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(
+        out,
+        "[<em>missing</em>block][VIRTUAL][<em>missing</em>block]"
+    );
+    assert_eq!(stats.includes, 3);
+    assert_eq!(stats.misses, 0);
+
+    // A stub fallback does not require a readable jail or an actual file; the
+    // missing include itself is converted to a stub hit.
+    let edit = edit_with_limit(255);
+    let body = concat!(
+        r#"<!--# block name=only_stub -->FALLBACK<!--# endblock -->"#,
+        r#"[<!--# include file="no-file.txt" stub=only_stub -->]"#,
+    );
+    let (out, stats) = render_with(&edit, body).await;
+    assert_eq!(out, "[FALLBACK]");
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn time_formatter_supports_the_documented_strftime_subset() {
+    // 2000-02-29 12:34:56 UTC, a leap-day Tuesday.
+    let dt = OffsetDateTime::from_unix_timestamp(951_827_696).unwrap();
+    assert_eq!(
+        format_ssi_time(
+            dt,
+            "%Y-%m-%d %H:%M:%S %a %A %b %B %s %u %w %j %I %p %% %n",
+            true,
+        ),
+        "2000-02-29 12:34:56 Tue Tuesday Feb February 951827696 2 2 060 12 PM % \n"
+    );
+    assert_eq!(
+        format_ssi_time(dt, "%F %T %R %D %z %Z %e", true),
+        "2000-02-29 12:34:56 12:34 00/02/29 +0000 GMT 29"
+    );
+    // Unknown conversions (and a trailing percent) remain literal.
+    assert_eq!(format_ssi_time(dt, "%Q%", true), "%Q%");
+}

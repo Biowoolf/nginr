@@ -116,6 +116,11 @@ pub struct App {
     pass_request_body: bool,
     /// `fastcgi_keep_conn on` для этого location (nginx default off).
     keep_conn: bool,
+    /// `fastcgi_buffering on|off` (nginx default on). `on` reads the whole
+    /// FastCGI response into memory before replying (the historical nginr
+    /// behaviour); `off` forwards `FCGI_STDOUT` chunks to the client as soon
+    /// as the CGI header block is complete, with bounded backpressure.
+    buffering: bool,
     /// `uwsgi_modifier1` / `uwsgi_modifier2` (nginx defaults 0). They only
     /// affect the uWSGI protocol packet; the other protocols ignore them.
     modifier1: u8,
@@ -170,6 +175,7 @@ pub(crate) struct Spec {
     pub pass_request_headers: bool,
     pub pass_request_body: bool,
     pub keep_conn: bool,
+    pub buffering: bool,
     pub modifier1: u8,
     pub modifier2: u8,
     pub gzip_flag: u32,
@@ -203,6 +209,7 @@ pub(crate) fn open(spec: Spec) -> App {
         pass_request_headers: spec.pass_request_headers,
         pass_request_body: spec.pass_request_body,
         keep_conn: spec.keep_conn,
+        buffering: spec.buffering,
         modifier1: spec.modifier1,
         modifier2: spec.modifier2,
         gzip_flag: spec.gzip_flag,
@@ -254,6 +261,11 @@ impl App {
     #[cfg(test)]
     pub(crate) fn test_keep_conn(&self) -> bool {
         self.keep_conn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_buffering(&self) -> bool {
+        self.buffering
     }
 
     /// `fastcgi_intercept_errors` / `scgi_intercept_errors` /
@@ -368,6 +380,7 @@ pub(crate) async fn forward(
     {
         return method_not_allowed();
     }
+    let head_only = request.method() == Method::HEAD;
     let (parts, incoming) = request.into_parts();
     // `fastcgi_pass_request_body off`: тело не прикладывается к запросу
     // приложения, но обязательно дочитывается с проверкой лимита: иначе
@@ -450,7 +463,17 @@ pub(crate) async fn forward(
         };
         budget.record();
         started = true;
-        let missed = match try_one(app, addr, &outgoing, index, addrs.len(), &mut budget).await {
+        let missed = match try_one(
+            app,
+            addr,
+            &outgoing,
+            index,
+            addrs.len(),
+            &mut budget,
+            head_only,
+        )
+        .await
+        {
             Ok(response) => {
                 if let Some(guard) = health.as_mut() {
                     guard.ok();

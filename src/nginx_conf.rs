@@ -7674,6 +7674,10 @@ struct ProtoDraft {
     split_local: bool,
     keep_conn: Option<bool>,
     keep_conn_local: bool,
+    /// `fastcgi_buffering on|off` (nginx default on). `None` inherits the
+    /// value from the enclosing http/server/location context.
+    buffering: Option<bool>,
+    buffering_local: bool,
     /// `uwsgi_modifier1` / `uwsgi_modifier2` (0..=255, default 0).
     modifier1: Option<u8>,
     modifier1_local: bool,
@@ -7750,6 +7754,8 @@ fn fresh_proto() -> ProtoDraft {
         split_local: false,
         keep_conn: None,
         keep_conn_local: false,
+        buffering: None,
+        buffering_local: false,
         modifier1: None,
         modifier1_local: false,
         modifier2: None,
@@ -7789,6 +7795,7 @@ fn child_apps(parent: &AppsDraft) -> AppsDraft {
         draft.index_local = false;
         draft.split_local = false;
         draft.keep_conn_local = false;
+        draft.buffering_local = false;
         draft.intercept_errors_local = false;
         draft.next_upstream_timeout_local = false;
         draft.next_upstream_tries_local = false;
@@ -8034,6 +8041,13 @@ fn apply_app(
             draft.keep_conn_local = true;
             Ok(())
         }
+        "buffering" if family == "fastcgi" => app_flag_once(
+            &mut draft.buffering,
+            &mut draft.buffering_local,
+            name,
+            args,
+            placed,
+        ),
         "modifier1" | "modifier2" if family == "uwsgi" => {
             let local = if tail == "modifier1" {
                 &mut draft.modifier1_local
@@ -8328,6 +8342,7 @@ fn build_app(
         pass_request_headers: proto.pass_request_headers.unwrap_or(true),
         pass_request_body: proto.pass_request_body.unwrap_or(true),
         keep_conn: proto.keep_conn.unwrap_or(false),
+        buffering: proto.buffering.unwrap_or(true),
         modifier1: proto.modifier1.unwrap_or(0),
         modifier2: proto.modifier2.unwrap_or(0),
         gzip_flag: proto.gzip_flag.unwrap_or(0),
@@ -20047,6 +20062,74 @@ mod tests {
         );
         assert!(config_with_location(
             "location /a { uwsgi_keep_conn on; uwsgi_pass 127.0.0.1:9; }"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fastcgi_buffering_defaults_inherits_overrides_and_is_validated() {
+        // nginx default: fastcgi_buffering on.
+        let default = config_with_location("location /a { fastcgi_pass 127.0.0.1:9; }").unwrap();
+        assert!(default.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
+
+        // http off -> server inherits; location can replace with on. The
+        // second server switches back to on: both server/location directives
+        // replace the inherited value and are not duplicates of it.
+        let config = text_config(
+            "events {} http { fastcgi_buffering off; server { listen 127.0.0.1:9; root t; location /off { fastcgi_pass 127.0.0.1:9; } location /on { fastcgi_buffering on; fastcgi_pass 127.0.0.1:9; } } server { listen 127.0.0.1:9; root t; fastcgi_buffering on; location /srv { fastcgi_pass 127.0.0.1:9; } location /back { fastcgi_buffering off; fastcgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        let first = &config.sites[0].locations;
+        assert!(!first[0].app.as_ref().unwrap().test_buffering());
+        assert!(first[1].app.as_ref().unwrap().test_buffering());
+        let second = &config.sites[1].locations;
+        assert!(second[0].app.as_ref().unwrap().test_buffering());
+        assert!(!second[1].app.as_ref().unwrap().test_buffering());
+
+        // A server-level directive alone reaches its locations.
+        let server_only = text_config(
+            "events {} http { server { listen 127.0.0.1:9; root t; fastcgi_buffering off; location /a { fastcgi_pass 127.0.0.1:9; } } }",
+        )
+        .unwrap();
+        assert!(!server_only.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
+
+        // Value syntax, arity and duplicate in one context level.
+        for location in [
+            "fastcgi_pass 127.0.0.1:9; fastcgi_buffering;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_buffering on off;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_buffering maybe;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_buffering ON;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_buffering off; fastcgi_buffering off;",
+            "fastcgi_pass 127.0.0.1:9; fastcgi_buffering on; fastcgi_buffering off;",
+        ] {
+            let error = config_with_location(&format!("location /a {{ {location} }}")).unwrap_err();
+            assert!(!error.to_string().is_empty(), "{location}");
+        }
+
+        // Valid in http/server/location, not in upstream or the other app
+        // families (those keep their previous unsupported-directive error).
+        assert!(text_config(
+            "events {} http { upstream u { server 127.0.0.1:9; fastcgi_buffering off; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
+        )
+        .is_err());
+        assert!(
+            config_with_location("location /a { scgi_pass 127.0.0.1:9; scgi_buffering off; }")
+                .is_err()
+        );
+        assert!(config_with_location(
+            "location /a { uwsgi_pass 127.0.0.1:9; uwsgi_buffering off; }"
+        )
+        .is_err());
+        assert!(config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; memcached_buffering off; }"
         )
         .is_err());
     }

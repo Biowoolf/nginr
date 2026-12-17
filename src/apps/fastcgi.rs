@@ -1,11 +1,23 @@
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
 use bytes::Bytes;
+use hyper::body::{Body, Frame};
+use hyper::header::HeaderMap;
 use hyper::{Response, StatusCode};
+use tokio::sync::mpsc;
 
 use tokio::time::Instant;
 
 use crate::http::{text_response, RespBody};
+use crate::proxy::Group;
 
-use super::observe::ResponseTrace;
+use super::observe::{AppOutcome, AttemptTrace, ResponseTrace};
+use super::pool::{Key, Pooled};
 use super::response::{bytes_response, find_split, parse_response_head};
 use super::transport::{
     read_exact_deadline, read_failure, Fail, Outgoing, ReadFailure, Stream, MAX_HEADER, MAX_REPLY,
@@ -269,4 +281,319 @@ pub(super) fn fastcgi_response(stdout: &[u8], hide: &[String]) -> (Response<Resp
         ),
         Err(()) => (text_response(StatusCode::BAD_GATEWAY), false),
     }
+}
+
+/// Результат разбора первой части потокового FastCGI-ответа
+/// (`fastcgi_buffering off`): полный CGI-заголовок и уже пришедшие байты
+/// тела из того же `FCGI_STDOUT`. Дальнейшие записи читает фоновая задача
+/// тела ответа; здесь накапливается только заголовок (не более `MAX_HEADER`).
+pub(super) struct FcgiStreamHead {
+    pub(super) status: StatusCode,
+    pub(super) headers: HeaderMap,
+    pub(super) first: Bytes,
+}
+
+/// Прочитать записи FastCGI до конца CGI-заголовка, не дожидаясь
+/// `FCGI_END_REQUEST` и не накапливая тело. Классификация ошибок до
+/// заголовка совпадает с `read_fcgi`: ошибки записи/EOF — `Fail::Error`
+/// (только `next_upstream error`), испорченный заголовок/запись —
+/// `Fail::InvalidHeader`.
+pub(super) async fn read_fcgi_stream_head(
+    stream: &mut Stream,
+    deadline: Instant,
+    hide: &[String],
+    trace: &mut ResponseTrace,
+) -> Result<FcgiStreamHead, (ReadFailure, bool)> {
+    let mut pending = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        if let Err(fail) = read_exact_deadline(stream, &mut header, deadline).await {
+            return Err(fcgi_read_failure(fail, false));
+        }
+        if header[0] != 1 || header[2] != 0 || header[3] != 1 {
+            return Err(invalid_header());
+        }
+        let kind = header[1];
+        if !matches!(kind, FCGI_STDOUT | FCGI_STDERR | FCGI_END) {
+            return Err(invalid_header());
+        }
+        let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
+        let pad = usize::from(header[6]);
+        let mut content = vec![0u8; len];
+        if let Err(fail) = read_exact_deadline(stream, &mut content, deadline).await {
+            return Err(fcgi_read_failure(fail, false));
+        }
+        if pad > 0 {
+            let mut padding = vec![0u8; pad];
+            if let Err(fail) = read_exact_deadline(stream, &mut padding, deadline).await {
+                return Err(fcgi_read_failure(fail, false));
+            }
+        }
+        match kind {
+            FCGI_STDOUT => {
+                if content.is_empty() {
+                    // Empty STDOUT before the CGI header is complete: nginx
+                    // reports invalid_header, exactly like `read_fcgi`.
+                    return Err(invalid_header());
+                }
+                pending.extend_from_slice(&content);
+                if let Some((head_end, body_at)) = find_split(&pending) {
+                    if head_end > MAX_HEADER {
+                        return Err(invalid_header());
+                    }
+                    match parse_response_head(&pending[..head_end], hide) {
+                        Ok((status, headers)) => {
+                            trace.headers_ready(Some(status), body_at);
+                            let mut full = Bytes::from(pending);
+                            let _ = full.split_to(body_at);
+                            return Ok(FcgiStreamHead {
+                                status,
+                                headers,
+                                first: full,
+                            });
+                        }
+                        Err(()) => return Err(invalid_header()),
+                    }
+                } else if pending.len() > MAX_HEADER {
+                    return Err(invalid_header());
+                }
+            }
+            FCGI_STDERR => {}
+            FCGI_END => return Err(invalid_header()),
+            _ => unreachable!("record type was validated above"),
+        }
+    }
+}
+
+/// Тело потокового FastCGI-ответа: ограниченный канал от фоновой задачи,
+/// читающей записи `FCGI_STDOUT`. Ёмкость канала в несколько чанков — это
+/// backpressure: апстрим не читается быстрее, чем hyper забирает данные
+/// клиенту. При обрыве клиента приёмник дропается, задача видит
+/// `Sender::closed`/ошибку отправки и закрывает соединение с апстримом.
+pub(super) struct FcgiStreamBody {
+    receiver: mpsc::Receiver<Result<Bytes, io::Error>>,
+    done: bool,
+}
+
+impl FcgiStreamBody {
+    pub(super) fn new(receiver: mpsc::Receiver<Result<Bytes, io::Error>>) -> Self {
+        Self {
+            receiver,
+            done: false,
+        }
+    }
+}
+
+impl Body for FcgiStreamBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            match this.receiver.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(bytes))));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    this.done = true;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+}
+
+enum StreamRead {
+    ClientClosed,
+    Fail(Fail),
+}
+
+/// Чтение очередного фрагмента записи с одновременным ожиданием закрытия
+/// приёмника тела (клиент ушёл). `head_only` — HEAD-запрос: тело клиенту не
+/// нужно, но поток всё равно дочитывается до `FCGI_END_REQUEST`, чтобы
+/// вернуть чистое соединение в пул.
+async fn read_stream_exact(
+    stream: &mut Stream,
+    buf: &mut [u8],
+    deadline: Instant,
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    head_only: bool,
+) -> Result<(), StreamRead> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    if head_only {
+        return read_exact_deadline(stream, buf, deadline)
+            .await
+            .map_err(StreamRead::Fail);
+    }
+    tokio::select! {
+        biased;
+        _ = tx.closed() => Err(StreamRead::ClientClosed),
+        result = read_exact_deadline(stream, buf, deadline) => result.map_err(StreamRead::Fail),
+    }
+}
+
+fn stream_io_outcome(fail: Fail) -> AppOutcome {
+    if fail == Fail::Timeout {
+        AppOutcome::Timeout("timeout")
+    } else {
+        AppOutcome::Error("io")
+    }
+}
+
+pub(super) async fn with_optional_context<F: Future>(
+    context: Option<crate::trace::TraceContext>,
+    fut: F,
+) -> F::Output {
+    match context {
+        Some(context) => crate::trace::in_context(context, fut).await,
+        None => fut.await,
+    }
+}
+
+/// Фоновая задача потокового (`fastcgi_buffering off`) ответа. Читает
+/// записи до `FCGI_END_REQUEST`; после корректного END возвращает
+/// соединение в пул (если он разрешён), при ошибке/обрыве клиента —
+/// закрывает его. Полный ответ здесь не накапливается.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stream_fcgi_body(
+    mut conn: Pooled,
+    first: Bytes,
+    read_timeout: Duration,
+    tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    group: Option<Arc<Group>>,
+    key: Key,
+    response_trace: ResponseTrace,
+    mut attempt: AttemptTrace,
+    status: StatusCode,
+    head_only: bool,
+) {
+    let mut total = 0usize;
+    let mut failure: Option<AppOutcome> = None;
+    if !first.is_empty() {
+        total = total.saturating_add(first.len());
+        let sent = tx.send(Ok(first)).await.is_ok();
+        if !sent && !head_only {
+            response_trace.finish(AppOutcome::Error("client"), Some(status), Some(total));
+            return;
+        }
+    }
+    loop {
+        let deadline = Instant::now() + read_timeout;
+        let mut header = [0u8; 8];
+        match read_stream_exact(&mut conn.stream, &mut header, deadline, &tx, head_only).await {
+            Ok(()) => {}
+            Err(StreamRead::ClientClosed) => {
+                response_trace.finish(AppOutcome::Error("client"), Some(status), Some(total));
+                return;
+            }
+            Err(StreamRead::Fail(fail)) => {
+                failure = Some(stream_io_outcome(fail));
+                break;
+            }
+        }
+        if header[0] != 1 || header[2] != 0 || header[3] != 1 {
+            failure = Some(AppOutcome::Error("protocol"));
+            break;
+        }
+        let kind = header[1];
+        if !matches!(kind, FCGI_STDOUT | FCGI_STDERR | FCGI_END) {
+            failure = Some(AppOutcome::Error("protocol"));
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
+        let pad = usize::from(header[6]);
+        let mut content = vec![0u8; len];
+        match read_stream_exact(&mut conn.stream, &mut content, deadline, &tx, head_only).await {
+            Ok(()) => {}
+            Err(StreamRead::ClientClosed) => {
+                response_trace.finish(AppOutcome::Error("client"), Some(status), Some(total));
+                return;
+            }
+            Err(StreamRead::Fail(fail)) => {
+                failure = Some(stream_io_outcome(fail));
+                break;
+            }
+        }
+        if pad > 0 {
+            let mut padding = vec![0u8; pad];
+            match read_stream_exact(&mut conn.stream, &mut padding, deadline, &tx, head_only).await
+            {
+                Ok(()) => {}
+                Err(StreamRead::ClientClosed) => {
+                    response_trace.finish(AppOutcome::Error("client"), Some(status), Some(total));
+                    return;
+                }
+                Err(StreamRead::Fail(fail)) => {
+                    failure = Some(stream_io_outcome(fail));
+                    break;
+                }
+            }
+        }
+        match kind {
+            FCGI_STDOUT => {
+                if content.is_empty() {
+                    continue;
+                }
+                total = total.saturating_add(content.len());
+                let sent = tx.send(Ok(Bytes::from(content))).await.is_ok();
+                if !sent && !head_only {
+                    response_trace.finish(AppOutcome::Error("client"), Some(status), Some(total));
+                    return;
+                }
+            }
+            FCGI_STDERR => {}
+            FCGI_END => {
+                if content.len() != 8 || content[4] != 0 {
+                    failure = Some(AppOutcome::Error("protocol"));
+                }
+                break;
+            }
+            _ => unreachable!("record type was validated above"),
+        }
+    }
+    if let Some(outcome) = failure {
+        // Передаём ошибку тела, чтобы hyper прервал chunked-ответ, а не
+        // завершил его как успешный. Если клиент уже ушёл, send вернёт Err.
+        let _ = tx
+            .send(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "FastCGI upstream response failed",
+            )))
+            .await;
+        attempt.record_response(status, total);
+        response_trace.finish(outcome, Some(status), Some(total));
+        attempt.finish(outcome);
+        drop(conn);
+        return;
+    }
+    let pooled = match group {
+        Some(group) => group.fcgi_release(key, conn),
+        None => {
+            drop(conn);
+            false
+        }
+    };
+    attempt.record_response(status, total);
+    response_trace.finish(AppOutcome::Complete, Some(status), Some(total));
+    attempt.finish_with_release(
+        AppOutcome::Complete,
+        if pooled { "pooled" } else { "closed" },
+    );
 }

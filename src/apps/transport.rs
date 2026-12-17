@@ -4,6 +4,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -13,13 +14,16 @@ use tokio::time::{timeout, Instant};
 
 use crate::http::{text_response, RespBody};
 
-use super::fastcgi::{fastcgi_response, read_fcgi};
+use super::fastcgi::{
+    fastcgi_response, read_fcgi, read_fcgi_stream_head, stream_fcgi_body, with_optional_context,
+    FcgiStreamBody, FcgiStreamHead,
+};
 use super::memcached::read_memcached;
 use super::observe::{
     finish_traced, outcome_for_failure, outcome_for_io_fail, usize_i64, AppOutcome, AttemptTrace,
     ResponseTrace,
 };
-use super::response::{bytes_response, parse_response_head, read_http};
+use super::response::{bytes_response, parse_response_head, read_http, stream_response};
 use super::{App, Endpoint, Kind};
 
 pub(super) const MAX_HEADER: usize = 64 * 1024;
@@ -262,6 +266,15 @@ pub(super) fn body_status(error: crate::client_body::BodyError) -> StatusCode {
         crate::client_body::BodyError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
+
+enum FastcgiRead {
+    /// `fastcgi_buffering on`: complete stdout collected by `read_fcgi`.
+    Full(Vec<u8>),
+    /// `fastcgi_buffering off`: CGI header plus first body bytes; the rest
+    /// is streamed by the spawned body task.
+    Stream(FcgiStreamHead),
+}
+
 pub(super) async fn try_one(
     app: &App,
     addr: &Endpoint,
@@ -269,6 +282,7 @@ pub(super) async fn try_one(
     index: usize,
     addrs_count: usize,
     budget: &mut RetryBudget,
+    head_only: bool,
 ) -> Result<Response<RespBody>, Miss> {
     let request_bytes = outgoing
         .prelude
@@ -360,15 +374,33 @@ pub(super) async fn try_one(
         let read_deadline = Instant::now() + app.read_timeout;
         return match app.kind {
             Kind::Fastcgi => {
-                match read_fcgi(
-                    &mut conn.stream,
-                    read_deadline,
-                    &app.hide,
-                    &mut response_trace,
-                )
-                .await
-                {
-                    Ok(stdout) => {
+                // `fastcgi_buffering on` (default) keeps the historical
+                // full-buffer path. `off` only waits for the complete CGI
+                // header block, then hands the connection to a bounded
+                // streaming body task; the attempt is committed at that point
+                // (errors after the header are never retried, exactly like
+                // the buffered path).
+                let read = if app.buffering {
+                    read_fcgi(
+                        &mut conn.stream,
+                        read_deadline,
+                        &app.hide,
+                        &mut response_trace,
+                    )
+                    .await
+                    .map(FastcgiRead::Full)
+                } else {
+                    read_fcgi_stream_head(
+                        &mut conn.stream,
+                        read_deadline,
+                        &app.hide,
+                        &mut response_trace,
+                    )
+                    .await
+                    .map(FastcgiRead::Stream)
+                };
+                match read {
+                    Ok(FastcgiRead::Full(stdout)) => {
                         let (response, head_ok) = fastcgi_response(&stdout, &app.hide);
                         let status = response.status();
                         let bytes = response
@@ -400,6 +432,45 @@ pub(super) async fn try_one(
                         };
                         attempt
                             .finish_with_release(outcome, if pooled { "pooled" } else { "closed" });
+                        Ok(response)
+                    }
+                    Ok(FastcgiRead::Stream(head)) => {
+                        let status = head.status;
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+                        let body = FcgiStreamBody::new(rx).boxed();
+                        let response = stream_response(status, head.headers, body);
+                        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                            // Unreachable while polling inside a runtime, but
+                            // keep a non-panicking fallback for direct polls.
+                            drop(conn);
+                            let outcome = AppOutcome::Error("runtime");
+                            response_trace.finish(outcome, Some(status), None);
+                            attempt.finish(outcome);
+                            return Ok(text_response(StatusCode::BAD_GATEWAY));
+                        };
+                        let context = crate::trace::current();
+                        handle.spawn(with_optional_context(
+                            context,
+                            stream_fcgi_body(
+                                conn,
+                                head.first,
+                                app.read_timeout,
+                                tx,
+                                group.cloned(),
+                                key.clone(),
+                                response_trace,
+                                attempt,
+                                status,
+                                head_only
+                                    || matches!(
+                                        status,
+                                        StatusCode::NO_CONTENT
+                                            | StatusCode::NOT_MODIFIED
+                                            | StatusCode::RESET_CONTENT
+                                    ),
+                            ),
+                        ));
                         Ok(response)
                     }
                     Err((error, saw_response)) => {

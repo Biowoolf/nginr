@@ -511,6 +511,7 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         pass_request_headers: true,
         pass_request_body: true,
         keep_conn: true,
+        buffering: true,
         modifier1: 0,
         modifier2: 0,
         gzip_flag: 0,
@@ -614,6 +615,7 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         pass_request_headers: true,
         pass_request_body: true,
         keep_conn: false,
+        buffering: true,
         modifier1: 0,
         modifier2: 0,
         gzip_flag: 0,
@@ -6256,3 +6258,5 @@ async fn fastcgi_unix_upstream_keepalive_pool_reuses_connection_and_applies_limi
     door.shutdown.cancel();
     let _ = door.task.await;
 }
+
+include!("tests_fastcgi_buffering.rs");
