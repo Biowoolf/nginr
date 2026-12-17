@@ -316,6 +316,129 @@ async fn block_stub_include_renders_at_definition_and_first_definition_wins() {
 }
 
 #[tokio::test]
+async fn include_set_stores_without_inline_and_repeated_set_overwrites() {
+    let fixture = include_fixture(255);
+    let page = concat!(
+        r#"A<!--# include virtual="/virtual.txt" set=stored -->"#,
+        "B<!--# echo var=stored -->|",
+        r#"<!--# include file="local.txt" set=stored -->"#,
+        "C<!--# echo var=stored -->|",
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(out, "ABVIRTUAL|CLOCAL|");
+    assert_eq!(stats.directives, 4);
+    assert_eq!(stats.includes, 2);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn include_set_creates_missing_variables_empty_and_preserves_existing_on_miss() {
+    let fixture = include_fixture(255);
+    let page = concat!(
+        "<!--# set var=keep value=old -->A",
+        r#"<!--# include virtual="/absent.html" set=keep -->"#,
+        "B<!--# echo var=keep -->|",
+        r#"[<!--# include virtual="/absent.html" set=fresh -->]"#,
+        "<!--# echo var=fresh default=FALLBACK -->|",
+        r#"<!--# include virtual="/virtual.txt" set=fresh -->"#,
+        "<!--# echo var=fresh -->",
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(out, "ABold|[]|VIRTUAL");
+    assert_eq!(stats.directives, 7);
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 2);
+}
+
+#[tokio::test]
+async fn include_set_value_length_accepts_the_limit_and_rejects_the_whole_command() {
+    let fixture = include_fixture(10);
+    let page = concat!(
+        r#"A<!--# include file="local.txt" set=captured10 -->B"#,
+        "<!--# echo var=captured10 -->|",
+        r#"C<!--# include file="local.txt" set="12345678901" -->D"#,
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(out, "ABLOCAL|CD");
+    assert_eq!(stats.directives, 3);
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 1);
+}
+
+#[tokio::test]
+async fn include_set_enforces_project_output_cap_and_keeps_existing_value() {
+    let fixture = include_fixture(255);
+    let sub = fixture._dir.path().join("www").join("sub");
+    std::fs::write(sub.join("big.txt"), vec![b'B'; 64 * 1024 + 1]).unwrap();
+    std::fs::write(sub.join("exact.txt"), vec![b'E'; 64 * 1024]).unwrap();
+    let page = concat!(
+        "<!--# set var=big value=old -->[",
+        r#"<!--# include file="big.txt" set=big -->]"#,
+        "<!--# echo var=big -->|",
+        r#"<!--# include file="exact.txt" set=exact -->"#,
+        "<!--# echo var=exact -->",
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(stats.directives, 5);
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 1);
+    let prefix = "[]old|";
+    assert!(out.starts_with(prefix));
+    let tail = &out[prefix.len()..];
+    assert_eq!(tail.len(), 64 * 1024);
+    assert!(tail.bytes().all(|byte| byte == b'E'));
+}
+
+#[tokio::test]
+async fn include_wait_is_synchronous_for_yes_no_and_validates_its_value() {
+    let fixture = include_fixture(255);
+    let ok = concat!(
+        r#"A[<!--# include virtual="/virtual.txt" wait=yes -->]|"#,
+        r#"[<!--# include virtual="/virtual.txt" wait=NO -->]|"#,
+        r#"[<!--# include virtual="/virtual.txt" -->]|"#,
+        r#"[<!--# include virtual="/virtual.txt" set=waited wait=YES -->]"#,
+        "<!--# echo var=waited -->",
+    );
+    let (out, stats) = render_with(&fixture.edit, ok).await;
+    assert_eq!(out, "A[VIRTUAL]|[VIRTUAL]|[VIRTUAL]|[]VIRTUAL");
+    assert_eq!(stats.includes, 4);
+    assert_eq!(stats.misses, 0);
+
+    let bad = concat!(
+        r#"<!--# config errmsg="<WAIT>" -->"#,
+        r#"<!--# include virtual="/virtual.txt" wait=maybe -->|"#,
+        r#"<!--# include file="local.txt" wait=yes -->|"#,
+        r#"<!--# include virtual="/virtual.txt" wait=yes wait=no -->|"#,
+        "END",
+    );
+    let (out, stats) = render_with(&fixture.edit, bad).await;
+    assert_eq!(out, "<WAIT>|<WAIT>|<WAIT>|END");
+    // config plus three rejected include commands; none of the includes ran.
+    assert_eq!(stats.directives, 4);
+    assert_eq!(stats.includes, 0);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn include_set_rejects_stub_and_repeated_parameters_before_side_effects() {
+    let fixture = include_fixture(255);
+    let page = concat!(
+        r#"<!--# config errmsg="<BAD>" -->"#,
+        r#"A<!--# include virtual="/virtual.txt" set=conflict stub=fallback -->B"#,
+        r#"<!--# echo var=conflict default=MISSING -->|"#,
+        r#"<!--# include virtual="/virtual.txt" set=one set=two -->"#,
+        r#"<!--# echo var=two default=NOTSET -->|"#,
+        r#"<!--# include virtual="/virtual.txt" set=ok wait=YES -->"#,
+        r#"<!--# echo var=ok -->END"#,
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(out, "A<BAD>BMISSING|<BAD>NOTSET|VIRTUALEND");
+    assert_eq!(stats.directives, 7);
+    assert_eq!(stats.includes, 1);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
 async fn time_formatter_supports_the_documented_strftime_subset() {
     // 2000-02-29 12:34:56 UTC, a leap-day Tuesday.
     let dt = OffsetDateTime::from_unix_timestamp(951_827_696).unwrap();

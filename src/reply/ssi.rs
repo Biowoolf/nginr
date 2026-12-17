@@ -3,7 +3,8 @@
 //! The config parser already accepts `ssi`, `ssi_types` and `ssi_value_length`.
 //! This module keeps the original reduced `include` path handling and adds the
 //! commands that need no new configuration surface: `echo`, `set`, `if`/`elif`/
-//! `else`/`endif`, `config`, `block`/`endblock`, and `include stub=`.
+//! `else`/`endif`, `config`, `block`/`endblock`, and `include` with
+//! `stub=`, `wait=` and `set=`.
 //!
 //! Deliberate limits of this runtime:
 //! * SSI variables are page-local (`set`, regex captures, `date_gmt`/
@@ -28,9 +29,20 @@
 //! * Blocks capture already rendered bytes at definition time and `stub=` uses
 //!   them only when an include misses. This is a useful subset of nginx blocks,
 //!   not a reimplementation of its deferred block buffers.
-//! * `include wait=`, `include set=` and `wait=` with `file=` remain accepted
-//!   and length-checked (as before) but have no effect. Includes stay raw-byte
-//!   insertion: included bytes are not recursively filtered.
+//! * Includes are synchronous: the file/URI is read completely before the
+//!   scanner continues, so `wait=yes`'s ordering requirement is already met.
+//!   `wait=no` and an omitted wait use that same synchronous path (nginx may
+//!   defer those); `wait` is valid only with `virtual`, takes case-insensitive
+//!   `yes`/`no`, and cannot be repeated.
+//! * `include set=variable` stores the included bytes in a page-local SSI
+//!   variable and, as in nginx's in-memory subrequest path, does not inline
+//!   them. The result is capped by `MAX_INCLUDE_SET_BYTES` in addition to the
+//!   existing body-read cap; a miss creates a missing variable empty or keeps
+//!   an existing value. Because page-local variables are UTF-8 strings here,
+//!   non-UTF-8 included bytes cannot be stored (the variable is left empty or
+//!   unchanged). `set` and `stub` together are rejected, as are repeated new
+//!   include parameters. Includes stay raw-byte insertion: included bytes are
+//!   not recursively filtered.
 //! * Runtime work is bounded by constant expansion/variable/nesting/block caps
 //!   and never rescans emitted output. Invalid commands that used to disappear
 //!   in the reduced runtime still disappear; `config errmsg` is emitted only
@@ -48,6 +60,10 @@ const DEFAULT_ERRMSG: &str = "[an error occurred while processing the directive]
 const DEFAULT_TIMEFMT: &str = "%A, %d-%b-%Y %H:%M:%S %Z";
 /// Hard cap for variable substitution in `set` and in condition operands.
 const MAX_EXPANDED_BYTES: usize = 64 * 1024;
+/// Project cap for an `include set=` result, replacing nginx's configurable
+/// `subrequest_output_buffer_size` (default 4 KiB). Equality is accepted, like
+/// nginx's `len > end - last` check; normal includes use the body-read cap only.
+const MAX_INCLUDE_SET_BYTES: usize = MAX_EXPANDED_BYTES;
 /// Hard cap for the number of distinct SSI variables in one document.
 const MAX_SSI_VARIABLES: usize = 1024;
 /// Maximum number of open `if` frames. Deeper `if` commands are skipped until
@@ -106,8 +122,15 @@ enum SsiError {
 type SsiResult<T> = Result<T, SsiError>;
 
 enum SsiInclude {
-    Miss { stub: Option<String> },
-    Hit(Vec<u8>),
+    Miss {
+        stub: Option<String>,
+        set: Option<String>,
+    },
+    Hit {
+        bytes: Vec<u8>,
+        set: Option<String>,
+    },
+    Invalid,
 }
 
 enum SsiAttr {
@@ -293,20 +316,47 @@ impl SsiRuntime {
                     return DirectiveOutcome::Neutral;
                 }
                 match ssi_include(rest, edit, max_body, self).await {
-                    SsiInclude::Hit(bytes) => {
-                        self.emit(&bytes);
-                        DirectiveOutcome::IncludeHit
+                    SsiInclude::Invalid => {
+                        self.fail();
+                        DirectiveOutcome::Neutral
                     }
-                    SsiInclude::Miss { stub } => {
-                        let block = stub.and_then(|name| {
-                            self.blocks
-                                .iter()
-                                .find(|(block_name, _)| block_name == &name)
-                                .map(|(_, bytes)| bytes.clone())
-                        });
-                        if let Some(bytes) = block {
+                    SsiInclude::Hit { bytes, set } => {
+                        if let Some(name) = set {
+                            // nginx's IN_MEMORY subrequest captures the body
+                            // for the variable and does not pass it to the
+                            // parent output filter. A read error/cap/encoding
+                            // failure must likewise never inline the bytes.
+                            if self.apply_include_set(&name, Some(&bytes)) {
+                                DirectiveOutcome::IncludeHit
+                            } else {
+                                self.fail();
+                                DirectiveOutcome::IncludeMiss
+                            }
+                        } else {
                             self.emit(&bytes);
                             DirectiveOutcome::IncludeHit
+                        }
+                    }
+                    SsiInclude::Miss { stub, set } => {
+                        if let Some(name) = set {
+                            if self.apply_include_set(&name, None) {
+                                DirectiveOutcome::IncludeMiss
+                            } else {
+                                self.fail();
+                                DirectiveOutcome::Neutral
+                            }
+                        } else if let Some(name) = stub {
+                            let block = self
+                                .blocks
+                                .iter()
+                                .find(|(block_name, _)| block_name == &name)
+                                .map(|(_, bytes)| bytes.clone());
+                            if let Some(bytes) = block {
+                                self.emit(&bytes);
+                                DirectiveOutcome::IncludeHit
+                            } else {
+                                DirectiveOutcome::IncludeMiss
+                            }
                         } else {
                             DirectiveOutcome::IncludeMiss
                         }
@@ -654,6 +704,30 @@ impl SsiRuntime {
             return false;
         }
         self.vars.push((name, value));
+        true
+    }
+
+    /// Create the destination of `include set=` before the subrequest result is
+    /// known (nginx's include handler does this), then overwrite it only when
+    /// bytes were returned. An existing variable keeps its old value on a
+    /// miss; a newly created one is defined as empty, so `echo ... default=`
+    /// does not treat it as missing.
+    fn apply_include_set(&mut self, name: &str, bytes: Option<&[u8]>) -> bool {
+        if !self.vars.iter().any(|(key, _)| key == name) {
+            if self.vars.len() >= MAX_SSI_VARIABLES {
+                return false;
+            }
+            self.vars.push((name.to_string(), String::new()));
+        }
+        let Some(bytes) = bytes else {
+            return true;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return false;
+        };
+        if let Some((_, slot)) = self.vars.iter_mut().find(|(key, _)| key == name) {
+            *slot = text.to_string();
+        }
         true
     }
 
@@ -1075,61 +1149,117 @@ async fn ssi_include(
     runtime: &SsiRuntime,
 ) -> SsiInclude {
     let limit = edit.ssi_value_length;
-    let file = ssi_attr(rest, "file", limit);
-    let virtual_file = ssi_attr(rest, "virtual", limit);
+    let (file, _) = ssi_attr_collect(rest, "file", limit);
+    let (virtual_file, _) = ssi_attr_collect(rest, "virtual", limit);
+    let (wait_attr, wait_duplicate) = ssi_attr_collect(rest, "wait", limit);
+    let (set_attr, set_duplicate) = ssi_attr_collect(rest, "set", limit);
+    let (stub_attr, stub_duplicate) = ssi_attr_collect(rest, "stub", limit);
     // nginx `ngx_http_ssi_parse`: значение параметра длиннее value_len — это
     // ошибка разбора всей SSI-команды; она не исполняется (не обрезается).
-    // Остальные допустимые параметры include тоже проверяются.
-    let mut too_long = matches!(file, SsiAttr::TooLong) || matches!(virtual_file, SsiAttr::TooLong);
-    for name in ["wait", "set", "stub"] {
-        too_long |= matches!(ssi_attr(rest, name, limit), SsiAttr::TooLong);
-    }
+    // Сохраняем старое reduced-поведение: такая команда молча пропускается и
+    // не создаёт переменную set=.
+    let too_long = matches!(file, SsiAttr::TooLong)
+        || matches!(virtual_file, SsiAttr::TooLong)
+        || matches!(wait_attr, SsiAttr::TooLong)
+        || matches!(set_attr, SsiAttr::TooLong)
+        || matches!(stub_attr, SsiAttr::TooLong);
     if too_long {
-        return SsiInclude::Miss { stub: None };
+        return SsiInclude::Miss {
+            stub: None,
+            set: None,
+        };
     }
-    let stub = match ssi_attr(rest, "stub", limit) {
+    let wait_value = match wait_attr {
         SsiAttr::Value(value) => Some(value),
         _ => None,
     };
+    let set = match set_attr {
+        SsiAttr::Value(value) => Some(value),
+        _ => None,
+    };
+    let stub = match stub_attr {
+        SsiAttr::Value(value) => Some(value),
+        _ => None,
+    };
+    // nginx rejects repeated parameters for include. file/virtual keep their
+    // old first-value reduced behaviour; the new wait/set/stub parameters have
+    // to be unambiguous because they drive state and output routing.
+    if wait_duplicate || set_duplicate || stub_duplicate {
+        return SsiInclude::Invalid;
+    }
+    // ngx_http_ssi_include rejects these combinations before creating a
+    // subrequest or the set= destination variable.
+    if set.is_some() && stub.is_some() {
+        return SsiInclude::Invalid;
+    }
+    if let Some(wait) = wait_value.as_deref() {
+        let virtual_param = matches!(virtual_file, SsiAttr::Value(_));
+        if !virtual_param || (!wait.eq_ignore_ascii_case("yes") && !wait.eq_ignore_ascii_case("no"))
+        {
+            return SsiInclude::Invalid;
+        }
+        // All includes in this runtime are synchronous: read_capped completes
+        // before ssi_include returns, so wait=yes has already waited before
+        // the scanner can emit anything after this command. wait=no/default
+        // use the same safe synchronous path.
+    }
+    let file_present = matches!(file, SsiAttr::Value(_));
+    let virtual_present = matches!(virtual_file, SsiAttr::Value(_));
+    if file_present && virtual_present {
+        return SsiInclude::Invalid;
+    }
     let Some((spec, virtual_path)) = (match (file, virtual_file) {
         (SsiAttr::Value(value), _) => Some((value, false)),
         (SsiAttr::Missing, SsiAttr::Value(value)) => Some((value, true)),
         _ => None,
     }) else {
-        return SsiInclude::Miss { stub };
+        return SsiInclude::Invalid;
     };
     // SSI variables may build an include path. Unknown variables become empty
     // just as in nginx's `ngx_http_ssi_evaluate_string`; the resulting path is
     // then subjected to the same URI/file jail as before.
     let Ok(spec) = runtime.expand(&spec, MAX_EXPANDED_BYTES) else {
-        return SsiInclude::Miss { stub };
+        return SsiInclude::Miss { stub, set };
     };
     let Some(jail) = edit.jail.as_ref() else {
-        return SsiInclude::Miss { stub };
+        return SsiInclude::Miss { stub, set };
     };
     let path = if virtual_path {
         if !spec.starts_with('/') {
-            return SsiInclude::Miss { stub };
+            return SsiInclude::Miss { stub, set };
         }
         match locate_uri(jail, &spec).await {
             Some(path) => path,
-            None => return SsiInclude::Miss { stub },
+            None => return SsiInclude::Miss { stub, set },
         }
     } else {
         match locate_ssi_file(jail, &edit.doc_uri, &spec).await {
             Some(path) => path,
-            None => return SsiInclude::Miss { stub },
+            None => return SsiInclude::Miss { stub, set },
         }
     };
     match read_capped(&path, max_body).await {
-        Some(bytes) => SsiInclude::Hit(bytes),
-        None => SsiInclude::Miss { stub },
+        Some(bytes) => {
+            if set.is_some() && bytes.len() > MAX_INCLUDE_SET_BYTES {
+                SsiInclude::Miss { stub: None, set }
+            } else {
+                SsiInclude::Hit { bytes, set }
+            }
+        }
+        None => SsiInclude::Miss { stub, set },
     }
 }
 
-fn ssi_attr(rest: &str, name: &str, limit: usize) -> SsiAttr {
+/// Read all boundary-aligned `name=value` occurrences of one include
+/// parameter and report whether it was repeated. If a later duplicate is too
+/// long the result becomes `TooLong` so the caller still applies the legacy
+/// silent length rejection before duplicate validation.
+fn ssi_attr_collect(rest: &str, name: &str, limit: usize) -> (SsiAttr, bool) {
     let key = name.as_bytes();
     let bytes = rest.as_bytes();
+    let mut result = SsiAttr::Missing;
+    let mut seen = false;
+    let mut duplicate = false;
     let mut index = 0;
     while index + key.len() < bytes.len() {
         let boundary = index == 0 || bytes[index - 1].is_ascii_whitespace();
@@ -1137,11 +1267,20 @@ fn ssi_attr(rest: &str, name: &str, limit: usize) -> SsiAttr {
             && bytes[index..].starts_with(key)
             && bytes.get(index + key.len()) == Some(&b'=')
         {
-            return attr_value(&rest[index + key.len() + 1..], limit);
+            let value = attr_value(&rest[index + key.len() + 1..], limit);
+            if !seen {
+                result = value;
+                seen = true;
+            } else {
+                duplicate = true;
+                if matches!(value, SsiAttr::TooLong) {
+                    result = SsiAttr::TooLong;
+                }
+            }
         }
         index += 1;
     }
-    SsiAttr::Missing
+    (result, duplicate)
 }
 
 fn attr_value(rest: &str, limit: usize) -> SsiAttr {

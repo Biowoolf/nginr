@@ -318,6 +318,7 @@ pub struct Extra {
     pub xslt: Option<PathBuf>,
     pub xslt_params: Vec<XsltParam>,
     pub xslt_types: Vec<String>,
+    pub xslt_last_modified: bool,
     pub trace: Trace,
 }
 
@@ -349,6 +350,7 @@ impl Default for Extra {
             xslt: None,
             xslt_params: Vec::new(),
             xslt_types: vec!["text/xml".to_string()],
+            xslt_last_modified: false,
             trace: Trace::default(),
         }
     }
@@ -390,6 +392,7 @@ impl std::fmt::Debug for Extra {
             .field("xslt", &self.xslt.as_ref().map(|_| "задан"))
             .field("xslt_params", &self.xslt_params.len())
             .field("xslt_types", &self.xslt_types)
+            .field("xslt_last_modified", &self.xslt_last_modified)
             .field("trace", &self.trace.on)
             .finish()
     }

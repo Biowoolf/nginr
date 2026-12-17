@@ -4304,7 +4304,7 @@ async fn open_mapped_inner(
     }
     let content_kind = content_type(&file, &reply.types);
     if spec.xslt.is_some() && type_matches(content_kind, &spec.xslt_types) {
-        return transformed_file(&file, spec, xslt, head, max_body).await;
+        return transformed_file(&file, spec, xslt, head, max_body, reply, headers).await;
     }
     file_response(&base, file, head, StatusCode::OK, reply, headers).await
 }
@@ -5282,10 +5282,45 @@ async fn transformed_file(
     params: &[(String, String)],
     head: bool,
     max_body: u64,
+    reply: &Reply,
+    request_headers: &HeaderMap,
 ) -> Response<RespBody> {
     let Some(sheet_path) = spec.xslt.clone() else {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let modified = file_mtime(&meta);
+    let len = meta.len();
+    // not_modified идёт в nginx раньше xslt: 304/412 считаются по исходному
+    // файлу до преобразования. 304 не проходит через xslt body filter и
+    // сохраняет сильные исходные валидаторы.
+    if let Some(status) = xslt_conditional_status(reply, request_headers, modified, len) {
+        if status == StatusCode::NOT_MODIFIED {
+            return not_modified_response(reply, modified, len);
+        }
+        return text_response(status);
+    }
+    // Для HEAD nginx отправляет заголовки до body filter: XSLT не выполняется,
+    // Content-Type/Length и валидаторы остаются от исходного файла.
+    if head {
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = StatusCode::OK;
+        let headers = response.headers_mut();
+        if let Ok(value) = header::HeaderValue::from_str(content_type(path, &reply.types)) {
+            headers.insert(header::CONTENT_TYPE, value);
+        }
+        if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, value);
+        }
+        set_static_validators(headers, reply, StatusCode::OK, modified, len);
+        return response;
+    }
     let doc = match read_capped(path, max_body).await {
         Ok(bytes) => bytes,
         Err(status) => return text_response(status),
@@ -5307,13 +5342,154 @@ async fn transformed_file(
     let params = params.to_vec();
     let outcome = extra::transform_xml_blocking(dir, sheet, doc, params).await;
     match outcome {
-        Ok(Ok(out)) => bytes_response(
-            StatusCode::OK,
-            &out.content_type,
-            out.body.into_bytes(),
-            head,
-        ),
+        Ok(Ok(out)) => {
+            let mut response = bytes_response(
+                StatusCode::OK,
+                &out.content_type,
+                out.body.into_bytes(),
+                false,
+            );
+            set_xslt_validators(response.headers_mut(), spec, reply, modified, len);
+            response
+        }
         Ok(Err(_)) | Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// Условия запроса для XSLT-ответа по исходному файлу, как в
+/// `ngx_http_not_modified_filter_module` (он выполняется до xslt-фильтра).
+fn xslt_conditional_status(
+    reply: &Reply,
+    headers: &HeaderMap,
+    modified: i64,
+    len: u64,
+) -> Option<StatusCode> {
+    if headers.contains_key(header::IF_UNMODIFIED_SINCE) {
+        let ius = headers
+            .get(header::IF_UNMODIFIED_SINCE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(reply::parse_http_date)
+            .unwrap_or(-1);
+        if ius < modified {
+            return Some(StatusCode::PRECONDITION_FAILED);
+        }
+    }
+    if let Some(value) = headers.get(header::IF_MATCH) {
+        let etag = reply.core.etag.then(|| static_etag(modified, len));
+        if !etag_matches(value, etag.as_deref(), false) {
+            return Some(StatusCode::PRECONDITION_FAILED);
+        }
+    }
+
+    let ims_present = headers.contains_key(header::IF_MODIFIED_SINCE);
+    let inm_present = headers.contains_key(header::IF_NONE_MATCH);
+    if !ims_present && !inm_present {
+        return None;
+    }
+    if ims_present && xslt_if_modified(reply, headers, modified) {
+        return None;
+    }
+    if let Some(value) = headers.get(header::IF_NONE_MATCH) {
+        let etag = reply.core.etag.then(|| static_etag(modified, len));
+        if !etag_matches(value, etag.as_deref(), true) {
+            return None;
+        }
+    }
+    Some(StatusCode::NOT_MODIFIED)
+}
+
+fn xslt_if_modified(reply: &Reply, headers: &HeaderMap, modified: i64) -> bool {
+    if matches!(reply.core.if_modified_since, IfModifiedSince::Off) {
+        return true;
+    }
+    let ims = headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(reply::parse_http_date)
+        .unwrap_or(-1);
+    if ims == modified {
+        return false;
+    }
+    matches!(reply.core.if_modified_since, IfModifiedSince::Exact) || ims < modified
+}
+
+/// Проверка `If-Match`/`If-None-Match` по алгоритму nginx: при weak
+/// сравниваются теги без `W/`, при strong — строки целиком.
+fn etag_matches(value: &header::HeaderValue, etag: Option<&str>, weak: bool) -> bool {
+    let Ok(list) = value.to_str() else {
+        return false;
+    };
+    let bytes = list.as_bytes();
+    if bytes == b"*" {
+        return true;
+    }
+    let Some(mut etag) = etag else {
+        return false;
+    };
+    if weak {
+        etag = etag.strip_prefix("W/").unwrap_or(etag);
+    }
+    let wanted = etag.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if weak && bytes.len() - start > 2 && bytes.get(start..start + 2) == Some(b"W/".as_slice())
+        {
+            start += 2;
+        }
+        if wanted.len() > bytes.len() - start {
+            return false;
+        }
+        if bytes.get(start..start + wanted.len()) != Some(wanted) {
+            start = skip_etag(bytes, start);
+            continue;
+        }
+        start += wanted.len();
+        while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
+            start += 1;
+        }
+        if start == bytes.len() || bytes[start] == b',' {
+            return true;
+        }
+        start = skip_etag(bytes, start);
+    }
+    false
+}
+
+fn skip_etag(bytes: &[u8], mut start: usize) -> usize {
+    while start < bytes.len() && bytes[start] != b',' {
+        start += 1;
+    }
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b',') {
+        start += 1;
+    }
+    start
+}
+
+/// `xslt_last_modified off` очищает оба валидатора; `on` оставляет
+/// Last-Modified и ослабляет ETag до `W/"..."`, как nginx.
+fn set_xslt_validators(
+    headers: &mut HeaderMap,
+    spec: &extra::Extra,
+    reply: &Reply,
+    modified: i64,
+    len: u64,
+) {
+    if !spec.xslt_last_modified {
+        headers.remove(header::LAST_MODIFIED);
+        headers.remove(header::ETAG);
+        return;
+    }
+    if let Ok(value) = header::HeaderValue::from_str(&reply::http_date(modified)) {
+        headers.insert(header::LAST_MODIFIED, value);
+    }
+    if reply.core.etag {
+        if let Ok(value) =
+            header::HeaderValue::from_str(&format!("W/{}", static_etag(modified, len)))
+        {
+            headers.insert(header::ETAG, value);
+        }
+    } else {
+        headers.remove(header::ETAG);
     }
 }
 

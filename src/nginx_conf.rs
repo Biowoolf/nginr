@@ -12983,6 +12983,8 @@ struct ExtraDraft {
     xslt: Option<PathBuf>,
     xslt_params: Vec<XsltParam>,
     xslt_types: Option<Vec<String>>,
+    xslt_last_modified: Option<bool>,
+    xslt_last_modified_local: bool,
     geo_country: Option<MarkedPath>,
     geo_city: Option<MarkedPath>,
     otel_trace: Option<bool>,
@@ -13047,6 +13049,8 @@ fn fresh_extra() -> ExtraDraft {
         xslt: None,
         xslt_params: Vec::new(),
         xslt_types: None,
+        xslt_last_modified: None,
+        xslt_last_modified_local: false,
         geo_country: None,
         geo_city: None,
         otel_trace: None,
@@ -13075,6 +13079,7 @@ fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     child.image_interlace_local = false;
     child.image_transparency_local = false;
     child.jpeg_quality_local = false;
+    child.xslt_last_modified_local = false;
     child
 }
 
@@ -13136,6 +13141,7 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
             .xslt_types
             .clone()
             .unwrap_or_else(|| vec!["text/xml".to_string()]),
+        xslt_last_modified: draft.xslt_last_modified.unwrap_or(false),
         trace: Trace {
             on: draft.otel_trace.unwrap_or(false),
             name: draft.otel_name.clone(),
@@ -13521,9 +13527,11 @@ fn apply_extra(
         }
         "xslt_types" => draft.xslt_types = Some(parse_xslt_types(args, placed)?),
         "xslt_last_modified" => {
-            if one_string(args, placed)? != "off" {
-                return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            if draft.xslt_last_modified_local {
+                return Err(placed.invalid("xslt_last_modified повторяется"));
             }
+            draft.xslt_last_modified = Some(on_off(args, placed, name)?);
+            draft.xslt_last_modified_local = true;
         }
         "xml_external_entities" => {
             let value = one_string(args, placed)?;

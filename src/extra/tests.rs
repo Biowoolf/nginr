@@ -2996,9 +2996,10 @@ fn image_and_xslt_directives_fail_closed() {
         "{xml_entities}"
     );
     let modified = load_err(
-        "events { worker_connections 8; } http { xslt_last_modified on; server { listen 127.0.0.1:9; } }\n",
+        "events { worker_connections 8; } http { xslt_last_modified maybe; server { listen 127.0.0.1:9; } }\n",
     );
-    assert!(modified.contains("ещё не принимается"), "{modified}");
+    assert!(modified.contains("xslt_last_modified"), "{modified}");
+    assert!(modified.contains("on или off"), "{modified}");
     let dotdot = load_err(
         "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { xslt_stylesheet ../sheet.xsl; } } }\n",
     );
@@ -3207,6 +3208,101 @@ fn image_filter_sharpen_parses_inherits_overrides_and_rejects_bad_values() {
     crate::config::load(dir.path().join("nginx.conf")).unwrap();
 }
 
+#[test]
+fn xslt_last_modified_parses_defaults_inheritance_overrides_and_rejects_bad_values() {
+    let parse = |text: &str| -> crate::config::Config {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(&path, text).unwrap();
+        crate::config::load(path).unwrap()
+    };
+    fn named<'a>(config: &'a crate::config::Config, name: &str) -> &'a crate::config::Site {
+        config
+            .sites
+            .iter()
+            .find(|site| site.names.iter().any(|item| item == name))
+            .unwrap_or_else(|| panic!("нет server {name}"))
+    }
+    let location = |site: &crate::config::Site, path: &str| -> Extra {
+        site.locations
+            .iter()
+            .find(|location| {
+                matches!(
+                    &location.kind,
+                    crate::config::LocationKind::Prefix { path: prefix, .. }
+                        if prefix == path
+                )
+            })
+            .unwrap_or_else(|| panic!("нет location {path}"))
+            .extra
+            .clone()
+    };
+
+    // Без директивы nginx подставляет 0 (off) на каждом уровне.
+    let defaults = parse(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; server_name plain; root /tmp; location / { } } }\n",
+    );
+    assert!(!named(&defaults, "plain").extra.xslt_last_modified);
+    assert!(!location(named(&defaults, "plain"), "/").xslt_last_modified);
+
+    let config = parse(concat!(
+        "events { worker_connections 8; } http {",
+        "xslt_last_modified on;",
+        "server { listen 127.0.0.1:9; server_name inherited; root /tmp;",
+        " location /inherit/ { }",
+        " location /override/ { xslt_last_modified off; }",
+        "}",
+        "server { listen 127.0.0.1:9; server_name overridden; root /tmp; xslt_last_modified off;",
+        " location /inherit-off/ { }",
+        " location /override-on/ { xslt_last_modified on; }",
+        "}",
+        "server { listen 127.0.0.1:9; server_name server-on; root /tmp; xslt_last_modified on;",
+        " location /server-on-inherit/ { }",
+        "}",
+        "}",
+    ));
+    let inherited = named(&config, "inherited");
+    assert!(inherited.extra.xslt_last_modified);
+    assert!(location(inherited, "/inherit/").xslt_last_modified);
+    assert!(!location(inherited, "/override/").xslt_last_modified);
+
+    let overridden = named(&config, "overridden");
+    assert!(!overridden.extra.xslt_last_modified);
+    assert!(!location(overridden, "/inherit-off/").xslt_last_modified);
+    assert!(location(overridden, "/override-on/").xslt_last_modified);
+
+    let server_on = named(&config, "server-on");
+    assert!(server_on.extra.xslt_last_modified);
+    assert!(location(server_on, "/server-on-inherit/").xslt_last_modified);
+
+    for text in [
+        "events { worker_connections 8; } http { xslt_last_modified on; xslt_last_modified off; server { listen 127.0.0.1:9; } }\n",
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; xslt_last_modified on; xslt_last_modified off; } }\n",
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { xslt_last_modified on; xslt_last_modified off; } } }\n",
+    ] {
+        let err = load_err(text);
+        assert!(err.contains("xslt_last_modified"), "{err}");
+        assert!(err.contains("повторяется"), "{err}");
+    }
+    for directive in [
+        "xslt_last_modified maybe",
+        "xslt_last_modified 1",
+        "xslt_last_modified ON",
+    ] {
+        let err = load_err(&format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ {directive}; }} }} }}\n"
+        ));
+        assert!(err.contains("xslt_last_modified"), "{directive}: {err}");
+        assert!(err.contains("on или off"), "{directive}: {err}");
+    }
+    for directive in ["xslt_last_modified", "xslt_last_modified on off"] {
+        let err = load_err(&format!(
+            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ {directive}; }} }} }}\n"
+        ));
+        assert!(err.contains("нужен один аргумент"), "{directive}: {err}");
+    }
+}
+
 #[tokio::test]
 async fn image_filter_sharpen_reaches_http_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -3404,6 +3500,188 @@ async fn xslt_transforms_and_does_not_read_outside() {
     let again = ask(running.addr, &get("/note/page.xml", &[])).await;
     assert!(again.contains("200"), "{again}");
     assert!(body_of(&again).contains("hello"), "{again}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn xslt_last_modified_controls_validators_and_conditionals() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = dir.path().join("jail");
+    std::fs::create_dir_all(&jail).unwrap();
+    let source: &[u8] = b"<?xml version=\"1.0\"?><note>hello</note>";
+    let modified: i64 = 1_577_934_245;
+    for name in ["default", "off", "on", "on-no-etag", "off-no-etag"] {
+        let folder = jail.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("page.xml");
+        std::fs::write(&file, source).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(modified as u64))
+            .unwrap();
+    }
+    std::fs::write(dir.path().join("sheet.xsl"), NOTE_SHEET).unwrap();
+    let root = slash(&jail);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; \
+             location /default/ {{ xslt_stylesheet sheet.xsl; }} \
+             location /off/ {{ xslt_stylesheet sheet.xsl; xslt_last_modified off; }} \
+             location /on/ {{ xslt_stylesheet sheet.xsl; xslt_last_modified on; }} \
+             location /on-no-etag/ {{ etag off; xslt_stylesheet sheet.xsl; xslt_last_modified on; }} \
+             location /off-no-etag/ {{ etag off; xslt_stylesheet sheet.xsl; xslt_last_modified off; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let addr = running.addr;
+
+    let original = format!("\"{modified:x}-{:x}\"", source.len());
+    let weak = format!("W/{original}");
+    let lm_h = "last-modified: thu, 02 jan 2020 03:04:05 gmt\r\n";
+    let strong_h = format!("etag: {}\r\n", original.to_ascii_lowercase());
+    let weak_h = format!("etag: {}\r\n", weak.to_ascii_lowercase());
+    let transformed = |raw: &[u8]| {
+        assert!(status_has(raw, "200"), "{:?}", header_block(raw));
+        let (_, body) = split_raw(raw);
+        assert!(
+            String::from_utf8_lossy(body).contains("hello"),
+            "тело не преобразовано: {:?}",
+            body
+        );
+    };
+    let clean = |head: &str| {
+        assert!(!head.contains("last-modified:"), "{head}");
+        assert!(!head.contains("etag:"), "{head}");
+    };
+
+    // Значение по умолчанию (и явный off): XSLT очищает оба валидатора.
+    for name in ["default", "off"] {
+        let raw = ask_bytes(addr, &get(&format!("/{name}/page.xml"), &[])).await;
+        transformed(&raw);
+        clean(&header_block(&raw));
+    }
+    // on сохраняет Last-Modified и ослабляет ETag.
+    let raw = ask_bytes(addr, &get("/on/page.xml", &[])).await;
+    transformed(&raw);
+    let head = header_block(&raw);
+    assert!(head.contains(lm_h), "{head}");
+    assert!(head.contains(&weak_h), "{head}");
+    assert!(!head.contains(&strong_h), "{head}");
+
+    // Условные запросы nginx проверяет по исходному файлу до XSLT. Поэтому
+    // совпавший IMS/INM даёт 304 с исходными сильными валидаторами даже при
+    // xslt_last_modified off (body filter для 304 не выполняется).
+    let ims_same = "If-Modified-Since: Thu, 02 Jan 2020 03:04:05 GMT";
+    for name in ["default", "off", "on"] {
+        let raw = ask_bytes(addr, &get(&format!("/{name}/page.xml"), &[ims_same])).await;
+        assert!(status_has(&raw, "304"), "{name}: {}", header_block(&raw));
+        let head = header_block(&raw);
+        assert!(head.contains(lm_h), "{name}: {head}");
+        assert!(head.contains(&strong_h), "{name}: {head}");
+        assert!(!head.contains("content-type:"), "{name}: {head}");
+        assert!(!head.contains("content-length:"), "{name}: {head}");
+        assert!(split_raw(&raw).1.is_empty(), "{name}");
+    }
+    let ims_old = "If-Modified-Since: Wed, 01 Jan 2020 03:04:05 GMT";
+    for name in ["default", "off"] {
+        let raw = ask_bytes(addr, &get(&format!("/{name}/page.xml"), &[ims_old])).await;
+        transformed(&raw);
+        clean(&header_block(&raw));
+    }
+    let raw = ask_bytes(addr, &get("/on/page.xml", &[ims_old])).await;
+    transformed(&raw);
+    let head = header_block(&raw);
+    assert!(head.contains(lm_h), "{head}");
+    assert!(head.contains(&weak_h), "{head}");
+
+    let inm_strong = format!("If-None-Match: {original}");
+    let inm_weak = format!("If-None-Match: {weak}");
+    for header in [inm_strong.as_str(), inm_weak.as_str()] {
+        for name in ["default", "off", "on"] {
+            let raw = ask_bytes(addr, &get(&format!("/{name}/page.xml"), &[header])).await;
+            assert!(status_has(&raw, "304"), "{name}: {}", header_block(&raw));
+            let head = header_block(&raw);
+            assert!(head.contains(&strong_h), "{name}: {head}");
+            assert!(split_raw(&raw).1.is_empty(), "{name}");
+        }
+    }
+    let inm_other = "If-None-Match: \"other\"";
+    for name in ["default", "off"] {
+        let raw = ask_bytes(addr, &get(&format!("/{name}/page.xml"), &[inm_other])).await;
+        transformed(&raw);
+        clean(&header_block(&raw));
+    }
+    let raw = ask_bytes(addr, &get("/on/page.xml", &[inm_other])).await;
+    transformed(&raw);
+    assert!(header_block(&raw).contains(&weak_h));
+
+    // etag off: on оставляет Last-Modified без ETag; `*` всё равно матчится.
+    let raw = ask_bytes(addr, &get("/on-no-etag/page.xml", &[])).await;
+    transformed(&raw);
+    let head = header_block(&raw);
+    assert!(head.contains(lm_h), "{head}");
+    assert!(!head.contains("etag:"), "{head}");
+    let raw = ask_bytes(addr, &get("/off-no-etag/page.xml", &[])).await;
+    transformed(&raw);
+    clean(&header_block(&raw));
+    for name in ["on-no-etag", "off-no-etag"] {
+        let raw = ask_bytes(
+            addr,
+            &get(&format!("/{name}/page.xml"), &["If-None-Match: *"]),
+        )
+        .await;
+        assert!(status_has(&raw, "304"), "{name}: {}", header_block(&raw));
+        let head = header_block(&raw);
+        assert!(head.contains(lm_h), "{name}: {head}");
+        assert!(!head.contains("etag:"), "{name}: {head}");
+        assert!(split_raw(&raw).1.is_empty(), "{name}");
+    }
+
+    // If-Match использует сильное сравнение, If-Unmodified-Since — mtime.
+    let if_match = format!("If-Match: {original}");
+    for name in ["off", "on"] {
+        let raw = ask_bytes(
+            addr,
+            &get(&format!("/{name}/page.xml"), &[if_match.as_str()]),
+        )
+        .await;
+        transformed(&raw);
+    }
+    let if_match_weak = format!("If-Match: {weak}");
+    let raw = ask_bytes(addr, &get("/on/page.xml", &[if_match_weak.as_str()])).await;
+    assert!(status_has(&raw, "412"), "{}", header_block(&raw));
+    let raw = ask_bytes(addr, &get("/off/page.xml", &["If-Match: \"other\""])).await;
+    assert!(status_has(&raw, "412"), "{}", header_block(&raw));
+    let raw = ask_bytes(addr, &get("/on-no-etag/page.xml", &["If-Match: *"])).await;
+    transformed(&raw);
+    let ius_old = "If-Unmodified-Since: Wed, 01 Jan 2020 03:04:05 GMT";
+    for name in ["off", "on"] {
+        let raw = ask_bytes(addr, &get(&format!("/{name}/page.xml"), &[ius_old])).await;
+        assert!(status_has(&raw, "412"), "{name}: {}", header_block(&raw));
+    }
+    let ius_same = "If-Unmodified-Since: Thu, 02 Jan 2020 03:04:05 GMT";
+    let raw = ask_bytes(addr, &get("/on/page.xml", &[ius_same])).await;
+    transformed(&raw);
+    assert!(header_block(&raw).contains(&weak_h));
+
+    // HEAD не доходит до xslt body filter: заголовки и валидаторы исходные.
+    for name in ["default", "off", "on"] {
+        let raw = ask_bytes(addr, &call("HEAD", &format!("/{name}/page.xml"), "", "")).await;
+        assert!(status_has(&raw, "200"), "{name}: {}", header_block(&raw));
+        assert!(split_raw(&raw).1.is_empty(), "{name}");
+        let head = header_block(&raw);
+        assert!(head.contains(lm_h), "{name}: {head}");
+        assert!(head.contains(&strong_h), "{name}: {head}");
+        assert!(!head.contains(&weak_h), "{name}: {head}");
+        assert!(
+            head.contains(&format!("content-length: {}\r\n", source.len())),
+            "{name}: {head}"
+        );
+    }
+
     running.stop().await;
 }
 
