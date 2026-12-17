@@ -122,6 +122,8 @@ pub(crate) struct Identity {
     pub default: bool,
     pub cert: std::path::PathBuf,
     pub key: std::path::PathBuf,
+    /// DER OCSP из `ssl_stapling_file`. `None` оставляет `CertifiedKey.ocsp` пустым.
+    pub stapling: Option<Vec<u8>>,
 }
 
 pub(crate) struct TlsRequest {
@@ -185,7 +187,9 @@ pub(crate) fn build(request: TlsRequest) -> Result<TlsSetup, String> {
     }
     let slots = Arc::new(CertSlots::new());
     for identity in &request.identities {
-        let certified = Arc::new(certified_key(&identity.cert, &identity.key)?);
+        let mut certified = certified_key(&identity.cert, &identity.key)?;
+        certified.ocsp = identity.stapling.clone();
+        let certified = Arc::new(certified);
         slots.install(&identity.names, certified, identity.default);
     }
     finish(slots, request)
@@ -230,5 +234,38 @@ pub(crate) fn alpn_name(protocol: Option<&[u8]>) -> &'static str {
         Some(b"h3") => "h3",
         Some(_) => "other",
         None => "none",
+    }
+}
+
+#[cfg(test)]
+mod stapling_file_tests {
+    use super::*;
+
+    #[test]
+    fn build_copies_identity_stapling_onto_fallback_ocsp() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cert = root.join("tests/compat/fixtures/pki/cert.pem");
+        let key = root.join("tests/compat/fixtures/pki/key.pem");
+        let mut request = TlsRequest::new(true, true, None, false);
+        request.identities = vec![Identity {
+            names: vec!["localhost".to_string()],
+            default: true,
+            cert: cert.clone(),
+            key: key.clone(),
+            stapling: Some(vec![1, 2, 3]),
+        }];
+        let setup = build(request).expect("stapling");
+        assert_eq!(setup.slots.fallback_ocsp(), Some(vec![1, 2, 3]));
+
+        let mut request = TlsRequest::new(true, true, None, false);
+        request.identities = vec![Identity {
+            names: vec!["localhost".to_string()],
+            default: true,
+            cert,
+            key,
+            stapling: None,
+        }];
+        let setup = build(request).expect("empty stapling");
+        assert_eq!(setup.slots.fallback_ocsp(), None);
     }
 }

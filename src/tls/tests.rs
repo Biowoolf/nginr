@@ -415,6 +415,7 @@ fn quic_builds_with_the_configured_client_verifier() {
         default: true,
         cert: cert.clone(),
         key: key.clone(),
+        stapling: None,
     };
     let mut request = crate::tls::TlsRequest::new(true, true, Some(ca_path), true);
     request.identities = vec![identity()];
@@ -1056,6 +1057,7 @@ fn shared_session_zone_is_isolated_by_tls_policy_fingerprint() {
         default: true,
         cert: cert.clone(),
         key: key.clone(),
+        stapling: None,
     }];
     request.sessions.cache = Some(crate::tls::SessionCacheConfig::Shared {
         name: zone.clone(),
@@ -1069,6 +1071,7 @@ fn shared_session_zone_is_isolated_by_tls_policy_fingerprint() {
         default: true,
         cert: cert.clone(),
         key: key.clone(),
+        stapling: None,
     }];
     same.sessions.cache = Some(crate::tls::SessionCacheConfig::Shared {
         name: zone.clone(),
@@ -1089,6 +1092,7 @@ fn shared_session_zone_is_isolated_by_tls_policy_fingerprint() {
         default: true,
         cert,
         key,
+        stapling: None,
     }];
     other_policy.sessions.cache = Some(crate::tls::SessionCacheConfig::Shared {
         name: zone,

@@ -26,6 +26,14 @@ impl CertSlots {
             *self.fallback.lock().unwrap_or_else(|err| err.into_inner()) = Some(key);
         }
     }
+
+    pub(crate) fn fallback_ocsp(&self) -> Option<Vec<u8>> {
+        self.fallback
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .and_then(|key| key.ocsp.clone())
+    }
 }
 
 pub(super) const MAX_PEM_BYTES: u64 = 1024 * 1024;

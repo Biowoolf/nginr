@@ -80,7 +80,9 @@ P0-05 реализован для поддержанных директив. `ss
 - `ssl_ecdh_curve auto|X25519|prime256v1|P-256|secp384r1` (алиасы; при `auto` — текущий порядок rustls).
 - `ssl_session_cache off|none|builtin[:N]|shared:name:size` — настоящий TTL `StoresServerSessions`, shared с байтовым бюджетом и fingerprint политики (certs/roots/CRL/verify/ALPN), ACME изолирован; `ssl_session_timeout 1s..30d`; `ssl_session_tickets on|off` — настоящий ring Ticketer/disable.
 
-REJECT: `optional_no_ca`, `ssl_dhparam`, `ssl_verify_depth`, `ssl_session_ticket_key`, `ssl_stapling`/`verify`, `ssl_ocsp`/`ssl_ocsp_cache`/`ssl_ocsp_responder`, `ssl_conf_command`, `ssl_password_file`, отсутствие roots для on/optional, `client_ca`/trusted/crl без verify, invalid CRL, unknown. Ограничения: TLS 1.3 suites не конфигурируются; нет DHE/CBC/RC4/3DES/RSA-kx/OpenSSL-выражений; нет OCSP/сетевого обновления CRL (restart-only); нет ticket key/межпроцессного shared session/OpenSSL stateless lifetime; нет `$ssl_client_*`/495/496; `prefer` действует и на TLS 1.3; отсутствующие директивы = defaults rustls, не nginx.
+`ssl_stapling_file путь` в http и server читает файл один раз при загрузке и кладёт байты в OCSP сертификата. Пустой файл, отсутствующий файл и файл больше 64 КиБ — ошибка. Переменные в пути не принимаются. Содержимое как DER не проверяется. Наличие файла само включает отдачу этого ответа; `ssl_stapling on` для этого не нужен и по-прежнему отклоняется.
+
+REJECT: `optional_no_ca`, `ssl_dhparam`, `ssl_verify_depth`, `ssl_session_ticket_key`, `ssl_stapling`/`verify`, `ssl_ocsp`/`ssl_ocsp_cache`/`ssl_ocsp_responder`, `ssl_conf_command`, `ssl_password_file`, отсутствие roots для on/optional, `client_ca`/trusted/crl без verify, invalid CRL, unknown. Ограничения: TLS 1.3 suites не конфигурируются; нет DHE/CBC/RC4/3DES/RSA-kx/OpenSSL-выражений; нет сетевого OCSP и обновления CRL (restart-only); нет ticket key/межпроцессного shared session/OpenSSL stateless lifetime; нет `$ssl_client_*`/495/496; `prefer` действует и на TLS 1.3; отсутствующие директивы = defaults rustls, не nginx.
 
 ## HTTPS к upstream (P0-06)
 

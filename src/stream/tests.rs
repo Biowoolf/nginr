@@ -1480,6 +1480,7 @@ fn backend_tls_config(
             default: true,
             cert,
             key,
+            stapling: None,
         }],
         tls12: true,
         tls13: true,

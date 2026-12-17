@@ -711,6 +711,8 @@ struct SslDraft {
     prefer_server_ciphers: Option<bool>,
     curves: Option<crate::tls::CurveChoice>,
     sessions: crate::tls::SessionSettings,
+    /// Ответ OCSP, прочитанный из `ssl_stapling_file` один раз при разборе.
+    stapling: Option<Vec<u8>>,
 }
 
 impl SslDraft {
@@ -742,6 +744,7 @@ impl SslDraft {
                 timeout: self.sessions.timeout.or(parent.sessions.timeout),
                 tickets: self.sessions.tickets.or(parent.sessions.tickets),
             },
+            stapling: self.stapling.clone().or_else(|| parent.stapling.clone()),
         }
     }
 }
@@ -2289,6 +2292,7 @@ fn finish_group(
                 default: server.default,
                 cert,
                 key,
+                stapling: server.ssl_draft.stapling.clone(),
             });
         }
         sites.push(finish_server(server, upstreams, zones, caches)?);
@@ -3635,6 +3639,7 @@ fn is_ssl_directive(name: &str) -> bool {
             | "ssl_dhparam"
             | "ssl_verify_depth"
             | "ssl_stapling"
+            | "ssl_stapling_file"
             | "ssl_stapling_verify"
             | "ssl_ocsp"
             | "ssl_ocsp_cache"
@@ -3694,6 +3699,17 @@ fn apply_ssl(
         _ => {}
     }
     match name {
+        "ssl_stapling_file" => {
+            let text = one_string(args, placed)?;
+            reject_var_path(&text, placed, name)?;
+            let path = config_file(base, &text, placed, name)?;
+            let bytes =
+                std::fs::read(&path).map_err(|_| placed.invalid("ssl_stapling_file: файл"))?;
+            if bytes.is_empty() || bytes.len() > 65536 {
+                return Err(placed.invalid("ssl_stapling_file: файл"));
+            }
+            set_ssl_once(&mut draft.stapling, bytes, placed, name)
+        }
         "ssl_certificate" => {
             let text = one_string(args, placed)?;
             reject_var_path(&text, placed, name)?;
@@ -11965,6 +11981,7 @@ fn build_stream_tls(
                 default,
                 cert,
                 key,
+                stapling: server.ssl.stapling.clone(),
             });
         }
         let (tls12, tls13) = protocols.unwrap_or((true, true));
@@ -13027,6 +13044,7 @@ fn finish_mail_session(
                 default: true,
                 cert: cert.clone(),
                 key: key.clone(),
+                stapling: draft.ssl.stapling.clone(),
             }],
             tls12,
             tls13,
@@ -20427,6 +20445,46 @@ mod tests {
         let cert = cert.to_string_lossy().replace('\\', "/");
         let key = key.to_string_lossy().replace('\\', "/");
         format!("ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\";")
+    }
+
+    #[test]
+    fn ssl_stapling_file_reads_bytes_and_rejects_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ocsp.der");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        let shown = path.to_string_lossy().replace('\\', "/");
+        let text = format!(
+            "http {{ ssl_stapling_file \"{shown}\"; server {{ listen 127.0.0.1:9; root t; }} }}"
+        );
+        assert!(text_config(&text).is_ok(), "{text}");
+
+        let empty = dir.path().join("empty.der");
+        std::fs::write(&empty, []).unwrap();
+        let huge = dir.path().join("huge.der");
+        std::fs::write(&huge, vec![0u8; 65537]).unwrap();
+        let missing = dir.path().join("missing.der");
+        let cases = [
+            format!(
+                "http {{ ssl_stapling_file \"{}\"; server {{ listen 127.0.0.1:9; root t; }} }}",
+                empty.to_string_lossy().replace('\\', "/")
+            ),
+            format!(
+                "http {{ ssl_stapling_file \"{}\"; server {{ listen 127.0.0.1:9; root t; }} }}",
+                missing.to_string_lossy().replace('\\', "/")
+            ),
+            "http { ssl_stapling_file $file; server { listen 127.0.0.1:9; root t; } }".to_string(),
+            format!(
+                "http {{ ssl_stapling_file \"{shown}\"; ssl_stapling_file \"{shown}\"; server {{ listen 127.0.0.1:9; root t; }} }}"
+            ),
+            format!(
+                "http {{ ssl_stapling_file \"{}\"; server {{ listen 127.0.0.1:9; root t; }} }}",
+                huge.to_string_lossy().replace('\\', "/")
+            ),
+        ];
+        for text in cases {
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains("ssl_stapling_file"), "{text} -> {err}");
+        }
     }
 
     #[test]
