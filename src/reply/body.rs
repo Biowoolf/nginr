@@ -12,38 +12,12 @@ use crate::config::BodyEdit;
 use crate::http::RespBody;
 use crate::trace;
 
+use super::charset;
 use super::files::insert_side;
 use super::ssi::ssi_bytes;
 use super::util::{attr_i64, content_length, full_body, set_len};
 use super::OutMeta;
 
-fn apply_charset(headers: &mut HeaderMap) {
-    let Some(raw) = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return;
-    };
-    let raw = raw.to_string();
-    let base = raw.split(';').next().unwrap_or("").trim();
-    if !base.to_ascii_lowercase().starts_with("text/") {
-        return;
-    }
-    let has_charset = raw.split(';').skip(1).any(|part| {
-        part.split('=')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("charset")
-    });
-    if has_charset {
-        return;
-    }
-    let next = format!("{raw}; charset=utf-8");
-    if let Ok(value) = HeaderValue::from_str(&next) {
-        headers.insert(header::CONTENT_TYPE, value);
-    }
-}
 pub(super) async fn edit_body(
     response: Response<RespBody>,
     meta: &OutMeta<'_>,
@@ -52,7 +26,7 @@ pub(super) async fn edit_body(
 ) -> Response<RespBody> {
     let want_sub = !edit.sub_filters.is_empty();
     let want_add = addition_configured(edit);
-    let want_charset = edit.charset_utf8;
+    let want_charset = charset::configured(edit);
     if !want_sub && !edit.ssi && !want_add && !want_charset {
         return response;
     }
@@ -85,9 +59,28 @@ async fn edit_body_inner(
     span: &mut trace::Span,
 ) -> (Response<RespBody>, &'static str, Option<u64>, Option<u64>) {
     let initial_len = content_length(response.headers());
-    if edit.charset_utf8 {
-        apply_charset(response.headers_mut());
+    let head = *meta.method == Method::HEAD;
+    // nginx решает про charset в header-фазе; NGINR умеет перекодировать только
+    // уже буферизованное тело, поэтому при реальной перекодировке с неизвестной
+    // или слишком большой длиной отказываемся от фильтра целиком (заголовок не
+    // переписываем, иначе тело оказалось бы помечено чужой кодировкой).
+    // HEAD тела не несёт: заголовок переписываем, тело не трогаем.
+    let mut charset_plan = charset::plan(response.status(), response.headers(), edit);
+    if let Some(plan) = &charset_plan {
+        let bufferable = plan.recode.is_none()
+            || head
+            || initial_len == Some(0)
+            || initial_len.is_some_and(|size| size < max_body);
+        if !bufferable {
+            charset_plan = None;
+        }
     }
+    if let Some(plan) = &charset_plan {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, plan.header.clone());
+    }
+    let charset_recode = charset_plan.as_ref().and_then(|plan| plan.recode);
     let kind = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -96,7 +89,6 @@ async fn edit_body_inner(
         .to_string();
     let len = content_length(response.headers());
     let small = len.is_some_and(|size| size < max_body);
-    let head = *meta.method == Method::HEAD;
     let want_sub = !edit.sub_filters.is_empty();
     // nginx `ngx_http_sub_header_filter`: фильтр включается, если пары заданы,
     // Content-Length не ноль и тип содержимого подходит. Заголовки-валидаторы
@@ -108,6 +100,7 @@ async fn edit_body_inner(
     }
     let scan_sub = !head && sub_eligible && small;
     let scan_ssi = !head && edit.ssi && len != Some(0) && small && media_ok(&kind, &edit.ssi_types);
+    let scan_charset = charset_recode.is_some() && !head && len != Some(0) && small;
     // nginx `ngx_http_addition_header_filter`: вставки применяются только к
     // ответу 200 основного запроса, если задан непустой before/after и
     // Content-Type подходит под addition_types (text/html входит всегда).
@@ -151,7 +144,7 @@ async fn edit_body_inner(
         let out_len = content_length(response.headers());
         return (response, "complete", initial_len, out_len);
     }
-    if !scan_sub && !scan_ssi {
+    if !scan_sub && !scan_ssi && !scan_charset {
         span.set_bool("buffered", false);
         if prefix.is_empty() && suffix.is_empty() {
             return (response, "complete", initial_len, initial_len);
@@ -206,6 +199,11 @@ async fn edit_body_inner(
             sub_span.set_bool("once", edit.sub_once);
         }
         sub_span.finish_with("complete");
+    }
+    // Перекодируем результат SSI/sub_filter: обе правки работают с исходным
+    // UTF-8, а в провод уходит уже целевая кодировка.
+    if let (true, Some(recode)) = (scan_charset, charset_recode) {
+        bytes = charset::convert(&bytes, recode);
     }
     if !prefix.is_empty() || !suffix.is_empty() {
         let mut all = prefix;

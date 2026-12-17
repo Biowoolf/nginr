@@ -637,7 +637,10 @@ where
 }
 
 /// SMTP backend (ngx_mail_proxy_module.c:580-861, 1053-1088). После
-/// M2-заголовка: greeting `220`; `EHLO <server_name|nginr>` → `250`;
+/// M2-заголовка: greeting `220`; первый `EHLO|HELO <server_name|nginr>` → `250`
+/// (как nginx: `EHLO`, если клиент использовал ESMTP или `xclient on`,
+/// иначе `HELO`); при `xclient on` без ESMTP клиента первый `EHLO` всё равно
+/// отправляется;
 /// при `xclient on` — `XCLIENT ADDR=[IPV6:]<effective ip> [LOGIN=<...>]
 /// NAME=[UNAVAILABLE]` (220|250), затем replay клиентского HELO/EHLO → 250;
 /// при `proxy_smtp_auth on` и клиентском методе не none — `AUTH PLAIN` → 235
@@ -665,9 +668,19 @@ where
         .as_deref()
         .filter(|name| !name.is_empty() && header_safe(name))
         .unwrap_or("nginr");
+    // ngx_mail_proxy_module.c:599: `(s->esmtp || pcf->xclient) ? "EHLO " : "HELO "`.
+    // xclient on всегда требует EHLO; при xclient off выбор зависит только от
+    // того, здоровался ли клиент через EHLO. Клиент без HELO/EHLO (attempt
+    // без smtp_helo, esmtp=false) получает `HELO server_name`, как и nginx,
+    // где esmtp по умолчанию 0. Ответ backend на обе команды ожидается 250.
+    let hello_command = if session.xclient || attempt.smtp_esmtp {
+        "EHLO"
+    } else {
+        "HELO"
+    };
     backend_write(
         upstream,
-        format!("EHLO {server_name}\r\n").as_bytes(),
+        format!("{hello_command} {server_name}\r\n").as_bytes(),
         timing,
         shutdown,
     )

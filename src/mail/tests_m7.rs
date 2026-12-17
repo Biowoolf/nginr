@@ -135,6 +135,16 @@ where
     }
 }
 
+async fn m7_helo<S>(io: &mut S, client: &str) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    io.write_all(format!("HELO {client}\r\n").as_bytes())
+        .await
+        .unwrap();
+    m7_read_line(io).await
+}
+
 fn m7_b64(bytes: &[u8]) -> String {
     imap_b64_encode(bytes)
 }
@@ -546,6 +556,83 @@ async fn smtp_xclient_off_uses_only_polite_ehlo_with_server_name() {
     assert!(
         !backend.contains("client-host"),
         "без XCLIENT клиентский HELO/EHLO не переигрывается: {backend:?}"
+    );
+
+    drop(client);
+    running.stop().await;
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn smtp_xclient_off_with_client_helo_sends_helo_to_backend() {
+    let lab = Lab7::start("smtp", "").await;
+    let running = Running7::boot(&m7_conf(
+        "smtp",
+        lab.auth_addr,
+        "xclient off;\nserver_name mail.example.test;\n",
+    ))
+    .await;
+    let mut client = m7_connect(&running, "smtp").await;
+    assert_eq!(
+        m7_helo(&mut client, "client-host").await,
+        "250 mail.example.test"
+    );
+    let plain = [b"\0alice\0".as_slice(), pass_sample().as_bytes()].concat();
+    client
+        .write_all(format!("AUTH PLAIN {}\r\n", m7_b64(&plain)).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "235 2.0.0 OK");
+    client.write_all(b"PING\r\n").await.unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "PONG");
+
+    let backend = lab.backend();
+    assert!(
+        backend.starts_with("HELO mail.example.test\r\n"),
+        "xclient off + клиентский HELO: первый backend-командой должен быть HELO: {backend:?}"
+    );
+    assert!(
+        !backend.contains("EHLO"),
+        "xclient off + HELO не должен слать EHLO в backend: {backend:?}"
+    );
+    assert!(
+        !backend.contains("XCLIENT"),
+        "xclient off не должен слать XCLIENT: {backend:?}"
+    );
+    assert!(
+        !backend.contains("client-host"),
+        "без XCLIENT клиентский HELO не переигрывается: {backend:?}"
+    );
+
+    drop(client);
+    running.stop().await;
+    lab.stop().await;
+}
+
+#[tokio::test]
+async fn smtp_xclient_on_with_client_helo_sends_ehlo_then_replays_helo() {
+    let lab = Lab7::start("smtp", "").await;
+    let running = Running7::boot(&m7_conf("smtp", lab.auth_addr, "xclient on;\n")).await;
+    let mut client = m7_connect(&running, "smtp").await;
+    assert_eq!(m7_helo(&mut client, "client-host").await, "250 nginr");
+    let plain = [b"\0alice\0".as_slice(), pass_sample().as_bytes()].concat();
+    client
+        .write_all(format!("AUTH PLAIN {}\r\n", m7_b64(&plain)).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "235 2.0.0 OK");
+    client.write_all(b"PING\r\n").await.unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "PONG");
+
+    let backend = lab.backend();
+    let expected = "EHLO nginr\r\nXCLIENT ADDR=127.0.0.1 LOGIN=alice NAME=[UNAVAILABLE]\r\nHELO client-host\r\n";
+    assert!(
+        backend.starts_with(expected),
+        "xclient on + клиентский HELO: первый backend EHLO, replay HELO: {backend:?}"
+    );
+    assert!(
+        !backend.contains("EHLO client-host"),
+        "replay HELO не должен превращаться в EHLO: {backend:?}"
     );
 
     drop(client);

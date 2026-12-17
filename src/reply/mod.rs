@@ -3,6 +3,7 @@
 //! `gunzip`, диапазоны и ограничение скорости отдачи.
 
 mod body;
+pub(crate) mod charset;
 mod files;
 mod gzip;
 mod headers;
@@ -15,6 +16,8 @@ mod util;
 mod tests;
 #[cfg(test)]
 mod tests_addition;
+#[cfg(test)]
+mod tests_charset;
 #[cfg(test)]
 mod tests_ssi;
 

@@ -8376,7 +8376,15 @@ struct BodyDraft {
     before_local: bool,
     after: Option<String>,
     after_local: bool,
-    charset_utf8: Option<bool>,
+    /// `charset NAME`; `None` — `off`/не задано. `Some` может быть унаследован.
+    charset: Option<String>,
+    charset_local: bool,
+    source_charset: Option<String>,
+    source_charset_local: bool,
+    override_charset: Option<bool>,
+    override_charset_local: bool,
+    charset_types: Option<Vec<String>>,
+    charset_types_local: bool,
     ssi: Option<bool>,
 }
 
@@ -8400,7 +8408,14 @@ fn fresh_body() -> BodyDraft {
         before_local: false,
         after: None,
         after_local: false,
-        charset_utf8: None,
+        charset: None,
+        charset_local: false,
+        source_charset: None,
+        source_charset_local: false,
+        override_charset: None,
+        override_charset_local: false,
+        charset_types: None,
+        charset_types_local: false,
         ssi: None,
     }
 }
@@ -8416,6 +8431,10 @@ fn child_body(parent: &BodyDraft) -> BodyDraft {
     child.addition_types_local = false;
     child.before_local = false;
     child.after_local = false;
+    child.charset_local = false;
+    child.source_charset_local = false;
+    child.override_charset_local = false;
+    child.charset_types_local = false;
     child
 }
 
@@ -8433,7 +8452,17 @@ fn finish_body(draft: &BodyDraft) -> BodyEdit {
         addition_types: with_html(draft.addition_types.clone()),
         before: draft.before.clone(),
         after: draft.after.clone(),
-        charset_utf8: draft.charset_utf8.unwrap_or(false),
+        charset: draft.charset.clone(),
+        charset_utf8: draft
+            .charset
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("utf-8")),
+        source_charset: draft.source_charset.clone(),
+        override_charset: draft.override_charset.unwrap_or(false),
+        charset_types: draft
+            .charset_types
+            .clone()
+            .unwrap_or_else(crate::reply::charset::default_types),
         ssi: draft.ssi.unwrap_or(false),
         jail: None,
         doc_uri: String::new(),
@@ -8466,6 +8495,8 @@ fn is_body_directive(name: &str) -> bool {
             | "add_after_body"
             | "charset"
             | "source_charset"
+            | "override_charset"
+            | "charset_types"
             | "charset_map"
             | "ssi"
     ) || name.starts_with("ssi_")
@@ -8559,15 +8590,61 @@ fn apply_body(
             set_body_uri(&mut draft.after, &mut draft.after_local, name, args, placed)?;
         }
         "charset" => {
+            if draft.charset_local {
+                return Err(placed.invalid("charset повторяется"));
+            }
             let value = one_string(args, placed)?;
-            draft.charset_utf8 = Some(match value.to_ascii_lowercase().as_str() {
-                "off" => false,
-                "utf-8" => true,
-                _ => return Err(placed.invalid("charset ещё не принимается")),
-            });
+            if value.eq_ignore_ascii_case("off") {
+                draft.charset = None;
+            } else {
+                let supported = crate::reply::charset::resolve(&value).is_some();
+                if !supported {
+                    return Err(
+                        placed.invalid(format!("charset: кодировка не поддерживается ({value})"))
+                    );
+                }
+                // Имя сохраняем как в конфиге: nginx пишет его в Content-Type
+                // без нормализации регистра/алиаса.
+                draft.charset = Some(value);
+            }
+            draft.charset_local = true;
         }
-        "source_charset" | "charset_map" => {
-            return Err(placed.invalid(format!("{name} ещё не принимается")));
+        "source_charset" => {
+            if draft.source_charset_local {
+                return Err(placed.invalid("source_charset повторяется"));
+            }
+            let value = one_string(args, placed)?;
+            if value.eq_ignore_ascii_case("off") {
+                return Err(placed
+                    .invalid("source_charset: off не поддерживается (не задавайте директиву)"));
+            }
+            if crate::reply::charset::resolve(&value).is_none() {
+                return Err(placed.invalid(format!(
+                    "source_charset: кодировка не поддерживается ({value})"
+                )));
+            }
+            draft.source_charset = Some(value);
+            draft.source_charset_local = true;
+        }
+        "override_charset" => {
+            if draft.override_charset_local {
+                return Err(placed.invalid("override_charset повторяется"));
+            }
+            draft.override_charset = Some(on_off(args, placed, name)?);
+            draft.override_charset_local = true;
+        }
+        "charset_types" => {
+            let types = body_types(args, placed, "charset_types")?;
+            merge_body_types(
+                &mut draft.charset_types,
+                &mut draft.charset_types_local,
+                types,
+            );
+        }
+        "charset_map" => {
+            return Err(placed.invalid(
+                "charset_map ещё не принимается: пользовательские таблицы перекодировки не поддерживаются",
+            ));
         }
         "ssi" => draft.ssi = Some(on_off(args, placed, name)?),
         name if name.starts_with("ssi_") => {

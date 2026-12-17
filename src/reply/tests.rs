@@ -454,11 +454,14 @@ fn load_location(
 }
 
 #[test]
-fn charset_koi8r_and_other_body_directives_do_not_start() {
+fn unsupported_charsets_and_other_body_directives_do_not_start() {
     let dir = tempfile::tempdir().unwrap();
     let cases = [
-        ("charset koi8-r;", "charset"),
-        ("source_charset utf-8;", "source_charset"),
+        // UTF-16 не принимаем: для HTTP-тела/перекодировки он не подходит.
+        ("charset utf-16;", "charset"),
+        ("charset no-such-charset;", "charset"),
+        ("source_charset no-such-charset;", "source_charset"),
+        ("source_charset off;", "source_charset"),
         ("charset_map koi8-r utf-8;", "charset_map"),
         ("sub_filter a $nope;", "$nope"),
         ("add_before_body http://127.0.0.1/a;", "локальный URI"),
@@ -470,7 +473,9 @@ fn charset_koi8r_and_other_body_directives_do_not_start() {
             .to_string();
         assert!(err.contains(needle), "{directive} -> {err}");
         assert!(
-            err.contains("ещё не принимается") || err.contains("локальный URI"),
+            err.contains("ещё не принимается")
+                || err.contains("локальный URI")
+                || err.contains("не поддерживается"),
             "{directive} -> {err}"
         );
     }

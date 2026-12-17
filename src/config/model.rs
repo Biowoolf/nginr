@@ -365,7 +365,22 @@ pub struct BodyEdit {
     pub addition_types: Vec<String>,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// `charset NAME`: целевая кодировка; `None` — `charset off` (значение по
+    /// умолчанию). Имя хранится как задано в конфиге (nginx пишет его в
+    /// `Content-Type` без нормализации регистра).
+    pub charset: Option<String>,
+    /// Устаревший флаг `charset utf-8` (оставлен для тестов/совместимости).
+    /// Эквивалентен `charset = Some("utf-8")`; разбор конфига выставляет оба.
     pub charset_utf8: bool,
+    /// `source_charset NAME`: кодировка исходного тела, если в ответе нет
+    /// `charset` в `Content-Type`. `None` — не задана (nginx `off`).
+    pub source_charset: Option<String>,
+    /// `override_charset on`: перекодировать ответ, у которого в
+    /// `Content-Type` уже есть `charset`, используя его как исходную кодировку.
+    pub override_charset: bool,
+    /// `charset_types`: MIME-типы, к которым применяется `charset`, когда в
+    /// ответе нет `charset`. По умолчанию список nginx.
+    pub charset_types: Vec<String>,
     pub ssi: bool,
     pub jail: Option<BodyJail>,
     /// Путь запроса после decode. Нужен SSI `file`, чтобы остаться рядом с документом.
@@ -391,7 +406,11 @@ impl Default for BodyEdit {
             addition_types: vec!["text/html".to_string()],
             before: None,
             after: None,
+            charset: None,
             charset_utf8: false,
+            source_charset: None,
+            override_charset: false,
+            charset_types: crate::reply::charset::default_types(),
             ssi: false,
             jail: None,
             doc_uri: String::new(),
