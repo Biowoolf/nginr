@@ -27,6 +27,7 @@ impl CertSlots {
         }
     }
 
+    #[allow(dead_code)] // вызывается только из тестов
     pub(crate) fn fallback_ocsp(&self) -> Option<Vec<u8>> {
         self.fallback
             .lock()

@@ -140,6 +140,8 @@
 - Unix-only проверка длины `unix:` syslog path заменяет `path.as_bytes().len()` на `path.len()`, устраняя `clippy::needless_as_bytes`, который воспроизводился только в Linux CI.
 - CI-задачи тестов переводятся в обязательный serial-режим (`cargo test --locked -- --test-threads=1`): параллельный запуск в Linux job давал гонки лог-уровней/таймаутов в пяти существующих тестах, тогда как последовательный Linux- и Windows-прогоны зелёные.
 
+- Провал CI-задачи clippy (`cargo clippy --locked --all-targets -- -D warnings`) устранён: хелперам, которые вызываются только из тестов (`absorb_h3_body` в HTTP/3 и `CertSlots::fallback_ocsp` в TLS), добавлен `allow(dead_code)`; пяти функциям с восемью и более аргументами (`stream_http_body`, `serve_h2`, `serve_h3`, `answer_h3`, `answer_h3_inner`) — `allow(clippy::too_many_arguments)` по существующей конвенции репозитория; в тесте таймаута чтения тела H3 избыточное замыкание заменено на `std::future::pending`.
+
 ## История — 2026-12-16
 
 ### Added

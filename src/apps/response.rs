@@ -213,6 +213,7 @@ pub(super) fn http_stream_body(receiver: mpsc::Receiver<Result<Bytes, io::Error>
 /// Потоковое тело SCGI/uWSGI (`buffering off`). Content-Length клиенту не
 /// ставится. Соединение не возвращается в пул: в конце всегда закрывается.
 /// `discard` — 204/304/205: тело дочитывается по тем же правилам и выбрасывается.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn stream_http_body(
     mut conn: Pooled,
     first: Vec<u8>,

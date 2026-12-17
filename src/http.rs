@@ -165,6 +165,7 @@ pub async fn serve_connection<IO>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_h2<IO>(
     socket: IO,
     peer: SocketAddr,
@@ -302,6 +303,7 @@ enum H3BodyFail {
 }
 
 /// Собрать тело из уже полученных чанков. `Ok(None)` — конец потока.
+#[allow(dead_code)] // вызывается только из тестов
 fn absorb_h3_body(
     chunks: &[Result<Option<&[u8]>, ()>],
     declared: Option<u64>,
@@ -373,6 +375,7 @@ where
 }
 
 /// Одно соединение QUIC: файлы того же сайта и того же корня, затем `reply::polish`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_h3(
     connection: quinn::Connection,
     peer: SocketAddr,
@@ -498,6 +501,7 @@ pub(crate) async fn serve_h3(
     tasks.abort_all();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer_h3(
     request: Request<()>,
     body: Bytes,
@@ -531,6 +535,7 @@ async fn answer_h3(
     access_body(response, fields, AccessMode::H3)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn answer_h3_inner(
     mut request: Request<()>,
     body: Bytes,
@@ -15442,13 +15447,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_h3_request_body_times_out_when_recv_never_completes() {
-        let result = read_h3_request_body(
-            || std::future::pending(),
-            None,
-            10,
-            Duration::from_millis(20),
-        )
-        .await;
+        let result =
+            read_h3_request_body(std::future::pending, None, 10, Duration::from_millis(20)).await;
         assert_eq!(result, Err(H3BodyFail::Timeout));
     }
 
