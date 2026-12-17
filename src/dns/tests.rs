@@ -1204,3 +1204,79 @@ async fn cache_is_bounded_lru_and_hits_refresh_recency() {
         .collect();
     assert_eq!(names, vec!["a.test", "b.test", "c.test", "b.test"]);
 }
+
+fn ptr_record(owner: &str, target: &str, ttl: u32) -> Vec<u8> {
+    record(owner, wire::QTYPE_PTR, ttl, &wire_name(target))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_ptr_ipv4_queries_in_addr_arpa_and_strips_name() {
+    let server = TestServer::start(|query| {
+        assert_eq!(query.name, "9.113.0.203.in-addr.arpa");
+        assert_eq!(query.qtype, wire::QTYPE_PTR);
+        Reply::Now(response(
+            query,
+            0,
+            &[ptr_record(&query.name, "client.example", 30)],
+            &[],
+        ))
+    })
+    .await;
+    let resolver = Resolver::new(v4_config(server.addr, Duration::from_secs(1)));
+    let names = resolver
+        .resolve_ptr(ip("203.0.113.9"))
+        .await
+        .expect("PTR answer");
+    assert_eq!(names.first().map(String::as_str), Some("client.example"));
+    assert!(!names[0].ends_with('.'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_ptr_nodata_and_nxdomain_are_errors() {
+    let server = TestServer::start(|query| {
+        if query.name.ends_with("9.113.0.203.in-addr.arpa") {
+            Reply::Now(response(query, 0, &[], &[]))
+        } else {
+            Reply::Now(response(query, 3, &[], &[]))
+        }
+    })
+    .await;
+    let resolver = Resolver::new(v4_config(server.addr, Duration::from_secs(1)));
+    assert!(matches!(
+        resolver.resolve_ptr(ip("203.0.113.9")).await,
+        Err(ResolveError::NoData)
+    ));
+    assert!(matches!(
+        resolver.resolve_ptr(ip("203.0.113.8")).await,
+        Err(ResolveError::NxDomain)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_ptr_ipv6_uses_ip6_arpa_nibbles() {
+    let server = TestServer::start(|query| {
+        assert!(query.name.ends_with(".ip6.arpa"), "{}", query.name);
+        assert!(
+            query.name.contains("1.0.0.0"),
+            "nibble labels missing: {}",
+            query.name
+        );
+        assert_eq!(query.qtype, wire::QTYPE_PTR);
+        Reply::Now(response(
+            query,
+            0,
+            &[ptr_record(&query.name, "localhost", 30)],
+            &[],
+        ))
+    })
+    .await;
+    let resolver = Resolver::new(ResolverConfig::new(
+        vec![server.addr],
+        Duration::from_secs(1),
+    ));
+    let names = resolver
+        .resolve_ptr(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        .await
+        .expect("PTR answer");
+    assert_eq!(names, vec!["localhost".to_string()]);
+}

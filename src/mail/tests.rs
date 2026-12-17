@@ -9,7 +9,7 @@ use rustls::version::{TLS12, TLS13};
 
 use super::*;
 use tokio::io::ReadBuf;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 
 fn pass_sample() -> &'static str {
     "s3cret-mail"
@@ -722,6 +722,163 @@ async fn mail_proxy_protocol_outgoing_ipv4_uses_effective_peer_and_listener() {
     running.stop().await;
     auth.shutdown().await;
     backend.stop().await;
+}
+
+/// UDP stub: PTR for 203.0.113.9 and one A answer. Other questions are NODATA.
+struct XclientDns {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl XclientDns {
+    async fn start(ptr_target: &'static str, a_octets: [u8; 4]) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buffer).await else {
+                    break;
+                };
+                let Some(query) = xclient_dns_query(&buffer[..len]) else {
+                    continue;
+                };
+                let answer = if query.qtype == 12 && query.name == "9.113.0.203.in-addr.arpa" {
+                    Some(xclient_dns_name_rdata(&query.name, 12, xclient_dns_wire(ptr_target)))
+                } else if query.qtype == 1 && query.name == ptr_target {
+                    Some(xclient_dns_name_rdata(&query.name, 1, a_octets.to_vec()))
+                } else {
+                    None
+                };
+                let reply = xclient_dns_response(&query, answer.as_deref());
+                let _ = socket.send_to(&reply, peer).await;
+            }
+        });
+        Self { addr, task }
+    }
+}
+
+impl Drop for XclientDns {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct XclientDnsQuery {
+    id: u16,
+    name: String,
+    qtype: u16,
+}
+
+fn xclient_dns_wire(name: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for label in name.split('.') {
+        bytes.push(label.len() as u8);
+        bytes.extend_from_slice(label.as_bytes());
+    }
+    bytes.push(0);
+    bytes
+}
+
+fn xclient_dns_query(packet: &[u8]) -> Option<XclientDnsQuery> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    let mut offset = 12;
+    let mut labels = Vec::new();
+    loop {
+        let len = usize::from(*packet.get(offset)?);
+        if len == 0 {
+            offset += 1;
+            break;
+        }
+        if len > 63 {
+            return None;
+        }
+        offset += 1;
+        let label = packet.get(offset..offset + len)?;
+        labels.push(String::from_utf8(label.to_vec()).ok()?);
+        offset += len;
+    }
+    let qtype = u16::from_be_bytes([*packet.get(offset)?, *packet.get(offset + 1)?]);
+    Some(XclientDnsQuery {
+        id,
+        name: labels.join(".").to_ascii_lowercase(),
+        qtype,
+    })
+}
+
+fn xclient_dns_name_rdata(owner: &str, rtype: u16, rdata: Vec<u8>) -> Vec<u8> {
+    let mut bytes = xclient_dns_wire(owner);
+    bytes.extend_from_slice(&rtype.to_be_bytes());
+    bytes.extend_from_slice(&1u16.to_be_bytes());
+    bytes.extend_from_slice(&30u32.to_be_bytes());
+    bytes.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+    bytes.extend_from_slice(&rdata);
+    bytes
+}
+
+fn xclient_dns_response(query: &XclientDnsQuery, answer: Option<&[u8]>) -> Vec<u8> {
+    let mut packet = Vec::new();
+    packet.extend_from_slice(&query.id.to_be_bytes());
+    packet.extend_from_slice(&0x8180u16.to_be_bytes());
+    packet.extend_from_slice(&1u16.to_be_bytes());
+    packet.extend_from_slice(&u16::from(answer.is_some()).to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&xclient_dns_wire(&query.name));
+    packet.extend_from_slice(&query.qtype.to_be_bytes());
+    packet.extend_from_slice(&1u16.to_be_bytes());
+    if let Some(answer) = answer {
+        packet.extend_from_slice(answer);
+    }
+    packet
+}
+
+async fn xclient_name_dialogue(ptr_target: &'static str, a_octets: [u8; 4]) -> String {
+    let dns = XclientDns::start(ptr_target, a_octets).await;
+    let backend = M2Backend::start(Protocol::Smtp).await;
+    let auth = AuthLab::open(backend.addr).await;
+    let extra = format!(
+        "set_real_ip_from 127.0.0.1;\nproxy_protocol on;\nresolver 127.0.0.1:{} ipv6=off;\nresolver_timeout 2s;\n",
+        dns.addr.port()
+    );
+    let text = mail_conf_listen(
+        "smtp",
+        auth.auth_addr,
+        "listen 127.0.0.1:0 proxy_protocol;",
+        &extra,
+    );
+    let running = Running::boot(&text).await;
+    let mut client = TcpStream::connect(running.addr).await.unwrap();
+    let incoming = proxy_v1_header("TCP4", "203.0.113.9", "198.51.100.5", 12345, 25);
+    client.write_all(incoming.as_bytes()).await.unwrap();
+    login_via(&mut client, Protocol::Smtp).await;
+    let raw = backend.captured();
+    running.stop().await;
+    auth.shutdown().await;
+    backend.stop().await;
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[tokio::test]
+async fn xclient_name_uses_ptr_when_forward_matches_client() {
+    let backend = xclient_name_dialogue("client.example", [203, 0, 113, 9]).await;
+    assert!(
+        backend.contains("NAME=client.example"),
+        "{backend}"
+    );
+    assert!(!backend.contains("NAME=[UNAVAILABLE]"), "{backend}");
+}
+
+#[tokio::test]
+async fn xclient_name_unavailable_when_forward_address_differs() {
+    let backend = xclient_name_dialogue("other.example", [198, 51, 100, 1]).await;
+    assert!(
+        backend.contains("NAME=[UNAVAILABLE]"),
+        "{backend}"
+    );
 }
 
 #[tokio::test]

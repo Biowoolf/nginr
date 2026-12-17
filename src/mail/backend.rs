@@ -636,13 +636,37 @@ where
     Ok(format!("{reply}\r\n").into_bytes())
 }
 
+/// `NAME` для XCLIENT: первый PTR адреса, если `resolver.resolve` этого имени
+/// возвращает тот же IP. Без резолвера, при ошибке, пустом или небезопасном
+/// имени, либо если прямой ответ не содержит `ip`, остаётся `[UNAVAILABLE]`.
+/// Аргумент HELO клиента не используется. Ошибка lookup не прерывает диалог.
+async fn xclient_name(resolver: Option<&crate::dns::Resolver>, ip: IpAddr) -> String {
+    let Some(resolver) = resolver else {
+        return "[UNAVAILABLE]".to_string();
+    };
+    let Ok(names) = resolver.resolve_ptr(ip).await else {
+        return "[UNAVAILABLE]".to_string();
+    };
+    let Some(name) = names.first() else {
+        return "[UNAVAILABLE]".to_string();
+    };
+    if name.is_empty() || !header_safe(name) {
+        return "[UNAVAILABLE]".to_string();
+    }
+    match resolver.resolve(name).await {
+        Ok(addrs) if addrs.contains(&ip) => name.clone(),
+        _ => "[UNAVAILABLE]".to_string(),
+    }
+}
+
 /// SMTP backend (ngx_mail_proxy_module.c:580-861, 1053-1088). После
 /// M2-заголовка: greeting `220`; первый `EHLO|HELO <server_name|nginr>` → `250`
 /// (как nginx: `EHLO`, если клиент использовал ESMTP или `xclient on`,
 /// иначе `HELO`); при `xclient on` без ESMTP клиента первый `EHLO` всё равно
 /// отправляется;
 /// при `xclient on` — `XCLIENT ADDR=[IPV6:]<effective ip> [LOGIN=<...>]
-/// NAME=[UNAVAILABLE]` (220|250), затем replay клиентского HELO/EHLO → 250;
+/// NAME=<PTR с forward-подтверждением или [UNAVAILABLE]>` (220|250), затем
+/// replay клиентского HELO/EHLO → 250;
 /// при `proxy_smtp_auth on` и клиентском методе не none — `AUTH PLAIN` → 235
 /// и синтезированный клиенту `235 2.0.0 OK`; для `none` — сохранённые
 /// `MAIL FROM`/`RCPT TO` (250 / любой ответ, который вернётся клиенту).
@@ -693,6 +717,12 @@ where
             IpAddr::V6(ip) => format!("IPV6:{ip}"),
             IpAddr::V4(ip) => ip.to_string(),
         };
+        // NAME — первый PTR effective IP, подтверждённый прямым A/AAAA
+        // (`resolver.resolve` содержит этот IP). Резолвер берётся только из
+        // `session.auth.resolver`. Нет резолвера, ошибка, пустое или
+        // не-header-safe имя, либо forward не совпал — `NAME=[UNAVAILABLE]`.
+        // HELO клиента не подставляется. Сбой lookup не меняет код SMTP.
+        let name = xclient_name(session.auth.resolver.as_deref(), client_peer.ip()).await;
         let mut line = format!("XCLIENT ADDR={addr}");
         if attempt.method != AuthMethod::None
             && !attempt.login.is_empty()
@@ -704,9 +734,9 @@ where
             line.push_str(" LOGIN=");
             line.push_str(&attempt.login);
         }
-        // PTR/FCrDNS-резолв клиентского hostname в объём M7 не входит:
-        // фиксированный `[UNAVAILABLE]`, а не аргумент HELO клиента.
-        line.push_str(" NAME=[UNAVAILABLE]\r\n");
+        line.push_str(" NAME=");
+        line.push_str(&name);
+        line.push_str("\r\n");
         if line.len() > MAX_BACKEND_LINE {
             return Err(End::error("credentials"));
         }

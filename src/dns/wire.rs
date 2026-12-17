@@ -1,4 +1,4 @@
-//! Minimal DNS wire format support for A/AAAA lookups.
+//! Minimal DNS wire format support for A/AAAA/PTR lookups.
 //!
 //! This module deliberately has no IDNA or character-set conversion. Query
 //! names are ASCII host names; names inside responses must also be ASCII.
@@ -6,6 +6,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub(super) const QTYPE_A: u16 = 1;
+pub(super) const QTYPE_PTR: u16 = 12;
 pub(super) const QTYPE_AAAA: u16 = 28;
 const QTYPE_CNAME: u16 = 5;
 const QTYPE_SOA: u16 = 6;
@@ -29,6 +30,7 @@ pub(super) struct Record {
 pub(super) enum RecordData {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
+    Ptr(String),
     Cname(String),
     Soa { minimum: u32 },
 }
@@ -290,6 +292,16 @@ fn parse_record(packet: &[u8], offset: &mut usize) -> Result<Option<Record>, &'s
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(bytes);
                 Some(RecordData::Aaaa(Ipv6Addr::from(octets)))
+            }
+            QTYPE_PTR => {
+                if rdata_start >= rdata_end {
+                    return Err("PTR RDATA length mismatch");
+                }
+                let (target, consumed) = decode_name(packet, rdata_start)?;
+                if consumed != rdata_end {
+                    return Err("PTR RDATA length mismatch");
+                }
+                Some(RecordData::Ptr(target))
             }
             QTYPE_CNAME => {
                 if rdata_start >= rdata_end {

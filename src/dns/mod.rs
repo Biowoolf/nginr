@@ -148,6 +148,7 @@ impl From<io::Error> for ResolveError {
 enum Qtype {
     A,
     Aaaa,
+    Ptr,
 }
 
 impl Qtype {
@@ -155,6 +156,7 @@ impl Qtype {
         match self {
             Self::A => wire::QTYPE_A,
             Self::Aaaa => wire::QTYPE_AAAA,
+            Self::Ptr => wire::QTYPE_PTR,
         }
     }
 }
@@ -251,6 +253,18 @@ impl Resolver {
             (false, true) => self.resolve_qtype(&canonical, Qtype::Aaaa, deadline).await,
             (false, false) => Err(ResolveError::NoData),
         }
+    }
+
+    /// Reverse lookup of `ip`. This path does not cache PTR names and does
+    /// not single-flight PTR queries. Forward confirmation uses
+    /// [`Resolver::resolve`], which is already cached.
+    pub(crate) async fn resolve_ptr(&self, ip: IpAddr) -> Result<Vec<String>, ResolveError> {
+        if self.state.config.nameservers.is_empty() {
+            return Err(ResolveError::NoNameservers);
+        }
+        let qname = wire::normalize_name(&ptr_qname(ip)).map_err(ResolveError::InvalidName)?;
+        let deadline = deadline_after(self.state.config.timeout);
+        fetch_ptr(&self.state, &qname, deadline).await
     }
 
     /// Effective resolver configuration. Used by the parser/proxy tests and
@@ -548,6 +562,87 @@ async fn fetch_qtype(state: &State, qname: &str, qtype: Qtype, deadline: Instant
             rcode => {
                 return LookupOutcome::uncached(Err(ResolveError::Rcode(rcode)));
             }
+        }
+    }
+}
+
+fn ptr_qname(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            format!(
+                "{}.{}.{}.{}.in-addr.arpa",
+                octets[3], octets[2], octets[1], octets[0]
+            )
+        }
+        IpAddr::V6(ip) => {
+            let mut name = String::with_capacity(72);
+            for byte in ip.octets().into_iter().rev() {
+                let low = byte & 0x0f;
+                let high = byte >> 4;
+                name.push(hex_nibble(low));
+                name.push('.');
+                name.push(hex_nibble(high));
+                name.push('.');
+            }
+            name.push_str("ip6.arpa");
+            name
+        }
+    }
+}
+
+fn hex_nibble(nibble: u8) -> char {
+    b"0123456789abcdef"[usize::from(nibble)] as char
+}
+
+async fn fetch_ptr(
+    state: &State,
+    qname: &str,
+    deadline: Instant,
+) -> Result<Vec<String>, ResolveError> {
+    let mut current = qname.to_owned();
+    let mut seen = Vec::with_capacity(usize::from(wire::MAX_CNAME_HOPS) + 1);
+    seen.push(current.clone());
+    let mut hops: u8 = 0;
+    let mut chain_ttl: Option<Duration> = None;
+
+    loop {
+        let response = state.exchange(&current, Qtype::Ptr, deadline).await?;
+        let before_cnames = current.clone();
+        follow_cnames_in_response(
+            &response,
+            &mut current,
+            &mut hops,
+            &mut seen,
+            &mut chain_ttl,
+        )?;
+        let followed_cname = current != before_cnames;
+
+        match response.rcode {
+            0 => {
+                let mut names = Vec::new();
+                for record in &response.answers {
+                    if record.name != current {
+                        continue;
+                    }
+                    if let wire::RecordData::Ptr(name) = &record.data {
+                        let stripped = name.strip_suffix('.').unwrap_or(name.as_str());
+                        if !stripped.is_empty() {
+                            names.push(stripped.to_string());
+                        }
+                    }
+                }
+                if !names.is_empty() {
+                    return Ok(names);
+                }
+                if followed_cname {
+                    continue;
+                }
+                return Err(ResolveError::NoData);
+            }
+            3 => return Err(ResolveError::NxDomain),
+            2 => return Err(ResolveError::ServFail),
+            rcode => return Err(ResolveError::Rcode(rcode)),
         }
     }
 }

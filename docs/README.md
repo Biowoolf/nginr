@@ -35,6 +35,7 @@
 25. [P2-04: оставшиеся mail-контракты — M1–M8](p2-04-remaining-contracts.md) — декомпозиция realip/XCLIENT/auth methods/backend-диалога; mail resolver P2-04i уже реализован отдельно, документ — планирование оставшегося объёма
 26. [P2-06: остаточный контракт OTel (`ngx_otel_module`)](p2-06-otel-contract.md) — план OT-1…OT-4: семь директив, `$otel_*`, head sampling, OTLP/gRPC; `P2-06` остаётся `[ ]`
 27. [P2/CACHE-04: контракт cache manager и loader](p2-cache04-manager-contract.md) — 7 параметров `proxy_cache_path`, фоновые loader/manager и `min_free` реализованы; CACHE-04 `[x]`, план и known non-goals сохранены
+28. [Очередь оставшихся компонентов](remaining-components-plan.md) — волны после `split_clients` и SSI `&&`/`||`: что довести, что внедрять следом, что не брать
 
 ## Компоненты
 

@@ -197,6 +197,27 @@ pub(crate) fn select_geo<'a>(geo: &'a Geo, source: &str) -> &'a Template {
     }
 }
 
+/// Общий для HTTP и stream выбор ветки `split_clients`: корзина
+/// `crc32(key) % 10000`, затем доли в сотых процента. `*` (`share == None`)
+/// забирает остаток. `None` — корзина не попала ни в одну долю (парсер такой
+/// блок не принимает: сумма долей равна 100% либо есть `*`).
+pub(crate) fn select_split<'a>(split: &'a Split, key: &str) -> Option<&'a Template> {
+    let bucket = crc32(key.as_bytes()) % 10_000;
+    let mut acc = 0u32;
+    for arm in &split.arms {
+        match arm.share {
+            Some(share) => {
+                acc = acc.saturating_add(share);
+                if bucket < acc {
+                    return Some(&arm.value);
+                }
+            }
+            None => return Some(&arm.value),
+        }
+    }
+    None
+}
+
 pub(super) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for byte in data {
@@ -236,20 +257,10 @@ impl Req<'_> {
     pub(super) fn eval_split(&mut self, index: usize) -> String {
         let split = self.http.splits[index].clone();
         let key = self.expand(&split.key).unwrap_or_default();
-        let bucket = crc32(key.as_bytes()) % 10_000;
-        let mut acc = 0u32;
-        for arm in &split.arms {
-            match arm.share {
-                Some(share) => {
-                    acc = acc.saturating_add(share);
-                    if bucket < acc {
-                        return self.expand(&arm.value).unwrap_or_default();
-                    }
-                }
-                None => return self.expand(&arm.value).unwrap_or_default(),
-            }
+        match select_split(&split, &key) {
+            Some(value) => self.expand(value).unwrap_or_default(),
+            None => String::new(),
         }
-        String::new()
     }
 }
 

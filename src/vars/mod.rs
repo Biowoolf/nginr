@@ -20,7 +20,7 @@ const MAX_EXPAND: usize = 1024 * 1024;
 const MAX_URI: usize = 8 * 1024;
 const MAX_DEPTH: usize = 8;
 
-pub(crate) use eval::{select_geo, select_map};
+pub(crate) use eval::{select_geo, select_map, select_split};
 pub use eval::{Geo, GeoRange, Map, MapPrefixMask, MapRegex, Split, SplitArm};
 pub use log::render_log_with;
 pub(crate) use log::{log_msec, log_time_iso8601, log_time_local_at};

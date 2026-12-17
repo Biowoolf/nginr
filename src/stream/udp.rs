@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::variables::{
     apply_sets, emit_access_log, resolve_dynamic_pass, StreamVars, UpstreamAttempt,
 };
@@ -42,11 +44,10 @@ pub async fn run_udp(
     span.finish_with(result.end.outcome);
 }
 
-/// Результат обработки одного датаграммного «сеанса». В этой реализации
-/// UDP-датаграммы независимы (нет постоянной сессии по адресу клиента), как и
-/// в `forward_udp`; access_log пишется после обработки каждой датаграммы.
-/// Поэтому `$bytes_*` и времена относятся к одной датаграмме, а не ко всей
-/// последовательности пакетов одного UDP-клиента, как в nginx.
+/// Результат обработки одной клиентской UDP-датаграммы. Сокет апстрима может
+/// пережить датаграмму (`proxy_requests` / `proxy_responses`), но access_log
+/// пишется после каждой датаграммы. `$bytes_*` и переменные относятся к ней,
+/// а не ко всей последовательности пакетов клиента.
 #[derive(Default)]
 pub(super) struct UdpOutcome {
     status: u16,
@@ -98,6 +99,9 @@ pub(super) async fn run_udp_worker(
         .unwrap_or((0, 0));
     let mut upload_ready = tokio::time::Instant::now();
     let mut download_ready = tokio::time::Instant::now();
+    // Сокет апстрима живёт, пока клиент (IP и порт) шлёт датаграммы в пределах
+    // proxy_requests и proxy_responses не заставляет его закрыть.
+    let mut bindings: HashMap<SocketAddr, UdpBinding> = HashMap::new();
     loop {
         if upload_rate > 0 || download_rate > 0 {
             let gate = upload_ready.max(download_ready);
@@ -141,8 +145,18 @@ pub(super) async fn run_udp_worker(
             };
         };
         let _busy = Busy::enter(&active);
+        if !meta.seats.is_empty() {
+            let idle = select_seat(&meta.seats, None).virt.session_timeout;
+            if !idle.is_zero() {
+                let now = tokio::time::Instant::now();
+                bindings.retain(|_, binding| {
+                    now.saturating_duration_since(binding.last_activity) <= idle
+                });
+            }
+        }
         let started = Instant::now();
-        let mut outcome = forward_udp(&socket, peer, &payload, &meta, &shutdown).await;
+        let mut outcome =
+            forward_udp(&socket, peer, &payload, &meta, &shutdown, &mut bindings).await;
         let finished = Instant::now();
         emit_access_log(
             outcome.vars.take().map(|vars| (vars, outcome.logs.take())),
@@ -173,12 +187,21 @@ pub(super) async fn run_udp_worker(
     }
 }
 
+/// Сокет апстрима, уже связанный с адресом клиента.
+pub(super) struct UdpBinding {
+    socket: UdpSocket,
+    client_datagrams: u32,
+    last_activity: tokio::time::Instant,
+    upstream: String,
+}
+
 pub(super) async fn forward_udp(
     socket: &UdpSocket,
     peer: SocketAddr,
     payload: &[u8],
     meta: &Meta,
     shutdown: &CancellationToken,
+    bindings: &mut HashMap<SocketAddr, UdpBinding>,
 ) -> UdpOutcome {
     let received = payload.len() as u64;
     if meta.seats.is_empty() || payload.len() >= MAX_DATAGRAM {
@@ -200,8 +223,8 @@ pub(super) async fn forward_udp(
         server_name: virt.names.first().map(String::as_str).unwrap_or(""),
         sni: None,
     };
-    // UDP в этой реализации обрабатывает датаграммы независимо, поэтому
-    // set/map/geo вычисляются для каждой датаграммы (эквивалент сессии).
+    // set/map/geo считаются заново на каждую датаграмму и не кэшируются
+    // на привязке сокета.
     let mut variables = match apply_sets(Arc::clone(&virt.var_catalog), &virt.sets, &context) {
         Ok(variables) => variables,
         Err(()) => {
@@ -264,47 +287,26 @@ pub(super) async fn forward_udp(
         pass => pass,
     };
     let mut attempts = Vec::new();
-    let Some(upstream) = send_udp(
-        pass,
-        virt.next_upstream,
-        payload,
-        virt.bind,
-        virt.connect_timeout,
-        &mut attempts,
-    )
-    .await
-    else {
-        let mut outcome = UdpOutcome::new(502, received);
-        outcome.vars = Some(variables);
-        outcome.logs = Some(virt.access_logs.clone());
-        outcome.attempts = attempts;
-        return outcome;
-    };
-    let bytes_tx = payload.len() as u64;
-    let mut reply = vec![0u8; MAX_DATAGRAM];
-    let n = tokio::select! {
-        () = shutdown.cancelled() => {
-            let mut outcome = UdpOutcome::new(200, received);
-            outcome.rate_tx = bytes_tx;
-            if let Some(attempt) = attempts.last_mut() {
-                attempt.bytes_sent = bytes_tx;
-            }
-            outcome.vars = Some(variables);
-            outcome.logs = Some(virt.access_logs.clone());
-            outcome.attempts = attempts;
-            return outcome;
-        }
-        result = limited(virt.session_timeout, upstream.recv(&mut reply)) => {
-            match result {
-                Ok(Ok(n)) if n < reply.len() => n,
-                // nginx UDP при proxy_timeout без ожидаемого ответа
-                // завершает сессию статусом 502; если ответ получен — 200.
+    let mut binding = match bindings.remove(&peer) {
+        Some(existing) => {
+            match existing.socket.send(payload).await {
+                Ok(n) if n == payload.len() => {
+                    let started = Instant::now();
+                    attempts.push(UpstreamAttempt::connected(
+                        existing.upstream.clone(),
+                        started,
+                        Instant::now(),
+                    ));
+                    existing
+                }
                 _ => {
+                    let started = Instant::now();
+                    attempts.push(UpstreamAttempt::failed(
+                        existing.upstream,
+                        started,
+                        Instant::now(),
+                    ));
                     let mut outcome = UdpOutcome::new(502, received);
-                    outcome.rate_tx = bytes_tx;
-                    if let Some(attempt) = attempts.last_mut() {
-                        attempt.bytes_sent = bytes_tx;
-                    }
                     outcome.vars = Some(variables);
                     outcome.logs = Some(virt.access_logs.clone());
                     outcome.attempts = attempts;
@@ -312,15 +314,136 @@ pub(super) async fn forward_udp(
                 }
             }
         }
+        None => {
+            let Some(upstream) = send_udp(
+                pass,
+                virt.next_upstream,
+                payload,
+                virt.bind,
+                virt.connect_timeout,
+                &mut attempts,
+            )
+            .await
+            else {
+                let mut outcome = UdpOutcome::new(502, received);
+                outcome.vars = Some(variables);
+                outcome.logs = Some(virt.access_logs.clone());
+                outcome.attempts = attempts;
+                return outcome;
+            };
+            let upstream_addr = attempts
+                .last()
+                .map(|attempt| attempt.addr.clone())
+                .unwrap_or_default();
+            UdpBinding {
+                socket: upstream,
+                client_datagrams: 0,
+                last_activity: tokio::time::Instant::now(),
+                upstream: upstream_addr,
+            }
+        }
     };
-    let delivered = socket.send_to(&reply[..n], peer).await.is_ok();
-    let mut outcome = UdpOutcome::new(200, received);
-    outcome.rate_tx = bytes_tx;
-    outcome.log_bytes_sent = if delivered { n as u64 } else { 0 };
-    outcome.rate_rx = outcome.log_bytes_sent;
+    binding.client_datagrams = binding.client_datagrams.saturating_add(1);
+    let bytes_tx = payload.len() as u64;
     if let Some(attempt) = attempts.last_mut() {
         attempt.bytes_sent = bytes_tx;
-        attempt.bytes_received = n as u64;
+    }
+
+    let replies = match virt.proxy_responses {
+        Some(0) => 0,
+        Some(limit) => limit,
+        None => 1,
+    };
+    // Some(0): ответ не ждём, сессию закрываем сразу после успешной отправки.
+    if virt.proxy_responses == Some(0) {
+        let mut outcome = UdpOutcome::new(200, received);
+        outcome.rate_tx = bytes_tx;
+        outcome.vars = Some(variables);
+        outcome.logs = Some(virt.access_logs.clone());
+        outcome.attempts = attempts;
+        return outcome;
+    }
+
+    let mut reply = vec![0u8; MAX_DATAGRAM];
+    let mut delivered_bytes = 0u64;
+    let mut upstream_bytes = 0u64;
+    let mut forwarded = 0u32;
+    'replies: for _ in 0..replies {
+        let n = tokio::select! {
+            () = shutdown.cancelled() => {
+                let mut outcome = UdpOutcome::new(200, received);
+                outcome.rate_tx = bytes_tx;
+                outcome.rate_rx = delivered_bytes;
+                outcome.log_bytes_sent = delivered_bytes;
+                if let Some(attempt) = attempts.last_mut() {
+                    attempt.bytes_received = upstream_bytes;
+                }
+                outcome.vars = Some(variables);
+                outcome.logs = Some(virt.access_logs.clone());
+                outcome.attempts = attempts;
+                return outcome;
+            }
+            result = limited(virt.session_timeout, binding.socket.recv(&mut reply)) => {
+                match result {
+                    Ok(Ok(n)) if n < reply.len() => n,
+                    _ => {
+                        // Таймаут, ошибка или датаграмма на весь буфер.
+                        // При одном ожидаемом ответе (директива опущена) это 502
+                        // и сокет не сохраняется. При proxy_responses N>0
+                        // останавливаем чтение и решаем статус по числу
+                        // уже доставленных ответов.
+                        if virt.proxy_responses.is_none() || forwarded == 0 {
+                            let mut outcome = UdpOutcome::new(502, received);
+                            outcome.rate_tx = bytes_tx;
+                            outcome.rate_rx = delivered_bytes;
+                            outcome.log_bytes_sent = delivered_bytes;
+                            if let Some(attempt) = attempts.last_mut() {
+                                attempt.bytes_received = upstream_bytes;
+                            }
+                            outcome.vars = Some(variables);
+                            outcome.logs = Some(virt.access_logs.clone());
+                            outcome.attempts = attempts;
+                            return outcome;
+                        }
+                        break 'replies;
+                    }
+                }
+            }
+        };
+        upstream_bytes = upstream_bytes.saturating_add(n as u64);
+        let delivered = socket.send_to(&reply[..n], peer).await.is_ok();
+        if virt.proxy_responses.is_none() {
+            let sent = if delivered { n as u64 } else { 0 };
+            let mut outcome = UdpOutcome::new(200, received);
+            outcome.rate_tx = bytes_tx;
+            outcome.log_bytes_sent = sent;
+            outcome.rate_rx = sent;
+            if let Some(attempt) = attempts.last_mut() {
+                attempt.bytes_received = n as u64;
+            }
+            outcome.vars = Some(variables);
+            outcome.logs = Some(virt.access_logs.clone());
+            outcome.attempts = attempts;
+            let keep = virt.proxy_requests == 0 || binding.client_datagrams < virt.proxy_requests;
+            if keep {
+                binding.last_activity = tokio::time::Instant::now();
+                bindings.insert(peer, binding);
+            }
+            return outcome;
+        }
+        if delivered {
+            delivered_bytes = delivered_bytes.saturating_add(n as u64);
+            forwarded = forwarded.saturating_add(1);
+        }
+    }
+    // proxy_responses Some(n), n > 0: сокет всегда закрывается.
+    let status = if forwarded == 0 { 502 } else { 200 };
+    let mut outcome = UdpOutcome::new(status, received);
+    outcome.rate_tx = bytes_tx;
+    outcome.rate_rx = delivered_bytes;
+    outcome.log_bytes_sent = delivered_bytes;
+    if let Some(attempt) = attempts.last_mut() {
+        attempt.bytes_received = upstream_bytes;
     }
     outcome.vars = Some(variables);
     outcome.logs = Some(virt.access_logs.clone());

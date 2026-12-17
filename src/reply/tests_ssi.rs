@@ -131,6 +131,55 @@ async fn regex_if_binds_numeric_and_named_captures_and_keeps_them_on_miss() {
 }
 
 #[tokio::test]
+async fn if_and_or_are_left_associative_and_short_circuit() {
+    let page = concat!(
+        "<!--# set var=a value=yes -->",
+        "<!--# set var=b value=\"\" -->",
+        "<!--# set var=c value=yes -->",
+        r#"<!--# if expr="$a && $c" -->and-yes<!--# else -->and-no<!--# endif -->|"#,
+        r#"<!--# if expr="$a && $b" -->and-yes<!--# else -->and-no<!--# endif -->|"#,
+        r#"<!--# if expr="$a || $b" -->or-yes<!--# else -->or-no<!--# endif -->|"#,
+        r#"<!--# if expr="$b || $missing" -->or-yes<!--# else -->or-no<!--# endif -->|"#,
+        // (true || false) && false = false. Higher precedence for && would be true.
+        r#"<!--# if expr="$a || $b && $missing" -->assoc-show<!--# else -->assoc-skip<!--# endif -->|"#,
+        // (false && false) || true = true.
+        r#"<!--# if expr="$b && $missing || $c" -->assoc-show<!--# else -->assoc-skip<!--# endif -->|"#,
+        r#"<!--# if expr="$a  &&  $c" -->spaced<!--# else -->no<!--# endif -->|"#,
+        r#"<!--# if expr="0 && 0" -->zero<!--# else -->no<!--# endif -->|"#,
+        "<!--# set var=path value=api/v9/ -->",
+        r#"<!--# if expr='$path = /^api[/]v([0-9]+)[/]/' -->primed-<!--# echo var=1 --><!--# endif -->|"#,
+        "<!--# set var=path value=api/v3/ -->",
+        // Left is false, so the regex that would capture 3 must not run.
+        r#"<!--# if expr='$b && $path = /^api[/]v([0-9]+)[/]/' -->updated<!--# else -->kept-<!--# echo var=1 --><!--# endif -->|"#,
+        // Left is true, so the right regex is skipped and the capture stays 9.
+        r#"<!--# if expr='$a || $path = /^api[/]v([0-9]+)[/]/' -->still-<!--# echo var=1 --><!--# endif -->|"#,
+        // Left is false, so || does evaluate the regex and installs 3.
+        r#"<!--# if expr='$b || $path = /^api[/]v([0-9]+)[/]/' -->now-<!--# echo var=1 --><!--# endif -->|"#,
+        // Invalid regex on the right of a false && is not compiled.
+        r#"<!--# if expr="$b && $path = /[/" -->bad<!--# else -->skip-bad<!--# endif -->|"#,
+        "<!--# set var=sig value=a&&b -->",
+        r#"<!--# if expr="$a && $sig = /a&&b/" -->regex-and<!--# else -->no<!--# endif -->|"#,
+        r#"<!--# set var=q value='"a&&b"' -->"#,
+        r#"<!--# if expr='$q = "a&&b"' -->quoted<!--# else -->no<!--# endif -->|"#,
+        r#"<!--# if expr="$b && $a" -->no<!--# elif expr="$b || $a" -->elif-or<!--# else -->no<!--# endif -->|"#,
+        r#"<!--# config errmsg="<ERR>" -->"#,
+        r#"<!--# if expr="$a & $c" -->never<!--# endif -->|"#,
+        r#"<!--# if expr="$a &&" -->never<!--# endif -->|"#,
+        r#"<!--# if expr="&& $a" -->never<!--# endif -->|"#,
+        r#"<!--# if expr="$a && && $c" -->never<!--# endif -->"#,
+    );
+    let (out, _) = render(page).await;
+    assert_eq!(
+        out,
+        concat!(
+            "and-yes|and-no|or-yes|or-no|assoc-skip|assoc-show|spaced|zero|",
+            "primed-9|kept-9|still-9|now-3|skip-bad|regex-and|quoted|elif-or|",
+            "<ERR>|<ERR>|<ERR>|<ERR>"
+        )
+    );
+}
+
+#[tokio::test]
 async fn nested_if_elif_else_do_not_leak_from_hidden_branches() {
     let page = concat!(
         "<!--# set var=outer value=yes -->",

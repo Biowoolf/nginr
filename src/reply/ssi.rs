@@ -12,11 +12,14 @@
 //!   request variable context; `$uri`, `$args`, `$http_*` and friends therefore
 //!   remain unknown and expand to an empty string.
 //! * `if` uses nginx SSI's operators: bare truthiness, `=`/`!=`, and `/regex/`
-//!   right-hand sides. There is no `~`, `&&`, `||` or arithmetic. Regex uses
-//!   Rust's linear-time `regex` crate (no look-around/backreferences), with
-//!   bounded compiled-program size. Named captures and `$0`..`$9` are bound.
-//!   Text operands are verbatim after variable expansion, so use
-//!   `expr="$name = Bob"` (nginx does not strip quotes inside `expr`).
+//!   right-hand sides, combined with `&&` and `||`. Those two operators have
+//!   the same precedence, associate left to right, and short-circuit (a skipped
+//!   atom is not expanded and a skipped regex installs no captures). There is
+//!   still no `~` operator and no arithmetic. Regex uses Rust's linear-time
+//!   `regex` crate (no look-around/backreferences), with bounded compiled-program
+//!   size. Named captures and `$0`..`$9` are bound. Text operands are verbatim
+//!   after variable expansion, so use `expr="$name = Bob"` (nginx does not strip
+//!   quotes inside `expr`).
 //! * Nested `if` is supported with an explicit depth bound (nginx's SSI module
 //!   rejects nesting). Elif/else matching is frame-based.
 //! * `echo` defaults to HTML entity encoding (`<`, `>`, `&`, `"`), supports
@@ -135,6 +138,14 @@ enum SsiError {
 }
 
 type SsiResult<T> = Result<T, SsiError>;
+
+/// Boolean combinators in an `if`/`elif` expression. Same precedence,
+/// left-associative: `a || b && c` is `(a || b) && c`.
+#[derive(Clone, Copy)]
+enum BoolOp {
+    And,
+    Or,
+}
 
 enum SsiInclude {
     Miss {
@@ -941,11 +952,37 @@ impl SsiRuntime {
         }
     }
 
-    /// nginx SSI expression subset, evaluated left to right:
-    /// `left`, `left = right`, `left != right`, with `/.../` making the right
-    /// operand a regex. There is no precedence problem because there are no
-    /// boolean or arithmetic operators to combine.
+    /// nginx SSI expression subset. Atoms are `left`, `left = right`, and
+    /// `left != right`, with `/.../` making the right operand a regex. Atoms
+    /// combine with `&&` and `||` at equal precedence, left-associative, and
+    /// short-circuit left to right. `~` and arithmetic are intentionally absent.
     fn eval_condition(&mut self, expr: &str) -> SsiResult<bool> {
+        let terms = split_bool_expr(expr)?;
+        let mut terms = terms.into_iter();
+        let Some((None, first)) = terms.next() else {
+            return Err(SsiError::Invalid);
+        };
+        let mut result = self.eval_atom(first)?;
+        for (op, atom) in terms {
+            let Some(op) = op else {
+                return Err(SsiError::Invalid);
+            };
+            let skip = match op {
+                BoolOp::And => !result,
+                BoolOp::Or => result,
+            };
+            if skip {
+                continue;
+            }
+            result = self.eval_atom(atom)?;
+        }
+        Ok(result)
+    }
+
+    /// One comparison atom. Left operand is lowercased before expansion; the
+    /// right operand is not. Truth is a non-empty string. Regex captures are
+    /// installed only when the pattern matches.
+    fn eval_atom(&mut self, expr: &str) -> SsiResult<bool> {
         let bytes = expr.as_bytes();
         let len = bytes.len();
         let mut pos = 0usize;
@@ -1016,6 +1053,88 @@ impl SsiRuntime {
         };
         Ok(matched != negative)
     }
+}
+
+/// Split `&&` / `||` only outside quotes and `/regex/` spans. A `/` starts a
+/// regex span that ends at the next unescaped `/`. `"` and `'` toggle quotes.
+/// A one-character `&` or `|` is not an operator and stays inside the atom.
+/// An operator with an empty side is invalid.
+fn split_bool_expr(expr: &str) -> SsiResult<Vec<(Option<BoolOp>, &str)>> {
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut terms: Vec<(Option<BoolOp>, &str)> = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut in_regex = false;
+    let mut pending: Option<BoolOp> = None;
+    let mut found = false;
+
+    while index < len {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if in_regex {
+            if byte == b'\\' && index + 1 < len && bytes[index + 1] == b'/' {
+                index += 2;
+                continue;
+            }
+            if byte == b'/' {
+                in_regex = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'/' {
+            in_regex = true;
+            index += 1;
+            continue;
+        }
+        let op = if byte == b'&' && index + 1 < len && bytes[index + 1] == b'&' {
+            Some(BoolOp::And)
+        } else if byte == b'|' && index + 1 < len && bytes[index + 1] == b'|' {
+            Some(BoolOp::Or)
+        } else {
+            None
+        };
+        let Some(op) = op else {
+            index += 1;
+            continue;
+        };
+        let mut end = index;
+        while end > start && bytes[end - 1] == b' ' {
+            end -= 1;
+        }
+        if end == start {
+            return Err(SsiError::Invalid);
+        }
+        terms.push((pending, &expr[start..end]));
+        pending = Some(op);
+        found = true;
+        index += 2;
+        while index < len && bytes[index] == b' ' {
+            index += 1;
+        }
+        start = index;
+    }
+    if !found {
+        return Ok(vec![(None, expr)]);
+    }
+    if start >= len {
+        return Err(SsiError::Invalid);
+    }
+    terms.push((pending, &expr[start..]));
+    Ok(terms)
 }
 
 fn params_empty(rest: &str) -> bool {

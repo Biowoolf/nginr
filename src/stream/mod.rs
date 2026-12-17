@@ -92,6 +92,12 @@ pub struct Virt {
     /// `proxy_half_close on` (default off): shut down only the write side
     /// after EOF and keep forwarding the other direction until it also ends.
     pub half_close: bool,
+    /// `proxy_requests`: сколько клиентских UDP-датаграмм держит один сокет
+    /// апстрима. `0` (директива опущена или задана нулём) — без лимита.
+    pub proxy_requests: u32,
+    /// `proxy_responses`: `None` — ровно один ответ; `Some(n)` — не больше n
+    /// датаграмм ответа (`Some(0)` — не читать ответ).
+    pub proxy_responses: Option<u32>,
     pub access: Access,
     /// Клиентский TLS-профиль для `proxy_ssl on`. Строится один раз при
     /// загрузке конфига и делится между соединениями (включая resumption).

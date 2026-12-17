@@ -1708,7 +1708,7 @@ fn parse_http(
             Stmt::Block {
                 name, args, body, ..
             } if name == "split_clients" => {
-                let split = parse_split(args, body, &placed, &known)?;
+                let split = parse_split(args, body, &placed, &known, VarScope::Http)?;
                 claim_var(&mut owners, &split.dest, "split", &placed)?;
                 http_vars.splits.push(split);
             }
@@ -10685,6 +10685,12 @@ struct StreamDraft {
     /// `proxy_half_close` (по умолчанию off).
     half_close: Option<bool>,
     half_close_here: bool,
+    /// `proxy_requests`: `None` — директива не задана (на Virt это 0).
+    proxy_requests: Option<u32>,
+    proxy_requests_here: bool,
+    /// `proxy_responses`: `None` — не задана и остаётся `None` на Virt.
+    proxy_responses: Option<u32>,
+    proxy_responses_here: bool,
     access: AccessDraft,
     /// Серверные `ssl_*` для `listen ... ssl`; локальные значения server
     /// перекрывают унаследованные из stream по каждой директиве отдельно.
@@ -10767,6 +10773,10 @@ fn fresh_stream() -> StreamDraft {
         download_rate_here: false,
         half_close: None,
         half_close_here: false,
+        proxy_requests: None,
+        proxy_requests_here: false,
+        proxy_responses: None,
+        proxy_responses_here: false,
         access: fresh_access(),
         ssl: SslDraft::default(),
         ssl_explicit: false,
@@ -10792,6 +10802,8 @@ fn child_stream(parent: &StreamDraft) -> StreamDraft {
     child.upload_rate_here = false;
     child.download_rate_here = false;
     child.half_close_here = false;
+    child.proxy_requests_here = false;
+    child.proxy_responses_here = false;
     child.access = child_access(&parent.access);
     child.ssl = SslDraft::default();
     child.ssl_explicit = false;
@@ -10817,6 +10829,8 @@ fn is_stream_directive(name: &str) -> bool {
             | "proxy_upload_rate"
             | "proxy_download_rate"
             | "proxy_half_close"
+            | "proxy_requests"
+            | "proxy_responses"
     ) || (is_ssl_directive(name) && name != "ssl_conf_command")
         || stream_unready(name)
 }
@@ -10860,8 +10874,6 @@ fn stream_unready(name: &str) -> bool {
             "proxy_bind_dynamic"
                 | "proxy_protocol"
                 | "proxy_session_drop"
-                | "proxy_responses"
-                | "proxy_requests"
                 | "resolver"
                 | "resolver_timeout"
                 | "geoip_country"
@@ -10987,6 +10999,20 @@ fn apply_stream(
             &mut draft.half_close,
             &mut draft.half_close_here,
             on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
+        "proxy_requests" => set_once(
+            &mut draft.proxy_requests,
+            &mut draft.proxy_requests_here,
+            one_u32(args, placed)?,
+            placed,
+            name,
+        ),
+        "proxy_responses" => set_once(
+            &mut draft.proxy_responses,
+            &mut draft.proxy_responses_here,
+            one_u32(args, placed)?,
             placed,
             name,
         ),
@@ -11205,6 +11231,8 @@ fn stream_setting(name: &str) -> bool {
             | "proxy_upload_rate"
             | "proxy_download_rate"
             | "proxy_half_close"
+            | "proxy_requests"
+            | "proxy_responses"
     ) || is_ssl_directive(name)
         || stream_proxy_tls_directive(name)
 }
@@ -11228,9 +11256,9 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
     let mut draft = fresh_stream();
     let mut zones = Zones::default();
     let mut upstreams = BTreeMap::new();
-    // Как и в HTTP: имена всех map/geo/set известны заранее (ленивое
-    // вычисление допускает ссылки на объявления ниже), а владение именем
-    // проверяется при разборе каждого объявления.
+    // Как и в HTTP: имена всех map/geo/split_clients/set известны заранее
+    // (ленивое вычисление допускает ссылки на объявления ниже), а владение
+    // именем проверяется при разборе каждого объявления.
     let mut known = HashSet::new();
     collect_var_names(body, &mut known);
     let mut owners: HashMap<String, &'static str> = HashMap::new();
@@ -11322,6 +11350,19 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
                 }
                 claim_var(&mut owners, &geo.dest, "geo", &placed)?;
                 catalog.geos.push(geo);
+            }
+            Stmt::Block {
+                name, args, body, ..
+            } if name == "split_clients" => {
+                let split = parse_split(args, body, &placed, &known, VarScope::Stream)?;
+                if vars::is_stream_builtin(&split.dest) {
+                    return Err(placed.invalid(format!(
+                        "split_clients: встроенная переменная {} повторяется",
+                        split.dest
+                    )));
+                }
+                claim_var(&mut owners, &split.dest, "split", &placed)?;
+                catalog.splits.push(split);
             }
             Stmt::Block { name, .. } if name == "server" => {}
             other => return Err(reject(other)),
@@ -11509,6 +11550,8 @@ fn parse_stream_server(
         upload_rate: draft.upload_rate.unwrap_or(0),
         download_rate: draft.download_rate.unwrap_or(0),
         half_close: draft.half_close.unwrap_or(false),
+        proxy_requests: draft.proxy_requests.unwrap_or(0),
+        proxy_responses: draft.proxy_responses,
         access: stream_gate(&draft.access, zones, server_at)?,
         proxy_tls,
         handshake_timeout: draft
@@ -15579,6 +15622,7 @@ fn parse_split(
     body: &[Stmt],
     placed: &Placed,
     known: &HashSet<String>,
+    scope: VarScope,
 ) -> Result<Split, ConfigError> {
     let [key, dest] = args else {
         return Err(placed.invalid("split_clients: строка и переменная"));
@@ -15586,7 +15630,8 @@ fn parse_split(
     if key.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
         return Err(placed.invalid("split_clients: перевод строки"));
     }
-    let key = vars::parse_template(key, false, known)
+    let key = scope
+        .parse_template(key, false, known)
         .map_err(|err| placed.invalid(format!("split_clients: {err}")))?;
     let dest = dest_var(dest, placed)?;
     let mut arms = Vec::new();
@@ -15600,7 +15645,7 @@ fn parse_split(
         if starred {
             return Err(placed.invalid("split_clients: *"));
         }
-        let value = plain_value(args, &placed, known, "split_clients", VarScope::Http)?;
+        let value = plain_value(args, &placed, known, "split_clients", scope)?;
         if name == "*" {
             starred = true;
             arms.push(SplitArm { share: None, value });

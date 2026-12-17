@@ -289,6 +289,135 @@ async fn udp_datagram_comes_back() {
     echo.shutdown().await;
 }
 
+async fn udp_upstream() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").await.unwrap()
+}
+
+async fn recv_one(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut buf = [0u8; 2048];
+    let (n, peer) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    (buf[..n].to_vec(), peer)
+}
+
+#[tokio::test]
+async fn udp_proxy_requests_zero_reuses_upstream_port() {
+    let upstream = udp_upstream().await;
+    let up = upstream.local_addr().unwrap();
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_requests 0; proxy_timeout 2s; proxy_pass {up}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"first", running.addr).await.unwrap();
+    let (payload, peer1) = recv_one(&upstream).await;
+    assert_eq!(payload, b"first");
+    upstream.send_to(&payload, peer1).await.unwrap();
+    let (got, _) = recv_one(&client).await;
+    assert_eq!(got, b"first");
+
+    client.send_to(b"second", running.addr).await.unwrap();
+    let (payload, peer2) = recv_one(&upstream).await;
+    assert_eq!(payload, b"second");
+    assert_eq!(peer1.port(), peer2.port());
+    upstream.send_to(&payload, peer2).await.unwrap();
+    let (got, _) = recv_one(&client).await;
+    assert_eq!(got, b"second");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn udp_proxy_requests_one_opens_a_new_port() {
+    let upstream = udp_upstream().await;
+    let up = upstream.local_addr().unwrap();
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_requests 1; proxy_timeout 2s; proxy_pass {up}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"one", running.addr).await.unwrap();
+    let (payload, peer1) = recv_one(&upstream).await;
+    assert_eq!(payload, b"one");
+    upstream.send_to(&payload, peer1).await.unwrap();
+    let (got, _) = recv_one(&client).await;
+    assert_eq!(got, b"one");
+
+    client.send_to(b"two", running.addr).await.unwrap();
+    let (payload, peer2) = recv_one(&upstream).await;
+    assert_eq!(payload, b"two");
+    assert_ne!(peer1.port(), peer2.port());
+    upstream.send_to(&payload, peer2).await.unwrap();
+    let (got, _) = recv_one(&client).await;
+    assert_eq!(got, b"two");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn udp_proxy_responses_zero_does_not_wait() {
+    let upstream = udp_upstream().await;
+    let up = upstream.local_addr().unwrap();
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_responses 0; proxy_timeout 5s; proxy_pass {up}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"drop", running.addr).await.unwrap();
+    let (payload, _) = recv_one(&upstream).await;
+    assert_eq!(payload, b"drop");
+    let started = Instant::now();
+    let mut buf = [0u8; 64];
+    let waited = timeout(Duration::from_millis(1500), client.recv_from(&mut buf)).await;
+    assert!(waited.is_err(), "ответа быть не должно");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn udp_proxy_responses_two_forwards_both() {
+    let upstream = udp_upstream().await;
+    let up = upstream.local_addr().unwrap();
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_responses 2; proxy_timeout 2s; proxy_pass {up}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"ask", running.addr).await.unwrap();
+    let (payload, peer) = recv_one(&upstream).await;
+    assert_eq!(payload, b"ask");
+    upstream.send_to(b"one", peer).await.unwrap();
+    upstream.send_to(b"two", peer).await.unwrap();
+    let (first, _) = recv_one(&client).await;
+    let (second, _) = recv_one(&client).await;
+    assert_eq!(first, b"one");
+    assert_eq!(second, b"two");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn udp_proxy_responses_two_drops_session_after_partial_reply() {
+    let upstream = udp_upstream().await;
+    let up = upstream.local_addr().unwrap();
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_responses 2; proxy_timeout 300ms; proxy_pass {up}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"ask", running.addr).await.unwrap();
+    let (payload, peer1) = recv_one(&upstream).await;
+    assert_eq!(payload, b"ask");
+    upstream.send_to(b"only", peer1).await.unwrap();
+    let (got, _) = recv_one(&client).await;
+    assert_eq!(got, b"only");
+
+    client.send_to(b"next", running.addr).await.unwrap();
+    let (payload, peer2) = recv_one(&upstream).await;
+    assert_eq!(payload, b"next");
+    assert_ne!(peer1.port(), peer2.port());
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn accept_then_close_ends_client() {
     let upstream = Echo::tcp(false).await;
@@ -442,10 +571,79 @@ async fn unix_listen_and_proxy_pass_forward_bytes() {
 #[test]
 fn unready_directive_fails_load() {
     let err = load_err(&stream_conf(
-        "server { listen 127.0.0.1:9; proxy_responses 1; proxy_pass 127.0.0.1:9; }\n",
+        "server { listen 127.0.0.1:9; geoip_country /tmp/GeoIP.dat; proxy_pass 127.0.0.1:9; }\n",
     ));
-    assert!(err.contains("proxy_responses"), "{err}");
+    assert!(err.contains("geoip_country"), "{err}");
     assert!(err.contains("ещё не принимается"), "{err}");
+}
+
+#[test]
+fn proxy_requests_and_responses_defaults_and_values() {
+    let omitted = load_config(&stream_conf(
+        "server { listen 127.0.0.1:19401; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    let omitted = stream_virt_on(&omitted, 19401);
+    assert_eq!(omitted.proxy_requests, 0);
+    assert_eq!(omitted.proxy_responses, None);
+
+    let set = load_config(&stream_conf(
+        "server { listen 127.0.0.1:19402; proxy_requests 2; proxy_responses 0; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    let set = stream_virt_on(&set, 19402);
+    assert_eq!(set.proxy_requests, 2);
+    assert_eq!(set.proxy_responses, Some(0));
+}
+
+#[test]
+fn proxy_requests_and_responses_inherit_and_override() {
+    let config = load_config(&stream_conf(
+        "proxy_requests 2;\n\
+         proxy_responses 3;\n\
+         server { listen 127.0.0.1:19403; proxy_pass 127.0.0.1:9; }\n\
+         server { listen 127.0.0.1:19404; proxy_requests 1; proxy_responses 4; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    let inherited = stream_virt_on(&config, 19403);
+    assert_eq!(inherited.proxy_requests, 2);
+    assert_eq!(inherited.proxy_responses, Some(3));
+    let replaced = stream_virt_on(&config, 19404);
+    assert_eq!(replaced.proxy_requests, 1);
+    assert_eq!(replaced.proxy_responses, Some(4));
+}
+
+#[test]
+fn proxy_requests_and_responses_reject_duplicates_and_bad_numbers() {
+    let err = load_err(&stream_conf(
+        "server { listen 127.0.0.1:9; proxy_requests 1; proxy_requests 2; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(err.contains("повторяется"), "{err}");
+    let err = load_err(&stream_conf(
+        "server { listen 127.0.0.1:9; proxy_responses 1; proxy_responses 2; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(err.contains("повторяется"), "{err}");
+    for (directive, needle) in [
+        ("proxy_requests -1;", "не число"),
+        ("proxy_requests 1k;", "не число"),
+        ("proxy_requests;", "нужен один аргумент"),
+        ("proxy_responses -1;", "не число"),
+    ] {
+        let err = load_err(&stream_conf(&format!(
+            "server {{ listen 127.0.0.1:9; {directive} proxy_pass 127.0.0.1:9; }}\n"
+        )));
+        assert!(err.contains(needle), "{directive}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn tcp_proxy_requests_and_responses_still_proxy() {
+    let echo = Echo::tcp(true).await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_requests 1; proxy_responses 1; proxy_pass {}; }}",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    roundtrip(running.addr, b"tcp-ignores-datagram-limits").await;
+    running.stop().await;
+    echo.shutdown().await;
 }
 
 #[test]
@@ -2041,6 +2239,88 @@ fn stream_map_geo_set_parser_accepts_chains_and_rejects_conflicts() {
         let err = load_err(&stream_conf(body));
         assert!(err.contains(needle), "{body}: {err}");
     }
+}
+
+#[test]
+fn stream_split_clients_accepts_stream_names_and_rejects_conflicts() {
+    let ok = stream_conf(
+        r#"
+        map $remote_addr $zone { default miss; 127.0.0.1 loop; }
+        split_clients "$remote_addr$tag" $bucket {
+            50% $zone;
+            * rest;
+        }
+        server {
+            listen 127.0.0.1:9;
+            set $tag x;
+            return $bucket;
+        }
+        "#,
+    );
+    assert!(load_err(&ok).is_empty(), "{}", load_err(&ok));
+
+    for bad in [
+        "split_clients $uri $bucket { 50% a; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "split_clients $host $bucket { 50% a; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "split_clients $remote_addr $bucket { 50% $uri; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "split_clients $remote_addr $bucket { 50% $host; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "map $remote_addr $dupe { default a; }\nsplit_clients $remote_addr $dupe { 50% a; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "geo $remote_addr $dupe { default a; }\nsplit_clients $remote_addr $dupe { 50% a; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "split_clients $remote_addr $dupe { 50% a; * b; }\nserver { listen 127.0.0.1:9; set $dupe b; return ok; }",
+        "split_clients $remote_addr $remote_addr { 50% a; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "split_clients $remote_addr $bucket { 0% a; }\nserver { listen 127.0.0.1:9; return ok; }",
+        "server { listen 127.0.0.1:9; split_clients $remote_addr $bucket { 50% a; * b; } return ok; }",
+    ] {
+        let err = load_err(&stream_conf(bad));
+        assert!(!err.is_empty(), "accepted: {bad}");
+    }
+    let builtin = load_err(&stream_conf(
+        "split_clients $remote_addr $server_port { 50% a; * b; }\nserver { listen 127.0.0.1:9; return ok; }",
+    ));
+    assert!(
+        builtin.contains("встроенная переменная server_port"),
+        "{builtin}"
+    );
+}
+
+#[test]
+fn stream_split_clients_selects_stable_arms_from_remote_addr() {
+    use super::variables::StreamVars;
+
+    // crc32("127.0.0.1") % 10000 == 3832 попадает в 50%,
+    // crc32("8.8.8.8") % 10000 == 7869 остаётся на `*`.
+    let conf = stream_conf(
+        r#"
+        map $remote_addr $zone { default miss; 127.0.0.1 loop; }
+        split_clients $remote_addr $bucket {
+            50% $zone;
+            * rest;
+        }
+        server { listen 127.0.0.1:9; return $bucket; }
+        "#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, conf).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let virt = &config.stream.specs[0].seats[0].virt;
+    let split = &virt.var_catalog.splits[0];
+    let low = crate::vars::select_split(split, "127.0.0.1");
+    let high = crate::vars::select_split(split, "8.8.8.8");
+    assert_eq!(crate::vars::select_split(split, "127.0.0.1"), low);
+    assert_eq!(crate::vars::select_split(split, "8.8.8.8"), high);
+    assert_ne!(low, high);
+    assert_eq!(high.unwrap().as_static(), Some("rest"));
+
+    let loopback = return_context("127.0.0.1:40000".parse().unwrap(), None);
+    let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &loopback);
+    assert_eq!(vars.get("bucket"), "loop");
+    assert_eq!(vars.get("bucket"), "loop");
+
+    let other = return_context("8.8.8.8:40000".parse().unwrap(), None);
+    let mut vars = StreamVars::new(Arc::clone(&virt.var_catalog), &other);
+    assert_eq!(vars.get("bucket"), "rest");
+    assert_eq!(vars.get("bucket"), "rest");
 }
 
 /// Отправить TLS ClientHello с заданным SNI, дочитать локальный ответ и

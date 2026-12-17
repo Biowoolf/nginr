@@ -1,8 +1,8 @@
-//! Переменные stream-сессии: каталог `map`/`geo` уровня `stream`, runtime
-//! `set` из ngx_stream_rewrite_module, встроенные переменные соединения и
-//! финальные величины access-лога (статус, байты, upstream, время). Матчеры
-//! `map`/`geo` общие с HTTP (`crate::vars`), но каталог переменных — только
-//! stream; HTTP-имена здесь недоступны.
+//! Переменные stream-сессии: каталог `map`/`geo`/`split_clients` уровня
+//! `stream`, runtime `set` из ngx_stream_rewrite_module, встроенные переменные
+//! соединения и финальные величины access-лога (статус, байты, upstream,
+//! время). Матчеры общие с HTTP (`crate::vars`), но каталог переменных —
+//! только stream; HTTP-имена здесь недоступны.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::AccessLogSink;
-use crate::vars::{self, Geo, LogEscape, Map, Template};
+use crate::vars::{self, Geo, LogEscape, Map, Split, Template};
 
 use super::reply::ReturnContext;
 use super::route::select_seat;
@@ -18,12 +18,14 @@ use super::{Meta, Pass};
 
 const MAX_DEPTH: usize = 8;
 
-/// Определения `map`/`geo`, общие для всех stream-серверов. В каталог
-/// попадают только определения из блока `stream`; HTTP-каталог не смешивается.
+/// Определения `map`/`geo`/`split_clients`, общие для всех stream-серверов.
+/// В каталог попадают только определения из блока `stream`; HTTP-каталог
+/// не смешивается.
 #[derive(Debug, Clone, Default)]
 pub struct StreamVarsCatalog {
     pub maps: Vec<Map>,
     pub geos: Vec<Geo>,
+    pub splits: Vec<Split>,
 }
 
 /// Один `set $name value` в server-блоке stream.
@@ -180,6 +182,14 @@ impl StreamVars {
             }
             return value;
         }
+        // Как в HTTP: `split_clients` всегда кэшируется, флага volatile нет.
+        if let Some(index) = self.catalog.splits.iter().position(|item| item.dest == name) {
+            self.stack.push(name.to_string());
+            let value = self.eval_split(index);
+            self.stack.pop();
+            self.computed.insert(name.to_string(), value.clone());
+            return value;
+        }
         self.builtin(name)
     }
 
@@ -248,6 +258,17 @@ impl StreamVars {
         let source = self.get(&geo.source);
         let value = vars::select_geo(&geo, &source);
         self.expand(value).unwrap_or_default()
+    }
+
+    fn eval_split(&mut self, index: usize) -> String {
+        // Копия описания освобождает `self` для изменяемого заимствования:
+        // ключ и значение ветки могут ссылаться на другие переменные сессии.
+        let split = self.catalog.splits[index].clone();
+        let key = self.expand(&split.key).unwrap_or_default();
+        match vars::select_split(&split, &key) {
+            Some(value) => self.expand(value).unwrap_or_default(),
+            None => String::new(),
+        }
     }
 
     fn builtin(&self, name: &str) -> String {
