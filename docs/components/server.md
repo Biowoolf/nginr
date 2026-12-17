@@ -34,6 +34,8 @@ M3a mail auth-маски: слой приёма соединений не мен
 
 M7 backend-диалог: `mail/backend.rs` после TCP/PROXY/proxy_ssl ведёт SMTP greeting/EHLO/XCLIENT/HELO-replay/AUTH PLAIN/`smtp_auth none` MAIL-RCPT, POP3 USER/PASS reauth и IMAP `<tag> LOGIN` literals с effective creds; ошибки диалога/записи → protocol internal error (SMTP `451 4.3.2`, POP3 `-ERR internal server error`, IMAP `* BAD internal server error`), auth_http/connect/TLS failures сохраняют прежние reject. Диалог ограничен `proxy_timeout` deadline + `command_timeout`, shutdown cancel, строка ≤8 КиБ, multiline ≤64 строк; credentials не логируются; XCLIENT LOGIN проверяется как безопасный токен.
 
+CACHE-04 L1 loader spawn: `server/background.rs` при `Server::serve` собирает уникальные `Arc<CacheZone>` из `config.sites` и `config.others[].sites` (HashSet по `Arc::as_ptr`), вызывает `zone.claim_loader()` (атомарный один loader на зону + постоянный `loader_started`), затем `tasks.spawn(zone.run_loader(stop))` в JoinSet с общим shutdown CancellationToken. Loader итеративно/порционно обходит tokio fs (`CacheLoader::step`), лимиты `loader_files`/`loader_threshold`, `loader_sleep` с отменой; merge-индекс, `expire_at`, hot-copy cleanup и fallback `ensure_index` — в `src/proxy/cache.rs`.
+
 ## Зависимости
 
 `config`, `http`, `tls`. Разбор кадров остаётся в hyper.

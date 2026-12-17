@@ -1,5 +1,7 @@
 use super::*;
 
+use tokio_util::sync::CancellationToken;
+
 #[derive(Debug, Clone)]
 pub struct CacheTime {
     pub codes: Vec<u16>,
@@ -41,6 +43,16 @@ const DEFAULT_CACHE_LOADER_FILES: usize = 100;
 const DEFAULT_CACHE_LOADER_SLEEP: Duration = Duration::from_millis(50);
 const DEFAULT_CACHE_LOADER_THRESHOLD: Duration = Duration::from_millis(200);
 
+/// Жёсткий потолок числа записей индекса кэша. Это замена nginx-овскому
+/// slab/watermark: метаданные nginr не входят в `keys_zone`, поэтому
+/// огромный (или подброшенный в cache-каталог) набор файлов не должен
+/// раздувать RAM без предела. Достигнув потолка, loader прекращает импорт.
+pub(super) const CACHE_INDEX_MAX_ENTRIES: usize = 1_000_000;
+
+/// Минимальная длина корректной cache-записи: заголовок `NGC1` — 16 байт.
+/// Файлы короче loader не импортирует (и ничего не удаляет).
+pub(super) const CACHE_ENTRY_MIN_LEN: u64 = 16;
+
 /// Каталог кэша. `declared` (`keys_zone`) — ленивый бюджет PAYLOAD байт
 /// горячего RAM-слоя: заранее память под него не выделяется.
 #[derive(Debug)]
@@ -75,6 +87,14 @@ pub struct CacheZone {
     /// Loader: максимальная длительность порции (`loader_threshold`).
     #[allow(dead_code)]
     pub(crate) loader_threshold: Duration,
+    /// Постоянный флаг «loader для этой зоны уже запускали». Пока он стоит,
+    /// запросный `ensure_index()` не запускает полный синхронный обход:
+    /// индекс наполняет фоновый loader (а disk-hit'ы принимаются в индекс
+    /// сами). Флаг не сбрасывается по завершении обхода.
+    pub(super) loader_started: AtomicBool,
+    /// Одноразовый guard от параллельных loader'ов: повторный `serve()` с
+    /// тем же `Arc<CacheZone>` не должен запускать второй обход.
+    pub(super) loader_running: AtomicBool,
     /// `use_temp_path`: временные файлы записи создаются в temp-каталоге
     /// (поведение nginx, включено по умолчанию), а не рядом с cache-файлом.
     /// Выставляется парсером `proxy_cache_path` до запуска сервера.
@@ -261,8 +281,14 @@ pub(super) struct UseEntry {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CachedFile {
     pub(super) len: u64,
+    /// Ключ LRU-порядка: mtime при импорте, `now` при hit/commit.
     pub(super) modified: SystemTime,
     pub(super) generation: u64,
+    /// Дедлайн `inactive`: `now + inactive` на момент импорта/hit/commit.
+    /// `None` — срок не задан (`inactive` отсутствует) либо уже не
+    /// помещается в `Instant`. Считается от момента импорта, а не от mtime
+    /// файла: старый файл на диске не должен умереть сразу после загрузки.
+    pub(super) expire_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -378,6 +404,8 @@ impl CacheZone {
             loader_files: DEFAULT_CACHE_LOADER_FILES,
             loader_sleep: DEFAULT_CACHE_LOADER_SLEEP,
             loader_threshold: DEFAULT_CACHE_LOADER_THRESHOLD,
+            loader_started: AtomicBool::new(false),
+            loader_running: AtomicBool::new(false),
             use_temp_path: AtomicBool::new(true),
             temp_dir: Mutex::new(None),
             state: Mutex::new(CacheState::default()),
@@ -2065,61 +2093,405 @@ impl Body for StoreBody {
     }
 }
 
+/// Итог импорта записи в индекс (loader/fallback-скан).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportResult {
+    /// Запись добавлена, `total` увеличен.
+    Inserted,
+    /// Путь уже был в индексе — существующая запись не тронута.
+    Present,
+    /// Достигнут `CACHE_INDEX_MAX_ENTRIES`: импорт прекращается.
+    AtCapacity,
+}
+
+/// Итог одной порции loader'а.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoaderStep {
+    /// Порция исчерпана по `loader_files`/`loader_threshold`: нужен
+    /// `loader_sleep` и сброс бюджета.
+    Paused,
+    /// Обход дерева завершён (или остановлен потолком индекса).
+    Finished,
+}
+
+/// Очередной шаг обхода дерева cache-каталога.
+pub(super) enum LoaderVisit {
+    /// Обработана очередная запись каталога (для бюджета порции).
+    Examined,
+    /// Найден канонический cache-файл, годный к импорту. Тело не читалось.
+    Candidate(LoaderCandidate),
+    /// Записей больше нет.
+    Done,
+}
+
+pub(super) struct LoaderCandidate {
+    pub(super) path: PathBuf,
+    pub(super) len: u64,
+    pub(super) modified: SystemTime,
+}
+
+struct LoaderDir {
+    entries: tokio::fs::ReadDir,
+    depth: usize,
+}
+
+/// Итеративный обход cache-каталога без следования симлинкам. Держит только
+/// стек каталогов и один открытый `ReadDir`, а не всё дерево в памяти.
+pub(super) struct CacheLoader<'a> {
+    zone: &'a CacheZone,
+    stack: Vec<(PathBuf, usize)>,
+    current: Option<LoaderDir>,
+    pub(super) imported_files: u64,
+    pub(super) imported_bytes: u64,
+    pub(super) capacity_reached: bool,
+}
+
+impl<'a> CacheLoader<'a> {
+    pub(super) fn new(zone: &'a CacheZone) -> Self {
+        Self {
+            zone,
+            stack: vec![(zone.path.clone(), 0)],
+            current: None,
+            imported_files: 0,
+            imported_bytes: 0,
+            capacity_reached: false,
+        }
+    }
+
+    /// Одна порция обхода: не больше `loader_files` файлов и не дольше
+    /// `loader_threshold`. `0` трактуется как «после первой же записи».
+    /// При исчерпании бюджета возвращает `Paused` — вызывающий спит
+    /// `loader_sleep` и зовёт `step` снова.
+    pub(super) async fn step(&mut self) -> LoaderStep {
+        let started = Instant::now();
+        let limit = self.zone.loader_files.max(1);
+        let threshold = self.zone.loader_threshold;
+        let mut files = 0usize;
+        loop {
+            match self.next().await {
+                LoaderVisit::Done => return LoaderStep::Finished,
+                LoaderVisit::Examined => {}
+                LoaderVisit::Candidate(candidate) => {
+                    files = files.saturating_add(1);
+                    match self.zone.import_index_entry(
+                        candidate.path,
+                        candidate.len,
+                        candidate.modified,
+                    ) {
+                        ImportResult::Inserted => {
+                            self.imported_files = self.imported_files.saturating_add(1);
+                            self.imported_bytes = self.imported_bytes.saturating_add(candidate.len);
+                        }
+                        ImportResult::Present => {}
+                        ImportResult::AtCapacity => {
+                            self.capacity_reached = true;
+                            return LoaderStep::Finished;
+                        }
+                    }
+                }
+            }
+            if files >= limit || started.elapsed() >= threshold {
+                return LoaderStep::Paused;
+            }
+        }
+    }
+
+    /// Следующая запись дерева. Ошибки чтения каталогов/метаданных
+    /// пропускаются (rate-limited WARN), ничего не удаляется.
+    pub(super) async fn next(&mut self) -> LoaderVisit {
+        if self.current.is_none() {
+            let Some((dir, depth)) = self.stack.pop() else {
+                return LoaderVisit::Done;
+            };
+            match tokio::fs::read_dir(&dir).await {
+                Ok(entries) => {
+                    self.current = Some(LoaderDir { entries, depth });
+                }
+                Err(err) => {
+                    loader_warn_rate_limited(&dir, &err);
+                    // Ошибка чтения каталога — пропуск; это тоже шаг
+                    // бюджета, чтобы множество недоступных каталогов не
+                    // крутило одну порцию без ограничения по времени.
+                    return LoaderVisit::Examined;
+                }
+            }
+        }
+        let depth = self
+            .current
+            .as_ref()
+            .expect("ReadDir установлен выше")
+            .depth;
+        let next = self
+            .current
+            .as_mut()
+            .expect("ReadDir установлен выше")
+            .entries
+            .next_entry()
+            .await;
+        let entry = match next {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                self.current = None;
+                return LoaderVisit::Examined;
+            }
+            Err(err) => {
+                let path = self.zone.path.clone();
+                loader_warn_rate_limited(&path, &err);
+                self.current = None;
+                return LoaderVisit::Examined;
+            }
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type().await {
+            Ok(file_type) => file_type,
+            Err(err) => {
+                loader_warn_rate_limited(&path, &err);
+                return LoaderVisit::Examined;
+            }
+        };
+        if file_type.is_dir() {
+            // Глубже levels.len() не спускаемся; каталог с именем
+            // `temp` (суффикс `/temp`) пропускаем; симлинк сюда не
+            // попадёт: file_type() не разыменовывает ссылки.
+            let is_temp = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "temp");
+            if depth < self.zone.levels.len() && !is_temp {
+                self.stack.push((path, depth + 1));
+            }
+            return LoaderVisit::Examined;
+        }
+        if !file_type.is_file() || depth != self.zone.levels.len() {
+            return LoaderVisit::Examined;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return LoaderVisit::Examined;
+        };
+        if !is_canonical_hash_name(name) {
+            return LoaderVisit::Examined;
+        }
+        // Импортируем только файл, лежащий ровно по тому пути, который
+        // для этого hash построил бы file_path(); чужие раскладки
+        // каталога игнорируем.
+        if self.zone.file_path(name).as_deref() != Some(path.as_path()) {
+            return LoaderVisit::Examined;
+        }
+        let meta = match entry.metadata().await {
+            Ok(meta) => meta,
+            Err(err) => {
+                loader_warn_rate_limited(&path, &err);
+                return LoaderVisit::Examined;
+            }
+        };
+        if !meta.is_file() || meta.len() < CACHE_ENTRY_MIN_LEN {
+            return LoaderVisit::Examined;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        LoaderVisit::Candidate(LoaderCandidate {
+            path,
+            len: meta.len(),
+            modified,
+        })
+    }
+}
+
+/// Каноническое hash-имя cache-файла: ровно 64 строчных hex-символа.
+pub(super) fn is_canonical_hash_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Rate-limited WARN для ошибок обхода: не чаще одного сообщения в 5 секунд
+/// на процесс, чтобы недоступный каталог не залил лог.
+fn loader_warn_rate_limited(path: &Path, err: &io::Error) {
+    static LAST_WARN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST_WARN_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 5_000 {
+        return;
+    }
+    if LAST_WARN_MS
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        tracing::warn!(
+            target: "cache",
+            path = %path.display(),
+            "cache loader: не удалось прочитать {}: {err}",
+            path.display()
+        );
+    }
+}
+
+/// Пауза loader'а, прерываемая отменой. `0` тоже асинхронный yield.
+async fn loader_pause(duration: Duration, shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = shutdown.cancelled() => false,
+        _ = tokio::time::sleep(duration) => true,
+    }
+}
+
 impl CacheZone {
     pub(super) async fn ensure_index(&self) {
+        // Зона с loader'ом: полный обход в запросном пути не запускаем.
+        // Постоянный флаг остаётся выставленным и после завершения обхода,
+        // иначе следующий lookup снова пошёл бы в синхронный скан.
+        if self.loader_started.load(Ordering::Acquire) {
+            return;
+        }
+        // Fallback для зон без loader (прямые юнит-тесты): ленивый скан.
         self.ready.get_or_init(|| self.scan_index()).await;
     }
 
+    /// Ленивый fallback-скан для зон, для которых loader не запускали.
+    /// Использует тот же обход и те же правила импорта, что и loader:
+    /// только канонические hash-имена на глубине `levels.len()`, только
+    /// обычные файлы, без следования симлинкам и без `/temp`. Индекс
+    /// только мержится — существующие записи не затираются.
     pub(super) async fn scan_index(&self) {
-        let mut found: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        let mut stack = vec![self.path.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-                continue;
-            };
-            loop {
-                let Ok(Some(entry)) = entries.next_entry().await else {
-                    break;
-                };
-                let file_type = match entry.file_type().await {
-                    Ok(file_type) => file_type,
-                    Err(_) => continue,
-                };
-                if file_type.is_dir() {
-                    stack.push(entry.path());
-                    continue;
+        let mut loader = CacheLoader::new(self);
+        loop {
+            match loader.next().await {
+                LoaderVisit::Done => break,
+                LoaderVisit::Examined => {}
+                LoaderVisit::Candidate(candidate) => {
+                    let _ =
+                        self.import_index_entry(candidate.path, candidate.len, candidate.modified);
                 }
-                if !entry.file_name().to_str().is_some_and(is_hash_name) {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata().await else {
-                    continue;
-                };
-                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                found.push((entry.path(), meta.len(), modified));
             }
         }
+    }
+
+    /// `now + inactive` (или `None`, если `inactive` не задан/переполнен).
+    pub(super) fn expire_deadline(&self, now: Instant) -> Option<Instant> {
+        self.inactive.and_then(|inactive| now.checked_add(inactive))
+    }
+
+    /// Проверка `inactive` для lookup. Источник истины — `expire_at` в
+    /// индексе (а не `mtime`). Дополнительно требуем, чтобы и `mtime` файла
+    /// был старше `inactive`: так внешний `touch` (старый способ отметить
+    /// обращение к файлу в тестах/утилитах) не приводит к удалению записи,
+    /// пока запоздалый lookup не обновит дедлайн в `note_disk_hit`.
+    fn entry_inactive_expired(&self, path: &Path, now: Instant, meta: &std::fs::Metadata) -> bool {
+        let Some(inactive) = self.inactive else {
+            return false;
+        };
+        let deadline_passed = lock(&self.state)
+            .entries
+            .get(path)
+            .and_then(|file| file.expire_at)
+            .is_some_and(|expire_at| now >= expire_at);
+        if !deadline_passed {
+            return false;
+        }
+        meta.modified()
+            .ok()
+            .map(|modified| modified.elapsed().unwrap_or_default() > inactive)
+            .unwrap_or(true)
+    }
+
+    /// Добавить в индекс запись, найденную loader'ом (или fallback-сканом),
+    /// не затирая уже существующую: store/hit/предыдущий импорт мог успеть
+    /// раньше. `total` растёт только вместе с реально вставленной записью,
+    /// поэтому двойного счёта нет. `modified` — mtime файла (ключ LRU),
+    /// `expire_at` — `now + inactive` от момента импорта.
+    pub(super) fn import_index_entry(
+        &self,
+        path: PathBuf,
+        len: u64,
+        modified: SystemTime,
+    ) -> ImportResult {
         let mut state = lock(&self.state);
-        state.entries.clear();
-        state.total = 0;
-        for (path, len, modified) in found {
-            state.next_generation = state.next_generation.wrapping_add(1);
-            let generation = state.next_generation;
-            if state
-                .entries
-                .insert(
-                    path,
-                    CachedFile {
-                        len,
-                        modified,
-                        generation,
-                    },
-                )
-                .is_none()
-            {
-                state.total = state.total.saturating_add(len);
+        if state.entries.contains_key(&path) {
+            return ImportResult::Present;
+        }
+        if state.entries.len() >= CACHE_INDEX_MAX_ENTRIES {
+            return ImportResult::AtCapacity;
+        }
+        let expire_at = self.expire_deadline(Instant::now());
+        state.next_generation = state.next_generation.wrapping_add(1);
+        let generation = state.next_generation;
+        state.total = state.total.saturating_add(len);
+        state.entries.insert(
+            path,
+            CachedFile {
+                len,
+                modified,
+                generation,
+                expire_at,
+            },
+        );
+        ImportResult::Inserted
+    }
+
+    /// Захватить право на единственный loader зоны. Синхронно выставляет
+    /// постоянный `loader_started` (его видит `ensure_index`), а
+    /// `loader_running` защищает от второго параллельного обхода.
+    pub(crate) fn claim_loader(&self) -> bool {
+        if self
+            .loader_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        if self.loader_started.swap(true, Ordering::AcqRel) {
+            self.loader_running.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    fn finish_loader(&self) {
+        self.loader_running.store(false, Ordering::Release);
+    }
+
+    /// Фоновый loader зоны: один порционный обход, запускается из
+    /// `server::background::spawn`. Отмена прерывает и шаг, и сон.
+    pub(crate) async fn run_loader(self: Arc<Self>, shutdown: CancellationToken) {
+        let mut loader = CacheLoader::new(&self);
+        let mut cancelled = false;
+        let mut capacity_reached = false;
+        loop {
+            if shutdown.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            match loader.step().await {
+                LoaderStep::Finished => {
+                    capacity_reached = loader.capacity_reached;
+                    break;
+                }
+                LoaderStep::Paused => {
+                    if !loader_pause(self.loader_sleep, &shutdown).await {
+                        cancelled = true;
+                        break;
+                    }
+                }
             }
         }
+        self.finish_loader();
+        if cancelled {
+            return;
+        }
+        if capacity_reached {
+            tracing::warn!(
+                target: "cache",
+                zone = %self.name,
+                limit = CACHE_INDEX_MAX_ENTRIES,
+                "cache loader: достигнут потолок записей индекса, импорт остановлен"
+            );
+        }
+        tracing::info!(
+            target: "cache",
+            "cache loader: {}: files {}, bytes {}",
+            self.name,
+            loader.imported_files,
+            loader.imported_bytes
+        );
     }
 
     pub(super) fn lookup_hot(&self, path: &Path, want_body: bool) -> Option<Found> {
@@ -2159,6 +2531,13 @@ impl CacheZone {
                 entry.body_len,
             )
         };
+        // Успешный hot-hit — это обращение к записи: продлеваем её
+        // inactive-дедлайн в индексе (LRU-ключ `modified` не трогаем,
+        // чтобы не менять прежний порядок вытеснения по max_size).
+        let expire_at = self.expire_deadline(Instant::now());
+        if let Some(file) = state.entries.get_mut(path) {
+            file.expire_at = expire_at;
+        }
         state.hot_hits = state.hot_hits.saturating_add(1);
         drop(state);
         Some(Found {
@@ -2200,12 +2579,9 @@ impl CacheZone {
                 return None;
             }
         };
-        if let Some(inactive) = self.inactive {
-            let age = meta.modified().ok()?.elapsed().unwrap_or_default();
-            if age > inactive {
-                self.discard_entry(&path, observed).await;
-                return None;
-            }
+        if self.entry_inactive_expired(&path, Instant::now(), &meta) {
+            self.discard_entry(&path, observed).await;
+            return None;
         }
         let file_len = meta.len();
         let mut reader = BufReader::new(file);
@@ -2269,7 +2645,7 @@ impl CacheZone {
         } else {
             meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
         };
-        self.note_disk_hit(&path, observed, modified, hot_seed);
+        self.note_disk_hit(&path, observed, file_len, modified, hot_seed);
         self.log_stats("disk_hit");
         Some(Found {
             fresh: now_ms() < fresh_until,
@@ -2418,26 +2794,28 @@ impl CacheZone {
     pub(super) fn reserve_store(self: &Arc<Self>, dest: &Path, size: u64) -> StoreTicket {
         let mut state = lock(&self.state);
         let mut victims = Vec::new();
-        if let Some(inactive) = self.inactive {
-            let now = SystemTime::now();
+        if self.inactive.is_some() {
+            let now = Instant::now();
             let expired: Vec<PathBuf> = state
                 .entries
                 .iter()
                 .filter(|(path, file)| {
                     path.as_path() != dest
-                        && now.duration_since(file.modified).unwrap_or_default() > inactive
+                        && file.expire_at.is_some_and(|expire_at| now >= expire_at)
                 })
                 .map(|(path, _)| path.clone())
                 .collect();
             for path in expired {
                 if let Some(old) = state.entries.remove(&path) {
                     state.total = state.total.saturating_sub(old.len);
+                    state.remove_hot(&path);
                     victims.push(path);
                 }
             }
         }
         if let Some(old) = state.entries.remove(dest) {
             state.total = state.total.saturating_sub(old.len);
+            state.remove_hot(dest);
             victims.push(dest.to_path_buf());
         }
         if let Some(max) = self.max_size {
@@ -2457,6 +2835,7 @@ impl CacheZone {
                 };
                 state.entries.remove(&path);
                 state.total = state.total.saturating_sub(len);
+                state.remove_hot(&path);
                 victims.push(path);
             }
         }
@@ -2487,6 +2866,8 @@ impl CacheZone {
         }
         if let Some(old) = state.entries.remove(path) {
             state.total = state.total.saturating_sub(old.len);
+            // Файл удалён/снят с учёта — RAM-копия тоже не должна отдаваться.
+            state.remove_hot(path);
             true
         } else {
             false
@@ -2497,34 +2878,55 @@ impl CacheZone {
         &self,
         path: &Path,
         observed: Option<u64>,
+        len: u64,
         modified: SystemTime,
         hot: Option<(u16, u64, HeaderMap, Bytes)>,
     ) {
         let mut state = lock(&self.state);
         state.disk_hits = state.disk_hits.saturating_add(1);
-        if state.entries.get(path).map(|file| file.generation) != observed {
-            return;
-        }
         let next = state.next_generation.wrapping_add(1);
-        let updated = if let Some(file) = state.entries.get_mut(path) {
-            file.modified = modified;
-            file.generation = next;
-            true
-        } else {
-            false
-        };
-        if updated {
-            state.next_generation = next;
-            if let Some((status, fresh_until, headers, body)) = hot {
-                state.insert_hot(
-                    self.declared,
+        let expire_at = self.expire_deadline(Instant::now());
+        match state.entries.get_mut(path) {
+            Some(file) => {
+                // Наблюдали конкретное поколение — обновляем только его.
+                // Если запись успели заменить/снять, не трогаем чужое.
+                if observed.is_some() && Some(file.generation) != observed {
+                    return;
+                }
+                file.modified = modified;
+                file.generation = next;
+                file.expire_at = expire_at;
+            }
+            None => {
+                // Успешный HIT файла, которого loader ещё не увидел (или
+                // индекса нет вовсе): принимаем в индекс сами, чтобы учёт
+                // и вытеснение знали о записи. Если же поколение
+                // наблюдалось и запись успела исчезнуть — не воскрешаем.
+                if observed.is_some() {
+                    return;
+                }
+                state.total = state.total.saturating_add(len);
+                state.entries.insert(
                     path.to_path_buf(),
-                    status,
-                    fresh_until,
-                    headers,
-                    body,
+                    CachedFile {
+                        len,
+                        modified,
+                        generation: next,
+                        expire_at,
+                    },
                 );
             }
+        }
+        state.next_generation = next;
+        if let Some((status, fresh_until, headers, body)) = hot {
+            state.insert_hot(
+                self.declared,
+                path.to_path_buf(),
+                status,
+                fresh_until,
+                headers,
+                body,
+            );
         }
     }
 
@@ -2610,6 +3012,7 @@ impl StoreTicket {
                 };
                 state.entries.remove(&path);
                 state.total = state.total.saturating_sub(len);
+                state.remove_hot(&path);
                 victims.push(path);
             }
         }
@@ -2623,12 +3026,14 @@ impl StoreTicket {
         state.pending = state.pending.saturating_sub(self.size);
         state.next_generation = state.next_generation.wrapping_add(1);
         let generation = state.next_generation;
+        let expire_at = self.zone.expire_deadline(Instant::now());
         if let Some(old) = state.entries.insert(
             self.path.clone(),
             CachedFile {
                 len: self.size,
                 modified,
                 generation,
+                expire_at,
             },
         ) {
             state.total = state.total.saturating_sub(old.len);
@@ -2653,6 +3058,7 @@ impl StoreTicket {
                 };
                 state.entries.remove(&path);
                 state.total = state.total.saturating_sub(len);
+                state.remove_hot(&path);
                 cleanup.push(path);
             }
         }
@@ -2675,10 +3081,6 @@ impl Drop for StoreTicket {
 }
 
 pub(super) static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn is_hash_name(name: &str) -> bool {
-    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
 
 pub(super) fn cache_hash(key: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());

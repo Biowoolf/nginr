@@ -91,4 +91,40 @@ pub(super) async fn spawn(
             crate::stream::run_udp(socket, meta, slots_udp, stop, active).await;
         });
     }
+
+    // CACHE-04 loader: по одному фоновому обходу на уникальную зону кэша.
+    // Идентичность зоны — `Arc`, а не имя: клонированный Config и несколько
+    // location/server делят один и тот же Arc<CacheZone>. Повторный serve()
+    // с тем же Arc второй loader не запускает (claim_loader()).
+    let mut seen_zones: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let sites = config.sites.iter().chain(
+        config
+            .others
+            .iter()
+            .flat_map(|endpoint| endpoint.sites.iter()),
+    );
+    for site in sites {
+        for location in &site.locations {
+            let Some(zone) = location
+                .proxy
+                .as_ref()
+                .and_then(|proxy| proxy.cache.as_ref())
+            else {
+                continue;
+            };
+            if !seen_zones.insert(Arc::as_ptr(zone) as usize) {
+                continue;
+            }
+            // `loader_started` выставляется синхронно здесь, до первого
+            // запроса: ensure_index() больше не уйдёт в полный скан.
+            if !zone.claim_loader() {
+                continue;
+            }
+            let zone = Arc::clone(zone);
+            let stop = shutdown.clone();
+            tasks.spawn(async move {
+                zone.run_loader(stop).await;
+            });
+        }
+    }
 }
