@@ -88,6 +88,10 @@
 - P2-02 charset transcoding: parser `charset NAME|off`, `source_charset NAME`, `override_charset on|off`, `charset_types` (http/server/location inherit/replace/accumulate/*, duplicate reject; `charset_map` custom tables still reject); поддержка encoding_rs 0.8.35 (UTF-8/windows-1251/KOI8-R/etc, кроме UTF-16/replacement/x-user-defined). Runtime `src/reply/charset.rs` + body wiring: Content-Type charset header filter nginx semantics (existing charset skip unless override on; charset_types default list; source==dst header-only; Content-Encoding/redirects skip; unknown/same CL only header, buffered transcoding for known CL<max_body with CL recompute), order SSI→sub_filter→charset→prefix/suffix. +23 tests_charset.rs; differences documented: no streaming transcode, builtin static text/html charset=utf-8 требует override_charset on для windows-1251, ISO-8859-1 WHATWG→windows-1252, HEAD CL не пересчитывается, charset_map/$var/UTF-16 reject.
 - P2-04 M7 HELO parity: первый backend-приветствие теперь `EHLO server_name` при `xclient || smtp_esmtp`, иначе `HELO server_name` (nginx_ref 599); xclient on всегда EHLO + replay клиентского HELO/EHLO, xclient off + клиентский HELO → HELO backend. +2 tests_m7.rs (19 total). Linux rust:1.100.1-bookworm build/clippy -D warnings exit0, полный serial 1280 lib+16bin+2auth_basic+12cli+9compat passed,0 failed,1 doctest ignored. P2-02/P2-04 остаются `[ ]`.
 
+### Build
+
+- Локальная упаковка deb/rpm (прототипы, не для публикации): в Linux-контейнере rust:1.100.1-bookworm с nFPM 2.49.2 собран релизный бинарник коммита 9a8f843, сжаты man-страницы, созданы `dist/nginr_0.1.0-1_amd64.deb` (11 815 574 байт) и `dist/nginr-0.1.0-1.x86_64.rpm` (12 152 226 байт), SHA256SUMS; метаданные/состав проверены dpkg-deb -I/-c и rpm -qip/-qlp/--configfiles. Артефакты не подписаны/не публиковались; в nfpm.yaml остались license OWNER-LICENSE-DECISION-PENDING и maintainer PLACEHOLDER до решения владельца. dist/ добавлен в .gitignore; чистые VM/systemd install smoke не выполнялись.
+
 ### Docs
 
 - Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите. (0e3112f)

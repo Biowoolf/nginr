@@ -702,3 +702,14 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 До закрытия этих пунктов D1, D2 и D3 не считать принятыми; документация и
 шаблоны выше дают воспроизводимую отправную точку, но не заменяют приёмку
 на подписанном Linux-релизе.
+
+## Локальная сборка deb/rpm 2026-12-17 (прототип, не для публикации)
+
+В контейнере `rust:1.100.1-bookworm` установлен nFPM `2.49.2`, релизный бинарник собран из коммита `9a8f84353b0559a91ddd27eb02e9f0280cb010e7` (`NGINR_VERSION=0.1.0`, `NGINR_RELEASE=1`, `NGINR_ARCH=amd64`, `SOURCE_DATE_EPOCH` из последнего коммита). Сжаты man-страницы `gzip -9n`, выполнены `nfpm package --packager deb` и `--packager rpm`.
+
+Получены и проверены `dpkg-deb -I/-c` и `rpm -qip/-qlp/--configfiles`:
+
+- `dist/nginr_0.1.0-1_amd64.deb` — 11 815 574 байт;
+- `dist/nginr-0.1.0-1.x86_64.rpm` — 12 152 226 байт.
+
+Пакеты содержат `/usr/sbin/nginr`, `/etc/nginr/nginr.conf` (conffile/`%config(noreplace)`), `/etc/nginr/conf.d`, systemd unit, sysusers/tmpfiles, man8/man5, README/user/examples. `dist/` — генерируемый каталог, добавлен в `.gitignore` и не коммитится. Пакеты **не подписаны и не публиковались**. В `nfpm.yaml` сознательно остались `maintainer: ... PLACEHOLDER` и `license: OWNER-LICENSE-DECISION-PENDING`; до выбора владельцем лицензии и реального maintainer эти артефакты — только локальные прототипы, публиковать их нельзя. Проверка установки в чистые Debian/Fedora VM с systemd и реальный RPM DB smoke не выполнялись; `rpm -qip` на файле подтверждает метаданные, но не установку.

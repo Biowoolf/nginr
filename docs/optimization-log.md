@@ -1538,6 +1538,13 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 - **M7 HELO:** backend first EHLO if xclient||smtp_esmtp else HELO (nginx_ref599); xclient on always EHLO/replay client HELO; +2 tests_m7. Docs updated known deviation removed.
 - **Проверка:** Windows cargo check all-targets clean. Docker Desktop initially unable to start → `docker desktop restart`; Linux rust:1.100.1-bookworm build/clippy -D warnings exit0, полный serial **1280 lib+16bin+2auth_basic+12cli+9compat passed,0failed**,1 doctest ignored. Windows full не запускался. Docs-sync low updated README/docs; CHANGELOG/journal lead. P2-02/P2-04 remain `[ ]`.
 
+## Итерация 95 — 2026-12-17: локальная упаковка deb/rpm (прототипы)
+
+- По запросу пользователя после завершения charset/HELO и документации собраны реальные локальные пакеты существующим nFPM-шаблоном. В контейнере rust:1.100.1-bookworm установлены curl/rpm/file/git/python3, скачан nFPM 2.49.2 (Linux x86_64), собран `cargo build --locked --release --bin nginr` из коммита 9a8f843, `gzip -9n` для man8/man5, `nfpm package` deb и rpm, проверки `dpkg-deb -I/-c`, `rpm -qip/-qlp/--configfiles` exit0.
+- Артефакты: [dist/nginr_0.1.0-1_amd64.deb](file:///K:/PROJECTS/NGINR/dist/nginr_0.1.0-1_amd64.deb) 11 815 574 байт SHA256 5fae49f23b54280971a28281560807bfd7ffddf39b078a06e58cdaaf5c02eaa4; dist/nginr-0.1.0-1.x86_64.rpm 12 152 226 байт SHA256 5c76abceeaa706ade52d630bcc597eb9bb5e33abcdf558d5a247c5a3f67c9b95; dist/SHA256SUMS. dist/ добавлен в .gitignore, бинарники не коммитятся. packaging/README.md документирует локальную сборку.
+- Ограничения: пакеты не подписаны и не публиковались; nfpm.yaml сохраняет license OWNER-LICENSE-DECISION-PENDING и maintainer PLACEHOLDER (юридическое решение владельца, нельзя придумывать); установка в чистые Debian/Fedora VM/systemd и rpmdb smoke не выполнялись. Это локальные прототипы D0/D1, не закрытие внешних D1/D2.
+- Изменения лишь docs/packaging README/.gitignore/CHANGELOG/journal; исходники не менялись после зелёного Linux full 1280 lib+39 integration passed (commit 9a8f843). Артефакты/контрольные суммы лежат untracked-ignored в dist.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.
