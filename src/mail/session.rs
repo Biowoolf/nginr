@@ -192,6 +192,11 @@ pub struct Session {
     /// `proxy_smtp_auth on` (default off): заново логиниться в SMTP backend
     /// через `AUTH PLAIN` эффективными login/passwd.
     pub proxy_smtp_auth: bool,
+    /// `proxy_pass_error_message on`: при неожиданном ответе backend (4xx/5xx
+    /// greeting/EHLO/XCLIENT/AUTH/MAIL/USER/PASS/LOGIN и т.п.) передать клиенту
+    /// сырой ответ backend как есть (как nginx), а не protocol internal error.
+    /// Default off — прежнее поведение (внутренняя ошибка протокола).
+    pub proxy_pass_error_message: bool,
     /// Имя из `server_name`. Без него SMTP остаётся `220 nginr`.
     pub server_name: Option<String>,
     /// Итоговый список `smtp_capabilities` / `pop3_capabilities` /
@@ -227,6 +232,7 @@ impl std::fmt::Debug for Session {
             .field("proxy_tls", &self.proxy_tls.is_some())
             .field("xclient", &self.xclient)
             .field("proxy_smtp_auth", &self.proxy_smtp_auth)
+            .field("proxy_pass_error_message", &self.proxy_pass_error_message)
             .field("max_errors", &self.max_errors)
             .finish_non_exhaustive()
     }

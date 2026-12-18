@@ -852,6 +852,459 @@ async fn smtp_backend_bad_greeting_is_internal_error_without_leaking_text() {
 }
 
 // ---------------------------------------------------------------------------
+// proxy_pass_error_message: backend error reply → клиенту при on; при off —
+// прежний protocol internal error. Сырой ответ backend (4xx/5xx greeting,
+// EHLO, XCLIENT, AUTH PLAIN, MAIL FROM, POP3 USER/PASS, IMAP LOGIN) уходит
+// клиенту как есть, после чего соединение закрывается (nginx s->quit=1).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proxy_pass_error_message_config_defaults_inherit_override_and_validate() {
+    let config = |top: &str, first: &str, second: &str| {
+        format!(
+            "events {{ worker_connections 8; }}\nmail {{\n{top}\n\
+             server {{ listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; {first} }}\n\
+             server {{ listen 127.0.0.1:10; protocol imap; auth_http http://127.0.0.1:9/b; {second} }}\n}}\n"
+        )
+    };
+    let default = m7_ok(&config("", "", ""));
+    for door in &default.mail.doors {
+        assert!(
+            !door.session.proxy_pass_error_message,
+            "proxy_pass_error_message по умолчанию off"
+        );
+    }
+    let inherited = m7_ok(&config("proxy_pass_error_message on;", "", ""));
+    for door in &inherited.mail.doors {
+        assert!(door.session.proxy_pass_error_message);
+    }
+    let overridden = m7_ok(&config(
+        "proxy_pass_error_message on;",
+        "proxy_pass_error_message off;",
+        "",
+    ));
+    assert!(!overridden.mail.doors[0].session.proxy_pass_error_message);
+    assert!(overridden.mail.doors[1].session.proxy_pass_error_message);
+    let enabled = m7_ok(&config("", "proxy_pass_error_message on;", ""));
+    assert!(enabled.mail.doors[0].session.proxy_pass_error_message);
+    assert!(!enabled.mail.doors[1].session.proxy_pass_error_message);
+
+    for directive in [
+        "proxy_pass_error_message;",
+        "proxy_pass_error_message on off;",
+        "proxy_pass_error_message yes;",
+        "proxy_pass_error_message 1;",
+    ] {
+        let err = m7_err(&config("", directive, ""));
+        assert!(!err.is_empty(), "accepted invalid directive: {directive}");
+        assert!(
+            err.contains("proxy_pass_error_message")
+                || err.contains("on или off")
+                || err.contains("аргумент"),
+            "{directive} -> {err}"
+        );
+    }
+    let duplicate = "proxy_pass_error_message on; proxy_pass_error_message off;";
+    let err = m7_err(&config("", duplicate, ""));
+    assert!(!err.is_empty(), "accepted duplicate: {duplicate}");
+    assert!(
+        err.contains("proxy_pass_error_message") || err.contains("повторяется"),
+        "{duplicate} -> {err}"
+    );
+    let top = m7_err(&config(duplicate, "", ""));
+    assert!(!top.is_empty(), "accepted duplicate at mail level: {top}");
+    // Только mail main/server.
+    for text in [
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; proxy_pass_error_message on; root t; } }",
+        "events { worker_connections 8; } stream { server { listen 127.0.0.1:9; proxy_pass_error_message on; } }",
+    ] {
+        assert!(!m7_err(text).is_empty(), "accepted outside mail: {text}");
+    }
+}
+
+struct ErrorLab7 {
+    auth_addr: SocketAddr,
+    stop: CancellationToken,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ErrorLab7 {
+    /// auth_http отвечает OK, backend отвечает ошибкой по сценарию `script`.
+    async fn start(script: &'static str) -> Self {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let stop_backend = stop.clone();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = stop_backend.cancelled() => break,
+                    result = backend.accept() => result,
+                };
+                let Ok((mut socket, _)) = accepted else {
+                    break;
+                };
+                error_backend_session(&mut socket, script).await;
+            }
+        });
+        let body = format!(
+            "HTTP/1.1 200 OK\r\nAuth-Status: OK\r\nAuth-Server: {}\r\nAuth-Port: {}\r\nConnection: close\r\n\r\n",
+            backend_addr.ip(),
+            backend_addr.port()
+        )
+        .into_bytes();
+        let stop_auth = stop.clone();
+        let auth_task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = stop_auth.cancelled() => break,
+                    result = auth.accept() => result,
+                };
+                let Ok((mut socket, _)) = accepted else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while buf.len() < 8192 {
+                    match timeout(Duration::from_secs(2), socket.read(&mut byte)).await {
+                        Ok(Ok(1)) => {
+                            buf.push(byte[0]);
+                            if buf.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = socket.write_all(&body).await;
+            }
+        });
+        Self {
+            auth_addr,
+            stop,
+            tasks: vec![auth_task, backend_task],
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        for task in self.tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Backend-сценарии с ошибочным ответом. Каждый сценарий отвечает на реальную
+/// последовательность команд nginr и затем отдаёт один error-ответ.
+async fn error_backend_session(socket: &mut TcpStream, script: &str) {
+    match script {
+        "smtp_greeting" => {
+            let _ = socket
+                .write_all(b"421 4.7.0 backend greeting refused (smtp-greeting-text)\r\n")
+                .await;
+        }
+        "smtp_ehlo" => {
+            let _ = socket.write_all(b"220 backend ESMTP\r\n").await;
+            if m7_read_line_result(socket).await.is_some() {
+                let _ = socket
+                    .write_all(b"501 5.5.1 backend ehlo rejected (smtp-ehlo-text)\r\n")
+                    .await;
+            }
+        }
+        "smtp_xclient" => {
+            let _ = socket.write_all(b"220 backend ESMTP\r\n").await;
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(b"250 backend\r\n").await;
+            if m7_read_line_result(socket).await.is_some() {
+                let _ = socket
+                    .write_all(b"550 5.7.1 backend xclient denied (smtp-xclient-text)\r\n")
+                    .await;
+            }
+        }
+        "smtp_auth_plain" | "smtp_mail_from" => {
+            let _ = socket.write_all(b"220 backend ESMTP\r\n").await;
+            // EHLO server_name
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(b"250 backend\r\n").await;
+            // XCLIENT
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(b"250 backend\r\n").await;
+            // replay клиентского EHLO
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(b"250 backend\r\n").await;
+            // AUTH PLAIN или MAIL FROM
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            if script == "smtp_auth_plain" {
+                let _ = socket
+                    .write_all(b"535 5.7.8 backend auth failed (smtp-auth-text)\r\n")
+                    .await;
+            } else {
+                let _ = socket
+                    .write_all(b"550 5.7.1 backend sender rejected (smtp-mail-text)\r\n")
+                    .await;
+            }
+        }
+        "pop3_greeting" => {
+            let _ = socket
+                .write_all(b"-ERR backend greeting denied (pop3-greeting-text)\r\n")
+                .await;
+        }
+        "pop3_user" => {
+            let _ = socket.write_all(b"+OK backend\r\n").await;
+            if m7_read_line_result(socket).await.is_some() {
+                let _ = socket
+                    .write_all(b"-ERR backend user rejected (pop3-user-text)\r\n")
+                    .await;
+            }
+        }
+        "pop3_pass" => {
+            let _ = socket.write_all(b"+OK backend\r\n").await;
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(b"+OK\r\n").await;
+            if m7_read_line_result(socket).await.is_some() {
+                let _ = socket
+                    .write_all(b"-ERR backend auth failed (pop3-pass-text)\r\n")
+                    .await;
+            }
+        }
+        "imap_greeting" => {
+            let _ = socket
+                .write_all(b"* BYE backend imap greeting refused (imap-greeting-text)\r\n")
+                .await;
+        }
+        "imap_login" => {
+            let _ = socket.write_all(b"* OK backend IMAP ready\r\n").await;
+            let Some(line) = m7_read_line_result(socket).await else {
+                return;
+            };
+            let tag = line.split(' ').next().unwrap_or("a1").to_string();
+            let _ = socket
+                .write_all(
+                    format!("{tag} NO backend login rejected (imap-login-text)\r\n").as_bytes(),
+                )
+                .await;
+        }
+        "imap_pass" => {
+            let _ = socket.write_all(b"* OK backend IMAP ready\r\n").await;
+            let Some(line) = m7_read_line_result(socket).await else {
+                return;
+            };
+            let tag = line.split(' ').next().unwrap_or("a1").to_string();
+            let _ = socket.write_all(b"+ \r\n").await;
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(b"+ \r\n").await;
+            if m7_read_line_result(socket).await.is_none() {
+                return;
+            }
+            let _ = socket
+                .write_all(format!("{tag} NO backend auth failed (imap-pass-text)\r\n").as_bytes())
+                .await;
+        }
+        _ => return,
+    }
+    error_backend_drain(socket).await;
+}
+
+/// Даём nginr дочитать ошибку/закрыть соединение; backend больше ничего не шлёт.
+async fn error_backend_drain(socket: &mut TcpStream) {
+    let mut sink = [0u8; 256];
+    let _ = timeout(Duration::from_millis(300), socket.read(&mut sink)).await;
+}
+
+async fn m7_smtp_auth_result(addr: SocketAddr, mode: &str) -> String {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "220 nginr");
+    m7_ehlo(&mut client, "client").await;
+    match mode {
+        "MAIL" => {
+            client
+                .write_all(b"MAIL FROM:<alice@example.test>\r\n")
+                .await
+                .unwrap();
+            assert_eq!(m7_read_line(&mut client).await, "250 2.0.0 OK");
+            client
+                .write_all(b"RCPT TO:<bob@example.test>\r\n")
+                .await
+                .unwrap();
+        }
+        _ => {
+            let plain = [b"\0alice\0".as_slice(), pass_sample().as_bytes()].concat();
+            client
+                .write_all(format!("AUTH PLAIN {}\r\n", m7_b64(&plain)).as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+    m7_read_line(&mut client).await
+}
+
+async fn m7_pop3_login_result(addr: SocketAddr) -> String {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "+OK nginr");
+    client.write_all(b"USER alice\r\n").await.unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "+OK");
+    client
+        .write_all(format!("PASS {}\r\n", pass_sample()).as_bytes())
+        .await
+        .unwrap();
+    m7_read_line(&mut client).await
+}
+
+async fn m7_imap_login_result(addr: SocketAddr) -> String {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(m7_read_line(&mut client).await, "* OK nginr");
+    client
+        .write_all(format!("a1 LOGIN alice {}\r\n", pass_sample()).as_bytes())
+        .await
+        .unwrap();
+    m7_read_line(&mut client).await
+}
+
+#[tokio::test]
+async fn smtp_proxy_pass_error_message_on_relays_backend_reply_off_keeps_internal() {
+    for (script, extra, mode, expected) in [
+        (
+            "smtp_greeting",
+            "",
+            "AUTH",
+            "421 4.7.0 backend greeting refused (smtp-greeting-text)",
+        ),
+        (
+            "smtp_ehlo",
+            "",
+            "AUTH",
+            "501 5.5.1 backend ehlo rejected (smtp-ehlo-text)",
+        ),
+        (
+            "smtp_xclient",
+            "",
+            "AUTH",
+            "550 5.7.1 backend xclient denied (smtp-xclient-text)",
+        ),
+        (
+            "smtp_auth_plain",
+            "proxy_smtp_auth on;\n",
+            "AUTH",
+            "535 5.7.8 backend auth failed (smtp-auth-text)",
+        ),
+        (
+            "smtp_mail_from",
+            "smtp_auth none;\n",
+            "MAIL",
+            "550 5.7.1 backend sender rejected (smtp-mail-text)",
+        ),
+    ] {
+        let lab = ErrorLab7::start(script).await;
+        let on_extra = format!("proxy_pass_error_message on;\n{extra}");
+        let on = Running7::boot(&m7_conf("smtp", lab.auth_addr, &on_extra)).await;
+        assert_eq!(
+            m7_smtp_auth_result(on.addr, mode).await,
+            expected,
+            "{script}: on должен передать сырой ответ backend"
+        );
+        on.stop().await;
+
+        let off = Running7::boot(&m7_conf("smtp", lab.auth_addr, extra)).await;
+        assert_eq!(
+            m7_smtp_auth_result(off.addr, mode).await,
+            "451 4.3.2 Internal server error",
+            "{script}: off сохраняет protocol internal error"
+        );
+        off.stop().await;
+        lab.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn pop3_proxy_pass_error_message_on_relays_backend_reply_off_keeps_internal() {
+    for (script, expected) in [
+        (
+            "pop3_greeting",
+            "-ERR backend greeting denied (pop3-greeting-text)",
+        ),
+        ("pop3_user", "-ERR backend user rejected (pop3-user-text)"),
+        ("pop3_pass", "-ERR backend auth failed (pop3-pass-text)"),
+    ] {
+        let lab = ErrorLab7::start(script).await;
+        let on = Running7::boot(&m7_conf(
+            "pop3",
+            lab.auth_addr,
+            "proxy_pass_error_message on;\n",
+        ))
+        .await;
+        assert_eq!(
+            m7_pop3_login_result(on.addr).await,
+            expected,
+            "{script}: on должен передать сырой ответ backend"
+        );
+        on.stop().await;
+
+        let off = Running7::boot(&m7_conf("pop3", lab.auth_addr, "")).await;
+        assert_eq!(
+            m7_pop3_login_result(off.addr).await,
+            "-ERR internal server error",
+            "{script}: off сохраняет protocol internal error"
+        );
+        off.stop().await;
+        lab.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn imap_proxy_pass_error_message_on_relays_backend_reply_off_keeps_internal() {
+    for (script, expected) in [
+        (
+            "imap_greeting",
+            "* BYE backend imap greeting refused (imap-greeting-text)",
+        ),
+        (
+            "imap_login",
+            "a1 NO backend login rejected (imap-login-text)",
+        ),
+        ("imap_pass", "a1 NO backend auth failed (imap-pass-text)"),
+    ] {
+        let lab = ErrorLab7::start(script).await;
+        let on = Running7::boot(&m7_conf(
+            "imap",
+            lab.auth_addr,
+            "proxy_pass_error_message on;\n",
+        ))
+        .await;
+        assert_eq!(
+            m7_imap_login_result(on.addr).await,
+            expected,
+            "{script}: on должен передать сырой ответ backend"
+        );
+        on.stop().await;
+
+        let off = Running7::boot(&m7_conf("imap", lab.auth_addr, "")).await;
+        assert_eq!(
+            m7_imap_login_result(off.addr).await,
+            "* BAD internal server error",
+            "{script}: off сохраняет protocol internal error"
+        );
+        off.stop().await;
+        lab.stop().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SMTP none: MAIL FROM/RCPT TO без AUTH, Auth-SMTP-*.
 // ---------------------------------------------------------------------------
 

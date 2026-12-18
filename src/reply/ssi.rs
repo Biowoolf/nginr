@@ -7,10 +7,24 @@
 //! `stub=`, `wait=` and `set=`.
 //!
 //! Deliberate limits of this runtime:
-//! * SSI variables are page-local (`set`, regex captures, `date_gmt`/
-//!   `date_local`), not nginx request variables. The body filter is not passed a
-//!   request variable context; `$uri`, `$args`, `$http_*` and friends therefore
-//!   remain unknown and expand to an empty string.
+//! * Lookup order is numeric regex captures, page-local SSI variables (`set`/
+//!   `include set=`), then builtins. Builtins are `date_gmt`/`date_local`,
+//!   `$uri`/`$document_uri`, `$args`/`$query_string`, `$request_uri`,
+//!   `$request_method`, `$document_root`, and bounded `$http_*` request-header
+//!   snapshots. `$sent_http_*` is not populated because the body filter has no
+//!   final response-header snapshot. Request variables are available to echo,
+//!   set/if/include operand expansion and `if` regex/literals exactly like
+//!   page-local variables. A missing `$http_*` header is not_found (echo uses
+//!   `default=`), while a present header with an empty value is found.
+//! * SECURITY: nginx exposes all request headers as `$http_*`, including
+//!   `Authorization`, `Cookie`, tokens and client addresses. The bounded
+//!   snapshot does the same, so an SSI template or include-path expression can
+//!   copy credentials into a response, redirect target or stored variable.
+//!   Values are not logged by this runtime and echo's default entity encoding
+//!   prevents HTML markup injection, but it is not redaction; do not render
+//!   untrusted SSI templates over authenticated requests. `BodyEdit` derives
+//!   `Debug` and now contains this sensitive snapshot, so log configuration or
+//!   reply structures with care.
 //! * `if` uses nginx SSI's operators: bare truthiness, `=`/`!=`, and `/regex/`
 //!   right-hand sides, combined with `&&` and `||`. Those two operators have
 //!   the same precedence, associate left to right, and short-circuit (a skipped
@@ -207,16 +221,22 @@ struct SsiRuntime {
     out: Vec<u8>,
     stats: SsiStats,
     value_limit: usize,
+    req_uri: String,
+    req_args: String,
+    req_request_uri: String,
+    req_method: String,
+    req_document_root: String,
+    req_headers: Vec<(String, String)>,
 }
 
 pub(super) async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> (Vec<u8>, SsiStats) {
-    let mut runtime = SsiRuntime::new(edit.ssi_value_length);
+    let mut runtime = SsiRuntime::new(edit);
     runtime.process_body(body, edit, max_body, 0).await;
     runtime.finish()
 }
 
 impl SsiRuntime {
-    fn new(value_limit: usize) -> Self {
+    fn new(edit: &BodyEdit) -> Self {
         Self {
             vars: Vec::new(),
             captures: Vec::new(),
@@ -230,7 +250,13 @@ impl SsiRuntime {
             inert_block_depth: 0,
             out: Vec::new(),
             stats: SsiStats::default(),
-            value_limit,
+            value_limit: edit.ssi_value_length,
+            req_uri: edit.ssi_request.uri.clone(),
+            req_args: edit.ssi_request.args.clone(),
+            req_request_uri: edit.ssi_request.request_uri.clone(),
+            req_method: edit.ssi_request.method.clone(),
+            req_document_root: edit.ssi_request.document_root.clone(),
+            req_headers: edit.ssi_request.headers.clone(),
         }
     }
 
@@ -819,7 +845,58 @@ impl SsiRuntime {
         match name {
             "date_gmt" => Some(self.date_value(true)),
             "date_local" => Some(self.date_value(false)),
-            _ => None,
+            _ => self.request_variable(name),
+        }
+    }
+
+    /// Request variables are the fallback after numeric captures and page-local
+    /// `set` variables, matching nginx's `ngx_http_ssi_get_variable` order.
+    fn request_variable(&self, name: &str) -> Option<String> {
+        match name {
+            "uri" | "document_uri" => Some(self.req_uri.clone()),
+            "args" | "query_string" => Some(self.req_args.clone()),
+            "request_uri" => Some(self.req_request_uri.clone()),
+            "request_method" => Some(self.req_method.clone()),
+            "document_root" => Some(self.req_document_root.clone()),
+            _ => {
+                let suffix = name.strip_prefix("http_")?;
+                let normalize = |byte: u8| {
+                    if byte == b'-' {
+                        b'_'
+                    } else {
+                        byte.to_ascii_lowercase()
+                    }
+                };
+                let wanted: Vec<u8> = suffix.bytes().map(normalize).collect();
+                let mut out = String::new();
+                let mut found = false;
+                for (key, value) in &self.req_headers {
+                    if key.len() != wanted.len() {
+                        continue;
+                    }
+                    if !key
+                        .bytes()
+                        .zip(wanted.iter())
+                        .all(|(byte, want)| normalize(byte) == *want)
+                    {
+                        continue;
+                    }
+                    found = true;
+                    if !out.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(value);
+                }
+                // nginx's unknown-header handler sets `not_found` when no
+                // matching header exists, so echo's default= (or a non-regex
+                // if operand) sees a missing variable. A present empty header
+                // is still a found value and does not trigger default=.
+                if found {
+                    Some(out)
+                } else {
+                    None
+                }
+            }
         }
     }
 

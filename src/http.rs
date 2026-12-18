@@ -2425,7 +2425,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         let mut ops = site.script.clone();
         ops.push(Op::Return(target.clone()));
         let effect = vars::run_ops(&ops, &mut req, site.rewrite_log);
-        let reply = bake_reply(&site.reply, &mut req);
+        let reply = bake_reply(&site.reply, &mut req, &ask.headers);
         let response = effect_response(effect, &req);
         return finish(response, reply, false, SlotGuard::default(), &req);
     }
@@ -2455,7 +2455,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         let client = access::client_ip(peer.ip(), &site.access.real_ip, &ask.headers);
         req.set_remote(client.to_string());
         req.set_remote_port(access::client_port(peer, &site.access.real_ip).to_string());
-        let reply = bake_reply(&site.reply, &mut req);
+        let reply = bake_reply(&site.reply, &mut req, &ask.headers);
         return finish(
             effect_response(server_effect, &req),
             reply,
@@ -2467,7 +2467,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
     let Some(mut index) = location_index(&site.locations, &req.uri) else {
         return plain(
             text_response(StatusCode::NOT_FOUND),
-            bake_reply(&site.reply, &mut req),
+            bake_reply(&site.reply, &mut req, &ask.headers),
             false,
         );
     };
@@ -2476,7 +2476,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
     // percent-кодированием: путь уже декодирован, а маркер ставится только
     // внутренним перенаправлением ниже.
     if site.locations[index].access.internal && !req.internal_request {
-        let reply = bake_reply(&site.locations[index].reply, &mut req);
+        let reply = bake_reply(&site.locations[index].reply, &mut req, &ask.headers);
         return plain(text_response(StatusCode::NOT_FOUND), reply, false);
     }
     // nginx: server rewrite → выбор location → rewrite этого location →
@@ -2560,7 +2560,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                             "rewrite or internal redirection cycle while processing \"{}\"",
                             vars::sanitize_log_path(&req.uri)
                         );
-                        let reply = bake_reply(&location.reply, &mut req);
+                        let reply = bake_reply(&location.reply, &mut req, &ask.headers);
                         return finish(
                             text_response(StatusCode::INTERNAL_SERVER_ERROR),
                             reply,
@@ -2570,7 +2570,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                         );
                     }
                     let Some(next) = location_index(&site.locations, &req.uri) else {
-                        let reply = bake_reply(&site.reply, &mut req);
+                        let reply = bake_reply(&site.reply, &mut req, &ask.headers);
                         return finish(
                             text_response(StatusCode::NOT_FOUND),
                             reply,
@@ -2586,7 +2586,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     index = next;
                 }
                 Effect::BadRequest => {
-                    let reply = bake_reply(&site.locations[index].reply, &mut req);
+                    let reply = bake_reply(&site.locations[index].reply, &mut req, &ask.headers);
                     return finish(
                         text_response(StatusCode::BAD_REQUEST),
                         reply,
@@ -2596,7 +2596,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     );
                 }
                 Effect::Redirect { .. } | Effect::Body { .. } => {
-                    let reply = bake_reply(&site.locations[index].reply, &mut req);
+                    let reply = bake_reply(&site.locations[index].reply, &mut req, &ask.headers);
                     return finish(
                         effect_response(effect, &req),
                         reply,
@@ -2618,7 +2618,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             if !charged {
                 held_guard = screened.guard;
             }
-            let reply = bake_reply(&site.locations[index].reply, &mut req);
+            let reply = bake_reply(&site.locations[index].reply, &mut req, &ask.headers);
             return finish(
                 deny_response(status, realm.as_deref(), &screened.challenge),
                 reply,
@@ -2640,9 +2640,12 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         // Для proxy add_header со $upstream_cache_status вычисляется после
         // получения ответа upstream (request-time переменные уже раскрыты).
         let (mut reply, deferred_headers) = if location.proxy.is_some() {
-            bake_reply_with(&location.reply, &mut req, true)
+            bake_reply_with(&location.reply, &mut req, &ask.headers, true)
         } else {
-            (bake_reply(&location.reply, &mut req), Vec::new())
+            (
+                bake_reply(&location.reply, &mut req, &ask.headers),
+                Vec::new(),
+            )
         };
         // ROUTE-03: try_files (precontent) и index (content статического
         // location'а) выполняются до выбора обработчика; найденный index или
@@ -2667,10 +2670,10 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         match pre {
             Err(status) | Ok(PreContent::Error(status)) => {
                 let Some(files) = location.files.as_ref() else {
-                    let reply = bake_reply(&location.reply, &mut req);
+                    let reply = bake_reply(&location.reply, &mut req, &ask.headers);
                     return finish(text_response(status), reply, false, guard, &req);
                 };
-                let reply = bake_reply(&location.reply, &mut req);
+                let reply = bake_reply(&location.reply, &mut req, &ask.headers);
                 let head = ask.method == Method::HEAD;
                 let response = error_response(files, status, head, &reply, &ask.headers).await;
                 return finish(response, reply, false, guard, &req);
@@ -2683,7 +2686,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                         "rewrite or internal redirection cycle while processing \"{}\"",
                         vars::sanitize_log_path(&uri)
                     );
-                    let reply = bake_reply(&location.reply, &mut req);
+                    let reply = bake_reply(&location.reply, &mut req, &ask.headers);
                     return finish(
                         text_response(StatusCode::INTERNAL_SERVER_ERROR),
                         reply,
@@ -2697,7 +2700,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                 req.internal_request = true;
                 held_guard = guard;
                 let Some(next) = location_index(&site.locations, &req.uri) else {
-                    let reply = bake_reply(&site.reply, &mut req);
+                    let reply = bake_reply(&site.reply, &mut req, &ask.headers);
                     return finish(
                         text_response(StatusCode::NOT_FOUND),
                         reply,
@@ -4229,13 +4232,65 @@ struct DeferredHeader {
     always: bool,
 }
 
-fn bake_reply(reply: &Reply, req: &mut vars::Req<'_>) -> Reply {
-    bake_reply_with(reply, req, false).0
+const SSI_SNAPSHOT_MAX_HEADERS: usize = 128;
+const SSI_SNAPSHOT_MAX_BYTES: usize = 64 * 1024;
+
+/// Snapshot request headers for SSI `$http_*` lookups. This is intentionally a
+/// bounded copy of every header value (nginx exposes Authorization/Cookie too);
+/// names use nginx's lower-case `-` -> `_` form and duplicates join with ", ".
+fn ssi_request_headers_snapshot(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut bytes = 0usize;
+    for (name, value) in headers.iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let normalized: String = name
+            .as_str()
+            .bytes()
+            .map(|byte| {
+                let byte = if byte == b'-' {
+                    b'_'
+                } else {
+                    byte.to_ascii_lowercase()
+                };
+                char::from(byte)
+            })
+            .collect();
+        if let Some((_, existing)) = out
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == normalized.as_str())
+        {
+            let extra = 2usize.saturating_add(text.len());
+            if bytes.saturating_add(extra) > SSI_SNAPSHOT_MAX_BYTES {
+                continue;
+            }
+            existing.push_str(", ");
+            existing.push_str(text);
+            bytes += extra;
+            continue;
+        }
+        if out.len() >= SSI_SNAPSHOT_MAX_HEADERS {
+            continue;
+        }
+        let needed = normalized.len().saturating_add(text.len());
+        if bytes.saturating_add(needed) > SSI_SNAPSHOT_MAX_BYTES {
+            continue;
+        }
+        bytes += needed;
+        out.push((normalized, text.to_string()));
+    }
+    out
+}
+
+fn bake_reply(reply: &Reply, req: &mut vars::Req<'_>, request_headers: &HeaderMap) -> Reply {
+    bake_reply_with(reply, req, request_headers, false).0
 }
 
 fn bake_reply_with(
     reply: &Reply,
     req: &mut vars::Req<'_>,
+    request_headers: &HeaderMap,
     defer_cache_status: bool,
 ) -> (Reply, Vec<DeferredHeader>) {
     let mut out = reply.clone();
@@ -4267,6 +4322,15 @@ fn bake_reply_with(
     }
     out.headers = headers;
     out.body.doc_uri = req.uri.clone();
+    let document_root = req.get("document_root");
+    out.body.set_ssi_request_snapshot(
+        req.uri.clone(),
+        req.args.clone(),
+        req.request_uri.clone(),
+        req.method.clone(),
+        document_root,
+        ssi_request_headers_snapshot(request_headers),
+    );
     if !out.body.sub_filters.is_empty() {
         let mut baked = Vec::with_capacity(out.body.sub_filters.len());
         for pair in &out.body.sub_filters {

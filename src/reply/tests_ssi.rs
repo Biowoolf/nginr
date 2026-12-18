@@ -612,6 +612,115 @@ async fn self_referencing_stub_stops_at_the_recursion_limit() {
 }
 
 #[tokio::test]
+async fn request_variables_are_available_with_nginx_precedence_in_echo() {
+    let mut edit = edit_with_limit(255);
+    edit.set_ssi_request_snapshot(
+        "/dir/a&b".to_string(),
+        "x=1&y=<2>".to_string(),
+        "/orig/a&b?x=1&y=<2>".to_string(),
+        "GET".to_string(),
+        "/srv/www&root".to_string(),
+        vec![
+            ("x_test".to_string(), "one".to_string()),
+            ("x_test".to_string(), "two".to_string()),
+            ("x_custom_header".to_string(), "custom&value".to_string()),
+            ("authorization".to_string(), "Bearer TOPSECRET".to_string()),
+            ("cookie".to_string(), "sid=secret".to_string()),
+        ],
+    );
+    let page = concat!(
+        "<!--# echo var=uri -->|",
+        "<!--# echo var=document_uri -->|",
+        "<!--# echo var=args -->|",
+        "<!--# echo var=query_string -->|",
+        "<!--# echo var=request_uri -->|",
+        "<!--# echo var=request_method -->|",
+        "<!--# echo var=document_root -->|",
+        "<!--# echo var=http_x_test -->|",
+        "<!--# echo var=http_x_custom_header -->|",
+        "<!--# echo var=http_missing default=FALLBACK -->|",
+        "<!--# echo var=sent_http_content_type default=SENT -->|",
+        "<!--# echo var=args encoding=none -->|",
+        "<!--# echo var=args encoding=entity -->|",
+        "<!--# set var=uri value=local -->",
+        "<!--# echo var=uri -->|",
+        "<!--# echo var=document_uri -->",
+    );
+    let (out, stats) = render_with(&edit, page).await;
+    let uri = "/dir/a&amp;b";
+    let args = "x=1&amp;y=&lt;2&gt;";
+    let request_uri = "/orig/a&amp;b?x=1&amp;y=&lt;2&gt;";
+    let root = "/srv/www&amp;root";
+    assert_eq!(
+        out,
+        format!(
+            "{uri}|{uri}|{args}|{args}|{request_uri}|GET|{root}|one, two|custom&amp;value|FALLBACK|SENT|x=1&y=<2>|{args}|local|{uri}"
+        )
+    );
+    assert_eq!(stats.includes, 0);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn request_variables_expand_in_set_if_and_include_paths_with_local_precedence() {
+    let mut fixture = include_fixture(255);
+    fixture.edit.set_ssi_request_snapshot(
+        "/sub/page.html".to_string(),
+        "virtual.txt".to_string(),
+        "/orig?x=1&y=2".to_string(),
+        "POST".to_string(),
+        "/srv/www&root".to_string(),
+        vec![
+            ("x_mode".to_string(), "yes".to_string()),
+            ("x_path".to_string(), "virtual.txt".to_string()),
+        ],
+    );
+    let page = concat!(
+        r#"<!--# set var=copied value="$request_uri|$args|$http_x_mode" -->"#,
+        "[<!--# echo var=copied -->]|",
+        r#"<!--# if expr="$request_method = POST" -->post<!--# else -->wrong<!--# endif -->|"#,
+        r#"<!--# if expr="$http_x_mode = yes" -->header-yes<!--# else -->wrong<!--# endif -->|"#,
+        r#"<!--# if expr='$args = /^virtual[.]txt/' -->args-regex<!--# else -->wrong<!--# endif -->|"#,
+        r#"<!--# if expr='$document_root = /^[/]srv[/]www/' -->root-yes<!--# else -->wrong<!--# endif -->|"#,
+        r#"<!--# include virtual="/$args" -->|"#,
+        r#"<!--# include virtual="/$http_x_path" -->|"#,
+        r#"<!--# set var=target value="/$args" --><!--# include virtual="$target" -->|"#,
+        "<!--# set var=args value=local-args --><!--# echo var=args -->",
+    );
+    let (out, stats) = render_with(&fixture.edit, page).await;
+    assert_eq!(
+        out,
+        concat!(
+            "[/orig?x=1&amp;y=2|virtual.txt|yes]|post|header-yes|",
+            "args-regex|root-yes|VIRTUAL|VIRTUAL|VIRTUAL|local-args"
+        )
+    );
+    assert_eq!(stats.includes, 3);
+    assert_eq!(stats.misses, 0);
+}
+
+#[tokio::test]
+async fn request_header_snapshot_exposes_authorization_and_cookie_like_nginx() {
+    let mut edit = edit_with_limit(255);
+    edit.set_ssi_request_snapshot(
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        vec![
+            ("authorization".to_string(), "Bearer TOPSECRET".to_string()),
+            ("cookie".to_string(), "sid=secret".to_string()),
+        ],
+    );
+    let page = "<!--# echo var=http_authorization -->|<!--# echo var=http_cookie -->";
+    let (out, _) = render_with(&edit, page).await;
+    // This is nginx's documented `$http_*` surface, not redaction. Templates
+    // must not echo credentials into untrusted pages; see the ssi.rs warning.
+    assert_eq!(out, "Bearer TOPSECRET|sid=secret");
+}
+
+#[tokio::test]
 async fn time_formatter_supports_the_documented_strftime_subset() {
     // 2000-02-29 12:34:56 UTC, a leap-day Tuesday.
     let dt = OffsetDateTime::from_unix_timestamp(951_827_696).unwrap();

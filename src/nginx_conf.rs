@@ -8602,6 +8602,7 @@ fn finish_body(draft: &BodyDraft) -> BodyEdit {
         ssi: draft.ssi.unwrap_or(false),
         jail: None,
         doc_uri: String::new(),
+        ..BodyEdit::default()
     }
 }
 
@@ -12049,6 +12050,10 @@ struct MailDraft {
     /// `proxy_smtp_auth on|off` (mail proxy, SMTP): default off.
     proxy_smtp_auth: Option<bool>,
     proxy_smtp_auth_here: bool,
+    /// `proxy_pass_error_message on|off` (mail proxy): передавать клиенту
+    /// ответ backend, не совпавший с ожидаемым. Default off.
+    proxy_pass_error_message: Option<bool>,
+    proxy_pass_error_message_here: bool,
     max_errors: Option<u32>,
     max_errors_here: bool,
     starttls: Option<StartTls>,
@@ -12130,6 +12135,8 @@ fn fresh_mail() -> MailDraft {
         xclient_here: false,
         proxy_smtp_auth: None,
         proxy_smtp_auth_here: false,
+        proxy_pass_error_message: None,
+        proxy_pass_error_message_here: false,
         max_errors: None,
         max_errors_here: false,
         starttls: None,
@@ -12172,6 +12179,7 @@ fn child_mail(parent: &MailDraft) -> MailDraft {
     child.proxy_protocol_here = false;
     child.xclient_here = false;
     child.proxy_smtp_auth_here = false;
+    child.proxy_pass_error_message_here = false;
     child.max_errors_here = false;
     child.starttls_here = false;
     child.server_name_here = false;
@@ -12222,7 +12230,6 @@ fn is_mail_directive(name: &str) -> bool {
             | "starttls"
     ) || is_mail_ssl_directive(name)
         || mail_proxy_tls_directive(name)
-        || mail_unready(name)
 }
 
 /// Клиентские TLS-директивы mail-прокси (`mail`, `server`). Неподдерживаемые
@@ -12249,10 +12256,6 @@ fn mail_proxy_tls_directive(name: &str) -> bool {
             | "proxy_ssl_key_log"
             | "proxy_ssl_alpn"
     )
-}
-
-fn mail_unready(name: &str) -> bool {
-    matches!(name, "proxy_pass_error_message")
 }
 
 fn is_mail_ssl_directive(name: &str) -> bool {
@@ -12404,6 +12407,7 @@ fn mail_setting(name: &str) -> bool {
             | "proxy_protocol"
             | "xclient"
             | "proxy_smtp_auth"
+            | "proxy_pass_error_message"
             | "smtp_auth"
             | "pop3_auth"
             | "imap_auth"
@@ -12425,9 +12429,6 @@ fn apply_mail(
     _base: &Path,
     draft: &mut MailDraft,
 ) -> Result<(), ConfigError> {
-    if mail_unready(name) {
-        return Err(placed.invalid(format!("{name}: ещё не принимается")));
-    }
     match name {
         "auth_http" => set_once(
             &mut draft.auth,
@@ -12494,6 +12495,13 @@ fn apply_mail(
         "proxy_smtp_auth" => set_once(
             &mut draft.proxy_smtp_auth,
             &mut draft.proxy_smtp_auth_here,
+            on_off(args, placed, name)?,
+            placed,
+            name,
+        ),
+        "proxy_pass_error_message" => set_once(
+            &mut draft.proxy_pass_error_message,
+            &mut draft.proxy_pass_error_message_here,
             on_off(args, placed, name)?,
             placed,
             name,
@@ -12824,9 +12832,6 @@ fn parse_mail(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<MailRun
     for stmt in body {
         let placed = place_of(stmt);
         match stmt {
-            Stmt::Dir { name, .. } if mail_unready(name) => {
-                return Err(placed.invalid(format!("{name}: ещё не принимается")));
-            }
             Stmt::Dir { name, args, .. } if name == "server_name" => {
                 let value = parse_mail_server_name(args, &placed)?;
                 set_once(
@@ -12897,9 +12902,6 @@ fn parse_mail_server(
     for stmt in body {
         let placed = place_of(stmt);
         match stmt {
-            Stmt::Dir { name, .. } if mail_unready(name) => {
-                return Err(placed.invalid(format!("{name}: ещё не принимается")));
-            }
             Stmt::Dir { name, args, .. } if name == "listen" => {
                 let (addr, implicit_tls, proxy_protocol) = parse_mail_listen(args, &placed)?;
                 if listens.iter().any(|(seen, _, _)| *seen == addr) {
@@ -13126,6 +13128,7 @@ fn finish_mail_session(
         proxy_protocol_out: draft.proxy_protocol.unwrap_or(false),
         xclient: draft.xclient.unwrap_or(true),
         proxy_smtp_auth: draft.proxy_smtp_auth.unwrap_or(false),
+        proxy_pass_error_message: draft.proxy_pass_error_message.unwrap_or(false),
         server_name: draft.server_name.clone(),
         capabilities,
         smtp_auth: draft

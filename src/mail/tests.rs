@@ -1041,6 +1041,7 @@ async fn mail_proxy_protocol_outgoing_write_error_skips_prelude_and_rejects() {
         proxy_protocol_out: true,
         xclient: true,
         proxy_smtp_auth: false,
+        proxy_pass_error_message: false,
         server_name: None,
         capabilities: Vec::new(),
         smtp_auth: MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN,
@@ -1672,17 +1673,28 @@ fn plain_splits_user() {
 }
 
 #[test]
-fn xclient_and_proxy_smtp_auth_are_accepted_but_pass_error_message_is_not() {
+fn xclient_proxy_smtp_auth_and_proxy_pass_error_message_are_accepted() {
     let ok = load_ok(
-        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; xclient off; proxy_smtp_auth on; } }\n",
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; xclient off; proxy_smtp_auth on; proxy_pass_error_message on; } }\n",
     );
     assert!(!ok.mail.doors[0].session.xclient);
     assert!(ok.mail.doors[0].session.proxy_smtp_auth);
-    let err = load_err(
-        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; proxy_pass_error_message on; } }\n",
+    assert!(ok.mail.doors[0].session.proxy_pass_error_message);
+    let default = load_ok(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; } }\n",
     );
-    assert!(err.contains("proxy_pass_error_message"), "{err}");
-    assert!(err.contains("ещё не принимается"), "{err}");
+    assert!(
+        !default.mail.doors[0].session.proxy_pass_error_message,
+        "proxy_pass_error_message по умолчанию off"
+    );
+    let off = load_ok(
+        "events { worker_connections 8; } mail { proxy_pass_error_message on; server { listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; proxy_pass_error_message off; } }\n",
+    );
+    assert!(!off.mail.doors[0].session.proxy_pass_error_message);
+    let inherited = load_ok(
+        "events { worker_connections 8; } mail { proxy_pass_error_message on; server { listen 127.0.0.1:9; protocol smtp; auth_http http://127.0.0.1:9/a; } }\n",
+    );
+    assert!(inherited.mail.doors[0].session.proxy_pass_error_message);
 }
 
 #[test]
@@ -1748,6 +1760,7 @@ async fn trace_mail_session_children_are_safe() {
         proxy_protocol_out: false,
         xclient: true,
         proxy_smtp_auth: false,
+        proxy_pass_error_message: false,
         server_name: None,
         capabilities: Vec::new(),
         smtp_auth: MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN,

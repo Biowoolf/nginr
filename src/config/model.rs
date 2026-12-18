@@ -348,6 +348,24 @@ pub struct SubFilter {
     pub replacement: crate::vars::Template,
 }
 
+/// Bounded request snapshot used by the SSI runtime for `$uri`, `$args`,
+/// `$request_uri`, `$request_method`, `$document_root` and `$http_*`.
+///
+/// Header names are stored lower-case with `-` normalized to `_`, matching
+/// nginx `$http_*` lookup. Repeated header values are joined with `", "`.
+/// The snapshot deliberately includes credential headers when present because
+/// nginx exposes them as `$http_authorization` / `$http_cookie`; this struct
+/// therefore contains sensitive request data and must not be logged.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SsiRequestSnapshot {
+    pub uri: String,
+    pub args: String,
+    pub request_uri: String,
+    pub method: String,
+    pub document_root: String,
+    pub headers: Vec<(String, String)>,
+}
+
 /// Правка тела ответа: замены `sub_filter`, вставка файла, charset и урезанный SSI.
 #[derive(Debug, Clone)]
 pub struct BodyEdit {
@@ -389,6 +407,33 @@ pub struct BodyEdit {
     pub jail: Option<BodyJail>,
     /// Путь запроса после decode. Нужен SSI `file`, чтобы остаться рядом с документом.
     pub doc_uri: String,
+    /// Снимок request-переменных для SSI. У `BodyEdit::default()` пуст, поэтому
+    /// standalone/unit-вызовы без запроса получают пустые значения builtins.
+    pub(crate) ssi_request: SsiRequestSnapshot,
+}
+
+impl BodyEdit {
+    /// Populate the per-request SSI snapshot. `document_root` may be empty when
+    /// the location has no root/alias context; header names are expected to be
+    /// normalized by the producer (lower-case, `-` changed to `_`).
+    pub fn set_ssi_request_snapshot(
+        &mut self,
+        uri: String,
+        args: String,
+        request_uri: String,
+        method: String,
+        document_root: String,
+        headers: Vec<(String, String)>,
+    ) {
+        self.ssi_request = SsiRequestSnapshot {
+            uri,
+            args,
+            request_uri,
+            method,
+            document_root,
+            headers,
+        };
+    }
 }
 
 /// Каталог location, из которого читаются вставки и SSI. Тот же `root`/`alias`, что у файлов.
@@ -419,6 +464,7 @@ impl Default for BodyEdit {
             ssi: false,
             jail: None,
             doc_uri: String::new(),
+            ssi_request: SsiRequestSnapshot::default(),
         }
     }
 }
