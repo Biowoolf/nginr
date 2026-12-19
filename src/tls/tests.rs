@@ -2,9 +2,9 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::client::ClientConfig;
 use rustls::crypto::CryptoProvider;
@@ -1120,4 +1120,1580 @@ fn shared_session_zone_is_isolated_by_tls_policy_fingerprint() {
         "{:?}",
         other.warnings
     );
+}
+
+fn der_len(len: usize) -> Vec<u8> {
+    if len < 128 {
+        vec![len as u8]
+    } else if len < 256 {
+        vec![0x81, len as u8]
+    } else {
+        vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+    }
+}
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&der_len(content.len()));
+    out.extend_from_slice(content);
+    out
+}
+
+fn aia_ocsp_extension(url: &str) -> rcgen::CustomExtension {
+    let method = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+    let uri = der_tlv(0x86, url.as_bytes());
+    let mut access = Vec::new();
+    access.extend_from_slice(&method);
+    access.extend_from_slice(&uri);
+    let access = der_tlv(0x30, &access);
+    let aia = der_tlv(0x30, &access);
+    rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], aia)
+}
+
+struct OcspMaterial {
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+    ca_der: CertificateDer<'static>,
+    ca_key: rcgen::KeyPair,
+}
+
+fn write_ocsp_chain(dir: &Path, ocsp_url: &str) -> OcspMaterial {
+    write_ocsp_chain_aia(dir, Some(ocsp_url))
+}
+
+fn write_ocsp_chain_aia(dir: &Path, ocsp_url: Option<&str>) -> OcspMaterial {
+    let mut ca_params = rcgen::CertificateParams::new(vec!["ocsp-ca.test".to_string()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    if let Some(ocsp_url) = ocsp_url {
+        leaf_params
+            .custom_extensions
+            .push(aia_ocsp_extension(ocsp_url));
+    }
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let cert = dir.join("ocsp-cert.pem");
+    let key = dir.join("ocsp-key.pem");
+    std::fs::write(&cert, format!("{}{}", leaf.pem(), ca_cert.pem())).unwrap();
+    std::fs::write(&key, leaf_key.serialize_pem()).unwrap();
+    OcspMaterial {
+        cert,
+        key,
+        ca_der: CertificateDer::from(ca_cert.der().to_vec()),
+        ca_key,
+    }
+}
+
+fn der_seq(content: &[u8]) -> Vec<u8> {
+    der_tlv(0x30, content)
+}
+
+fn der_octet(content: &[u8]) -> Vec<u8> {
+    der_tlv(0x04, content)
+}
+
+fn der_int(content: &[u8]) -> Vec<u8> {
+    let mut bytes = content;
+    while bytes.len() > 1 && bytes[0] == 0 && bytes[1] & 0x80 == 0 {
+        bytes = &bytes[1..];
+    }
+    if bytes.is_empty() {
+        return der_tlv(0x02, &[0]);
+    }
+    if bytes[0] & 0x80 != 0 {
+        let mut padded = Vec::with_capacity(bytes.len() + 1);
+        padded.push(0);
+        padded.extend_from_slice(bytes);
+        return der_tlv(0x02, &padded);
+    }
+    der_tlv(0x02, bytes)
+}
+
+fn der_bit_string(content: &[u8]) -> Vec<u8> {
+    let mut body = vec![0];
+    body.extend_from_slice(content);
+    der_tlv(0x03, &body)
+}
+
+fn sha1(data: &[u8]) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data)
+        .as_ref()
+        .to_vec()
+}
+
+fn signed_good_ocsp(material: &OcspMaterial) -> Vec<u8> {
+    use x509_parser::pem::Pem;
+
+    let pem = std::fs::read(&material.cert).unwrap();
+    let mut ders = Vec::new();
+    for item in Pem::iter_from_buffer(&pem) {
+        let item = item.unwrap();
+        if item.label == "CERTIFICATE" {
+            ders.push(item.contents);
+        }
+    }
+    signed_ocsp_for(&ders[0], &ders[1], &material.ca_key, true)
+}
+
+fn signed_good_ocsp_times(
+    material: &OcspMaterial,
+    this_update: &[u8],
+    next_update: Option<&[u8]>,
+) -> Vec<u8> {
+    use x509_parser::pem::Pem;
+
+    let pem = std::fs::read(&material.cert).unwrap();
+    let mut ders = Vec::new();
+    for item in Pem::iter_from_buffer(&pem) {
+        let item = item.unwrap();
+        if item.label == "CERTIFICATE" {
+            ders.push(item.contents);
+        }
+    }
+    signed_ocsp_for_times(
+        &ders[0],
+        &ders[1],
+        &material.ca_key,
+        true,
+        this_update,
+        next_update,
+    )
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn ocsp_generalized_time(unix: u64) -> Vec<u8> {
+    let days = (unix / 86400) as i64;
+    let tod = (unix % 86400) as u32;
+    let hour = tod / 3600;
+    let minute = (tod % 3600) / 60;
+    let second = tod % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z").into_bytes()
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i32 + era as i32 * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day)
+}
+
+fn signed_ocsp_for(
+    leaf_der: &[u8],
+    issuer_der: &[u8],
+    signer: &rcgen::KeyPair,
+    good: bool,
+) -> Vec<u8> {
+    signed_ocsp_for_times(leaf_der, issuer_der, signer, good, b"20260101000000Z", None)
+}
+
+fn signed_ocsp_for_times(
+    leaf_der: &[u8],
+    issuer_der: &[u8],
+    signer: &rcgen::KeyPair,
+    good: bool,
+    this_update: &[u8],
+    next_update: Option<&[u8]>,
+) -> Vec<u8> {
+    use x509_parser::certificate::X509Certificate;
+    use x509_parser::prelude::FromDer;
+
+    let (_, leaf) = X509Certificate::from_der(leaf_der).unwrap();
+    let (_, issuer) = X509Certificate::from_der(issuer_der).unwrap();
+    let sha1_alg = der_seq(&[0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
+    let mut cert_id = Vec::new();
+    cert_id.extend_from_slice(&sha1_alg);
+    cert_id.extend_from_slice(&der_octet(&sha1(issuer.subject().as_raw())));
+    cert_id.extend_from_slice(&der_octet(&sha1(
+        issuer.public_key().subject_public_key.data.as_ref(),
+    )));
+    cert_id.extend_from_slice(&der_int(leaf.raw_serial()));
+    let mut single = Vec::new();
+    single.extend_from_slice(&der_seq(&cert_id));
+    if good {
+        single.extend_from_slice(&[0x80, 0x00]);
+    } else {
+        let revoked = der_tlv(0x18, b"20260101000000Z");
+        single.extend_from_slice(&der_tlv(0xa1, &revoked));
+    }
+    single.extend_from_slice(&der_tlv(0x18, this_update));
+    if let Some(next_update) = next_update {
+        single.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x18, next_update)));
+    }
+    let responses = der_seq(&der_seq(&single));
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&der_tlv(0xa1, issuer.subject().as_raw()));
+    tbs_body.extend_from_slice(&der_tlv(0x18, b"20260101000000Z"));
+    tbs_body.extend_from_slice(&responses);
+    let tbs = der_seq(&tbs_body);
+    let rng = ring::rand::SystemRandom::new();
+    let pair = ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+        signer.serialized_der(),
+        &rng,
+    )
+    .unwrap();
+    let signature = pair.sign(&rng, &tbs).unwrap();
+    let ecdsa_alg = der_seq(&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]);
+    let mut basic_body = Vec::new();
+    basic_body.extend_from_slice(&tbs);
+    basic_body.extend_from_slice(&ecdsa_alg);
+    basic_body.extend_from_slice(&der_bit_string(signature.as_ref()));
+    let basic = der_seq(&basic_body);
+    let mut response_bytes = Vec::new();
+    response_bytes.extend_from_slice(&[
+        0x06, 0x09, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01,
+    ]);
+    response_bytes.extend_from_slice(&der_octet(&basic));
+    let mut ocsp_body = Vec::new();
+    ocsp_body.extend_from_slice(&[0x0a, 0x01, 0x00]);
+    ocsp_body.extend_from_slice(&der_tlv(0xa0, &der_seq(&response_bytes)));
+    der_seq(&ocsp_body)
+}
+
+struct OcspResponder {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+    saw_ocsp: Arc<AtomicBool>,
+    body: Arc<std::sync::Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OcspResponder {
+    fn spawn(body: Vec<u8>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::serve(listener, body)
+    }
+
+    fn serve(listener: std::net::TcpListener, body: Vec<u8>) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let saw_ocsp = Arc::new(AtomicBool::new(false));
+        let body = Arc::new(std::sync::Mutex::new(body));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_t = Arc::clone(&hits);
+        let saw_t = Arc::clone(&saw_ocsp);
+        let body_t = Arc::clone(&body);
+        let stop_t = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 512];
+                        loop {
+                            match std::io::Read::read(&mut stream, &mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        if text.contains("content-type: application/ocsp-request")
+                            && text.starts_with("post ")
+                        {
+                            saw_t.store(true, Ordering::SeqCst);
+                        }
+                        hits_t.fetch_add(1, Ordering::SeqCst);
+                        let body = body_t.lock().unwrap_or_else(|err| err.into_inner()).clone();
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        let _ = std::io::Write::write_all(&mut stream, &response);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            hits,
+            saw_ocsp,
+            body,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn set_body(&self, body: Vec<u8>) {
+        *self.body.lock().unwrap_or_else(|err| err.into_inner()) = body;
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/ocsp", self.port)
+    }
+}
+
+impl Drop for OcspResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn ocsp_server_text(material: &OcspMaterial, extra: &str, public: &Path) -> String {
+    format!(
+        "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_certificate \"{}\"; ssl_certificate_key \"{}\"; {extra} root \"{}\"; }} }}\n",
+        slash(&material.cert),
+        slash(&material.key),
+        slash(public)
+    )
+}
+
+#[test]
+fn ssl_stapling_on_fetches_http_ocsp_and_installs_staple() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "STAPLE").unwrap();
+    let staple = b"ocsp-staple-bytes-1".to_vec();
+    let responder = OcspResponder::spawn(staple.clone());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let text = ocsp_server_text(&material, "ssl_stapling on;", &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert!(responder.saw_ocsp.load(Ordering::SeqCst));
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[tokio::test]
+async fn ssl_stapling_on_closed_responder_still_serves_https() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OPEN").unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let material = write_ocsp_chain(dir.path(), &format!("http://127.0.0.1:{port}/ocsp"));
+    let text = ocsp_server_text(&material, "ssl_stapling on;", &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, &text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+    let running = Running::boot(&text).await;
+    let body = tls_get(
+        client(
+            trust(&material.ca_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            None,
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(body.contains("OPEN"), "{body}");
+    running.stop().await;
+}
+
+#[test]
+fn ssl_stapling_off_does_not_contact_responder() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let responder = OcspResponder::spawn(b"unused".to_vec());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let text = ocsp_server_text(&material, "ssl_stapling off;", &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+}
+
+#[test]
+fn ssl_stapling_file_wins_over_network_when_stapling_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let responder = OcspResponder::spawn(b"from-network".to_vec());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let staple_path = dir.path().join("staple.der");
+    std::fs::write(&staple_path, [9, 8, 7, 6]).unwrap();
+    let extra = format!(
+        "ssl_stapling on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(vec![9, 8, 7, 6])
+    );
+}
+
+#[test]
+fn ssl_stapling_verify_on_installs_signed_network_staple() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let material = write_ocsp_chain(dir.path(), &format!("http://127.0.0.1:{port}/ocsp"));
+    let staple = signed_good_ocsp(&material);
+    let responder = OcspResponder::serve(listener, staple.clone());
+    let text = ocsp_server_text(
+        &material,
+        "ssl_stapling on; ssl_stapling_verify on;",
+        &public,
+    );
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[test]
+fn ssl_stapling_verify_on_rejects_garbage_network_staple() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let responder = OcspResponder::spawn(b"ocsp-staple-bytes-1".to_vec());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let text = ocsp_server_text(
+        &material,
+        "ssl_stapling on; ssl_stapling_verify on;",
+        &public,
+    );
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+}
+
+#[test]
+fn ssl_stapling_verify_off_keeps_dummy_network_staple() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let staple = b"ocsp-staple-bytes-1".to_vec();
+    let responder = OcspResponder::spawn(staple.clone());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let text = ocsp_server_text(
+        &material,
+        "ssl_stapling on; ssl_stapling_verify off;",
+        &public,
+    );
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[test]
+fn ssl_stapling_verify_on_installs_signed_stapling_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let material = write_ocsp_chain(dir.path(), "http://127.0.0.1:9/ocsp");
+    let staple = signed_good_ocsp(&material);
+    let staple_path = dir.path().join("good-staple.der");
+    std::fs::write(&staple_path, &staple).unwrap();
+    let extra = format!(
+        "ssl_stapling_verify on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[test]
+fn ssl_stapling_verify_on_rejects_bad_stapling_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let material = write_ocsp_chain(dir.path(), "http://127.0.0.1:9/ocsp");
+    let staple_path = dir.path().join("bad-staple.der");
+    std::fs::write(&staple_path, b"not-an-ocsp-response").unwrap();
+    let extra = format!(
+        "ssl_stapling_verify on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+}
+
+#[test]
+fn ssl_stapling_verify_on_installs_past_this_update_without_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let material = write_ocsp_chain(dir.path(), "http://127.0.0.1:9/ocsp");
+    let this_update = ocsp_generalized_time(unix_now_secs().saturating_sub(3600));
+    let staple = signed_good_ocsp_times(&material, &this_update, None);
+    let staple_path = dir.path().join("past-this.der");
+    std::fs::write(&staple_path, &staple).unwrap();
+    let extra = format!(
+        "ssl_stapling_verify on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[test]
+fn ssl_stapling_verify_on_rejects_future_this_update_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let material = write_ocsp_chain(dir.path(), &format!("http://127.0.0.1:{port}/ocsp"));
+    let this_update = ocsp_generalized_time(unix_now_secs().saturating_add(3600));
+    let staple = signed_good_ocsp_times(&material, &this_update, None);
+    let responder = OcspResponder::serve(listener, staple);
+    let text = ocsp_server_text(
+        &material,
+        "ssl_stapling on; ssl_stapling_verify on;",
+        &public,
+    );
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+}
+
+#[test]
+fn ssl_stapling_verify_on_rejects_future_this_update_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let material = write_ocsp_chain(dir.path(), "http://127.0.0.1:9/ocsp");
+    let this_update = ocsp_generalized_time(unix_now_secs().saturating_add(3600));
+    let staple = signed_good_ocsp_times(&material, &this_update, None);
+    let staple_path = dir.path().join("future-this.der");
+    std::fs::write(&staple_path, &staple).unwrap();
+    let extra = format!(
+        "ssl_stapling_verify on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+}
+
+#[test]
+fn ssl_stapling_verify_on_rejects_past_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let material = write_ocsp_chain(dir.path(), "http://127.0.0.1:9/ocsp");
+    let now = unix_now_secs();
+    let this_update = ocsp_generalized_time(now.saturating_sub(3600));
+    let next_update = ocsp_generalized_time(now.saturating_sub(60));
+    let staple = signed_good_ocsp_times(&material, &this_update, Some(&next_update));
+    let staple_path = dir.path().join("past-next.der");
+    std::fs::write(&staple_path, &staple).unwrap();
+    let extra = format!(
+        "ssl_stapling_verify on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+}
+
+#[test]
+fn ssl_stapling_verify_on_installs_future_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let material = write_ocsp_chain(dir.path(), "http://127.0.0.1:9/ocsp");
+    let now = unix_now_secs();
+    let this_update = ocsp_generalized_time(now.saturating_sub(60));
+    let next_update = ocsp_generalized_time(now.saturating_add(3600));
+    let staple = signed_good_ocsp_times(&material, &this_update, Some(&next_update));
+    let staple_path = dir.path().join("future-next.der");
+    std::fs::write(&staple_path, &staple).unwrap();
+    let extra = format!(
+        "ssl_stapling_verify on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[test]
+fn ssl_stapling_verify_off_keeps_expired_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let material = write_ocsp_chain(dir.path(), "http://127.0.0.1:9/ocsp");
+    let now = unix_now_secs();
+    let this_update = ocsp_generalized_time(now.saturating_sub(3600));
+    let next_update = ocsp_generalized_time(now.saturating_sub(60));
+    let staple = signed_good_ocsp_times(&material, &this_update, Some(&next_update));
+    let staple_path = dir.path().join("expired-next.der");
+    std::fs::write(&staple_path, &staple).unwrap();
+    let extra = format!(
+        "ssl_stapling_verify off; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[test]
+fn ssl_stapling_responder_fetches_without_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let staple = b"ocsp-override-bytes".to_vec();
+    let responder = OcspResponder::spawn(staple.clone());
+    let material = write_ocsp_chain_aia(dir.path(), None);
+    let extra = format!(
+        "ssl_stapling on; ssl_stapling_responder {};",
+        responder.url()
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert!(responder.saw_ocsp.load(Ordering::SeqCst));
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+#[test]
+fn ssl_stapling_responder_overrides_leaf_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let aia = OcspResponder::spawn(b"from-aia".to_vec());
+    let override_body = b"from-override".to_vec();
+    let override_responder = OcspResponder::spawn(override_body.clone());
+    let material = write_ocsp_chain(dir.path(), &aia.url());
+    let extra = format!(
+        "ssl_stapling on; ssl_stapling_responder {};",
+        override_responder.url()
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(aia.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(override_responder.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(override_body)
+    );
+}
+
+#[test]
+fn ssl_stapling_file_wins_over_stapling_responder() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let responder = OcspResponder::spawn(b"from-override".to_vec());
+    let material = write_ocsp_chain_aia(dir.path(), None);
+    let staple_path = dir.path().join("staple.der");
+    std::fs::write(&staple_path, [9, 8, 7, 6]).unwrap();
+    let extra = format!(
+        "ssl_stapling on; ssl_stapling_responder {}; ssl_stapling_file \"{}\";",
+        responder.url(),
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(vec![9, 8, 7, 6])
+    );
+}
+
+#[test]
+fn ssl_stapling_off_does_not_contact_stapling_responder() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let responder = OcspResponder::spawn(b"unused".to_vec());
+    let material = write_ocsp_chain_aia(dir.path(), None);
+    let extra = format!(
+        "ssl_stapling off; ssl_stapling_responder {};",
+        responder.url()
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+}
+
+#[test]
+fn ssl_stapling_verify_on_installs_signed_override_staple() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let material = write_ocsp_chain_aia(dir.path(), None);
+    let staple = signed_good_ocsp(&material);
+    let responder = OcspResponder::serve(listener, staple.clone());
+    let extra = format!(
+        "ssl_stapling on; ssl_stapling_verify on; ssl_stapling_responder http://127.0.0.1:{port}/ocsp;"
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple)
+    );
+}
+
+async fn boot_loaded(config: crate::config::Config) -> Running {
+    let server = Server::bind(config).await.unwrap();
+    let addrs = server.local_addrs();
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    Running {
+        addrs,
+        shutdown,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn ssl_stapling_refresh_replaces_network_staple() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "STAPLE").unwrap();
+    let first = b"ocsp-staple-bytes-a".to_vec();
+    let second = b"ocsp-staple-bytes-b".to_vec();
+    let responder = OcspResponder::spawn(first.clone());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let text = ocsp_server_text(&material, "ssl_stapling on;", &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(first)
+    );
+    let tls = config.tls.clone().unwrap();
+    let running = boot_loaded(config).await;
+    responder.set_body(second.clone());
+    tls.refresh_staples_now();
+    assert!(responder.hits.load(Ordering::SeqCst) >= 2);
+    assert_eq!(tls.slots.fallback_ocsp(), Some(second));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_stapling_file_refresh_does_not_contact_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let responder = OcspResponder::spawn(b"network-staple".to_vec());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let staple_path = dir.path().join("staple.der");
+    std::fs::write(&staple_path, [9u8, 8, 7, 6]).unwrap();
+    let extra = format!(
+        "ssl_stapling on; ssl_stapling_file \"{}\";",
+        slash(&staple_path)
+    );
+    let text = ocsp_server_text(&material, &extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    let tls = config.tls.clone().unwrap();
+    let running = boot_loaded(config).await;
+    tls.refresh_staples_now();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(tls.slots.fallback_ocsp(), Some(vec![9, 8, 7, 6]));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_stapling_off_refresh_does_not_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let responder = OcspResponder::spawn(b"unused".to_vec());
+    let material = write_ocsp_chain(dir.path(), &responder.url());
+    let text = ocsp_server_text(&material, "ssl_stapling off;", &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    let tls = config.tls.clone().unwrap();
+    let running = boot_loaded(config).await;
+    tls.refresh_staples_now();
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(tls.slots.fallback_ocsp(), None);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_stapling_refresh_verify_keeps_valid_staple_and_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "KEEP").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let material = write_ocsp_chain(dir.path(), &format!("http://127.0.0.1:{port}/ocsp"));
+    let now = unix_now_secs();
+    let this_update = ocsp_generalized_time(now.saturating_sub(60));
+    let next_update = ocsp_generalized_time(now + 3600);
+    let staple = signed_good_ocsp_times(&material, &this_update, Some(&next_update));
+    let responder = OcspResponder::serve(listener, staple.clone());
+    let extra = "ssl_stapling on; ssl_stapling_verify on;";
+    let text = ocsp_server_text(&material, extra, &public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(
+        config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+        Some(staple.clone())
+    );
+    let tls = config.tls.clone().unwrap();
+    let running = boot_loaded(config).await;
+    responder.set_body(b"not-a-valid-ocsp-response".to_vec());
+    tls.refresh_staples_now();
+    assert_eq!(tls.slots.fallback_ocsp(), Some(staple));
+    let body = tls_get(
+        client(
+            trust(&material.ca_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            None,
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(body.contains("KEEP"), "{body}");
+    running.stop().await;
+}
+
+fn issue_client_aia(
+    ca_params: &rcgen::CertificateParams,
+    ca_key: &rcgen::KeyPair,
+    ocsp_url: Option<&str>,
+) -> Issued {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["client.example".to_string()]).unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    if let Some(url) = ocsp_url {
+        params.custom_extensions.push(aia_ocsp_extension(url));
+    }
+    let issuer = rcgen::Issuer::from_params(ca_params, ca_key);
+    let cert = params.signed_by(&key, &issuer).unwrap();
+    Issued {
+        der: CertificateDer::from(cert.der().to_vec()),
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    }
+}
+
+fn ocsp_mtls_text(
+    server_cert: &Path,
+    server_key: &Path,
+    ca: &Path,
+    extra: &str,
+    public: &Path,
+) -> String {
+    format!(
+        "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_certificate \"{}\"; ssl_certificate_key \"{}\"; ssl_client_certificate \"{}\"; {extra} root \"{}\"; }} }}\n",
+        slash(server_cert),
+        slash(server_key),
+        slash(ca),
+        slash(public)
+    )
+}
+
+fn pem_first_der(path: &Path) -> Vec<u8> {
+    use x509_parser::pem::Pem;
+    let pem = std::fs::read(path).unwrap();
+    Pem::iter_from_buffer(&pem)
+        .next()
+        .unwrap()
+        .unwrap()
+        .contents
+}
+
+fn bind_ocsp_listener() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, format!("http://127.0.0.1:{port}/ocsp"))
+}
+
+fn write_localhost_pair(
+    dir: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    CertificateDer<'static>,
+) {
+    let (cert_pem, key_pem, server_der) = localhost_material();
+    let server_cert = dir.join("cert.pem");
+    let server_key = dir.join("key.pem");
+    std::fs::write(&server_cert, cert_pem).unwrap();
+    std::fs::write(&server_key, key_pem).unwrap();
+    (server_cert, server_key, server_der)
+}
+
+#[tokio::test]
+async fn ssl_ocsp_leaf_accepts_signed_good_client_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPLEAF").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_leaf_ca");
+    let ca_der = pem_first_der(&ca_path);
+    let (listener, url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, Some(&url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), &ca_der, &ca_key, true);
+    let responder = OcspResponder::serve(listener, staple);
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client on; ssl_ocsp leaf;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let body = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![client_cert.der], client_cert.key)),
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(body.contains("OCSPLEAF"), "{body}");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_leaf_rejects_revoked_or_garbage_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPBAD").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_bad_ca");
+    let ca_der = pem_first_der(&ca_path);
+
+    let (listener, url) = bind_ocsp_listener();
+    let revoked_client = issue_client_aia(&ca_params, &ca_key, Some(&url));
+    let revoked = signed_ocsp_for(revoked_client.der.as_ref(), &ca_der, &ca_key, false);
+    let responder = OcspResponder::serve(listener, revoked);
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client on; ssl_ocsp leaf;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let revoked_get = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![revoked_client.der], revoked_client.key)),
+        ),
+        running.addrs[0],
+    )
+    .await;
+    assert!(revoked_get.is_err(), "{revoked_get:?}");
+    running.stop().await;
+    drop(responder);
+
+    let (listener, url) = bind_ocsp_listener();
+    let garbage_client = issue_client_aia(&ca_params, &ca_key, Some(&url));
+    let responder = OcspResponder::serve(listener, b"not-an-ocsp-response".to_vec());
+    let running = Running::boot(&text).await;
+    let garbage_get = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![garbage_client.der], garbage_client.key)),
+        ),
+        running.addrs[0],
+    )
+    .await;
+    assert!(garbage_get.is_err(), "{garbage_get:?}");
+    running.stop().await;
+    drop(responder);
+}
+
+#[tokio::test]
+async fn ssl_ocsp_leaf_rejects_client_without_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPAIA").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_aia_ca");
+    let client_cert = issue_client_aia(&ca_params, &ca_key, None);
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client on; ssl_ocsp leaf;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let missing = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![client_cert.der], client_cert.key)),
+        ),
+        running.addrs[0],
+    )
+    .await;
+    assert!(missing.is_err(), "{missing:?}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_off_allows_client_without_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPOFF").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_off_ca");
+    let client_cert = issue_client_aia(&ca_params, &ca_key, None);
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client on; ssl_ocsp off;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let body = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![client_cert.der], client_cert.key)),
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(body.contains("OCSPOFF"), "{body}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_optional_without_client_cert_skips_ocsp() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPOPT").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (_ca_params, _ca_key, ca_path) = write_ca(dir.path(), "ocsp_opt_ca");
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client optional; ssl_ocsp leaf;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let body = tls_get(
+        client(trust(&server_der), &[&TLS12, &TLS13], &[b"http/1.1"], None),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(body.contains("OCSPOPT"), "{body}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_on_queries_intermediate_and_leaf_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPCHAIN").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let mut root_params =
+        rcgen::CertificateParams::new(vec!["ocsp-root.example".to_string()]).unwrap();
+    root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    root_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "ocsp-root-ca");
+    let root_key = rcgen::KeyPair::generate().unwrap();
+    let root_cert = root_params.self_signed(&root_key).unwrap();
+    let root_path = dir.path().join("ocsp_root_ca.pem");
+    std::fs::write(&root_path, root_cert.pem()).unwrap();
+    let root_der = pem_first_der(&root_path);
+
+    let (leaf_listener, leaf_url) = bind_ocsp_listener();
+    let (int_listener, int_url) = bind_ocsp_listener();
+
+    let int_key = rcgen::KeyPair::generate().unwrap();
+    let mut int_params =
+        rcgen::CertificateParams::new(vec!["ocsp-int.example".to_string()]).unwrap();
+    int_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    int_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    int_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "ocsp-int-ca");
+    int_params
+        .custom_extensions
+        .push(aia_ocsp_extension(&int_url));
+    let root_issuer = rcgen::Issuer::from_params(&root_params, &root_key);
+    let int_cert = int_params.signed_by(&int_key, &root_issuer).unwrap();
+    let int_der = CertificateDer::from(int_cert.der().to_vec());
+
+    let client_cert = issue_client_aia(&int_params, &int_key, Some(&leaf_url));
+    let leaf_staple = signed_ocsp_for(client_cert.der.as_ref(), int_der.as_ref(), &int_key, true);
+    let int_staple = signed_ocsp_for(int_der.as_ref(), &root_der, &root_key, true);
+    let leaf_responder = OcspResponder::serve(leaf_listener, leaf_staple);
+    let int_responder = OcspResponder::serve(int_listener, int_staple);
+
+    let leaf_text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &root_path,
+        "ssl_verify_client on; ssl_ocsp leaf;",
+        &public,
+    );
+    let running = Running::boot(&leaf_text).await;
+    let leaf_body = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((
+                vec![client_cert.der.clone(), int_der.clone()],
+                client_cert.key.clone_key(),
+            )),
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(leaf_body.contains("OCSPCHAIN"), "{leaf_body}");
+    assert!(leaf_responder.hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(int_responder.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+
+    let on_text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &root_path,
+        "ssl_verify_client on; ssl_ocsp on;",
+        &public,
+    );
+    let running = Running::boot(&on_text).await;
+    let on_body = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((
+                vec![client_cert.der.clone(), int_der.clone()],
+                client_cert.key.clone_key(),
+            )),
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(on_body.contains("OCSPCHAIN"), "{on_body}");
+    assert!(int_responder.hits.load(Ordering::SeqCst) >= 1);
+    running.stop().await;
+
+    let mut bare_int =
+        rcgen::CertificateParams::new(vec!["ocsp-int-bare.example".to_string()]).unwrap();
+    bare_int.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    bare_int.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    bare_int
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "ocsp-int-bare");
+    let bare_key = rcgen::KeyPair::generate().unwrap();
+    let bare_cert = bare_int.signed_by(&bare_key, &root_issuer).unwrap();
+    let bare_der = CertificateDer::from(bare_cert.der().to_vec());
+    let (bare_listener, bare_url) = bind_ocsp_listener();
+    let bare_client = issue_client_aia(&bare_int, &bare_key, Some(&bare_url));
+    let bare_staple = signed_ocsp_for(bare_client.der.as_ref(), bare_der.as_ref(), &bare_key, true);
+    let _bare_responder = OcspResponder::serve(bare_listener, bare_staple);
+    let running = Running::boot(&on_text).await;
+    let missing_int = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![bare_client.der, bare_der], bare_client.key)),
+        ),
+        running.addrs[0],
+    )
+    .await;
+    assert!(missing_int.is_err(), "{missing_int:?}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_responder_accepts_client_without_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPRESP").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_resp_ca");
+    let ca_der = pem_first_der(&ca_path);
+    let (listener, url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, None);
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), &ca_der, &ca_key, true);
+    let responder = OcspResponder::serve(listener, staple);
+    let extra = format!("ssl_verify_client on; ssl_ocsp leaf; ssl_ocsp_responder {url};");
+    let text = ocsp_mtls_text(&server_cert, &server_key, &ca_path, &extra, &public);
+    let running = Running::boot(&text).await;
+    let body = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![client_cert.der], client_cert.key)),
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(body.contains("OCSPRESP"), "{body}");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_responder_rejects_garbage_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPRESPBAD").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_resp_bad_ca");
+    let (listener, url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, None);
+    let responder = OcspResponder::serve(listener, b"not-an-ocsp-response".to_vec());
+    let extra = format!("ssl_verify_client on; ssl_ocsp leaf; ssl_ocsp_responder {url};");
+    let text = ocsp_mtls_text(&server_cert, &server_key, &ca_path, &extra, &public);
+    let running = Running::boot(&text).await;
+    let garbage_get = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![client_cert.der], client_cert.key)),
+        ),
+        running.addrs[0],
+    )
+    .await;
+    assert!(garbage_get.is_err(), "{garbage_get:?}");
+    running.stop().await;
+    drop(responder);
+}
+
+#[tokio::test]
+async fn ssl_ocsp_responder_overrides_client_aia_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPOVER").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_over_ca");
+    let ca_der = pem_first_der(&ca_path);
+    let (aia_listener, aia_url) = bind_ocsp_listener();
+    let (override_listener, override_url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, Some(&aia_url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), &ca_der, &ca_key, true);
+    let aia_responder = OcspResponder::serve(aia_listener, b"not-an-ocsp-response".to_vec());
+    let override_responder = OcspResponder::serve(override_listener, staple);
+    let extra = format!("ssl_verify_client on; ssl_ocsp leaf; ssl_ocsp_responder {override_url};");
+    let text = ocsp_mtls_text(&server_cert, &server_key, &ca_path, &extra, &public);
+    let running = Running::boot(&text).await;
+    let body = tls_get(
+        client(
+            trust(&server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![client_cert.der], client_cert.key)),
+        ),
+        running.addrs[0],
+    )
+    .await
+    .unwrap();
+    assert!(body.contains("OCSPOVER"), "{body}");
+    assert!(override_responder.hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(aia_responder.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+}
+
+async fn ocsp_client_get(
+    server_der: &CertificateDer<'static>,
+    client_cert: &Issued,
+    addr: SocketAddr,
+) -> std::io::Result<String> {
+    tls_get(
+        client(
+            trust(server_der),
+            &[&TLS12, &TLS13],
+            &[b"http/1.1"],
+            Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+        ),
+        addr,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ssl_ocsp_cache_off_fetches_every_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPCACHEOFF").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_cache_off_ca");
+    let ca_der = pem_first_der(&ca_path);
+    let (listener, url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, Some(&url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), &ca_der, &ca_key, true);
+    let responder = OcspResponder::serve(listener, staple);
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client on; ssl_ocsp leaf;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let first = ocsp_client_get(&server_der, &client_cert, running.addrs[0])
+        .await
+        .unwrap();
+    assert!(first.contains("OCSPCACHEOFF"), "{first}");
+    let second = ocsp_client_get(&server_der, &client_cert, running.addrs[0])
+        .await
+        .unwrap();
+    assert!(second.contains("OCSPCACHEOFF"), "{second}");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 2);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_cache_shared_skips_second_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPCACHEHIT").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_cache_hit_ca");
+    let ca_der = pem_first_der(&ca_path);
+    let (listener, url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, Some(&url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), &ca_der, &ca_key, true);
+    let responder = OcspResponder::serve(listener, staple);
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client on; ssl_ocsp leaf; ssl_ocsp_cache shared:OCSP:1m;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let first = ocsp_client_get(&server_der, &client_cert, running.addrs[0])
+        .await
+        .unwrap();
+    assert!(first.contains("OCSPCACHEHIT"), "{first}");
+    let after_first = responder.hits.load(Ordering::SeqCst);
+    assert!(after_first >= 1);
+    let second = ocsp_client_get(&server_der, &client_cert, running.addrs[0])
+        .await
+        .unwrap();
+    assert!(second.contains("OCSPCACHEHIT"), "{second}");
+    assert_eq!(responder.hits.load(Ordering::SeqCst), after_first);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_cache_does_not_store_garbage_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPCACHEBAD").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_cache_bad_ca");
+    let ca_der = pem_first_der(&ca_path);
+    let (listener, url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, Some(&url));
+    let responder = OcspResponder::serve(listener, b"not-an-ocsp-response".to_vec());
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client on; ssl_ocsp leaf; ssl_ocsp_cache shared:OCSPBAD:1m;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let garbage = ocsp_client_get(&server_der, &client_cert, running.addrs[0]).await;
+    assert!(garbage.is_err(), "{garbage:?}");
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), &ca_der, &ca_key, true);
+    responder.set_body(staple);
+    let good = ocsp_client_get(&server_der, &client_cert, running.addrs[0])
+        .await
+        .unwrap();
+    assert!(good.contains("OCSPCACHEBAD"), "{good}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ssl_ocsp_cache_shared_skips_override_responder() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPCACHEOVER").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_cache_over_ca");
+    let ca_der = pem_first_der(&ca_path);
+    let (aia_listener, aia_url) = bind_ocsp_listener();
+    let (override_listener, override_url) = bind_ocsp_listener();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, Some(&aia_url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), &ca_der, &ca_key, true);
+    let aia_responder = OcspResponder::serve(aia_listener, b"not-an-ocsp-response".to_vec());
+    let override_responder = OcspResponder::serve(override_listener, staple);
+    let extra = format!(
+        "ssl_verify_client on; ssl_ocsp leaf; ssl_ocsp_responder {override_url}; ssl_ocsp_cache shared:OCSPOVER:1m;"
+    );
+    let text = ocsp_mtls_text(&server_cert, &server_key, &ca_path, &extra, &public);
+    let running = Running::boot(&text).await;
+    let first = ocsp_client_get(&server_der, &client_cert, running.addrs[0])
+        .await
+        .unwrap();
+    assert!(first.contains("OCSPCACHEOVER"), "{first}");
+    let after_first = override_responder.hits.load(Ordering::SeqCst);
+    assert!(after_first >= 1);
+    assert_eq!(aia_responder.hits.load(Ordering::SeqCst), 0);
+    let second = ocsp_client_get(&server_der, &client_cert, running.addrs[0])
+        .await
+        .unwrap();
+    assert!(second.contains("OCSPCACHEOVER"), "{second}");
+    assert_eq!(override_responder.hits.load(Ordering::SeqCst), after_first);
+    assert_eq!(aia_responder.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
 }

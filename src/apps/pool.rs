@@ -2,7 +2,8 @@
 //!
 //! Пул живёт в `Group` (один на `upstream { ... }`), поэтому разные
 //! upstream-блоки не делят соединения даже при совпадающем адресе. Внутри
-//! блока ключ — протокол и адрес peer'а (TCP-адрес или путь Unix-сокета): TLS
+//! блока ключ — протокол, адрес peer'а (TCP-адрес или путь Unix-сокета) и
+//! эффективные `*_socket_rcvbuf`, `*_socket_sndbuf` и `*_send_lowat`: TLS
 //! здесь не используется. Соединение возвращается только после полного
 //! `FCGI_END_REQUEST` и только если в сокете не осталось чужих байтов.
 
@@ -21,6 +22,9 @@ use crate::proxy::Group;
 pub(crate) struct Key {
     pub(crate) kind: Kind,
     pub(crate) addr: Endpoint,
+    pub(crate) socket_rcvbuf: usize,
+    pub(crate) socket_sndbuf: usize,
+    pub(crate) send_lowat: usize,
 }
 
 #[derive(Debug)]

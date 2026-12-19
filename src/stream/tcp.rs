@@ -772,6 +772,13 @@ where
         }
         pass => pass,
     };
+    let bind = match resolve_stream_bind(virt.bind.as_ref(), &mut variables) {
+        Ok(bind) => bind,
+        Err(()) => {
+            tracing::debug!("stream proxy_bind: раскрытие не дало литеральный адрес");
+            return with_session(report(End::error("upstream")).status(502), variables, &virt);
+        }
+    };
     let mut connect_span = trace::start_child("stream.connect", SpanKind::Client);
     let mut attempts = Vec::new();
     match open_upstream_logged(
@@ -779,7 +786,7 @@ where
         virt.connect_timeout,
         virt.next_upstream,
         virt.proxy_tls.as_deref(),
-        virt.bind,
+        bind,
         virt.socket_keepalive,
         &mut attempts,
     )

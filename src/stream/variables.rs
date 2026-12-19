@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::AccessLogSink;
-use crate::vars::{self, Geo, LogEscape, Map, Split, Template};
+use crate::vars::{self, Geo, GeoIp, LogEscape, Map, Split, Template};
 
 use super::reply::ReturnContext;
 use super::route::select_seat;
@@ -26,6 +26,7 @@ pub struct StreamVarsCatalog {
     pub maps: Vec<Map>,
     pub geos: Vec<Geo>,
     pub splits: Vec<Split>,
+    pub geoip: GeoIp,
 }
 
 /// Один `set $name value` в server-блоке stream.
@@ -303,6 +304,8 @@ impl StreamVars {
             "nginx_version" => env!("CARGO_PKG_VERSION").to_string(),
             "pid" => std::process::id().to_string(),
             "hostname" => crate::config::system_hostname(),
+            "geoip_country_code" => self.catalog.geoip.country_code(&self.remote_addr),
+            "geoip_city" => self.catalog.geoip.city_name(&self.remote_addr),
             "upstream_addr"
             | "upstream_bytes_sent"
             | "upstream_bytes_received"

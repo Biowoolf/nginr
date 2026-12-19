@@ -146,7 +146,7 @@ impl RewriteVars {
 
     /// Развернуть шаблон; `None` при переполнении (исходное значение тогда не
     /// трогаем).
-    fn expand(&self, template: &Template) -> Option<String> {
+    pub(super) fn expand(&self, template: &Template) -> Option<String> {
         if let Some(text) = template.as_static() {
             return Some(text.to_string());
         }

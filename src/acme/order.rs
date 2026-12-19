@@ -77,7 +77,7 @@ pub(super) async fn place_order_inner(
         .get("authorizations")
         .and_then(Value::as_array)
         .ok_or("заказ без authorization")?;
-    let mut posted = Vec::new();
+    let mut posted: Vec<PostedChallenge> = Vec::new();
     for auth_url in authorizations {
         let auth_url = auth_url.as_str().ok_or("authorization")?;
         let auth = signed_json(
@@ -89,15 +89,16 @@ pub(super) async fn place_order_inner(
             "authorization",
         )
         .await?;
+        let wanted = job.challenge.acme_type();
         let challenge = auth
             .get("challenges")
             .and_then(Value::as_array)
             .and_then(|items| {
                 items
                     .iter()
-                    .find(|item| item.get("type").and_then(Value::as_str) == Some("http-01"))
+                    .find(|item| item.get("type").and_then(Value::as_str) == Some(wanted))
             })
-            .ok_or("нет http-01")?;
+            .ok_or_else(|| job.challenge.missing().to_string())?;
         let token = challenge
             .get("token")
             .and_then(Value::as_str)
@@ -107,11 +108,28 @@ pub(super) async fn place_order_inner(
             .and_then(Value::as_str)
             .ok_or("нет проверки")?;
         let key_auth = format!("{token}.{}", material.thumb);
-        board.insert(token, key_auth);
-        posted.push(Posted {
-            board: board.clone(),
-            token: token.to_string(),
-        });
+        match job.challenge {
+            ChallengeKind::Http01 => {
+                board.insert(token, key_auth);
+                posted.push(PostedChallenge::Http(Posted {
+                    board: board.clone(),
+                    token: token.to_string(),
+                }));
+            }
+            ChallengeKind::TlsAlpn01 => {
+                let name = auth
+                    .get("identifier")
+                    .and_then(|item| item.get("value"))
+                    .and_then(Value::as_str)
+                    .ok_or("authorization")?;
+                let certified = challenge_certificate(name, &key_auth)?;
+                job.slots.post_challenge(name, Arc::new(certified));
+                posted.push(PostedChallenge::Alpn(AlpnPosted {
+                    slots: Arc::clone(&job.slots),
+                    name: name.to_ascii_lowercase(),
+                }));
+            }
+        }
         let _ = signed_json(
             material,
             challenge_url,
@@ -164,7 +182,12 @@ pub(super) async fn place_order_inner(
     )
     .await?;
     let cert = String::from_utf8(cert).map_err(|_| "сертификат не разобран".to_string())?;
-    drop(posted);
+    for item in posted {
+        match item {
+            PostedChallenge::Http(posted) => drop(posted),
+            PostedChallenge::Alpn(posted) => drop(posted),
+        }
+    }
     Ok(Issued { cert, key: key_pem })
 }
 

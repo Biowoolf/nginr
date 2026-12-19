@@ -1280,3 +1280,125 @@ async fn resolve_ptr_ipv6_uses_ip6_arpa_nibbles() {
         .expect("PTR answer");
     assert_eq!(names, vec!["localhost".to_string()]);
 }
+
+fn srv_rdata(priority: u16, weight: u16, port: u16, target: &str) -> Vec<u8> {
+    let mut rdata = Vec::new();
+    rdata.extend_from_slice(&priority.to_be_bytes());
+    rdata.extend_from_slice(&weight.to_be_bytes());
+    rdata.extend_from_slice(&port.to_be_bytes());
+    rdata.extend_from_slice(&wire_name(target));
+    rdata
+}
+
+fn srv_record(
+    owner: &str,
+    ttl: u32,
+    priority: u16,
+    weight: u16,
+    port: u16,
+    target: &str,
+) -> Vec<u8> {
+    record(
+        owner,
+        wire::QTYPE_SRV,
+        ttl,
+        &srv_rdata(priority, weight, port, target),
+    )
+}
+
+#[test]
+fn srv_query_name_follows_nginx_service_rules() {
+    assert_eq!(
+        super::srv_query_name("http", "backend.example.com"),
+        "_http._tcp.backend.example.com"
+    );
+    assert_eq!(
+        super::srv_query_name("_http._tcp", "backend.example.com"),
+        "_http._tcp.backend.example.com"
+    );
+    assert_eq!(
+        super::srv_query_name("server1.backend", "example.com"),
+        "server1.backend.example.com"
+    );
+}
+
+#[test]
+fn parse_srv_rdata_and_reject_truncated_record() {
+    let query = TestQuery {
+        id: 0x1234,
+        name: "_http._tcp.backend.test".to_owned(),
+        qtype: wire::QTYPE_SRV,
+        rd: true,
+        via_tcp: false,
+    };
+    let packet = response(
+        &query,
+        0,
+        &[srv_record(
+            "_http._tcp.backend.test",
+            30,
+            10,
+            5,
+            8080,
+            "one.backend.test",
+        )],
+        &[],
+    );
+    let parsed = wire::parse_response(&packet, query.id, &query.name, query.qtype).unwrap();
+    assert_eq!(parsed.answers.len(), 1);
+    match &parsed.answers[0].data {
+        wire::RecordData::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => {
+            assert_eq!(*priority, 10);
+            assert_eq!(*weight, 5);
+            assert_eq!(*port, 8080);
+            assert_eq!(target, "one.backend.test");
+        }
+        other => panic!("expected SRV record, got {other:?}"),
+    }
+
+    let mut truncated = packet_prefix(&query, FLAG_RESPONSE, 1, 0, 0);
+    truncated.extend_from_slice(&record(
+        "_http._tcp.backend.test",
+        wire::QTYPE_SRV,
+        30,
+        &[0, 10, 0, 5],
+    ));
+    assert!(wire::parse_response(&truncated, query.id, &query.name, query.qtype).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_srv_returns_records_and_rewrites_zero_weight() {
+    let server = TestServer::start(|query| {
+        assert_eq!(query.qtype, wire::QTYPE_SRV);
+        Reply::Now(response(
+            query,
+            0,
+            &[srv_record(&query.name, 30, 1, 0, 8443, "app.backend.test")],
+            &[],
+        ))
+    })
+    .await;
+    let resolver = Resolver::new(v4_config(server.addr, Duration::from_secs(1)));
+    let records = resolver
+        .resolve_srv("_http._tcp.backend.test")
+        .await
+        .expect("SRV answer");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].priority, 1);
+    assert_eq!(records[0].weight, 1, "SRV weight 0 becomes 1");
+    assert_eq!(records[0].port, 8443);
+    assert_eq!(records[0].target, "app.backend.test");
+    assert_eq!(
+        resolver
+            .resolve_srv("_http._tcp.backend.test")
+            .await
+            .unwrap(),
+        records
+    );
+    assert_eq!(server.queries().len(), 1);
+}

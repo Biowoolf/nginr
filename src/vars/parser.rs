@@ -169,6 +169,8 @@ pub fn is_stream_builtin(name: &str) -> bool {
             | "nginx_version"
             | "pid"
             | "hostname"
+            | "geoip_country_code"
+            | "geoip_city"
     )
 }
 

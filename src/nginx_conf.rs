@@ -713,6 +713,18 @@ struct SslDraft {
     sessions: crate::tls::SessionSettings,
     /// Ответ OCSP, прочитанный из `ssl_stapling_file` один раз при разборе.
     stapling: Option<Vec<u8>>,
+    /// `ssl_stapling on|off`. `None` — директива на этом уровне не задана.
+    stapling_enabled: Option<bool>,
+    /// `ssl_stapling_verify on|off`. `None` — директива на этом уровне не задана.
+    stapling_verify: Option<bool>,
+    /// `ssl_stapling_responder` URL. `None` — директива на этом уровне не задана.
+    stapling_responder: Option<String>,
+    /// `ssl_ocsp off|on|leaf`. `None` — директива на этом уровне не задана.
+    ocsp: Option<crate::tls::ClientOcsp>,
+    /// `ssl_ocsp_responder` URL. `None` — директива на этом уровне не задана.
+    ocsp_responder: Option<String>,
+    /// `ssl_ocsp_cache off|shared:name:size`. `None` — директива на этом уровне не задана.
+    ocsp_cache: Option<crate::tls::OcspCache>,
 }
 
 impl SslDraft {
@@ -745,6 +757,21 @@ impl SslDraft {
                 tickets: self.sessions.tickets.or(parent.sessions.tickets),
             },
             stapling: self.stapling.clone().or_else(|| parent.stapling.clone()),
+            stapling_enabled: self.stapling_enabled.or(parent.stapling_enabled),
+            stapling_verify: self.stapling_verify.or(parent.stapling_verify),
+            stapling_responder: self
+                .stapling_responder
+                .clone()
+                .or_else(|| parent.stapling_responder.clone()),
+            ocsp: self.ocsp.or(parent.ocsp),
+            ocsp_responder: self
+                .ocsp_responder
+                .clone()
+                .or_else(|| parent.ocsp_responder.clone()),
+            ocsp_cache: self
+                .ocsp_cache
+                .clone()
+                .or_else(|| parent.ocsp_cache.clone()),
         }
     }
 }
@@ -1570,6 +1597,7 @@ fn parse_http(
     let mut http_vars = HttpVars::default();
     let mut rewrite_log = false;
     let mut caches = BTreeMap::new();
+    let mut cache_path_claims = BTreeMap::new();
     for stmt in body {
         if let Stmt::Block { name, .. } = stmt {
             if name == "server" || name == "upstream" || name == "acme_issuer" {
@@ -1654,11 +1682,44 @@ fn parse_http(
                 apply_ssl(name, args, &placed, base, &mut inherit.ssl)?;
             }
             Stmt::Dir { name, args, .. } if name == "proxy_cache_path" => {
-                let zone = parse_cache_path(args, &placed, base)?;
-                if caches.contains_key(zone.name()) {
-                    return Err(placed.invalid(format!("zone {} повторяется", zone.name())));
-                }
-                caches.insert(zone.name().to_string(), zone);
+                let zone = parse_cache_path("proxy_cache_path", args, &placed, base)?;
+                remember_cache_zone(
+                    &mut caches,
+                    &mut cache_path_claims,
+                    zone,
+                    CachePathKind::Proxy,
+                    &placed,
+                )?;
+            }
+            Stmt::Dir { name, args, .. } if name == "fastcgi_cache_path" => {
+                let zone = parse_cache_path("fastcgi_cache_path", args, &placed, base)?;
+                remember_cache_zone(
+                    &mut caches,
+                    &mut cache_path_claims,
+                    zone,
+                    CachePathKind::Fastcgi,
+                    &placed,
+                )?;
+            }
+            Stmt::Dir { name, args, .. } if name == "scgi_cache_path" => {
+                let zone = parse_cache_path("scgi_cache_path", args, &placed, base)?;
+                remember_cache_zone(
+                    &mut caches,
+                    &mut cache_path_claims,
+                    zone,
+                    CachePathKind::Scgi,
+                    &placed,
+                )?;
+            }
+            Stmt::Dir { name, args, .. } if name == "uwsgi_cache_path" => {
+                let zone = parse_cache_path("uwsgi_cache_path", args, &placed, base)?;
+                remember_cache_zone(
+                    &mut caches,
+                    &mut cache_path_claims,
+                    zone,
+                    CachePathKind::Uwsgi,
+                    &placed,
+                )?;
             }
             Stmt::Dir { name, args, .. } if is_proxy_directive(name) => {
                 apply_proxy(
@@ -1675,7 +1736,7 @@ fn parse_http(
                 apply_grpc(name, args, &placed, &mut inherit.grpc, base, &known, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
-                apply_app(name, args, &placed, &mut inherit.apps, &known)?;
+                apply_app(name, args, &placed, &mut inherit.apps, &known, base)?;
             }
             Stmt::Dir { name, args, .. } if is_server_core_directive(name) => {
                 apply_server_core(name, args, &placed, &mut inherit.reply)?;
@@ -1912,6 +1973,7 @@ struct IssuerDraft {
     state: PathBuf,
     contact: Option<String>,
     account_key: Option<PathBuf>,
+    challenge: crate::acme::ChallengeKind,
 }
 
 fn parse_issuer(
@@ -1933,6 +1995,7 @@ fn parse_issuer(
     let mut account_key = None;
     let mut terms = false;
     let mut challenge_set = false;
+    let mut challenge = crate::acme::ChallengeKind::Http01;
     for stmt in body {
         let placed = place_of(stmt);
         match stmt {
@@ -1968,9 +2031,13 @@ fn parse_issuer(
                 }
                 challenge_set = true;
                 let value = one_string(args, &placed)?;
-                if value != "http-01" && value != "http" {
-                    return Err(placed.invalid("challenge: эта проверка ещё не принимается"));
-                }
+                challenge = match value.as_str() {
+                    "http-01" | "http" => crate::acme::ChallengeKind::Http01,
+                    "tls-alpn-01" | "tls-alpn" => crate::acme::ChallengeKind::TlsAlpn01,
+                    _ => {
+                        return Err(placed.invalid("challenge: эта проверка ещё не принимается"));
+                    }
+                };
             }
             Stmt::Dir { name, args, .. } if name == "contact" => {
                 if contact.is_some() {
@@ -2034,6 +2101,7 @@ fn parse_issuer(
             state,
             contact,
             account_key,
+            challenge,
         },
     ))
 }
@@ -2100,6 +2168,7 @@ fn assemble(
         }
         groups.entry(addr).or_default().push(server);
     }
+    check_ocsp_cache_zones(groups.values().flatten())?;
     let mut endpoints = Vec::new();
     let mut jobs = Vec::new();
     for addr in order {
@@ -2109,7 +2178,10 @@ fn assemble(
         endpoints.push(endpoint);
         jobs.extend(more);
     }
-    if !jobs.is_empty() {
+    let http_jobs = jobs
+        .iter()
+        .any(|job| job.challenge == crate::acme::ChallengeKind::Http01);
+    if http_jobs {
         let plain: Vec<u16> = endpoints
             .iter()
             .filter(|endpoint| endpoint.tls.is_none())
@@ -2118,9 +2190,10 @@ fn assemble(
         if plain.is_empty() {
             return Err(ConfigError::Invalid("для acme нужен listen без ssl".into()));
         }
-        let public_ca = jobs
-            .iter()
-            .any(|job| !crate::acme::loopback_directory(&job.directory));
+        let public_ca = jobs.iter().any(|job| {
+            job.challenge == crate::acme::ChallengeKind::Http01
+                && !crate::acme::loopback_directory(&job.directory)
+        });
         if public_ca && !plain.contains(&80) {
             return Err(ConfigError::Invalid("для acme нужен listen 80".into()));
         }
@@ -2192,6 +2265,22 @@ fn finish_group(
         servers.iter().map(|server| server.ssl_draft.crl.clone()),
         "ssl_crl различается на одном адресе",
     )?;
+    let ocsp = same_value(
+        servers.iter().map(|server| server.ssl_draft.ocsp),
+        "ssl_ocsp различается на одном адресе",
+    )?;
+    let ocsp_responder = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.ocsp_responder.clone()),
+        "ssl_ocsp_responder различается на одном адресе",
+    )?;
+    let ocsp_cache = same_value(
+        servers
+            .iter()
+            .map(|server| server.ssl_draft.ocsp_cache.clone()),
+        "ssl_ocsp_cache различается на одном адресе",
+    )?;
     let ciphers = same_value(
         servers
             .iter()
@@ -2257,6 +2346,7 @@ fn finish_group(
     }
     let mut sites = Vec::with_capacity(servers.len());
     let mut identities = Vec::new();
+    let mut staple_refresh = Vec::new();
     let mut pending = Vec::new();
     for server in servers {
         if let Some(issuer_name) = &server.acme_issuer {
@@ -2275,7 +2365,15 @@ fn finish_group(
             if names.is_empty() {
                 return Err(ConfigError::Invalid("acme_certificate без имени".into()));
             }
-            pending.push((issuer, names, server.default));
+            pending.push((
+                issuer,
+                names,
+                server.default,
+                server.ssl_draft.stapling.clone(),
+                server.ssl_draft.stapling_enabled.unwrap_or(false),
+                server.ssl_draft.stapling_verify.unwrap_or(false),
+                server.ssl_draft.stapling_responder.clone(),
+            ));
         } else if ssl {
             let cert = server
                 .ssl_draft
@@ -2290,10 +2388,15 @@ fn finish_group(
             identities.push(crate::tls::Identity {
                 names: server.names.clone(),
                 default: server.default,
-                cert,
+                cert: cert.clone(),
                 key,
-                stapling: server.ssl_draft.stapling.clone(),
+                stapling: http_stapling(&server.ssl_draft, &cert),
             });
+            if let Some(target) =
+                network_staple_refresh(&server.ssl_draft, &cert, &server.names, server.default)
+            {
+                staple_refresh.push(target);
+            }
         }
         sites.push(finish_server(server, upstreams, zones, caches)?);
     }
@@ -2315,9 +2418,16 @@ fn finish_group(
             client_ca,
             trusted_ca,
             verify_client: verify_client.unwrap_or(crate::tls::ClientVerify::Off),
+            ocsp: ocsp.unwrap_or(crate::tls::ClientOcsp::Off),
+            ocsp_responder,
+            ocsp_cache: ocsp_cache.unwrap_or(crate::tls::OcspCache::Off),
             crl,
             http2: http2.on,
             alpn: None,
+            acme_tls_alpn: pending
+                .iter()
+                .any(|(issuer, ..)| issuer.challenge == crate::acme::ChallengeKind::TlsAlpn01),
+            staple_refresh,
             ciphers,
             prefer_server_ciphers: prefer_server_ciphers.unwrap_or(false),
             curves: curves.unwrap_or_default(),
@@ -2336,15 +2446,29 @@ fn finish_group(
             limits.warnings.insert(warning.clone());
         }
         let mut jobs = Vec::new();
-        for (issuer, names, default) in pending {
+        for (
+            issuer,
+            names,
+            default,
+            stapling,
+            stapling_enabled,
+            stapling_verify,
+            stapling_responder,
+        ) in pending
+        {
             jobs.push(crate::acme::Job {
                 directory: issuer.directory.clone(),
                 state: issuer.state.clone(),
                 contact: issuer.contact.clone(),
                 account_key: issuer.account_key.clone(),
+                challenge: issuer.challenge,
                 names,
                 slots: std::sync::Arc::clone(&setup.slots),
                 default_server: default,
+                stapling,
+                stapling_enabled,
+                stapling_verify,
+                stapling_responder,
             });
         }
         Some((setup, jobs))
@@ -2613,7 +2737,7 @@ fn parse_server(
                 apply_grpc(name, args, &placed, &mut grpc_draft, base, known, limits)?;
             }
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
-                apply_app(name, args, &placed, &mut apps_draft, known)?;
+                apply_app(name, args, &placed, &mut apps_draft, known, base)?;
             }
             Stmt::Dir { name, args, .. } if is_server_core_directive(name) => {
                 apply_server_core(name, args, &placed, &mut server.reply)?;
@@ -2741,6 +2865,16 @@ fn validate_ssl_policy(ssl: &SslDraft) -> Result<(), ConfigError> {
     if !needs_clients && ssl.crl.is_some() {
         return Err(ConfigError::Invalid(
             "ssl_crl без ssl_verify_client on|optional".into(),
+        ));
+    }
+    if !needs_clients
+        && matches!(
+            ssl.ocsp.unwrap_or(crate::tls::ClientOcsp::Off),
+            crate::tls::ClientOcsp::On | crate::tls::ClientOcsp::Leaf
+        )
+    {
+        return Err(ConfigError::Invalid(
+            "ssl_ocsp без ssl_verify_client on|optional".into(),
         ));
     }
     if matches!(
@@ -2953,7 +3087,7 @@ fn parse_location_block(
                 )?;
             }
             Stmt::Dir { name, args, .. } if is_app_directive(name) => {
-                apply_app(name, args, &placed, &mut apps_draft, script.known)?;
+                apply_app(name, args, &placed, &mut apps_draft, script.known, base)?;
             }
             Stmt::Dir { name, args, .. } if is_reply_directive(name) => {
                 apply_reply(name, args, &placed, &mut location.reply, script.known, base)?;
@@ -3098,6 +3232,7 @@ fn finish_server(
     } else {
         let mut locations = Vec::new();
         for location in server.locations {
+            require_app_cache_location(&location, caches)?;
             if location.pass.is_some() && location.grpc.is_some() {
                 return Err(ConfigError::Invalid("grpc_pass вместе с proxy_pass".into()));
             }
@@ -3250,7 +3385,7 @@ fn finish_server(
                     server_files.clone()
                 };
                 let app_docroot = app_root.clone().or_else(|| app_alias.clone());
-                let app = build_app(parsed, &location.app_draft, upstreams, app_docroot)?;
+                let app = build_app(parsed, &location.app_draft, upstreams, caches, app_docroot)?;
                 locations.push(Location {
                     kind: location.kind,
                     files: app_files,
@@ -3548,6 +3683,80 @@ fn parse_ecdh_curve(
     Ok(crate::tls::CurveChoice::Selected(curves))
 }
 
+fn parse_ocsp_cache(
+    args: &[String],
+    placed: &Placed,
+) -> Result<crate::tls::OcspCache, ConfigError> {
+    let [text] = args else {
+        return Err(placed.invalid("ssl_ocsp_cache: одна форма off|shared:name:size"));
+    };
+    if text == "off" {
+        return Ok(crate::tls::OcspCache::Off);
+    }
+    if let Some(rest) = text.strip_prefix("shared:") {
+        let Some((name, size)) = rest.rsplit_once(':') else {
+            return Err(placed.invalid("ssl_ocsp_cache: форма shared:name:size"));
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(placed.invalid("ssl_ocsp_cache: имя зоны — [A-Za-z0-9_.-]+"));
+        }
+        let bytes = parse_size(size).map_err(|_| {
+            placed.invalid(format!(
+                "ssl_ocsp_cache: shared:name:size — не размер ({size})"
+            ))
+        })?;
+        if bytes == 0 {
+            return Err(placed.invalid("ssl_ocsp_cache: shared:name:size должен быть > 0"));
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| placed.invalid("ssl_ocsp_cache: shared:name:size слишком велик"))?;
+        return Ok(crate::tls::OcspCache::Shared {
+            name: name.to_string(),
+            bytes,
+        });
+    }
+    Err(placed.invalid(format!(
+        "ssl_ocsp_cache: неизвестная форма {text}; допустимо off|shared:name:size"
+    )))
+}
+
+fn check_ocsp_cache_zones<'a>(
+    servers: impl IntoIterator<Item = &'a BuiltServer>,
+) -> Result<(), ConfigError> {
+    check_ocsp_cache_zone_sizes(
+        servers
+            .into_iter()
+            .map(|server| &server.ssl_draft.ocsp_cache),
+    )
+}
+
+fn check_ocsp_cache_zone_sizes<'a>(
+    caches: impl IntoIterator<Item = &'a Option<crate::tls::OcspCache>>,
+) -> Result<(), ConfigError> {
+    let mut sizes = std::collections::BTreeMap::new();
+    for cache in caches {
+        let Some(crate::tls::OcspCache::Shared { name, bytes }) = cache else {
+            continue;
+        };
+        match sizes.get(name) {
+            Some(previous) if previous != bytes => {
+                return Err(ConfigError::Invalid(
+                    "ssl_ocsp_cache: одно имя зоны с разным размером".into(),
+                ));
+            }
+            None => {
+                sizes.insert(name.clone(), *bytes);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn parse_session_cache(
     args: &[String],
     placed: &Placed,
@@ -3641,12 +3850,45 @@ fn is_ssl_directive(name: &str) -> bool {
             | "ssl_stapling"
             | "ssl_stapling_file"
             | "ssl_stapling_verify"
+            | "ssl_stapling_responder"
             | "ssl_ocsp"
             | "ssl_ocsp_cache"
             | "ssl_ocsp_responder"
             | "ssl_conf_command"
             | "ssl_password_file"
     )
+}
+
+/// Файл имеет приоритет над сетью. Сеть включается только при `ssl_stapling on`.
+/// При `ssl_stapling_verify on` непроверенный staple не устанавливается.
+/// `ssl_stapling_responder` подменяет AIA, если файла нет.
+fn http_stapling(ssl: &SslDraft, cert: &Path) -> Option<Vec<u8>> {
+    crate::tls::resolve_staple(
+        cert,
+        ssl.stapling.as_deref(),
+        ssl.stapling_enabled.unwrap_or(false),
+        ssl.stapling_verify.unwrap_or(false),
+        ssl.stapling_responder.as_deref(),
+    )
+}
+
+/// Сетевое обновление только при `ssl_stapling on` и без `ssl_stapling_file`.
+fn network_staple_refresh(
+    ssl: &SslDraft,
+    cert: &Path,
+    names: &[String],
+    default: bool,
+) -> Option<crate::tls::NetworkStaple> {
+    if ssl.stapling.is_some() || !ssl.stapling_enabled.unwrap_or(false) {
+        return None;
+    }
+    Some(crate::tls::NetworkStaple {
+        cert: cert.to_path_buf(),
+        names: names.to_vec(),
+        default,
+        verify: ssl.stapling_verify.unwrap_or(false),
+        responder: ssl.stapling_responder.clone(),
+    })
 }
 
 fn set_ssl_once<T>(
@@ -3684,21 +3926,48 @@ fn apply_ssl(
                 "ssl_verify_depth не поддерживается: webpki не даёт числового ограничения глубины цепочки",
             ));
         }
-        "ssl_stapling"
-        | "ssl_stapling_verify"
-        | "ssl_ocsp"
-        | "ssl_ocsp_cache"
-        | "ssl_ocsp_responder" => {
-            return Err(placed.invalid(format!(
-                "{name} не поддерживается: OCSP/stapling не входят в P0-05 и не принимаются как no-op"
-            )));
-        }
         "ssl_conf_command" | "ssl_password_file" => {
             return Err(placed.invalid(format!("{name} не поддерживается")));
         }
         _ => {}
     }
     match name {
+        "ssl_stapling" => {
+            let on = on_off(args, placed, name)?;
+            set_ssl_once(&mut draft.stapling_enabled, on, placed, name)
+        }
+        "ssl_stapling_verify" => {
+            let on = on_off(args, placed, name)?;
+            set_ssl_once(&mut draft.stapling_verify, on, placed, name)
+        }
+        "ssl_stapling_responder" => {
+            let text = one_string(args, placed)?;
+            if !crate::tls::ocsp_responder_url_ok(&text) {
+                return Err(placed.invalid("ssl_stapling_responder"));
+            }
+            set_ssl_once(&mut draft.stapling_responder, text, placed, name)
+        }
+        "ssl_ocsp" => {
+            let text = one_string(args, placed)?;
+            let value = match text.as_str() {
+                "on" => crate::tls::ClientOcsp::On,
+                "off" => crate::tls::ClientOcsp::Off,
+                "leaf" => crate::tls::ClientOcsp::Leaf,
+                _ => return Err(placed.invalid("ssl_ocsp")),
+            };
+            set_ssl_once(&mut draft.ocsp, value, placed, name)
+        }
+        "ssl_ocsp_responder" => {
+            let text = one_string(args, placed)?;
+            if !crate::tls::ocsp_responder_url_ok(&text) {
+                return Err(placed.invalid("ssl_ocsp_responder"));
+            }
+            set_ssl_once(&mut draft.ocsp_responder, text, placed, name)
+        }
+        "ssl_ocsp_cache" => {
+            let value = parse_ocsp_cache(args, placed)?;
+            set_ssl_once(&mut draft.ocsp_cache, value, placed, name)
+        }
         "ssl_stapling_file" => {
             let text = one_string(args, placed)?;
             reject_var_path(&text, placed, name)?;
@@ -3861,11 +4130,31 @@ fn parse_socket(text: &str) -> Result<SocketAddr, ConfigError> {
     )))
 }
 
-/// Статический `proxy_bind address[:port]` (без `off` и без параметров):
-/// литеральный IPv4 либо IPv6 в квадратных скобках и необязательный порт
-/// 0..=65535. Переменные относятся к динамическому bind и не принимаются.
-fn parse_proxy_bind(text: &str, placed: &Placed) -> Result<crate::proxy::ProxyBind, ConfigError> {
-    parse_literal_bind("proxy_bind", text, placed)
+/// `proxy_bind address[:port]` (без `off` и без параметров): литеральный
+/// IPv4 либо IPv6 в квадратных скобках и необязательный порт 0..=65535,
+/// либо шаблон с известными переменными. После раскрытия значение снова
+/// разбирается теми же литеральными правилами. `transparent` остаётся
+/// отдельным отвергнутым параметром.
+fn parse_proxy_bind(
+    text: &str,
+    placed: &Placed,
+    known: &HashSet<String>,
+    stream: bool,
+) -> Result<crate::proxy::ProxyBindSpec, ConfigError> {
+    if text.contains('$') {
+        let template = if stream {
+            vars::parse_stream_template(text, false, known)
+        } else {
+            vars::parse_template(text, false, known)
+        }
+        .map_err(|err| placed.invalid(format!("proxy_bind: {err}")))?;
+        return Ok(crate::proxy::ProxyBindSpec::Variable(template));
+    }
+    Ok(crate::proxy::ProxyBindSpec::Literal(parse_literal_bind(
+        "proxy_bind",
+        text,
+        placed,
+    )?))
 }
 
 /// Literal `address[:port]` shared by the static `*_bind` directives. The
@@ -4120,9 +4409,9 @@ struct ProxyDraft {
     force_ranges_local: bool,
     /// `proxy_bind`: `None` — директива не задана (наследуется),
     /// `Some(None)` — явный `off` (локальный адрес выбирает ОС),
-    /// `Some(Some(bind))` — статический локальный адрес для новых
+    /// `Some(Some(bind))` — литерал или шаблон локального адреса для новых
     /// соединений с апстримом.
-    bind: Option<Option<crate::proxy::ProxyBind>>,
+    bind: Option<Option<crate::proxy::ProxyBindSpec>>,
     bind_local: bool,
     /// `proxy_socket_keepalive` (по умолчанию off).
     socket_keepalive: Option<bool>,
@@ -4948,7 +5237,7 @@ fn apply_proxy(
                         args[1]
                     )));
                 }
-                draft.bind = Some(Some(parse_proxy_bind(&args[0], placed)?));
+                draft.bind = Some(Some(parse_proxy_bind(&args[0], placed, known, false)?));
             }
             draft.bind_local = true;
         }
@@ -5516,6 +5805,98 @@ fn parse_cache_key(
     vars::parse_template(text, false, &known).map_err(|err| placed.invalid(err))
 }
 
+fn parse_app_cache(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProtoDraft,
+) -> Result<(), ConfigError> {
+    if draft.cache_local {
+        return Err(placed.invalid(format!("{name} повторяется")));
+    }
+    let value = one_string(args, placed)?;
+    if value == "off" {
+        draft.cache_zone = Some(None);
+    } else if zone_name(&value) {
+        draft.cache_zone = Some(Some(value));
+    } else {
+        return Err(placed.invalid(format!("{name}: зона или off")));
+    }
+    draft.cache_local = true;
+    Ok(())
+}
+
+fn parse_app_cache_valid(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProtoDraft,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name}: код и время")));
+    }
+    let time =
+        parse_time(args.last().unwrap()).map_err(|_| placed.invalid(format!("{name}: время")))?;
+    let time = check_duration(name, time).map_err(|err| placed.wrap(err))?;
+    let mut codes = Vec::new();
+    let mut any = false;
+    if args.len() == 1 {
+        codes.extend_from_slice(&[200, 301, 302]);
+    } else {
+        for arg in &args[..args.len() - 1] {
+            if arg == "any" {
+                any = true;
+                continue;
+            }
+            let code: u16 = arg
+                .parse()
+                .map_err(|_| placed.invalid(format!("{name}: код")))?;
+            if !(100..600).contains(&code) {
+                return Err(placed.invalid(format!("{name}: код")));
+            }
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        if codes.is_empty() && !any {
+            return Err(placed.invalid(format!("{name}: код")));
+        }
+    }
+    if !draft.cache_valid_local {
+        draft.cache_valid.clear();
+        draft.cache_valid_local = true;
+    }
+    draft.cache_valid.push(CacheTime { codes, any, time });
+    Ok(())
+}
+
+fn parse_app_cache_methods(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProtoDraft,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name} без аргументов")));
+    }
+    if !draft.cache_methods_local {
+        draft.cache_methods = Some(Vec::new());
+        draft.cache_methods_local = true;
+    }
+    let list = draft.cache_methods.get_or_insert_with(Vec::new);
+    for arg in args {
+        match arg.as_str() {
+            "GET" | "HEAD" | "POST" => {
+                if !list.iter().any(|item| item == arg) {
+                    list.push(arg.clone());
+                }
+            }
+            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+        }
+    }
+    Ok(())
+}
+
 fn parse_cache_methods(
     args: &[String],
     placed: &Placed,
@@ -5568,6 +5949,73 @@ fn parse_cache_predicate(
         *here = true;
     }
     values.extend(parsed);
+    Ok(())
+}
+
+fn parse_app_cache_stale(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    draft: &mut ProtoDraft,
+) -> Result<(), ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid(format!("{name} без аргументов")));
+    }
+    if !draft.cache_stale_local {
+        draft.cache_stale_error = false;
+        draft.cache_stale_timeout = false;
+        draft.cache_stale_invalid_header = false;
+        draft.cache_stale_updating = false;
+        draft.cache_stale_http_500 = false;
+        draft.cache_stale_http_502 = false;
+        draft.cache_stale_http_503 = false;
+        draft.cache_stale_http_504 = false;
+        draft.cache_stale_http_403 = false;
+        draft.cache_stale_http_404 = false;
+        draft.cache_stale_http_429 = false;
+        draft.cache_stale_off_local = false;
+        draft.cache_stale_local = true;
+    }
+    let mut off = false;
+    for arg in args {
+        match arg.as_str() {
+            "off" => off = true,
+            "error" | "timeout" | "invalid_header" | "updating" | "http_500" | "http_502"
+            | "http_503" | "http_504" | "http_403" | "http_404" | "http_429" => {}
+            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+        }
+    }
+    if off || draft.cache_stale_off_local {
+        draft.cache_stale_off_local = true;
+        draft.cache_stale_error = false;
+        draft.cache_stale_timeout = false;
+        draft.cache_stale_invalid_header = false;
+        draft.cache_stale_updating = false;
+        draft.cache_stale_http_500 = false;
+        draft.cache_stale_http_502 = false;
+        draft.cache_stale_http_503 = false;
+        draft.cache_stale_http_504 = false;
+        draft.cache_stale_http_403 = false;
+        draft.cache_stale_http_404 = false;
+        draft.cache_stale_http_429 = false;
+        return Ok(());
+    }
+    for arg in args {
+        match arg.as_str() {
+            "error" => draft.cache_stale_error = true,
+            "timeout" => draft.cache_stale_timeout = true,
+            "invalid_header" => draft.cache_stale_invalid_header = true,
+            "updating" => draft.cache_stale_updating = true,
+            "http_500" => draft.cache_stale_http_500 = true,
+            "http_502" => draft.cache_stale_http_502 = true,
+            "http_503" => draft.cache_stale_http_503 = true,
+            "http_504" => draft.cache_stale_http_504 = true,
+            "http_403" => draft.cache_stale_http_403 = true,
+            "http_404" => draft.cache_stale_http_404 = true,
+            "http_429" => draft.cache_stale_http_429 = true,
+            _ => unreachable!("terms validated above"),
+        }
+    }
     Ok(())
 }
 
@@ -5665,23 +6113,24 @@ fn parse_mirror(
 }
 
 fn parse_cache_path(
+    directive: &str,
     args: &[String],
     placed: &Placed,
     base: &Path,
 ) -> Result<Arc<CacheZone>, ConfigError> {
     let Some(path_text) = args.first() else {
-        return Err(placed.invalid("proxy_cache_path: путь"));
+        return Err(placed.invalid(format!("{directive}: путь")));
     };
     if path_text.contains('=') {
-        return Err(placed.invalid("proxy_cache_path: путь"));
+        return Err(placed.invalid(format!("{directive}: путь")));
     }
-    reject_var_path(path_text, placed, "proxy_cache_path")?;
-    let path = config_file(base, path_text, placed, "proxy_cache_path")?;
+    reject_var_path(path_text, placed, directive)?;
+    let path = config_file(base, path_text, placed, directive)?;
     if path
         .components()
         .any(|item| matches!(item, Component::ParentDir))
     {
-        return Err(placed.invalid("proxy_cache_path: путь"));
+        return Err(placed.invalid(format!("{directive}: путь")));
     }
     let mut zone_name_text = None;
     let mut declared = None;
@@ -5831,7 +6280,7 @@ fn parse_cache_path(
             return Err(placed.invalid(format!("{arg} ещё не принимается")));
         }
     }
-    let name = zone_name_text.ok_or_else(|| placed.invalid("proxy_cache_path: keys_zone"))?;
+    let name = zone_name_text.ok_or_else(|| placed.invalid(format!("{directive}: keys_zone")))?;
     let declared = declared.unwrap_or(0);
     let mut zone = CacheZone::open(name, declared, path, max_size, inactive, levels);
     zone.set_use_temp_path(use_temp_path);
@@ -5849,6 +6298,111 @@ fn parse_cache_path(
     let bytes = min_free.unwrap_or(policy.min_free_bytes);
     policy.set_min_free(bytes);
     Ok(zone)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachePathKind {
+    Proxy,
+    Fastcgi,
+    Scgi,
+    Uwsgi,
+}
+
+impl CachePathKind {
+    fn bit(self) -> u8 {
+        match self {
+            Self::Proxy => 1,
+            Self::Fastcgi => 2,
+            Self::Scgi => 4,
+            Self::Uwsgi => 8,
+        }
+    }
+}
+
+/// `proxy_cache_path`, `fastcgi_cache_path`, `scgi_cache_path` и
+/// `uwsgi_cache_path` кладут зоны в одну карту. Повтор имени той же
+/// директивы — ошибка, даже если путь и размер совпадают. Повтор между
+/// разными директивами допустим только если путь и размер `keys_zone`
+/// совпадают: тогда остаётся уже открытая зона и один manager.
+fn remember_cache_zone(
+    caches: &mut BTreeMap<String, Arc<CacheZone>>,
+    claims: &mut BTreeMap<String, u8>,
+    zone: Arc<CacheZone>,
+    kind: CachePathKind,
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if let Some(existing) = caches.get(zone.name()) {
+        let claimed = claims.get(zone.name()).copied().unwrap_or(0);
+        if claimed & kind.bit() != 0 {
+            return Err(placed.invalid(format!("zone {} повторяется", zone.name())));
+        }
+        if existing.path() == zone.path() && existing.declared == zone.declared {
+            claims.insert(zone.name().to_string(), claimed | kind.bit());
+            return Ok(());
+        }
+        return Err(placed.invalid(format!("zone {} повторяется", zone.name())));
+    }
+    claims.insert(zone.name().to_string(), kind.bit());
+    caches.insert(zone.name().to_string(), zone);
+    Ok(())
+}
+
+fn require_one_app_cache(
+    draft: &ProtoDraft,
+    location: &BuiltLocation,
+    caches: &BTreeMap<String, Arc<CacheZone>>,
+    kind: crate::apps::Kind,
+    directive: &str,
+    pass: &str,
+) -> Result<(), ConfigError> {
+    if let Some(Some(name)) = &draft.cache_zone {
+        if !caches.contains_key(name) {
+            return Err(ConfigError::Invalid(format!("нет zone {name}")));
+        }
+    }
+    if draft.cache_local && draft.cache_zone.as_ref().is_some_and(|zone| zone.is_some()) {
+        let matched = location
+            .app
+            .as_ref()
+            .is_some_and(|parsed| parsed.kind == kind);
+        if !matched {
+            return Err(ConfigError::Invalid(format!(
+                "{directive}: location без {pass}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_app_cache_location(
+    location: &BuiltLocation,
+    caches: &BTreeMap<String, Arc<CacheZone>>,
+) -> Result<(), ConfigError> {
+    require_one_app_cache(
+        &location.app_draft.fastcgi,
+        location,
+        caches,
+        crate::apps::Kind::Fastcgi,
+        "fastcgi_cache",
+        "fastcgi_pass",
+    )?;
+    require_one_app_cache(
+        &location.app_draft.scgi,
+        location,
+        caches,
+        crate::apps::Kind::Scgi,
+        "scgi_cache",
+        "scgi_pass",
+    )?;
+    require_one_app_cache(
+        &location.app_draft.uwsgi,
+        location,
+        caches,
+        crate::apps::Kind::Uwsgi,
+        "uwsgi_cache",
+        "uwsgi_pass",
+    )?;
+    Ok(())
 }
 
 fn parse_levels(text: &str) -> Result<Vec<u8>, ()> {
@@ -6165,8 +6719,22 @@ fn parse_upstream(
             down,
             route,
             resolve,
+            service,
             placed,
         } = spec;
+        if let Some(service) = service.as_deref() {
+            if service.is_empty() {
+                return Err(placed.invalid(format!("server {address}: service пуст")));
+            }
+            if !resolve {
+                return Err(placed.invalid(format!("server {address}: service требует resolve")));
+            }
+            if !http_context {
+                return Err(placed.invalid(format!(
+                    "server {address}: service допустим только в http upstream"
+                )));
+            }
+        }
         // `resolve` on a numeric address is ignored by nginx (the address is
         // already known); it does not become a DNS-backed slot.
         if let Some(path) = unix_socket_suffix(&address) {
@@ -6179,6 +6747,11 @@ fn parse_upstream(
                 return Err(placed.invalid(format!(
                     "server {address}: resolve несовместим с unix-сокетом"
                 )));
+            }
+            if service.is_some() {
+                return Err(
+                    placed.invalid(format!("server {address}: service требует доменное имя"))
+                );
             }
             if path.is_empty()
                 || !path.starts_with('/')
@@ -6217,6 +6790,11 @@ fn parse_upstream(
                 continue;
             }
         } else if let Ok(addr) = numeric_socket_with_port(&address, 80) {
+            if service.is_some() {
+                return Err(
+                    placed.invalid(format!("server {address}: service требует доменное имя"))
+                );
+            }
             peers.push(Peer {
                 addr,
                 weight,
@@ -6233,6 +6811,9 @@ fn parse_upstream(
         let Some((host, port)) = hostname_with_port(&address) else {
             return Err(placed.invalid("адрес сервера"));
         };
+        if service.is_some() && port.is_some() {
+            return Err(placed.invalid(format!("server {address}: service несовместим с портом")));
+        }
         let port = port.unwrap_or(80);
         if resolve {
             if !http_context {
@@ -6245,6 +6826,11 @@ fn parse_upstream(
                     "server {address}: resolve требует resolver в http или upstream"
                 )));
             };
+            let dynamic = if let Some(service) = service {
+                crate::proxy::DynamicPeer::with_service(host, service, Arc::clone(resolver))
+            } else {
+                crate::proxy::DynamicPeer::new(host, port, Arc::clone(resolver))
+            };
             peers.push(Peer {
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
                 weight,
@@ -6253,11 +6839,7 @@ fn parse_upstream(
                 backup,
                 down,
                 route,
-                dynamic: Some(crate::proxy::DynamicPeer::new(
-                    host,
-                    port,
-                    Arc::clone(resolver),
-                )),
+                dynamic: Some(dynamic),
                 unix: None,
             });
         } else {
@@ -6502,6 +7084,7 @@ struct PeerSpec {
     down: bool,
     route: Option<String>,
     resolve: bool,
+    service: Option<String>,
     placed: Placed,
 }
 
@@ -6516,6 +7099,7 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<PeerSpec, ConfigError>
     let mut down = false;
     let mut route = None;
     let mut resolve = false;
+    let mut service = None;
     for arg in &args[1..] {
         if arg == "backup" {
             backup = true;
@@ -6562,6 +7146,15 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<PeerSpec, ConfigError>
                 }
                 route = Some(value.to_string());
             }
+            "service" => {
+                if service.is_some() {
+                    return Err(placed.invalid("server: service повторяется"));
+                }
+                if value.is_empty() {
+                    return Err(placed.invalid("server: service пуст"));
+                }
+                service = Some(value.to_string());
+            }
             _ => return Err(placed.invalid(format!("server: {key}"))),
         }
     }
@@ -6574,6 +7167,7 @@ fn parse_peer(args: &[String], placed: &Placed) -> Result<PeerSpec, ConfigError>
         down,
         route,
         resolve,
+        service,
         placed: placed.clone(),
     })
 }
@@ -7187,7 +7781,7 @@ fn build_proxy(
         next_upstream_tries: draft.next_upstream_tries.unwrap_or(0),
         limit_rate: draft.limit_rate.unwrap_or(0),
         force_ranges: draft.force_ranges.unwrap_or(false),
-        bind: draft.bind.flatten(),
+        bind: draft.bind.clone().flatten(),
         socket_keepalive: draft.socket_keepalive.unwrap_or(false),
         host_label,
         cache,
@@ -7806,6 +8400,13 @@ struct ProtoDraft {
     /// value from the enclosing http/server/location context.
     buffering: Option<bool>,
     buffering_local: bool,
+    /// `*_request_buffering on|off` (nginx default on). `None` inherits.
+    request_buffering: Option<bool>,
+    request_buffering_local: bool,
+    /// `*_ignore_headers`: bit mask. The first directive of a level replaces
+    /// the inherited mask; later directives on the same level OR more bits.
+    ignore_headers: u32,
+    ignore_headers_local: bool,
     /// `uwsgi_modifier1` / `uwsgi_modifier2` (0..=255, default 0).
     modifier1: Option<u8>,
     modifier1_local: bool,
@@ -7831,6 +8432,92 @@ struct ProtoDraft {
     next_upstream_local: bool,
     /// `off` was selected locally; nginx merges it to a disabled bitmask.
     next_off: bool,
+    /// `*_cache zone|off` для FastCGI, SCGI и uWSGI. `None` наследует; `Some(None)` — `off`.
+    cache_zone: Option<Option<String>>,
+    cache_local: bool,
+    cache_key: Option<vars::Template>,
+    cache_key_local: bool,
+    cache_valid: Vec<CacheTime>,
+    cache_valid_local: bool,
+    cache_methods: Option<Vec<String>>,
+    cache_methods_local: bool,
+    /// `*_cache_lock on|off` для FastCGI, SCGI и uWSGI. `None` наследует.
+    cache_lock: Option<bool>,
+    cache_lock_local: bool,
+    cache_lock_timeout: Option<Duration>,
+    cache_lock_timeout_local: bool,
+    cache_lock_age: Option<Duration>,
+    cache_lock_age_local: bool,
+    /// `*_cache_use_stale` terms for FastCGI, SCGI and uWSGI. First directive
+    /// of a level replaces the inherited set; later directives on the same
+    /// level accumulate.
+    cache_stale_error: bool,
+    cache_stale_timeout: bool,
+    cache_stale_invalid_header: bool,
+    cache_stale_updating: bool,
+    cache_stale_http_500: bool,
+    cache_stale_http_502: bool,
+    cache_stale_http_503: bool,
+    cache_stale_http_504: bool,
+    cache_stale_http_403: bool,
+    cache_stale_http_404: bool,
+    cache_stale_http_429: bool,
+    cache_stale_local: bool,
+    /// `*_cache_use_stale off` on this level: clears the set even if
+    /// other terms are present, and later directives of this level cannot
+    /// turn terms back on.
+    cache_stale_off_local: bool,
+    /// `*_cache_bypass`: условия отказа от чтения из кэша. Первая
+    /// директива уровня заменяет унаследованный список, следующие копятся.
+    cache_bypass: Vec<vars::Template>,
+    bypass_here: bool,
+    /// `*_no_cache`: условия отказа от сохранения ответа в кэш.
+    cache_no_cache: Vec<vars::Template>,
+    no_cache_here: bool,
+    /// `*_cache_min_uses`. `None` наследует; по умолчанию 1.
+    cache_min_uses: Option<u64>,
+    min_uses_here: bool,
+    /// `*_cache_revalidate on|off`. `None` наследует; по умолчанию off.
+    cache_revalidate: Option<bool>,
+    revalidate_here: bool,
+    /// `*_cache_background_update on|off`. `None` наследует; по умолчанию off.
+    cache_background_update: Option<bool>,
+    background_update_here: bool,
+    /// `*_buffer_size` for FastCGI, SCGI and uWSGI. `None` inherits; unset
+    /// keeps the historical 64 KiB header cap.
+    buffer_size: Option<usize>,
+    buffer_size_local: bool,
+    /// `*_buffers number size`. `None` inherits; unset keeps the historical
+    /// 8 MiB buffered body cap.
+    buffers_count: Option<usize>,
+    buffers_size: Option<usize>,
+    buffers_local: bool,
+    /// `*_busy_buffers_size`. `None` inherits; merge fills a default.
+    busy_buffers_size: Option<usize>,
+    busy_buffers_size_local: bool,
+    /// `*_max_temp_file_size`. `None` inherits; unset default 1024m. `0`
+    /// disables response temp files.
+    max_temp_file_size: Option<u64>,
+    max_temp_file_size_local: bool,
+    /// `*_temp_file_write_size`. `None` inherits; merge fills a default.
+    temp_file_write_size: Option<usize>,
+    temp_file_write_size_local: bool,
+    /// `*_temp_path path [level...]`. `None` inherits; unset uses the family
+    /// default directory and levels `[1, 2]`.
+    temp_path: Option<(PathBuf, Vec<usize>)>,
+    temp_path_local: bool,
+    /// `*_socket_rcvbuf`. `None` inherits; unset default 0 leaves the OS
+    /// receive buffer. `0` cancels an inherited non-zero value.
+    socket_rcvbuf: Option<usize>,
+    socket_rcvbuf_local: bool,
+    /// `*_socket_sndbuf`. `None` inherits; unset default 0 leaves the OS
+    /// send buffer. `0` cancels an inherited non-zero value.
+    socket_sndbuf: Option<usize>,
+    socket_sndbuf_local: bool,
+    /// `*_send_lowat`. `None` inherits; unset default 0. Parsed on every
+    /// platform; Linux, Solaris and Windows ignore a non-zero value at runtime.
+    send_lowat: Option<usize>,
+    send_lowat_local: bool,
 }
 
 #[derive(Clone)]
@@ -7884,6 +8571,10 @@ fn fresh_proto() -> ProtoDraft {
         keep_conn_local: false,
         buffering: None,
         buffering_local: false,
+        request_buffering: None,
+        request_buffering_local: false,
+        ignore_headers: 0,
+        ignore_headers_local: false,
         modifier1: None,
         modifier1_local: false,
         modifier2: None,
@@ -7898,6 +8589,62 @@ fn fresh_proto() -> ProtoDraft {
         next_not_found: false,
         next_upstream_local: false,
         next_off: false,
+        cache_zone: None,
+        cache_local: false,
+        cache_key: None,
+        cache_key_local: false,
+        cache_valid: Vec::new(),
+        cache_valid_local: false,
+        cache_methods: None,
+        cache_methods_local: false,
+        cache_lock: None,
+        cache_lock_local: false,
+        cache_lock_timeout: None,
+        cache_lock_timeout_local: false,
+        cache_lock_age: None,
+        cache_lock_age_local: false,
+        cache_stale_error: false,
+        cache_stale_timeout: false,
+        cache_stale_invalid_header: false,
+        cache_stale_updating: false,
+        cache_stale_http_500: false,
+        cache_stale_http_502: false,
+        cache_stale_http_503: false,
+        cache_stale_http_504: false,
+        cache_stale_http_403: false,
+        cache_stale_http_404: false,
+        cache_stale_http_429: false,
+        cache_stale_local: false,
+        cache_stale_off_local: false,
+        cache_bypass: Vec::new(),
+        bypass_here: false,
+        cache_no_cache: Vec::new(),
+        no_cache_here: false,
+        cache_min_uses: None,
+        min_uses_here: false,
+        cache_revalidate: None,
+        revalidate_here: false,
+        cache_background_update: None,
+        background_update_here: false,
+        buffer_size: None,
+        buffer_size_local: false,
+        buffers_count: None,
+        buffers_size: None,
+        buffers_local: false,
+        busy_buffers_size: None,
+        busy_buffers_size_local: false,
+        max_temp_file_size: None,
+        max_temp_file_size_local: false,
+        temp_file_write_size: None,
+        temp_file_write_size_local: false,
+        temp_path: None,
+        temp_path_local: false,
+        socket_rcvbuf: None,
+        socket_rcvbuf_local: false,
+        socket_sndbuf: None,
+        socket_sndbuf_local: false,
+        send_lowat: None,
+        send_lowat_local: false,
     }
 }
 
@@ -7924,6 +8671,8 @@ fn child_apps(parent: &AppsDraft) -> AppsDraft {
         draft.split_local = false;
         draft.keep_conn_local = false;
         draft.buffering_local = false;
+        draft.request_buffering_local = false;
+        draft.ignore_headers_local = false;
         draft.intercept_errors_local = false;
         draft.next_upstream_timeout_local = false;
         draft.next_upstream_tries_local = false;
@@ -7935,6 +8684,29 @@ fn child_apps(parent: &AppsDraft) -> AppsDraft {
         draft.bind_local = false;
         draft.socket_keepalive_local = false;
         draft.next_upstream_local = false;
+        draft.cache_local = false;
+        draft.cache_key_local = false;
+        draft.cache_valid_local = false;
+        draft.cache_methods_local = false;
+        draft.cache_lock_local = false;
+        draft.cache_lock_timeout_local = false;
+        draft.cache_lock_age_local = false;
+        draft.cache_stale_local = false;
+        draft.cache_stale_off_local = false;
+        draft.bypass_here = false;
+        draft.no_cache_here = false;
+        draft.min_uses_here = false;
+        draft.revalidate_here = false;
+        draft.background_update_here = false;
+        draft.buffer_size_local = false;
+        draft.buffers_local = false;
+        draft.busy_buffers_size_local = false;
+        draft.max_temp_file_size_local = false;
+        draft.temp_file_write_size_local = false;
+        draft.temp_path_local = false;
+        draft.socket_rcvbuf_local = false;
+        draft.socket_sndbuf_local = false;
+        draft.send_lowat_local = false;
     }
     child
 }
@@ -7946,30 +8718,11 @@ fn is_app_pass(name: &str) -> bool {
     )
 }
 
-fn is_unknown_buffer(name: &str) -> bool {
-    let Some((family, tail)) = name.split_once('_') else {
-        return false;
-    };
-    if !matches!(family, "fastcgi" | "scgi" | "uwsgi") {
-        return false;
-    }
-    matches!(
-        tail,
-        "buffer_size"
-            | "buffers"
-            | "busy_buffers_size"
-            | "send_lowat"
-            | "temp_file_write_size"
-            | "socket_rcvbuf"
-            | "socket_sndbuf"
-    )
-}
-
 fn is_app_directive(name: &str) -> bool {
     let Some((family, _)) = name.split_once('_') else {
         return false;
     };
-    matches!(family, "fastcgi" | "scgi" | "uwsgi" | "memcached") && !is_unknown_buffer(name)
+    matches!(family, "fastcgi" | "scgi" | "uwsgi" | "memcached")
 }
 
 fn proto_mut<'a>(draft: &'a mut AppsDraft, family: &str) -> Option<&'a mut ProtoDraft> {
@@ -7988,6 +8741,7 @@ fn apply_app(
     placed: &Placed,
     apps: &mut AppsDraft,
     known: &HashSet<String>,
+    base: &Path,
 ) -> Result<(), ConfigError> {
     let Some((family, tail)) = name.split_once('_') else {
         return Err(placed.invalid(format!("директива {name} не в этом блоке")));
@@ -8178,6 +8932,235 @@ fn apply_app(
                 placed,
             )
         }
+        "buffer_size" if is_app_http_proto(family) => {
+            if draft.buffer_size_local {
+                return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+            }
+            draft.buffer_size = Some(proxy_buffer_size(name, args, placed)?);
+            draft.buffer_size_local = true;
+            Ok(())
+        }
+        "buffers" if is_app_http_proto(family) => {
+            if draft.buffers_local {
+                return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+            }
+            let [number, size] = args else {
+                return Err(placed.invalid(format!("{name}: число и размер")));
+            };
+            let number = parse_u32(number).map_err(|_| {
+                placed.invalid(format!("{name}: неверное число буферов ({number})"))
+            })?;
+            if number == 0 {
+                return Err(placed.invalid(format!("{name}: число буферов 0")));
+            }
+            let size = parse_size(size)
+                .map_err(|_| placed.invalid(format!("{name}: не размер буфера ({size})")))?;
+            if size == 0 {
+                return Err(placed.invalid(format!("{name}: размер буфера 0")));
+            }
+            let count = usize::try_from(number)
+                .map_err(|_| placed.invalid(format!("{name}: слишком много буферов")))?;
+            let size = usize::try_from(size)
+                .map_err(|_| placed.invalid(format!("{name}: слишком большой буфер")))?;
+            draft.buffers_count = Some(count);
+            draft.buffers_size = Some(size);
+            draft.buffers_local = true;
+            Ok(())
+        }
+        "busy_buffers_size" if is_app_http_proto(family) => {
+            if draft.busy_buffers_size_local {
+                return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+            }
+            draft.busy_buffers_size = Some(proxy_buffer_size(name, args, placed)?);
+            draft.busy_buffers_size_local = true;
+            Ok(())
+        }
+        "max_temp_file_size" if is_app_http_proto(family) => {
+            if draft.max_temp_file_size_local {
+                return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+            }
+            let [value] = args else {
+                return Err(placed.invalid(format!("{name}: один размер")));
+            };
+            if value == "off" {
+                return Err(placed.invalid(format!("{name}: не размер (off)")));
+            }
+            let size = parse_size(value)
+                .map_err(|_| placed.invalid(format!("{name}: не размер ({value})")))?;
+            draft.max_temp_file_size = Some(size);
+            draft.max_temp_file_size_local = true;
+            Ok(())
+        }
+        "temp_file_write_size" if is_app_http_proto(family) => {
+            if draft.temp_file_write_size_local {
+                return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+            }
+            draft.temp_file_write_size = Some(proxy_buffer_size(name, args, placed)?);
+            draft.temp_file_write_size_local = true;
+            Ok(())
+        }
+        "socket_rcvbuf" if is_app_http_proto(family) => app_socket_size_once(
+            &mut draft.socket_rcvbuf,
+            &mut draft.socket_rcvbuf_local,
+            name,
+            args,
+            placed,
+        ),
+        "socket_sndbuf" if is_app_http_proto(family) => app_socket_size_once(
+            &mut draft.socket_sndbuf,
+            &mut draft.socket_sndbuf_local,
+            name,
+            args,
+            placed,
+        ),
+        "send_lowat" if is_app_http_proto(family) => app_socket_size_once(
+            &mut draft.send_lowat,
+            &mut draft.send_lowat_local,
+            name,
+            args,
+            placed,
+        ),
+        "temp_path" if is_app_http_proto(family) => {
+            if draft.temp_path_local {
+                return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+            }
+            if args.is_empty() || args.len() > 4 {
+                return Err(
+                    placed.invalid(format!("{name}: путь и до трёх уровней каталогов (1..3)"))
+                );
+            }
+            reject_var_path(&args[0], placed, name)?;
+            let path = config_file(base, &args[0], placed, name)?;
+            let mut levels = Vec::new();
+            for level in &args[1..] {
+                let value = parse_u32(level)
+                    .map_err(|_| placed.invalid(format!("{name}: неверный уровень ({level})")))?;
+                if !(1..=3).contains(&value) {
+                    return Err(placed.invalid(format!("{name}: уровень вне 1..3 ({level})")));
+                }
+                levels.push(value as usize);
+            }
+            draft.temp_path = Some((path, levels));
+            draft.temp_path_local = true;
+            Ok(())
+        }
+        "request_buffering" if is_app_http_proto(family) => app_flag_once(
+            &mut draft.request_buffering,
+            &mut draft.request_buffering_local,
+            name,
+            args,
+            placed,
+        ),
+        "ignore_headers" if is_app_http_proto(family) => {
+            if args.is_empty() {
+                return Err(placed.invalid(format!("{name}: field ...")));
+            }
+            let mut mask = 0u32;
+            for arg in args {
+                let Some(bit) = crate::proxy::ignore_header_bit(arg) else {
+                    return Err(placed.invalid(format!("{name}: {arg}")));
+                };
+                mask |= bit;
+            }
+            if !draft.ignore_headers_local {
+                draft.ignore_headers = 0;
+                draft.ignore_headers_local = true;
+            }
+            draft.ignore_headers |= mask;
+            Ok(())
+        }
+        "cache_path" if is_app_http_proto(family) => {
+            Err(placed.invalid(format!("директива {name} не в этом блоке")))
+        }
+        "cache" if is_app_http_proto(family) => parse_app_cache(name, args, placed, draft),
+        "cache_key" if is_app_http_proto(family) => {
+            if draft.cache_key_local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            let text = one_string(args, placed)?;
+            draft.cache_key = Some(parse_cache_key(&text, known, placed)?);
+            draft.cache_key_local = true;
+            Ok(())
+        }
+        "cache_valid" if is_app_http_proto(family) => {
+            parse_app_cache_valid(name, args, placed, draft)
+        }
+        "cache_methods" if is_app_http_proto(family) => {
+            parse_app_cache_methods(name, args, placed, draft)
+        }
+        "cache_lock" if is_app_http_proto(family) => app_flag_once(
+            &mut draft.cache_lock,
+            &mut draft.cache_lock_local,
+            name,
+            args,
+            placed,
+        ),
+        "cache_lock_timeout" if is_app_http_proto(family) => {
+            if draft.cache_lock_timeout_local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            draft.cache_lock_timeout = Some(cache_lock_time(name, args, placed)?);
+            draft.cache_lock_timeout_local = true;
+            Ok(())
+        }
+        "cache_lock_age" if is_app_http_proto(family) => {
+            if draft.cache_lock_age_local {
+                return Err(placed.invalid(format!("{name} повторяется")));
+            }
+            draft.cache_lock_age = Some(cache_lock_time(name, args, placed)?);
+            draft.cache_lock_age_local = true;
+            Ok(())
+        }
+        "cache_use_stale" if is_app_http_proto(family) => {
+            parse_app_cache_stale(name, args, placed, draft)
+        }
+        "cache_bypass" if is_app_http_proto(family) => parse_cache_predicate(
+            name,
+            args,
+            placed,
+            known,
+            &mut draft.cache_bypass,
+            &mut draft.bypass_here,
+        ),
+        "no_cache" if is_app_http_proto(family) => parse_cache_predicate(
+            name,
+            args,
+            placed,
+            known,
+            &mut draft.cache_no_cache,
+            &mut draft.no_cache_here,
+        ),
+        "cache_min_uses" if is_app_http_proto(family) => {
+            if draft.min_uses_here {
+                return Err(placed.invalid(format!("{name}: директива уже задана")));
+            }
+            let text = one_string(args, placed)?;
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(placed.invalid(format!("{name}: целое число")));
+            }
+            let value: u64 = text
+                .parse()
+                .map_err(|_| placed.invalid(format!("{name}: целое число")))?;
+            draft.cache_min_uses = Some(value);
+            draft.min_uses_here = true;
+            Ok(())
+        }
+        "cache_revalidate" if is_app_http_proto(family) => {
+            if draft.revalidate_here {
+                return Err(placed.invalid(format!("{name}: директива уже задана")));
+            }
+            draft.cache_revalidate = Some(on_off(args, placed, name)?);
+            draft.revalidate_here = true;
+            Ok(())
+        }
+        "cache_background_update" if is_app_http_proto(family) => {
+            if draft.background_update_here {
+                return Err(placed.invalid(format!("{name}: директива уже задана")));
+            }
+            draft.cache_background_update = Some(on_off(args, placed, name)?);
+            draft.background_update_here = true;
+            Ok(())
+        }
         "modifier1" | "modifier2" if family == "uwsgi" => {
             let local = if tail == "modifier1" {
                 &mut draft.modifier1_local
@@ -8213,6 +9196,115 @@ fn apply_app(
 /// (smaller) directive set.
 fn is_app_http_proto(family: &str) -> bool {
     matches!(family, "fastcgi" | "scgi" | "uwsgi")
+}
+
+/// Historical nginr caps used when `*_buffer_size` / `*_buffers` are unset.
+const APP_DEFAULT_HEADER_BUFFER: usize = 64 * 1024;
+const APP_DEFAULT_BUFFERS_COUNT: usize = 8;
+const APP_DEFAULT_BUFFERS_SIZE: usize = 1024 * 1024;
+const APP_DEFAULT_REPLY_BUFFER: usize = 8 * 1024 * 1024;
+
+const APP_DEFAULT_MAX_TEMP_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+
+fn default_app_temp_path(family: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("nginr-{family}-temp"))
+}
+
+/// Merge buffer and temp-file directives like `ngx_http_proxy_merge_loc_conf`.
+/// Checks run even when `*_buffering` is off.
+type AppBufferMerge = (usize, usize, usize, u64, usize, PathBuf, Vec<usize>);
+
+fn merge_app_buffers(family: &str, proto: &ProtoDraft) -> Result<AppBufferMerge, ConfigError> {
+    let buffer_size = proto.buffer_size.unwrap_or(APP_DEFAULT_HEADER_BUFFER);
+    let (buffers_count, buffers_size, reply_buffer) =
+        match (proto.buffers_count, proto.buffers_size) {
+            (Some(count), Some(size)) => {
+                let reply = count.checked_mul(size).ok_or_else(|| {
+                    ConfigError::Invalid(format!("{family}_buffers: слишком большой буфер"))
+                })?;
+                (count, size, reply)
+            }
+            _ => (
+                APP_DEFAULT_BUFFERS_COUNT,
+                APP_DEFAULT_BUFFERS_SIZE,
+                APP_DEFAULT_REPLY_BUFFER,
+            ),
+        };
+    if buffers_count < 2 {
+        return Err(ConfigError::Invalid(format!(
+            "there must be at least 2 \"{family}_buffers\""
+        )));
+    }
+    let size = buffer_size.max(buffers_size);
+    let busy_buffers_size = proto
+        .busy_buffers_size
+        .unwrap_or_else(|| size.saturating_mul(2));
+    if busy_buffers_size < size {
+        return Err(ConfigError::Invalid(format!(
+            "\"{family}_busy_buffers_size\" must be equal to or greater than the maximum of the value of \"{family}_buffer_size\" and one of the \"{family}_buffers\""
+        )));
+    }
+    if busy_buffers_size > buffers_count.saturating_sub(1).saturating_mul(buffers_size) {
+        return Err(ConfigError::Invalid(format!(
+            "\"{family}_busy_buffers_size\" must be less than the size of all \"{family}_buffers\" minus one buffer"
+        )));
+    }
+    let temp_file_write_size = proto
+        .temp_file_write_size
+        .unwrap_or_else(|| size.saturating_mul(2));
+    if temp_file_write_size < size {
+        return Err(ConfigError::Invalid(format!(
+            "\"{family}_temp_file_write_size\" must be equal to or greater than the maximum of the value of \"{family}_buffer_size\" and one of the \"{family}_buffers\""
+        )));
+    }
+    let max_temp_file_size = proto
+        .max_temp_file_size
+        .unwrap_or(APP_DEFAULT_MAX_TEMP_FILE_SIZE);
+    if max_temp_file_size != 0 && max_temp_file_size < size as u64 {
+        return Err(ConfigError::Invalid(format!(
+            "\"{family}_max_temp_file_size\" must be equal to zero to disable temporary files usage or must be equal to or greater than the maximum of the value of \"{family}_buffer_size\" and one of the \"{family}_buffers\""
+        )));
+    }
+    let (temp_path, temp_levels) = proto
+        .temp_path
+        .clone()
+        .unwrap_or_else(|| (default_app_temp_path(family), vec![1, 2]));
+    Ok((
+        buffer_size,
+        reply_buffer,
+        busy_buffers_size,
+        max_temp_file_size,
+        temp_file_write_size,
+        temp_path,
+        temp_levels,
+    ))
+}
+
+/// One size for `*_socket_rcvbuf`, `*_socket_sndbuf` and `*_send_lowat`.
+/// `0` is valid and cancels an inherited non-zero value.
+fn app_socket_size_once(
+    slot: &mut Option<usize>,
+    local: &mut bool,
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<(), ConfigError> {
+    if *local {
+        return Err(placed.invalid(format!("{name}: директива уже задана на этом уровне")));
+    }
+    let [value] = args else {
+        return Err(placed.invalid(format!("{name}: один размер")));
+    };
+    if value == "off" {
+        return Err(placed.invalid(format!("{name}: не размер (off)")));
+    }
+    let size =
+        parse_size(value).map_err(|_| placed.invalid(format!("{name}: не размер ({value})")))?;
+    let size = usize::try_from(size)
+        .map_err(|_| placed.invalid(format!("{name}: слишком большой размер")))?;
+    *slot = Some(size);
+    *local = true;
+    Ok(())
 }
 
 /// on|off directive that may appear only once per context level, inherited
@@ -8400,10 +9492,20 @@ fn app_socket(text: &str) -> Result<SocketAddr, ()> {
     text.parse::<SocketAddr>().map_err(|_| ())
 }
 
+fn app_host_label(target: &AppTarget) -> String {
+    match target {
+        AppTarget::Addr(addr) => addr.to_string(),
+        AppTarget::Unix(path) => format!("unix:{}", path.display()),
+        AppTarget::Name(name) => name.clone(),
+        AppTarget::Host { host, port } => format!("{host}:{port}"),
+    }
+}
+
 fn build_app(
     parsed: ParsedApp,
     draft: &AppsDraft,
     upstreams: &BTreeMap<String, Arc<Group>>,
+    caches: &BTreeMap<String, Arc<CacheZone>>,
     root: Option<String>,
 ) -> Result<crate::apps::App, ConfigError> {
     let proto = match parsed.kind {
@@ -8412,6 +9514,7 @@ fn build_app(
         crate::apps::Kind::Uwsgi => &draft.uwsgi,
         crate::apps::Kind::Memcached => &draft.memcached,
     };
+    let host_label = app_host_label(&parsed.target);
     let (addrs, group) = match parsed.target {
         AppTarget::Addr(addr) => (vec![crate::apps::Endpoint::Tcp(addr)], None),
         AppTarget::Unix(path) => (vec![crate::apps::Endpoint::Unix(path)], None),
@@ -8450,6 +9553,58 @@ fn build_app(
             if_not_empty: *if_not_empty,
         })
         .collect();
+    let (cache, cache_key, cache_valid, cache_methods) = if matches!(
+        parsed.kind,
+        crate::apps::Kind::Fastcgi | crate::apps::Kind::Scgi | crate::apps::Kind::Uwsgi
+    ) {
+        let cache = match &proto.cache_zone {
+            Some(None) | None => None,
+            Some(Some(name)) => Some(
+                caches
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| ConfigError::Invalid(format!("нет zone {name}")))?,
+            ),
+        };
+        (
+            cache,
+            proto
+                .cache_key
+                .clone()
+                .unwrap_or_else(crate::proxy::default_cache_key),
+            proto.cache_valid.clone(),
+            crate::proxy::cache_methods(&proto.cache_methods),
+        )
+    } else {
+        (
+            None,
+            crate::proxy::default_cache_key(),
+            Vec::new(),
+            crate::proxy::cache_methods(&None),
+        )
+    };
+    let (
+        header_buffer_size,
+        reply_buffer_size,
+        busy_buffers_size,
+        max_temp_file_size,
+        temp_file_write_size,
+        temp_path,
+        temp_levels,
+    ) = match parsed.kind {
+        crate::apps::Kind::Fastcgi => merge_app_buffers("fastcgi", proto)?,
+        crate::apps::Kind::Scgi => merge_app_buffers("scgi", proto)?,
+        crate::apps::Kind::Uwsgi => merge_app_buffers("uwsgi", proto)?,
+        crate::apps::Kind::Memcached => (
+            APP_DEFAULT_HEADER_BUFFER,
+            APP_DEFAULT_REPLY_BUFFER,
+            APP_DEFAULT_HEADER_BUFFER.saturating_mul(2),
+            0,
+            APP_DEFAULT_HEADER_BUFFER.saturating_mul(2),
+            default_app_temp_path("memcached"),
+            vec![1, 2],
+        ),
+    };
     Ok(crate::apps::open(crate::apps::Spec {
         kind: parsed.kind,
         addrs,
@@ -8473,6 +9628,8 @@ fn build_app(
         pass_request_body: proto.pass_request_body.unwrap_or(true),
         keep_conn: proto.keep_conn.unwrap_or(false),
         buffering: proto.buffering.unwrap_or(true),
+        request_buffering: proto.request_buffering.unwrap_or(true),
+        ignore_headers: proto.ignore_headers,
         modifier1: proto.modifier1.unwrap_or(0),
         modifier2: proto.modifier2.unwrap_or(0),
         gzip_flag: proto.gzip_flag.unwrap_or(0),
@@ -8481,6 +9638,40 @@ fn build_app(
         next_invalid_response: proto.next_invalid_response,
         next_not_found: proto.next_not_found,
         group,
+        host_label,
+        cache,
+        cache_key,
+        cache_valid,
+        cache_methods,
+        cache_lock: proto.cache_lock.unwrap_or(false),
+        cache_lock_timeout: proto.cache_lock_timeout.unwrap_or(Duration::from_secs(5)),
+        cache_lock_age: proto.cache_lock_age.unwrap_or(Duration::from_secs(5)),
+        cache_stale_error: proto.cache_stale_error,
+        cache_stale_timeout: proto.cache_stale_timeout,
+        cache_stale_invalid_header: proto.cache_stale_invalid_header,
+        cache_stale_updating: proto.cache_stale_updating,
+        cache_stale_http_500: proto.cache_stale_http_500,
+        cache_stale_http_502: proto.cache_stale_http_502,
+        cache_stale_http_503: proto.cache_stale_http_503,
+        cache_stale_http_504: proto.cache_stale_http_504,
+        cache_stale_http_403: proto.cache_stale_http_403,
+        cache_stale_http_404: proto.cache_stale_http_404,
+        cache_stale_http_429: proto.cache_stale_http_429,
+        cache_bypass: proto.cache_bypass.clone(),
+        cache_no_cache: proto.cache_no_cache.clone(),
+        cache_min_uses: proto.cache_min_uses.unwrap_or(1),
+        cache_revalidate: proto.cache_revalidate.unwrap_or(false),
+        cache_background_update: proto.cache_background_update.unwrap_or(false),
+        header_buffer_size,
+        reply_buffer_size,
+        busy_buffers_size,
+        max_temp_file_size,
+        temp_file_write_size,
+        temp_path,
+        temp_levels,
+        socket_rcvbuf: proto.socket_rcvbuf.unwrap_or(0),
+        socket_sndbuf: proto.socket_sndbuf.unwrap_or(0),
+        send_lowat: proto.send_lowat.unwrap_or(0),
     }))
 }
 
@@ -10741,8 +11932,8 @@ struct StreamDraft {
     preread: Option<bool>,
     preread_here: bool,
     /// `proxy_bind`: `None` — не задана (наследуется), `Some(None)` —
-    /// явный `off`, `Some(Some(bind))` — статический локальный адрес.
-    bind: Option<Option<crate::proxy::ProxyBind>>,
+    /// явный `off`, `Some(Some(bind))` — литерал или шаблон локального адреса.
+    bind: Option<Option<crate::proxy::ProxyBindSpec>>,
     bind_here: bool,
     /// `proxy_socket_keepalive` (по умолчанию off).
     socket_keepalive: Option<bool>,
@@ -10901,6 +12092,8 @@ fn is_stream_directive(name: &str) -> bool {
             | "proxy_half_close"
             | "proxy_requests"
             | "proxy_responses"
+            | "geoip_country"
+            | "geoip_city"
     ) || (is_ssl_directive(name) && name != "ssl_conf_command")
         || stream_unready(name)
 }
@@ -10946,8 +12139,6 @@ fn stream_unready(name: &str) -> bool {
                 | "proxy_session_drop"
                 | "resolver"
                 | "resolver_timeout"
-                | "geoip_country"
-                | "geoip_city"
                 | "geoip_org"
         )
 }
@@ -10959,6 +12150,7 @@ fn apply_stream(
     base: &Path,
     limits: &mut Limits,
     draft: &mut StreamDraft,
+    known: &HashSet<String>,
 ) -> Result<(), ConfigError> {
     if stream_unready(name) {
         return Err(placed.invalid(format!("{name}: ещё не принимается")));
@@ -11039,7 +12231,7 @@ fn apply_stream(
                         args[1]
                     )));
                 }
-                draft.bind = Some(Some(parse_proxy_bind(&args[0], placed)?));
+                draft.bind = Some(Some(parse_proxy_bind(&args[0], placed, known, true)?));
             }
             draft.bind_here = true;
             Ok(())
@@ -11286,6 +12478,31 @@ fn set_once<T>(
     Ok(())
 }
 
+fn apply_stream_geoip(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+    base: &Path,
+    catalog: &mut StreamVarsCatalog,
+) -> Result<(), ConfigError> {
+    match name {
+        "geoip_country" => {
+            let src = mmdb_path(base, args, placed, name, catalog.geoip.country_installed())?;
+            catalog.geoip.install_country(&src.path).map_err(|_| {
+                ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
+            })?;
+        }
+        "geoip_city" => {
+            let src = mmdb_path(base, args, placed, name, catalog.geoip.city_installed())?;
+            catalog.geoip.install_city(&src.path).map_err(|_| {
+                ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
+            })?;
+        }
+        _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
+    }
+    Ok(())
+}
+
 fn stream_setting(name: &str) -> bool {
     matches!(
         name,
@@ -11370,8 +12587,11 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
                 }
                 zones.insert_conn(zone, key, size);
             }
+            Stmt::Dir { name, args, .. } if name == "geoip_country" || name == "geoip_city" => {
+                apply_stream_geoip(name, args, &placed, base, &mut catalog)?;
+            }
             Stmt::Dir { name, args, .. } if stream_setting(name) => {
-                apply_stream(name, args, &placed, base, limits, &mut draft)?;
+                apply_stream(name, args, &placed, base, limits, &mut draft, &known)?;
             }
             Stmt::Dir { name, args, .. } if stream_access(name) => {
                 // В stream доступны только allow/deny/limit_conn/...;
@@ -11535,7 +12755,7 @@ fn parse_stream_server(
                 apply_stream_access_log(args, &placed, &mut draft, limits, formats, known)?;
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) || stream_unready(name) => {
-                apply_stream(name, args, &placed, base, limits, &mut draft)?;
+                apply_stream(name, args, &placed, base, limits, &mut draft, known)?;
                 if is_ssl_directive(name) || name == "ssl_alpn" || name == "ssl_handshake_timeout" {
                     draft.ssl_explicit = true;
                 }
@@ -11615,7 +12835,7 @@ fn parse_stream_server(
         session_timeout: draft.session.unwrap_or_else(|| Duration::from_secs(600)),
         protocol_timeout: draft.protocol.unwrap_or_else(|| Duration::from_secs(30)),
         next_upstream: draft.next.unwrap_or(true),
-        bind: draft.bind.flatten(),
+        bind: draft.bind.clone().flatten(),
         socket_keepalive: draft.socket_keepalive.unwrap_or(false),
         upload_rate: draft.upload_rate.unwrap_or(0),
         download_rate: draft.download_rate.unwrap_or(0),
@@ -11907,6 +13127,7 @@ fn build_stream_tls(
     drafts: &[Vec<StreamTlsServer>],
     limits: &mut Limits,
 ) -> Result<(), ConfigError> {
+    check_ocsp_cache_zone_sizes(drafts.iter().flatten().map(|server| &server.ssl.ocsp_cache))?;
     for (index, spec) in specs.iter_mut().enumerate() {
         let servers = &drafts[index];
         if servers.is_empty() {
@@ -11931,6 +13152,20 @@ fn build_stream_tls(
         let crl = same_value(
             servers.iter().map(|server| server.ssl.crl.clone()),
             "ssl_crl различается на одном адресе",
+        )?;
+        let ocsp = same_value(
+            servers.iter().map(|server| server.ssl.ocsp),
+            "ssl_ocsp различается на одном адресе",
+        )?;
+        let ocsp_responder = same_value(
+            servers
+                .iter()
+                .map(|server| server.ssl.ocsp_responder.clone()),
+            "ssl_ocsp_responder различается на одном адресе",
+        )?;
+        let ocsp_cache = same_value(
+            servers.iter().map(|server| server.ssl.ocsp_cache.clone()),
+            "ssl_ocsp_cache различается на одном адресе",
         )?;
         let ciphers = same_value(
             servers.iter().map(|server| server.ssl.ciphers.clone()),
@@ -11965,6 +13200,7 @@ fn build_stream_tls(
             "ssl_alpn различается на одном адресе",
         )?;
         let mut identities = Vec::with_capacity(servers.len());
+        let mut staple_refresh = Vec::new();
         for (seat_index, server) in servers.iter().enumerate() {
             let cert = server
                 .ssl
@@ -11980,10 +13216,14 @@ fn build_stream_tls(
             identities.push(crate::tls::Identity {
                 names: server.names.clone(),
                 default,
-                cert,
+                cert: cert.clone(),
                 key,
-                stapling: server.ssl.stapling.clone(),
+                stapling: http_stapling(&server.ssl, &cert),
             });
+            if let Some(target) = network_staple_refresh(&server.ssl, &cert, &server.names, default)
+            {
+                staple_refresh.push(target);
+            }
         }
         let (tls12, tls13) = protocols.unwrap_or((true, true));
         let setup = crate::tls::build(crate::tls::TlsRequest {
@@ -11993,9 +13233,14 @@ fn build_stream_tls(
             client_ca,
             trusted_ca,
             verify_client: verify_client.unwrap_or(crate::tls::ClientVerify::Off),
+            ocsp: ocsp.unwrap_or(crate::tls::ClientOcsp::Off),
+            ocsp_responder,
+            ocsp_cache: ocsp_cache.unwrap_or(crate::tls::OcspCache::Off),
             crl,
             http2: false,
             alpn: Some(alpn.unwrap_or_default()),
+            acme_tls_alpn: false,
+            staple_refresh,
             ciphers,
             prefer_server_ciphers: prefer_server_ciphers.unwrap_or(false),
             curves: curves.unwrap_or_default(),
@@ -13053,9 +14298,14 @@ fn finish_mail_session(
             client_ca: draft.ssl.client_ca.clone(),
             trusted_ca: draft.ssl.trusted_ca.clone(),
             verify_client,
+            ocsp: crate::tls::ClientOcsp::Off,
+            ocsp_responder: None,
+            ocsp_cache: crate::tls::OcspCache::Off,
             crl: draft.ssl.crl.clone(),
             http2: false,
             alpn: Some(Vec::new()),
+            acme_tls_alpn: false,
+            staple_refresh: Vec::new(),
             ciphers: draft.ssl.ciphers.clone(),
             prefer_server_ciphers: draft.ssl.prefer_server_ciphers.unwrap_or(false),
             curves: draft.ssl.curves.clone().unwrap_or_default(),
@@ -13743,13 +14993,6 @@ fn apply_extra(
             }
             let template = vars::parse_template(&text, false, known)
                 .map_err(|err| placed.invalid(format!("secure_link: {err}")))?;
-            if template.as_static().is_some() {
-                // Константное выражение не может дать изменяемый хеш; старая
-                // формулировка ошибки сохранена для совместимости тестов.
-                return Err(
-                    placed.invalid("secure_link: выражение без переменных ещё не принимается")
-                );
-            }
             draft.secure_link = Some(template);
             draft.secure_link_local = true;
             // Современная пара перекрывает унаследованный secure_link_secret.
@@ -20491,6 +21734,414 @@ mod tests {
     }
 
     #[test]
+    fn ssl_stapling_on_off_inherits_and_rejects_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let files = server_cert_text(&cert, &key);
+        let default = format!(
+            "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        let config = text_config(&default).unwrap();
+        assert_eq!(
+            config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+            None,
+            "default off"
+        );
+
+        let inherit = format!(
+            "http {{ ssl_stapling on; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        assert!(text_config(&inherit).is_ok(), "{inherit}");
+
+        let override_off = format!(
+            "http {{ ssl_stapling on; server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_stapling off; {files} root \"/\"; }} }}"
+        );
+        assert!(text_config(&override_off).is_ok(), "{override_off}");
+
+        let explicit_off = format!(
+            "http {{ ssl_stapling off; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        assert!(text_config(&explicit_off).is_ok(), "{explicit_off}");
+
+        for (text, needle) in [
+            (
+                "http { ssl_stapling on; ssl_stapling off; server { listen 127.0.0.1:9; root t; } }"
+                    .to_string(),
+                "повторяется",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_stapling maybe; } }"
+                    .to_string(),
+                "on или off",
+            ),
+            (
+                "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_stapling on; } }"
+                    .to_string(),
+                "ssl_stapling",
+            ),
+        ] {
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn ssl_stapling_verify_inherits_and_rejects_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let files = server_cert_text(&cert, &key);
+        let staple = dir.path().join("staple.der");
+        std::fs::write(&staple, [1, 2, 3, 4]).unwrap();
+        let staple_shown = staple.to_string_lossy().replace('\\', "/");
+
+        let default = format!(
+            "http {{ ssl_stapling_file \"{staple_shown}\"; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        let config = text_config(&default).unwrap();
+        assert_eq!(
+            config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+            Some(vec![1, 2, 3, 4]),
+            "default verify off"
+        );
+
+        let inherit_on = format!(
+            "http {{ ssl_stapling_verify on; ssl_stapling_file \"{staple_shown}\"; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        let config = text_config(&inherit_on).unwrap();
+        assert_eq!(
+            config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+            None,
+            "http verify on наследуется"
+        );
+
+        let server_off = format!(
+            "http {{ ssl_stapling_verify on; ssl_stapling_file \"{staple_shown}\"; server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_stapling_verify off; {files} root \"/\"; }} }}"
+        );
+        let config = text_config(&server_off).unwrap();
+        assert_eq!(
+            config.tls.as_ref().unwrap().slots.fallback_ocsp(),
+            Some(vec![1, 2, 3, 4]),
+            "server перекрывает verify"
+        );
+
+        let verify_only = format!(
+            "http {{ ssl_stapling_verify on; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        let config = text_config(&verify_only).unwrap();
+        assert_eq!(config.tls.as_ref().unwrap().slots.fallback_ocsp(), None);
+
+        for (text, needle) in [
+            (
+                "http { ssl_stapling_verify on; ssl_stapling_verify off; server { listen 127.0.0.1:9; root t; } }"
+                    .to_string(),
+                "повторяется",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_stapling_verify maybe; } }"
+                    .to_string(),
+                "on или off",
+            ),
+            (
+                "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_stapling_verify on; } }"
+                    .to_string(),
+                "ssl_stapling_verify",
+            ),
+        ] {
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn ssl_stapling_responder_inherits_and_rejects_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let files = server_cert_text(&cert, &key);
+
+        let inherit = format!(
+            "http {{ ssl_stapling_responder http://127.0.0.1/; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        assert!(text_config(&inherit).is_ok(), "{inherit}");
+
+        let unused = format!(
+            "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} ssl_stapling_responder http://127.0.0.1/; root \"/\"; }} }}"
+        );
+        assert!(text_config(&unused).is_ok(), "{unused}");
+
+        let server_override = format!(
+            "http {{ ssl_stapling_responder http://127.0.0.1/; server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_stapling_responder http://127.0.0.1:9/; {files} root \"/\"; }} }}"
+        );
+        assert!(text_config(&server_override).is_ok(), "{server_override}");
+
+        for (text, needle) in [
+            (
+                "http { ssl_stapling_responder http://127.0.0.1/; ssl_stapling_responder http://127.0.0.1:9/; server { listen 127.0.0.1:9; root t; } }"
+                    .to_string(),
+                "повторяется",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_stapling_responder https://127.0.0.1/; } }"
+                    .to_string(),
+                "ssl_stapling_responder",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_stapling_responder http:///; } }"
+                    .to_string(),
+                "ssl_stapling_responder",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_stapling_responder ftp://127.0.0.1/; } }"
+                    .to_string(),
+                "ssl_stapling_responder",
+            ),
+            (
+                "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_stapling_responder http://127.0.0.1/; } }"
+                    .to_string(),
+                "ssl_stapling_responder",
+            ),
+        ] {
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn ssl_ocsp_inherits_and_rejects_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let files = server_cert_text(&cert, &key);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["ocsp-ca.example".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let ca_shown = ca_path.to_string_lossy().replace('\\', "/");
+        let mtls = format!("ssl_client_certificate \"{ca_shown}\"; ssl_verify_client on;");
+
+        let default = format!(
+            "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        assert!(text_config(&default).is_ok(), "{default}");
+
+        let inherit_on = format!(
+            "http {{ ssl_ocsp on; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} {mtls} root \"/\"; }} }}"
+        );
+        assert!(text_config(&inherit_on).is_ok(), "{inherit_on}");
+
+        let inherit_leaf = format!(
+            "http {{ ssl_ocsp leaf; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} {mtls} root \"/\"; }} }}"
+        );
+        assert!(text_config(&inherit_leaf).is_ok(), "{inherit_leaf}");
+
+        let server_off = format!(
+            "http {{ ssl_ocsp on; server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_ocsp off; {files} {mtls} root \"/\"; }} }}"
+        );
+        assert!(text_config(&server_off).is_ok(), "{server_off}");
+
+        let explicit_leaf = format!(
+            "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_ocsp leaf; {files} {mtls} root \"/\"; }} }}"
+        );
+        assert!(text_config(&explicit_leaf).is_ok(), "{explicit_leaf}");
+
+        for (text, needle) in [
+            (
+                "http { ssl_ocsp on; ssl_ocsp off; server { listen 127.0.0.1:9; root t; } }"
+                    .to_string(),
+                "повторяется",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp maybe; } }"
+                    .to_string(),
+                "ssl_ocsp",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp on; } }"
+                    .to_string(),
+                "ssl_ocsp без ssl_verify_client on|optional",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp leaf; } }"
+                    .to_string(),
+                "ssl_ocsp без ssl_verify_client on|optional",
+            ),
+            (
+                "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_ocsp on; } }"
+                    .to_string(),
+                "ssl_ocsp",
+            ),
+        ] {
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn ssl_ocsp_responder_inherits_and_rejects_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let files = server_cert_text(&cert, &key);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["ocsp-resp-ca.example".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let ca_shown = ca_path.to_string_lossy().replace('\\', "/");
+        let mtls = format!("ssl_client_certificate \"{ca_shown}\"; ssl_verify_client on;");
+
+        let inherit = format!(
+            "http {{ ssl_ocsp_responder http://127.0.0.1/; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} {mtls} ssl_ocsp leaf; root \"/\"; }} }}"
+        );
+        assert!(text_config(&inherit).is_ok(), "{inherit}");
+
+        let unused = format!(
+            "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} ssl_ocsp_responder http://127.0.0.1/; root \"/\"; }} }}"
+        );
+        assert!(text_config(&unused).is_ok(), "{unused}");
+
+        let server_override = format!(
+            "http {{ ssl_ocsp_responder http://127.0.0.1/; server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_ocsp_responder http://127.0.0.1:9/; {files} {mtls} ssl_ocsp leaf; root \"/\"; }} }}"
+        );
+        assert!(text_config(&server_override).is_ok(), "{server_override}");
+
+        for (text, needle) in [
+            (
+                "http { ssl_ocsp_responder http://127.0.0.1/; ssl_ocsp_responder http://127.0.0.1:9/; server { listen 127.0.0.1:9; root t; } }"
+                    .to_string(),
+                "повторяется",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_responder https://127.0.0.1/; } }"
+                    .to_string(),
+                "ssl_ocsp_responder",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_responder http:///; } }"
+                    .to_string(),
+                "ssl_ocsp_responder",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_responder ftp://127.0.0.1/; } }"
+                    .to_string(),
+                "ssl_ocsp_responder",
+            ),
+            (
+                "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_ocsp_responder http://127.0.0.1/; } }"
+                    .to_string(),
+                "ssl_ocsp_responder",
+            ),
+        ] {
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
+    fn ssl_ocsp_cache_inherits_and_rejects_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let files = server_cert_text(&cert, &key);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["ocsp-cache-ca.example".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let ca_shown = ca_path.to_string_lossy().replace('\\', "/");
+        let mtls = format!("ssl_client_certificate \"{ca_shown}\"; ssl_verify_client on;");
+
+        let default = format!(
+            "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} root \"/\"; }} }}"
+        );
+        assert!(text_config(&default).is_ok(), "{default}");
+
+        let inherit = format!(
+            "http {{ ssl_ocsp_cache shared:OCSP:1m; server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} {mtls} ssl_ocsp leaf; root \"/\"; }} }}"
+        );
+        assert!(text_config(&inherit).is_ok(), "{inherit}");
+
+        let unused = format!(
+            "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; {files} ssl_ocsp_cache shared:OCSP:1m; root \"/\"; }} }}"
+        );
+        assert!(text_config(&unused).is_ok(), "{unused}");
+
+        let server_override = format!(
+            "http {{ ssl_ocsp_cache shared:OCSP:1m; server {{ listen 127.0.0.1:0 ssl; server_name localhost; ssl_ocsp_cache off; {files} {mtls} ssl_ocsp leaf; root \"/\"; }} }}"
+        );
+        assert!(text_config(&server_override).is_ok(), "{server_override}");
+
+        let same_zone = format!(
+            "http {{ server {{ listen 127.0.0.1:9 ssl; server_name a; {files} ssl_ocsp_cache shared:OCSP:1m; root \"/\"; }} server {{ listen 127.0.0.1:10 ssl; server_name b; {files} ssl_ocsp_cache shared:OCSP:1m; root \"/\"; }} }}"
+        );
+        assert!(text_config(&same_zone).is_ok(), "{same_zone}");
+
+        for (text, needle) in [
+            (
+                "http { ssl_ocsp_cache off; ssl_ocsp_cache shared:OCSP:1m; server { listen 127.0.0.1:9; root t; } }"
+                    .to_string(),
+                "повторяется",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_cache builtin; } }"
+                    .to_string(),
+                "ssl_ocsp_cache",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_cache none; } }"
+                    .to_string(),
+                "ssl_ocsp_cache",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_cache shared:OCSP; } }"
+                    .to_string(),
+                "shared:name:size",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_cache shared::1m; } }"
+                    .to_string(),
+                "имя зоны",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_cache shared:OCSP:0; } }"
+                    .to_string(),
+                "> 0",
+            ),
+            (
+                "http { server { listen 127.0.0.1:9 ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_ocsp_cache maybe; } }"
+                    .to_string(),
+                "ssl_ocsp_cache",
+            ),
+            (
+                format!(
+                    "http {{ server {{ listen 127.0.0.1:9 ssl; server_name a; {files} ssl_ocsp_cache shared:OCSP:1m; root \"/\"; }} server {{ listen 127.0.0.1:10 ssl; server_name b; {files} ssl_ocsp_cache shared:OCSP:2m; root \"/\"; }} }}"
+                ),
+                "разным размером",
+            ),
+            (
+                format!(
+                    "http {{ server {{ listen 127.0.0.1:9 ssl; server_name a; {files} ssl_ocsp_cache shared:OCSPA:1m; root \"/\"; }} server {{ listen 127.0.0.1:9 ssl; server_name b; {files} ssl_ocsp_cache shared:OCSPB:1m; root \"/\"; }} }}"
+                ),
+                "ssl_ocsp_cache различается на одном адресе",
+            ),
+            (
+                "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_ocsp_cache shared:OCSP:1m; } }"
+                    .to_string(),
+                "ssl_ocsp_cache",
+            ),
+        ] {
+            let err = text_config(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text} -> {err}");
+        }
+    }
+
+    #[test]
     fn ssl_allowlists_reject_selectors_unknown_and_unsupported() {
         let cases: &[(&str, &str)] = &[
             (
@@ -20514,8 +22165,6 @@ mod tests {
             ("ssl_dhparam dh.pem;", "ssl_dhparam не поддерживается"),
             ("ssl_verify_depth 1;", "ssl_verify_depth не поддерживается"),
             ("ssl_session_ticket_key ticket.key;", "ssl_session_ticket_key не поддерживается"),
-            ("ssl_stapling on;", "ssl_stapling не поддерживается"),
-            ("ssl_ocsp on;", "ssl_ocsp не поддерживается"),
             ("ssl_conf_command Options;", "ssl_conf_command не поддерживается"),
             ("ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384;", "повторяется"),
             ("ssl_session_cache builtin:10 shared:SSL:1m;", "ssl_session_cache"),
@@ -21704,6 +23353,70 @@ mod tests {
             group.live_addrs(),
             vec!["127.0.0.1:9".parse::<SocketAddr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn upstream_server_service_requires_resolve_hostname_and_resolver() {
+        let config = text_config(
+            "events {} http { resolver 127.0.0.1:5353 ipv6=off; \
+             upstream u { server backend.example service=http resolve; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .unwrap();
+        let group = match &config.sites[0].locations[0].proxy.as_ref().unwrap().target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        assert!(group.has_dynamic());
+        let dynamic = group.peers[0]
+            .dynamic
+            .as_ref()
+            .expect("SRV slot is dynamic");
+        assert_eq!(dynamic.host, "backend.example");
+        assert_eq!(dynamic.service.as_deref(), Some("http"));
+        assert!(dynamic.state.lock().unwrap().addrs.is_empty());
+
+        let dotted = text_config(
+            "events {} http { \
+             upstream u { resolver 127.0.0.1:5353; \
+               server backend.example service=_http._tcp resolve weight=3 backup; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://u; } } }",
+        )
+        .unwrap();
+        let group = match &dotted.sites[0].locations[0].proxy.as_ref().unwrap().target {
+            Target::Group(group) => group,
+            other => panic!("expected upstream group, got {other:?}"),
+        };
+        let peer = &group.peers[0];
+        assert_eq!(peer.weight, 3);
+        assert!(peer.backup);
+        assert_eq!(
+            peer.dynamic.as_ref().unwrap().service.as_deref(),
+            Some("_http._tcp")
+        );
+
+        let bad = [
+            "upstream u { resolver 127.0.0.1; server backend.example service=http; }",
+            "upstream u { resolver 127.0.0.1; server backend.example service= resolve; }",
+            "upstream u { resolver 127.0.0.1; server backend.example:80 service=http resolve; }",
+            "upstream u { resolver 127.0.0.1; server 127.0.0.1 service=http resolve; }",
+            "upstream u { resolver 127.0.0.1; server unix:/tmp/nginr-srv.sock service=http resolve; }",
+            "upstream u { server backend.example service=http resolve; }",
+        ];
+        for extra in bad {
+            let text = format!(
+                "events {{}} http {{ {extra} server {{ listen 127.0.0.1:0; location / {{ proxy_pass http://u; }} }} }}"
+            );
+            assert!(text_config(&text).is_err(), "should be rejected: {extra}");
+        }
+        assert!(text_config(
+            "events {} stream { upstream u { server backend.example service=http resolve; } server { listen 127.0.0.1:0; proxy_pass u; } }"
+        )
+        .is_err());
+        assert!(text_config(
+            "events {} stream { upstream u { resolver 127.0.0.1; server backend.example service=http resolve; } server { listen 127.0.0.1:0; proxy_pass u; } }"
+        )
+        .is_err());
     }
 
     #[test]
@@ -23259,10 +24972,12 @@ mod tests {
     #[test]
     fn proxy_bind_and_socket_keepalive_inherit_override_and_validate() {
         let bind = |ip: &str, port: u16| {
-            Some(crate::proxy::ProxyBind {
-                ip: ip.parse().unwrap(),
-                port,
-            })
+            Some(crate::proxy::ProxyBindSpec::Literal(
+                crate::proxy::ProxyBind {
+                    ip: ip.parse().unwrap(),
+                    port,
+                },
+            ))
         };
 
         // Defaults: OS-selected source address, SO_KEEPALIVE untouched.
@@ -23352,6 +25067,23 @@ mod tests {
             bind("::ffff:127.0.0.1", 0)
         );
 
+        let variable = config_with_location(
+            "location / { proxy_bind $remote_addr; proxy_pass http://127.0.0.1:9; }",
+        )
+        .unwrap();
+        assert!(matches!(
+            variable.sites[0].locations[0].proxy.as_ref().unwrap().bind,
+            Some(crate::proxy::ProxyBindSpec::Variable(_))
+        ));
+        let mixed = config_with_location(
+            "location / { set $src 127.0.0.2; proxy_bind $src; proxy_pass http://127.0.0.1:9; }",
+        )
+        .unwrap();
+        assert!(matches!(
+            mixed.sites[0].locations[0].proxy.as_ref().unwrap().bind,
+            Some(crate::proxy::ProxyBindSpec::Variable(_))
+        ));
+
         for directive in [
             "proxy_bind;",
             "proxy_bind off extra;",
@@ -23366,7 +25098,7 @@ mod tests {
             "proxy_bind localhost;",
             "proxy_bind localhost:8080;",
             "proxy_bind example.com:80;",
-            "proxy_bind $remote_addr;",
+            "proxy_bind $no_such_bind;",
             "proxy_bind 127.0.0.1:$port;",
             "proxy_bind 127.0.0.1:;",
             "proxy_bind 127.0.0.1:65536;",

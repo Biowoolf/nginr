@@ -744,3 +744,349 @@ async fn connect_tunnel_uses_proxy_bind_and_socket_keepalive_transport() {
     running.stop().await;
     mock.stop().await;
 }
+
+#[tokio::test]
+async fn proxy_bind_remote_addr_variable_loads_and_uses_client_source() {
+    let path = {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginx.conf");
+        std::fs::write(
+            &path,
+            conf(
+                "",
+                "proxy_bind $remote_addr;\nproxy_pass http://127.0.0.1:9;",
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&path).unwrap();
+        assert!(matches!(
+            config.sites[0].locations[0].proxy.as_ref().unwrap().bind,
+            Some(crate::proxy::ProxyBindSpec::Variable(_))
+        ));
+        path
+    };
+    let _ = path;
+
+    let mock = BindMock::start().await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "proxy_bind $remote_addr;\nproxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.1");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_bind_set_variable_uses_configured_ipv4_source_address() {
+    if !ipv4_bind_alias_available().await {
+        return;
+    }
+    let mock = BindMock::start().await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "set $src 127.0.0.2;\nproxy_bind $src;\nproxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.2");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_bind_variable_localhost_or_empty_is_502_without_connecting() {
+    let mock = BindMock::start().await;
+    for location in [
+        "set $src localhost;\nproxy_bind $src;\nproxy_pass http://ADDR;",
+        "proxy_bind $arg_missing;\nproxy_pass http://ADDR;",
+    ] {
+        let running = Running::boot(&conf(
+            "",
+            &location.replace("ADDR", &mock.addr.to_string()),
+        ))
+        .await;
+        let response = ask(
+            running.addr,
+            "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("502"), "{location}: {response}");
+        assert!(
+            !response.ends_with("ok"),
+            "{location}: upstream body must not succeed: {response}"
+        );
+        running.stop().await;
+    }
+    assert_eq!(
+        mock.accepts(),
+        0,
+        "hostname or empty bind must not reach the upstream"
+    );
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn pooled_connections_are_isolated_by_resolved_variable_bind() {
+    if !ipv4_bind_alias_available().await {
+        return;
+    }
+    let mock = BindMock::start().await;
+    let text = format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\n\
+         upstream u {{ server {}; keepalive 4; }}\nserver {{\n listen 127.0.0.1:0;\n\
+         location / {{ proxy_http_version 1.1; proxy_bind $arg_src; proxy_pass http://u; }}\n\
+         }}\n}}\n",
+        mock.addr
+    );
+    let running = Running::boot(&text).await;
+    for query in ["src=127.0.0.1", "src=127.0.0.2"] {
+        let response = ask(
+            running.addr,
+            &format!("GET /?{query} HTTP/1.1\r\nHost: t\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            response.contains("200") && response.ends_with("ok"),
+            "{query}: {response}"
+        );
+    }
+    assert_eq!(
+        mock.accepts(),
+        2,
+        "разные раскрытые bind не должны делить keepalive-соединение"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.1");
+    assert_eq!(peers[1].ip().to_string(), "127.0.0.2");
+
+    let response = ask(
+        running.addr,
+        "GET /?src=127.0.0.1 HTTP/1.1\r\nHost: t\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    assert_eq!(
+        mock.accepts(),
+        2,
+        "тот же раскрытый bind должен переиспользовать пул"
+    );
+    running.stop().await;
+    mock.stop().await;
+}
+
+async fn boot_without_proxy(text: &str) -> Running {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    Running {
+        addr,
+        shutdown,
+        task,
+    }
+}
+
+fn auth_bind_root() -> (tempfile::TempDir, String) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "ok").unwrap();
+    let path = root.path().display().to_string().replace('\\', "/");
+    (root, path)
+}
+
+fn auth_bind_conf(root: &str, http_extra: &str, main: &str, auth: &str) -> String {
+    format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\n{http_extra}\nserver {{\nlisten 127.0.0.1:0;\nroot {root};\nlocation / {{\n{main}\n}}\nlocation /auth {{\n{auth}\n}}\n}}\n}}\n"
+    )
+}
+
+#[tokio::test]
+async fn auth_request_proxy_bind_set_variable_uses_configured_ipv4_source_address() {
+    if !ipv4_bind_alias_available().await {
+        return;
+    }
+    let mock = BindMock::start().await;
+    let (_root, root) = auth_bind_root();
+    let running = boot_without_proxy(&auth_bind_conf(
+        &root,
+        "",
+        "auth_request /auth;",
+        &format!(
+            "set $src 127.0.0.2;\nproxy_bind $src;\nproxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.2");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn auth_request_proxy_bind_remote_addr_uses_client_source() {
+    let mock = BindMock::start().await;
+    let (_root, root) = auth_bind_root();
+    let running = boot_without_proxy(&auth_bind_conf(
+        &root,
+        "",
+        "auth_request /auth;",
+        &format!(
+            "proxy_bind $remote_addr;\nproxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.1");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn auth_request_proxy_bind_parent_set_uses_configured_ipv4_source_address() {
+    if !ipv4_bind_alias_available().await {
+        return;
+    }
+    let mock = BindMock::start().await;
+    let (_root, root) = auth_bind_root();
+    let running = boot_without_proxy(&auth_bind_conf(
+        &root,
+        "",
+        "set $src 127.0.0.2;\nauth_request /auth;",
+        &format!("proxy_bind $src;\nproxy_pass http://{};", mock.addr),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.2");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn auth_request_proxy_bind_map_uses_configured_ipv4_source_address() {
+    if !ipv4_bind_alias_available().await {
+        return;
+    }
+    let mock = BindMock::start().await;
+    let (_root, root) = auth_bind_root();
+    let running = boot_without_proxy(&auth_bind_conf(
+        &root,
+        "map $remote_addr $src {\ndefault 127.0.0.1;\n127.0.0.1 127.0.0.2;\n}",
+        "auth_request /auth;",
+        &format!("proxy_bind $src;\nproxy_pass http://{};", mock.addr),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.2");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn auth_request_proxy_bind_literal_uses_configured_ipv4_source_address() {
+    if !ipv4_bind_alias_available().await {
+        return;
+    }
+    let mock = BindMock::start().await;
+    let (_root, root) = auth_bind_root();
+    let running = boot_without_proxy(&auth_bind_conf(
+        &root,
+        "",
+        "auth_request /auth;",
+        &format!("proxy_bind 127.0.0.2;\nproxy_pass http://{};", mock.addr),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.ends_with("ok"),
+        "{response}"
+    );
+    let peers = mock.peers();
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].ip().to_string(), "127.0.0.2");
+    running.stop().await;
+    mock.stop().await;
+}

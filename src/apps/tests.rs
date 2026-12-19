@@ -148,6 +148,67 @@ fn load_err(text: &str) -> String {
     }
 }
 
+fn cache_path_text(dir: &tempfile::TempDir) -> String {
+    dir.path().display().to_string().replace('\\', "/")
+}
+
+fn post(path: &str) -> String {
+    format!("POST {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// FastCGI-заглушка со стабильным телом: считает accept и отвечает 200.
+async fn cache_door() -> Door {
+    delayed_cache_door(Duration::ZERO).await
+}
+
+/// Та же заглушка, но ответ задерживается, чтобы параллельные запросы пересеклись.
+async fn delayed_cache_door(delay: Duration) -> Door {
+    accept_loop(move |mut socket: TcpStream| {
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let page =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok";
+            let _ = socket.write_all(&fcgi_stdout(page)).await;
+        });
+    })
+    .await
+}
+
+/// SCGI/uWSGI-заглушка: после запроса отдаёт тот же HTTP-ответ, что FastCGI-кэш.
+async fn http_cache_door() -> Door {
+    delayed_http_cache_door(Duration::ZERO).await
+}
+
+/// Та же SCGI/uWSGI-заглушка, но ответ задерживается, чтобы параллельные запросы пересеклись.
+async fn delayed_http_cache_door(delay: Duration) -> Door {
+    accept_loop(move |mut socket: TcpStream| {
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let page =
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok";
+            let _ = socket.write_all(page).await;
+        });
+    })
+    .await
+}
+
+async fn wait_accepts(door: &Door, want: u32) {
+    let started = Instant::now();
+    while door.accepts.load(Ordering::SeqCst) < want {
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "не дождались accept {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn accept_loop<F>(job: F) -> Door
 where
     F: Fn(TcpStream) + Send + Sync + 'static,
@@ -512,6 +573,8 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         pass_request_body: true,
         keep_conn: true,
         buffering: true,
+        request_buffering: true,
+        ignore_headers: 0,
         modifier1: 0,
         modifier2: 0,
         gzip_flag: 0,
@@ -520,6 +583,40 @@ fn pooled_test_app(addr: SocketAddr, keepalive: u32) -> (super::App, Arc<crate::
         next_invalid_response: false,
         next_not_found: false,
         group: Some(Arc::clone(&group)),
+        host_label: addr.to_string(),
+        cache: None,
+        cache_key: crate::proxy::default_cache_key(),
+        cache_valid: Vec::new(),
+        cache_methods: crate::proxy::cache_methods(&None),
+        cache_lock: false,
+        cache_lock_timeout: Duration::from_secs(5),
+        cache_lock_age: Duration::from_secs(5),
+        cache_stale_error: false,
+        cache_stale_timeout: false,
+        cache_stale_invalid_header: false,
+        cache_stale_updating: false,
+        cache_stale_http_500: false,
+        cache_stale_http_502: false,
+        cache_stale_http_503: false,
+        cache_stale_http_504: false,
+        cache_stale_http_403: false,
+        cache_stale_http_404: false,
+        cache_stale_http_429: false,
+        cache_bypass: Vec::new(),
+        cache_no_cache: Vec::new(),
+        cache_min_uses: 1,
+        cache_revalidate: false,
+        cache_background_update: false,
+        header_buffer_size: super::transport::MAX_HEADER,
+        reply_buffer_size: super::transport::MAX_REPLY,
+        busy_buffers_size: 2 * 1024 * 1024,
+        max_temp_file_size: 1024 * 1024 * 1024,
+        temp_file_write_size: 2 * 1024 * 1024,
+        temp_path: std::env::temp_dir().join("nginr-fastcgi-temp"),
+        temp_levels: vec![1, 2],
+        socket_rcvbuf: 0,
+        socket_sndbuf: 0,
+        send_lowat: 0,
     });
     (app, group)
 }
@@ -593,6 +690,7 @@ fn test_parts() -> crate::vars::Parts {
 }
 
 fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
+    let host_label = addrs.first().map(ToString::to_string).unwrap_or_default();
     super::open(Spec {
         kind,
         addrs: addrs.into_iter().map(Endpoint::Tcp).collect(),
@@ -616,6 +714,8 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         pass_request_body: true,
         keep_conn: false,
         buffering: true,
+        request_buffering: true,
+        ignore_headers: 0,
         modifier1: 0,
         modifier2: 0,
         gzip_flag: 0,
@@ -624,6 +724,40 @@ fn test_app(kind: Kind, addrs: Vec<SocketAddr>) -> super::App {
         next_invalid_response: false,
         next_not_found: false,
         group: None,
+        host_label,
+        cache: None,
+        cache_key: crate::proxy::default_cache_key(),
+        cache_valid: Vec::new(),
+        cache_methods: crate::proxy::cache_methods(&None),
+        cache_lock: false,
+        cache_lock_timeout: Duration::from_secs(5),
+        cache_lock_age: Duration::from_secs(5),
+        cache_stale_error: false,
+        cache_stale_timeout: false,
+        cache_stale_invalid_header: false,
+        cache_stale_updating: false,
+        cache_stale_http_500: false,
+        cache_stale_http_502: false,
+        cache_stale_http_503: false,
+        cache_stale_http_504: false,
+        cache_stale_http_403: false,
+        cache_stale_http_404: false,
+        cache_stale_http_429: false,
+        cache_bypass: Vec::new(),
+        cache_no_cache: Vec::new(),
+        cache_min_uses: 1,
+        cache_revalidate: false,
+        cache_background_update: false,
+        header_buffer_size: super::transport::MAX_HEADER,
+        reply_buffer_size: super::transport::MAX_REPLY,
+        busy_buffers_size: 2 * 1024 * 1024,
+        max_temp_file_size: 1024 * 1024 * 1024,
+        temp_file_write_size: 2 * 1024 * 1024,
+        temp_path: std::env::temp_dir().join("nginr-fastcgi-temp"),
+        temp_levels: vec![1, 2],
+        socket_rcvbuf: 0,
+        socket_sndbuf: 0,
+        send_lowat: 0,
     })
 }
 
@@ -2171,9 +2305,14 @@ async fn memcached_socket_keepalive_reaches_the_outgoing_socket() {
         }
     });
 
-    let plain = super::transport::connect_endpoint(&Endpoint::Tcp(addr), None, false)
-        .await
-        .unwrap();
+    let plain = super::transport::connect_endpoint(
+        &Endpoint::Tcp(addr),
+        None,
+        false,
+        super::transport::SocketOpts::default(),
+    )
+    .await
+    .unwrap();
     let plain = expect_tcp(plain);
     assert!(
         !socket2::SockRef::from(&plain).keepalive().unwrap(),
@@ -2181,9 +2320,14 @@ async fn memcached_socket_keepalive_reaches_the_outgoing_socket() {
     );
     drop(plain);
 
-    let kept = super::transport::connect_endpoint(&Endpoint::Tcp(addr), None, true)
-        .await
-        .unwrap();
+    let kept = super::transport::connect_endpoint(
+        &Endpoint::Tcp(addr),
+        None,
+        true,
+        super::transport::SocketOpts::default(),
+    )
+    .await
+    .unwrap();
     let kept = expect_tcp(kept);
     assert!(
         socket2::SockRef::from(&kept).keepalive().unwrap(),
@@ -2401,17 +2545,26 @@ async fn connect_tunnels_to_the_configured_upstream() {
 fn rejected_directive_names_itself_and_buffer_stays_unknown() {
     let base = "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { ";
     let tail = " } } }";
-    let rejected = load_err(&format!("{base}fastcgi_cache zone;{tail}"));
+    let rejected = load_err(&format!("{base}scgi_cache_purge on;{tail}"));
     assert!(rejected.contains("ещё не принимается"), "{rejected}");
-    assert!(rejected.contains("fastcgi_cache"), "{rejected}");
-    let unknown = load_err(&format!("{base}fastcgi_buffer_size 4k;{tail}"));
-    assert!(unknown.contains("неизвестная директива"), "{unknown}");
-    assert!(unknown.contains("fastcgi_buffer_size"), "{unknown}");
-    let scgi_buf = load_err(&format!("{base}scgi_buffers 4 4k;{tail}"));
-    assert!(scgi_buf.contains("неизвестная директива"), "{scgi_buf}");
-    assert!(scgi_buf.contains("scgi_buffers"), "{scgi_buf}");
-    let uwsgi_sock = load_err(&format!("{base}uwsgi_socket_sndbuf 4k;{tail}"));
-    assert!(uwsgi_sock.contains("неизвестная директива"), "{uwsgi_sock}");
+    assert!(rejected.contains("scgi_cache_purge"), "{rejected}");
+    let accepted_size = load_err(&format!(
+        "{base}fastcgi_pass 127.0.0.1:9; fastcgi_buffer_size 4k;{tail}"
+    ));
+    assert!(accepted_size.is_empty(), "{accepted_size}");
+    let accepted_buffers = load_err(&format!(
+        "{base}scgi_pass 127.0.0.1:9; scgi_buffer_size 4k; scgi_buffers 8 1m; scgi_busy_buffers_size 2m;{tail}"
+    ));
+    assert!(accepted_buffers.is_empty(), "{accepted_buffers}");
+    let uwsgi_sock = load_err(&format!(
+        "{base}uwsgi_pass 127.0.0.1:9; uwsgi_socket_sndbuf 4k;{tail}"
+    ));
+    assert!(uwsgi_sock.is_empty(), "{uwsgi_sock}");
+    let memcached_sock = load_err(&format!("{base}memcached_socket_sndbuf 4k;{tail}"));
+    assert!(
+        memcached_sock.contains("ещё не принимается") || memcached_sock.contains("неизвестная"),
+        "{memcached_sock}"
+    );
     let variable = load_err(&format!("{base}fastcgi_pass $host;{tail}"));
     assert!(
         variable.contains("переменные в fastcgi_pass ещё не принимается"),
@@ -6106,24 +6259,44 @@ fn fcgi_pool_key_distinguishes_unix_paths_tcp_and_protocol() {
     let a = Key {
         kind: Kind::Fastcgi,
         addr: Endpoint::Unix("/tmp/a.sock".into()),
+        socket_rcvbuf: 0,
+        socket_sndbuf: 0,
+        send_lowat: 0,
     };
     let b = Key {
         kind: Kind::Fastcgi,
         addr: Endpoint::Unix("/tmp/b.sock".into()),
+        socket_rcvbuf: 0,
+        socket_sndbuf: 0,
+        send_lowat: 0,
     };
     let tcp = Key {
         kind: Kind::Fastcgi,
         addr: Endpoint::Tcp("127.0.0.1:9000".parse().unwrap()),
+        socket_rcvbuf: 0,
+        socket_sndbuf: 0,
+        send_lowat: 0,
     };
     let scgi = Key {
         kind: Kind::Scgi,
         addr: Endpoint::Unix("/tmp/a.sock".into()),
+        socket_rcvbuf: 0,
+        socket_sndbuf: 0,
+        send_lowat: 0,
+    };
+    let sized = Key {
+        kind: Kind::Fastcgi,
+        addr: Endpoint::Unix("/tmp/a.sock".into()),
+        socket_rcvbuf: 4096,
+        socket_sndbuf: 4096,
+        send_lowat: 1,
     };
     assert_eq!(a, a.clone());
     assert_ne!(a, b);
     assert_ne!(a, tcp);
     assert_ne!(a, scgi);
     assert_ne!(scgi, tcp);
+    assert_ne!(a, sized);
 }
 
 #[cfg(unix)]
@@ -6259,5 +6432,3229 @@ async fn fastcgi_unix_upstream_keepalive_pool_reuses_connection_and_applies_limi
     let _ = door.task.await;
 }
 
+#[test]
+fn fastcgi_cache_path_and_zone_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ fastcgi_cache_path {cache} keys_zone=one:1m; server {{ listen 127.0.0.1:0; location / {{ fastcgi_cache one; fastcgi_pass 127.0.0.1:9; }} }} }}"
+    ));
+}
+
+fn cache_share_conf(paths: &str) -> String {
+    format!(
+        "events {{ worker_connections 8; }} http {{ {paths} server {{ listen 127.0.0.1:0; location / {{ root html; }} }} }}"
+    )
+}
+
+#[test]
+fn fastcgi_then_matching_proxy_cache_path_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&cache_share_conf(&format!(
+        "fastcgi_cache_path {cache} keys_zone=one:1m; proxy_cache_path {cache} keys_zone=one:1m;"
+    )));
+}
+
+#[test]
+fn proxy_then_matching_fastcgi_cache_path_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&cache_share_conf(&format!(
+        "proxy_cache_path {cache} keys_zone=one:1m; fastcgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+}
+
+#[test]
+fn shared_cache_zone_different_path_fails() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let a = cache_path_text(&first);
+    let b = cache_path_text(&second);
+    let fastcgi_then_proxy = load_err(&cache_share_conf(&format!(
+        "fastcgi_cache_path {a} keys_zone=one:1m; proxy_cache_path {b} keys_zone=one:1m;"
+    )));
+    assert!(
+        fastcgi_then_proxy.contains("повторяется"),
+        "{fastcgi_then_proxy}"
+    );
+    let proxy_then_fastcgi = load_err(&cache_share_conf(&format!(
+        "proxy_cache_path {a} keys_zone=one:1m; fastcgi_cache_path {b} keys_zone=one:1m;"
+    )));
+    assert!(
+        proxy_then_fastcgi.contains("повторяется"),
+        "{proxy_then_fastcgi}"
+    );
+}
+
+#[test]
+fn shared_cache_zone_different_size_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let fastcgi_then_proxy = load_err(&cache_share_conf(&format!(
+        "fastcgi_cache_path {cache} keys_zone=one:1m; proxy_cache_path {cache} keys_zone=one:2m;"
+    )));
+    assert!(
+        fastcgi_then_proxy.contains("повторяется"),
+        "{fastcgi_then_proxy}"
+    );
+    let proxy_then_fastcgi = load_err(&cache_share_conf(&format!(
+        "proxy_cache_path {cache} keys_zone=one:1m; fastcgi_cache_path {cache} keys_zone=one:2m;"
+    )));
+    assert!(
+        proxy_then_fastcgi.contains("повторяется"),
+        "{proxy_then_fastcgi}"
+    );
+}
+
+#[test]
+fn two_proxy_cache_path_same_zone_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let rejected = load_err(&cache_share_conf(&format!(
+        "proxy_cache_path {cache} keys_zone=one:1m; proxy_cache_path {cache} keys_zone=one:1m;"
+    )));
+    assert!(rejected.contains("повторяется"), "{rejected}");
+}
+
+#[test]
+fn two_fastcgi_cache_path_same_zone_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let rejected = load_err(&cache_share_conf(&format!(
+        "fastcgi_cache_path {cache} keys_zone=one:1m; fastcgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+    assert!(rejected.contains("повторяется"), "{rejected}");
+}
+
+#[test]
+fn fastcgi_cache_unknown_zone_fails() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache missing; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(rejected.contains("нет zone missing"), "{rejected}");
+}
+
+#[test]
+fn fastcgi_cache_off_loads() {
+    load_ok(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache off; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+}
+
+#[test]
+fn scgi_uwsgi_cache_path_zone_key_valid_methods_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ scgi_cache_path {cache} keys_zone=scgi:1m; uwsgi_cache_path {cache} keys_zone=uwsgi:1m; scgi_cache_key $scheme$proxy_host$request_uri; scgi_cache_valid 200 10s; scgi_cache_methods GET HEAD; uwsgi_cache_key $uri; uwsgi_cache_valid any 5s; uwsgi_cache_methods GET HEAD POST; server {{ listen 127.0.0.1:0; scgi_cache scgi; uwsgi_cache uwsgi; location /scgi {{ scgi_pass 127.0.0.1:9; }} location /uwsgi {{ uwsgi_pass 127.0.0.1:9; }} }} }}"
+    ));
+}
+
+#[test]
+fn scgi_cache_unknown_zone_fails() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { scgi_cache missing; scgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(rejected.contains("нет zone missing"), "{rejected}");
+}
+
+#[test]
+fn uwsgi_cache_unknown_zone_fails() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { uwsgi_cache missing; uwsgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(rejected.contains("нет zone missing"), "{rejected}");
+}
+
+#[test]
+fn scgi_cache_without_pass_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let rejected = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ scgi_cache_path {cache} keys_zone=one:1m; server {{ listen 127.0.0.1:0; location / {{ scgi_cache one; }} }} }}"
+    ));
+    assert!(rejected.contains("scgi_cache"), "{rejected}");
+    assert!(rejected.contains("scgi_pass"), "{rejected}");
+}
+
+#[test]
+fn uwsgi_cache_without_pass_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let rejected = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ uwsgi_cache_path {cache} keys_zone=one:1m; server {{ listen 127.0.0.1:0; location / {{ uwsgi_cache one; }} }} }}"
+    ));
+    assert!(rejected.contains("uwsgi_cache"), "{rejected}");
+    assert!(rejected.contains("uwsgi_pass"), "{rejected}");
+}
+
+#[test]
+fn scgi_uwsgi_cache_off_loads() {
+    load_ok(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location /scgi { scgi_cache off; scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_cache off; uwsgi_pass 127.0.0.1:9; } } }",
+    );
+}
+
+#[test]
+fn scgi_uwsgi_cache_key_unknown_variable_fails() {
+    let scgi = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { scgi_cache_key $nope; scgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(!scgi.is_empty(), "{scgi}");
+    let uwsgi = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { uwsgi_cache_key $nope; uwsgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(!uwsgi.is_empty(), "{uwsgi}");
+}
+
+#[test]
+fn scgi_then_matching_proxy_cache_path_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&cache_share_conf(&format!(
+        "scgi_cache_path {cache} keys_zone=one:1m; proxy_cache_path {cache} keys_zone=one:1m;"
+    )));
+}
+
+#[test]
+fn proxy_then_matching_scgi_cache_path_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&cache_share_conf(&format!(
+        "proxy_cache_path {cache} keys_zone=one:1m; scgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+}
+
+#[test]
+fn uwsgi_then_matching_fastcgi_cache_path_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&cache_share_conf(&format!(
+        "uwsgi_cache_path {cache} keys_zone=one:1m; fastcgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+}
+
+#[test]
+fn fastcgi_then_matching_uwsgi_cache_path_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&cache_share_conf(&format!(
+        "fastcgi_cache_path {cache} keys_zone=one:1m; uwsgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+}
+
+#[test]
+fn scgi_then_matching_uwsgi_cache_path_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    load_ok(&cache_share_conf(&format!(
+        "scgi_cache_path {cache} keys_zone=one:1m; uwsgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+}
+
+#[test]
+fn shared_scgi_cache_zone_different_size_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let scgi_then_proxy = load_err(&cache_share_conf(&format!(
+        "scgi_cache_path {cache} keys_zone=one:1m; proxy_cache_path {cache} keys_zone=one:2m;"
+    )));
+    assert!(scgi_then_proxy.contains("повторяется"), "{scgi_then_proxy}");
+    let proxy_then_scgi = load_err(&cache_share_conf(&format!(
+        "proxy_cache_path {cache} keys_zone=one:1m; scgi_cache_path {cache} keys_zone=one:2m;"
+    )));
+    assert!(proxy_then_scgi.contains("повторяется"), "{proxy_then_scgi}");
+}
+
+#[test]
+fn two_scgi_cache_path_same_zone_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let rejected = load_err(&cache_share_conf(&format!(
+        "scgi_cache_path {cache} keys_zone=one:1m; scgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+    assert!(rejected.contains("повторяется"), "{rejected}");
+}
+
+#[test]
+fn two_uwsgi_cache_path_same_zone_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let rejected = load_err(&cache_share_conf(&format!(
+        "uwsgi_cache_path {cache} keys_zone=one:1m; uwsgi_cache_path {cache} keys_zone=one:1m;"
+    )));
+    assert!(rejected.contains("повторяется"), "{rejected}");
+}
+
+#[test]
+fn scgi_uwsgi_cache_purge_and_memcached_still_unready() {
+    for directive in [
+        "scgi_cache_purge on;",
+        "uwsgi_cache_purge on;",
+        "memcached_cache one;",
+        "memcached_cache_lock on;",
+    ] {
+        let pass = if directive.starts_with("uwsgi") {
+            "uwsgi_pass 127.0.0.1:9;"
+        } else if directive.starts_with("memcached") {
+            "memcached_pass 127.0.0.1:9;"
+        } else {
+            "scgi_pass 127.0.0.1:9;"
+        };
+        let rejected = load_err(&conf("", &format!("{directive}\n{pass}")));
+        assert!(
+            rejected.contains("ещё не принимается"),
+            "{directive}: {rejected}"
+        );
+    }
+}
+
+fn app_cache_lock_load_and_inherit(family: &str, pass: &str) {
+    let inherited = load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ {family}_cache_lock on; {family}_cache_lock_timeout 2s; {family}_cache_lock_age 3s; server {{ listen 127.0.0.1:0; location / {{ {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    let app = inherited.sites[0].locations[0].app.as_ref().unwrap();
+    assert!(app.cache_lock, "{family}: lock on наследуется из http");
+    assert_eq!(app.cache_lock_timeout, Duration::from_secs(2));
+    assert_eq!(app.cache_lock_age, Duration::from_secs(3));
+
+    let overridden = load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ {family}_cache_lock on; {family}_cache_lock_timeout 2s; {family}_cache_lock_age 3s; server {{ listen 127.0.0.1:0; location / {{ {family}_cache_lock off; {family}_cache_lock_timeout 0; {family}_cache_lock_age 1500ms; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    let own = overridden.sites[0].locations[0].app.as_ref().unwrap();
+    assert!(!own.cache_lock, "{family}: location перекрывает lock");
+    assert_eq!(own.cache_lock_timeout, Duration::ZERO);
+    assert_eq!(own.cache_lock_age, Duration::from_millis(1500));
+
+    let defaults = load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    let plain = defaults.sites[0].locations[0].app.as_ref().unwrap();
+    assert!(!plain.cache_lock, "{family}: lock по умолчанию off");
+    assert_eq!(plain.cache_lock_timeout, Duration::from_secs(5));
+    assert_eq!(plain.cache_lock_age, Duration::from_secs(5));
+}
+
+#[test]
+fn scgi_cache_lock_timeout_age_load_and_inherit() {
+    app_cache_lock_load_and_inherit("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_lock_timeout_age_load_and_inherit() {
+    app_cache_lock_load_and_inherit("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_lock_does_not_enable_uwsgi_or_fastcgi_lock() {
+    let config = load_ok(
+        "events { worker_connections 8; } http { scgi_cache_lock on; server { listen 127.0.0.1:0; location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; } location /fcgi { fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let apps: Vec<_> = config.sites[0]
+        .locations
+        .iter()
+        .filter_map(|location| location.app.as_ref())
+        .collect();
+    let scgi = apps.iter().find(|app| app.kind == Kind::Scgi).unwrap();
+    let uwsgi = apps.iter().find(|app| app.kind == Kind::Uwsgi).unwrap();
+    let fastcgi = apps.iter().find(|app| app.kind == Kind::Fastcgi).unwrap();
+    assert!(scgi.cache_lock, "scgi_cache_lock on включает только SCGI");
+    assert!(!uwsgi.cache_lock, "uwsgi lock остаётся off");
+    assert!(!fastcgi.cache_lock, "fastcgi lock остаётся off");
+}
+
+fn app_cache_lock_duplicate_fails(family: &str, pass: &str) {
+    let rejected = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_lock on; {family}_cache_lock off; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    assert!(rejected.contains("повторяется"), "{rejected}");
+    assert!(
+        rejected.contains(&format!("{family}_cache_lock")),
+        "{rejected}"
+    );
+    let timeout = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_lock_timeout 1s; {family}_cache_lock_timeout 2s; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    assert!(timeout.contains("повторяется"), "{timeout}");
+    assert!(
+        timeout.contains(&format!("{family}_cache_lock_timeout")),
+        "{timeout}"
+    );
+    let age = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_lock_age 1s; {family}_cache_lock_age 2s; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    assert!(age.contains("повторяется"), "{age}");
+    assert!(age.contains(&format!("{family}_cache_lock_age")), "{age}");
+}
+
+#[test]
+fn scgi_cache_lock_duplicate_fails() {
+    app_cache_lock_duplicate_fails("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_lock_duplicate_fails() {
+    app_cache_lock_duplicate_fails("uwsgi", "uwsgi_pass");
+}
+
+fn app_cache_lock_bad_time_fails(family: &str, pass: &str) {
+    let rejected = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_lock_timeout nope; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    assert!(rejected.contains("не время"), "{rejected}");
+    assert!(
+        rejected.contains(&format!("{family}_cache_lock_timeout")),
+        "{rejected}"
+    );
+    let too_long = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_lock_age 2y; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    assert!(too_long.contains("365"), "{too_long}");
+    assert!(
+        too_long.contains(&format!("{family}_cache_lock_age")),
+        "{too_long}"
+    );
+}
+
+#[test]
+fn scgi_cache_lock_bad_time_fails() {
+    app_cache_lock_bad_time_fails("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_lock_bad_time_fails() {
+    app_cache_lock_bad_time_fails("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn fastcgi_cache_lock_timeout_age_load() {
+    load_ok(
+        "events { worker_connections 8; } http { fastcgi_cache_lock on; fastcgi_cache_lock_timeout 2s; fastcgi_cache_lock_age 3s; server { listen 127.0.0.1:0; location / { fastcgi_cache_lock off; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+}
+
+#[test]
+fn fastcgi_cache_lock_duplicate_fails() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_lock on; fastcgi_cache_lock off; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(rejected.contains("повторяется"), "{rejected}");
+    assert!(rejected.contains("fastcgi_cache_lock"), "{rejected}");
+}
+
+#[test]
+fn fastcgi_cache_lock_bad_time_fails() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_lock_timeout nope; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(rejected.contains("не время"), "{rejected}");
+    let too_long = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_lock_age 2y; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(too_long.contains("365"), "{too_long}");
+}
+
+#[tokio::test]
+async fn fastcgi_cache_second_get_hits_without_second_accept() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_different_uri_is_second_miss() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/one")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let other = ask(running.addr, &get("/two")).await;
+    assert!(other.contains("cache-ok"), "{other}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_post_is_not_cached() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &post("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    let second = ask(running.addr, &post("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_buffering_off_does_not_cache() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_buffering off;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_without_valid_is_not_stored() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!("fastcgi_cache one;\nfastcgi_pass {};", door.addr),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_second_get_hits(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_different_uri_miss(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/one")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let other = ask(running.addr, &get("/two")).await;
+    assert!(other.contains("cache-ok"), "{other}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_post_not_cached(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &post("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    let second = ask(running.addr, &post("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_buffering_off(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{family}_buffering off;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_without_valid(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!("{family}_cache one;\n{pass} {};", door.addr),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_second_get_hits_without_second_accept() {
+    app_cache_second_get_hits("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_second_get_hits_without_second_accept() {
+    app_cache_second_get_hits("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_different_uri_is_second_miss() {
+    app_cache_different_uri_miss("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_different_uri_is_second_miss() {
+    app_cache_different_uri_miss("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_post_is_not_cached() {
+    app_cache_post_not_cached("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_post_is_not_cached() {
+    app_cache_post_not_cached("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_buffering_off_does_not_cache() {
+    app_cache_buffering_off("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_buffering_off_does_not_cache() {
+    app_cache_buffering_off("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_without_valid_is_not_stored() {
+    app_cache_without_valid("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_without_valid_is_not_stored() {
+    app_cache_without_valid("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_lock_on_concurrent_cold_gets_share_one_accept() {
+    let door = delayed_cache_door(Duration::from_millis(250)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_lock on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let addr = running.addr;
+    let first = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    wait_accepts(&door, 1).await;
+    let addr = running.addr;
+    let second = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(first.contains("cache-ok"), "{first}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_lock_off_concurrent_cold_gets_accept_twice() {
+    let door = delayed_cache_door(Duration::from_millis(250)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_lock off;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let addr = running.addr;
+    let first = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    wait_accepts(&door, 1).await;
+    let addr = running.addr;
+    let second = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert!(first.contains("cache-ok"), "{first}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_lock_timeout_waiter_goes_backend_then_hit() {
+    let door = delayed_cache_door(Duration::from_millis(400)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_lock on;\nfastcgi_cache_lock_timeout 80ms;\nfastcgi_cache_lock_age 5s;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let addr = running.addr;
+    let holder = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    wait_accepts(&door, 1).await;
+    let addr = running.addr;
+    let waiter = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    let holder = holder.await.unwrap();
+    let waiter = waiter.await.unwrap();
+    assert!(holder.contains("cache-ok"), "{holder}");
+    assert!(waiter.contains("cache-ok"), "{waiter}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    let third = ask(running.addr, &get("/same")).await;
+    assert!(third.contains("cache-ok"), "{third}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_lock_on_sequential_second_get_hits() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_lock on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_lock_on_concurrent_cold_gets_share_one_accept(family: &str, pass: &str) {
+    let door = delayed_http_cache_door(Duration::from_millis(250)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{family}_cache_lock on;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let addr = running.addr;
+    let first = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    wait_accepts(&door, 1).await;
+    let addr = running.addr;
+    let second = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(first.contains("cache-ok"), "{first}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_lock_off_concurrent_cold_gets_accept_twice(family: &str, pass: &str) {
+    let door = delayed_http_cache_door(Duration::from_millis(250)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{family}_cache_lock off;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let addr = running.addr;
+    let first = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    wait_accepts(&door, 1).await;
+    let addr = running.addr;
+    let second = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert!(first.contains("cache-ok"), "{first}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_lock_timeout_waiter_goes_backend_then_hit(family: &str, pass: &str) {
+    let door = delayed_http_cache_door(Duration::from_millis(400)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{family}_cache_lock on;\n{family}_cache_lock_timeout 80ms;\n{family}_cache_lock_age 5s;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let addr = running.addr;
+    let holder = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    wait_accepts(&door, 1).await;
+    let addr = running.addr;
+    let waiter = tokio::spawn(async move { ask(addr, &get("/same")).await });
+    let holder = holder.await.unwrap();
+    let waiter = waiter.await.unwrap();
+    assert!(holder.contains("cache-ok"), "{holder}");
+    assert!(waiter.contains("cache-ok"), "{waiter}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    let third = ask(running.addr, &get("/same")).await;
+    assert!(third.contains("cache-ok"), "{third}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_lock_on_sequential_second_get_hits(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{family}_cache_lock on;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_lock_on_concurrent_cold_gets_share_one_accept() {
+    app_cache_lock_on_concurrent_cold_gets_share_one_accept("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_lock_on_concurrent_cold_gets_share_one_accept() {
+    app_cache_lock_on_concurrent_cold_gets_share_one_accept("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_lock_off_concurrent_cold_gets_accept_twice() {
+    app_cache_lock_off_concurrent_cold_gets_accept_twice("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_lock_off_concurrent_cold_gets_accept_twice() {
+    app_cache_lock_off_concurrent_cold_gets_accept_twice("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_lock_timeout_waiter_goes_backend_then_hit() {
+    app_cache_lock_timeout_waiter_goes_backend_then_hit("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_lock_timeout_waiter_goes_backend_then_hit() {
+    app_cache_lock_timeout_waiter_goes_backend_then_hit("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_lock_on_sequential_second_get_hits() {
+    app_cache_lock_on_sequential_second_get_hits("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_lock_on_sequential_second_get_hits() {
+    app_cache_lock_on_sequential_second_get_hits("uwsgi", "uwsgi_pass").await;
+}
+
+#[test]
+fn fastcgi_cache_use_stale_terms_load() {
+    load_ok(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_use_stale error timeout invalid_header updating http_500 http_502 http_503 http_504 http_403 http_404 http_429; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+}
+
+#[test]
+fn fastcgi_cache_use_stale_off_loads() {
+    load_ok(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_use_stale off; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+}
+
+#[test]
+fn fastcgi_cache_use_stale_unknown_term_fails() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_use_stale bogus; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+}
+
+#[test]
+fn fastcgi_cache_use_stale_without_args_fails() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_use_stale; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(
+        rejected.contains("fastcgi_cache_use_stale без аргументов"),
+        "{rejected}"
+    );
+}
+
+#[test]
+fn fastcgi_cache_use_stale_inherit_and_override_load() {
+    load_ok(
+        "events { worker_connections 8; } http { fastcgi_cache_use_stale error timeout; server { listen 127.0.0.1:0; fastcgi_cache_use_stale http_500; location /inherit { fastcgi_pass 127.0.0.1:9; } location /own { fastcgi_cache_use_stale error; fastcgi_cache_use_stale timeout http_429; fastcgi_pass 127.0.0.1:9; } location /off { fastcgi_cache_use_stale http_500 off; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+}
+
+fn app_cache_use_stale_terms_load(family: &str, pass: &str) {
+    load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_use_stale error timeout invalid_header updating http_500 http_502 http_503 http_504 http_403 http_404 http_429; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+}
+
+fn app_cache_use_stale_off_loads(family: &str, pass: &str) {
+    load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_use_stale off; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+}
+
+fn app_cache_use_stale_unknown_term_fails(family: &str, pass: &str) {
+    let rejected = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_use_stale bogus; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+}
+
+fn app_cache_use_stale_without_args_fails(family: &str, pass: &str) {
+    let rejected = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_use_stale; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    assert!(
+        rejected.contains(&format!("{family}_cache_use_stale без аргументов")),
+        "{rejected}"
+    );
+}
+
+fn app_cache_use_stale_inherit_and_override_load(family: &str, pass: &str) {
+    load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ {family}_cache_use_stale error timeout; server {{ listen 127.0.0.1:0; {family}_cache_use_stale http_500; location /inherit {{ {pass} 127.0.0.1:9; }} location /own {{ {family}_cache_use_stale error; {family}_cache_use_stale timeout http_429; {pass} 127.0.0.1:9; }} location /off {{ {family}_cache_use_stale http_500 off; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+}
+
+#[test]
+fn scgi_cache_use_stale_terms_load() {
+    app_cache_use_stale_terms_load("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_use_stale_terms_load() {
+    app_cache_use_stale_terms_load("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_use_stale_off_loads() {
+    app_cache_use_stale_off_loads("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_use_stale_off_loads() {
+    app_cache_use_stale_off_loads("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_use_stale_unknown_term_fails() {
+    app_cache_use_stale_unknown_term_fails("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_use_stale_unknown_term_fails() {
+    app_cache_use_stale_unknown_term_fails("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_use_stale_without_args_fails() {
+    app_cache_use_stale_without_args_fails("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_use_stale_without_args_fails() {
+    app_cache_use_stale_without_args_fails("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_use_stale_inherit_and_override_load() {
+    app_cache_use_stale_inherit_and_override_load("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_use_stale_inherit_and_override_load() {
+    app_cache_use_stale_inherit_and_override_load("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_use_stale_does_not_enable_uwsgi_or_fastcgi_stale() {
+    let config = load_ok(
+        "events { worker_connections 8; } http { scgi_cache_use_stale error timeout http_502; server { listen 127.0.0.1:0; location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; } location /fcgi { fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let apps: Vec<_> = config.sites[0]
+        .locations
+        .iter()
+        .filter_map(|location| location.app.as_ref())
+        .collect();
+    let scgi = apps.iter().find(|app| app.kind == Kind::Scgi).unwrap();
+    let uwsgi = apps.iter().find(|app| app.kind == Kind::Uwsgi).unwrap();
+    let fastcgi = apps.iter().find(|app| app.kind == Kind::Fastcgi).unwrap();
+    assert!(
+        scgi.cache_stale_error,
+        "scgi_cache_use_stale включает только SCGI"
+    );
+    assert!(scgi.cache_stale_timeout);
+    assert!(scgi.cache_stale_http_502);
+    assert!(!uwsgi.cache_stale_error, "uwsgi stale остаётся пустым");
+    assert!(!uwsgi.cache_stale_timeout);
+    assert!(!uwsgi.cache_stale_http_502);
+    assert!(!fastcgi.cache_stale_error, "fastcgi stale остаётся пустым");
+    assert!(!fastcgi.cache_stale_timeout);
+    assert!(!fastcgi.cache_stale_http_502);
+}
+
+#[test]
+fn fastcgi_cache_background_update_load_inherit_duplicate_and_bad_value() {
+    let inherited = load_ok(
+        "events { worker_connections 8; } http { fastcgi_cache_background_update on; server { listen 127.0.0.1:0; location /inherit { fastcgi_pass 127.0.0.1:9; } location /own { fastcgi_cache_background_update off; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let inherit = inherited.sites[0].locations[0].app.as_ref().unwrap();
+    assert!(
+        inherit.cache_background_update,
+        "background_update on наследуется из http"
+    );
+    let own = inherited.sites[0].locations[1].app.as_ref().unwrap();
+    assert!(
+        !own.cache_background_update,
+        "location перекрывает background_update"
+    );
+    load_ok(&conf(
+        "",
+        "fastcgi_cache_background_update on;\nfastcgi_pass 127.0.0.1:9;",
+    ));
+    load_ok(&conf(
+        "",
+        "fastcgi_cache_background_update off;\nfastcgi_pass 127.0.0.1:9;",
+    ));
+    let defaults = load_ok(&conf("", "fastcgi_pass 127.0.0.1:9;"));
+    assert!(
+        !defaults.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .cache_background_update,
+        "background_update по умолчанию off"
+    );
+    let duplicate = load_err(&conf(
+        "",
+        "fastcgi_cache_background_update on;\nfastcgi_cache_background_update off;\nfastcgi_pass 127.0.0.1:9;",
+    ));
+    assert!(
+        duplicate.contains("fastcgi_cache_background_update"),
+        "{duplicate}"
+    );
+    for directive in [
+        "fastcgi_cache_background_update;",
+        "fastcgi_cache_background_update maybe;",
+        "fastcgi_cache_background_update on off;",
+    ] {
+        let rejected = load_err(&conf(
+            "",
+            &format!("{directive}\nfastcgi_pass 127.0.0.1:9;"),
+        ));
+        assert!(!rejected.is_empty(), "{directive}");
+    }
+}
+
+#[test]
+fn fastcgi_cache_purge_still_unready() {
+    let rejected = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_purge on; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+}
+
+async fn cache_door_then_502() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let page = if n == 0 {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok"
+            } else {
+                "Status: 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nerr"
+            };
+            let _ = socket.write_all(&fcgi_stdout(page)).await;
+        });
+    })
+    .await
+}
+
+/// Первый запрос отвечает 200, следующие соединения сразу закрываются.
+async fn cache_door_then_drop() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+                let page =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok";
+                let _ = socket.write_all(&fcgi_stdout(page)).await;
+            } else {
+                let _ = socket.shutdown().await;
+            }
+        });
+    })
+    .await
+}
+
+/// Первый запрос отвечает 200, следующие соединения держатся без ответа.
+async fn cache_door_then_stall() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+                let page =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok";
+                let _ = socket.write_all(&fcgi_stdout(page)).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(socket);
+            }
+        });
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fastcgi_cache_expired_without_use_stale_contacts_backend() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_use_stale_error_serves_expired_when_backend_down() {
+    let door = cache_door_then_drop().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale error;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_use_stale_timeout_serves_expired_body() {
+    let door = cache_door_then_stall().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale timeout;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_use_stale_error_does_not_cover_timeout() {
+    let door = cache_door_then_stall().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale error;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 504"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_use_stale_http_502_serves_expired_body() {
+    let door = cache_door_then_502().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale http_502;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert!(!second.contains("err"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_fresh_hit_does_not_use_stale() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_use_stale error http_502;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+/// SCGI/uWSGI: первый запрос отвечает 200, следующие соединения сразу закрываются.
+async fn http_cache_door_then_drop() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+                let page =
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok";
+                let _ = socket.write_all(page).await;
+            } else {
+                let _ = socket.shutdown().await;
+            }
+        });
+    })
+    .await
+}
+
+/// SCGI/uWSGI: первый запрос отвечает 200, следующие соединения держатся без ответа.
+async fn http_cache_door_then_stall() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+                let page =
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok";
+                let _ = socket.write_all(page).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(socket);
+            }
+        });
+    })
+    .await
+}
+
+/// SCGI/uWSGI: первый запрос 200, следующие — сырой HTTP/1.1 502.
+async fn http_cache_door_then_502() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let page = if n == 0 {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\ncache-ok"
+                    as &[u8]
+            } else {
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nerr"
+            };
+            let _ = socket.write_all(page).await;
+        });
+    })
+    .await
+}
+
+async fn app_cache_expired_without_use_stale_contacts_backend(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_use_stale_error_serves_expired_when_backend_drops(family: &str, pass: &str) {
+    let door = http_cache_door_then_drop().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_use_stale error;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_use_stale_timeout_serves_expired_body(family: &str, pass: &str) {
+    let door = http_cache_door_then_stall().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_use_stale timeout;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_use_stale_error_does_not_cover_timeout(family: &str, pass: &str) {
+    let door = http_cache_door_then_stall().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_use_stale error;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 504"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_use_stale_http_502_serves_expired_body(family: &str, pass: &str) {
+    let door = http_cache_door_then_502().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_use_stale http_502;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert!(!second.contains("err"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_fresh_hit_does_not_use_stale(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{family}_cache_use_stale error http_502;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("cache-ok"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_expired_without_use_stale_contacts_backend() {
+    app_cache_expired_without_use_stale_contacts_backend("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_expired_without_use_stale_contacts_backend() {
+    app_cache_expired_without_use_stale_contacts_backend("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_use_stale_error_serves_expired_when_backend_drops() {
+    app_cache_use_stale_error_serves_expired_when_backend_drops("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_use_stale_error_serves_expired_when_backend_drops() {
+    app_cache_use_stale_error_serves_expired_when_backend_drops("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_use_stale_timeout_serves_expired_body() {
+    app_cache_use_stale_timeout_serves_expired_body("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_use_stale_timeout_serves_expired_body() {
+    app_cache_use_stale_timeout_serves_expired_body("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_use_stale_error_does_not_cover_timeout() {
+    app_cache_use_stale_error_does_not_cover_timeout("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_use_stale_error_does_not_cover_timeout() {
+    app_cache_use_stale_error_does_not_cover_timeout("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_use_stale_http_502_serves_expired_body() {
+    app_cache_use_stale_http_502_serves_expired_body("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_use_stale_http_502_serves_expired_body() {
+    app_cache_use_stale_http_502_serves_expired_body("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_fresh_hit_does_not_use_stale() {
+    app_cache_fresh_hit_does_not_use_stale("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_fresh_hit_does_not_use_stale() {
+    app_cache_fresh_hit_does_not_use_stale("uwsgi", "uwsgi_pass").await;
+}
+
+/// FastCGI-заглушка: тело меняется на каждый accept, чтобы HIT отличался от backend.
+async fn counting_cache_door() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = format!("cache-{n:02}");
+            let page = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\n{body}"
+            );
+            let _ = socket.write_all(&fcgi_stdout(&page)).await;
+        });
+    })
+    .await
+}
+
+#[test]
+fn fastcgi_cache_policy_load_inherit_and_accumulate() {
+    load_ok(
+        "events { worker_connections 8; } http { fastcgi_cache_bypass $arg_hb; fastcgi_no_cache $arg_hn; fastcgi_cache_min_uses 4; server { listen 127.0.0.1:0; location /inherit { fastcgi_pass 127.0.0.1:9; } location /own { fastcgi_cache_bypass $cookie_a $arg_b; fastcgi_cache_bypass $http_c; fastcgi_no_cache $arg_z; fastcgi_cache_min_uses 2; fastcgi_pass 127.0.0.1:9; } location /host { fastcgi_cache_bypass $proxy_host; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    load_ok(&conf(
+        "",
+        "fastcgi_cache_bypass $arg_a; fastcgi_no_cache $arg_n; fastcgi_cache_min_uses 1; fastcgi_pass 127.0.0.1:9;",
+    ));
+}
+
+#[test]
+fn fastcgi_cache_policy_parser_rejects_bad_values() {
+    let bad = [
+        "fastcgi_cache_bypass;",
+        "fastcgi_cache_bypass $arg_a $unknown_var;",
+        "fastcgi_no_cache;",
+        "fastcgi_no_cache $arg_a $unknown_var;",
+        "fastcgi_cache_min_uses;",
+        "fastcgi_cache_min_uses -1;",
+        "fastcgi_cache_min_uses abc;",
+        "fastcgi_cache_min_uses 1.5;",
+        "fastcgi_cache_min_uses 1 2;",
+        "fastcgi_cache_min_uses 0x10;",
+        "fastcgi_cache_min_uses 18446744073709551616;",
+        "fastcgi_cache_min_uses $arg_n;",
+        "fastcgi_cache_min_uses 2;\nfastcgi_cache_min_uses 3;",
+    ];
+    for directive in bad {
+        let rejected = load_err(&conf(
+            "",
+            &format!("{directive}\nfastcgi_pass 127.0.0.1:9;"),
+        ));
+        assert!(!rejected.is_empty(), "{directive}");
+    }
+}
+
+fn app_cache_background_update_load_inherit_duplicate_and_bad_value(family: &str, pass: &str) {
+    let inherited = load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ {family}_cache_background_update on; server {{ listen 127.0.0.1:0; location /inherit {{ {pass} 127.0.0.1:9; }} location /own {{ {family}_cache_background_update off; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    let inherit = inherited.sites[0].locations[0].app.as_ref().unwrap();
+    assert!(
+        inherit.cache_background_update,
+        "{family}: background_update on наследуется из http"
+    );
+    let own = inherited.sites[0].locations[1].app.as_ref().unwrap();
+    assert!(
+        !own.cache_background_update,
+        "{family}: location перекрывает background_update"
+    );
+    load_ok(&conf(
+        "",
+        &format!("{family}_cache_background_update on;\n{pass} 127.0.0.1:9;"),
+    ));
+    load_ok(&conf(
+        "",
+        &format!("{family}_cache_background_update off;\n{pass} 127.0.0.1:9;"),
+    ));
+    let defaults = load_ok(&conf("", &format!("{pass} 127.0.0.1:9;")));
+    assert!(
+        !defaults.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .cache_background_update,
+        "{family}: background_update по умолчанию off"
+    );
+    let duplicate = load_err(&conf(
+        "",
+        &format!(
+            "{family}_cache_background_update on;\n{family}_cache_background_update off;\n{pass} 127.0.0.1:9;"
+        ),
+    ));
+    assert!(
+        duplicate.contains(&format!("{family}_cache_background_update")),
+        "{duplicate}"
+    );
+    for directive in [
+        format!("{family}_cache_background_update;"),
+        format!("{family}_cache_background_update maybe;"),
+        format!("{family}_cache_background_update on off;"),
+    ] {
+        let rejected = load_err(&conf("", &format!("{directive}\n{pass} 127.0.0.1:9;")));
+        assert!(!rejected.is_empty(), "{directive}");
+    }
+}
+
+#[test]
+fn scgi_cache_background_update_load_inherit_duplicate_and_bad_value() {
+    app_cache_background_update_load_inherit_duplicate_and_bad_value("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_background_update_load_inherit_duplicate_and_bad_value() {
+    app_cache_background_update_load_inherit_duplicate_and_bad_value("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_background_update_does_not_enable_uwsgi_or_fastcgi() {
+    let config = load_ok(
+        "events { worker_connections 8; } http { scgi_cache_background_update on; server { listen 127.0.0.1:0; location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; } location /fcgi { fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let apps: Vec<_> = config.sites[0]
+        .locations
+        .iter()
+        .filter_map(|location| location.app.as_ref())
+        .collect();
+    let scgi = apps.iter().find(|app| app.kind == Kind::Scgi).unwrap();
+    let uwsgi = apps.iter().find(|app| app.kind == Kind::Uwsgi).unwrap();
+    let fastcgi = apps.iter().find(|app| app.kind == Kind::Fastcgi).unwrap();
+    assert!(
+        scgi.cache_background_update,
+        "scgi_cache_background_update on включает только SCGI"
+    );
+    assert!(
+        !uwsgi.cache_background_update,
+        "uwsgi background_update остаётся off"
+    );
+    assert!(
+        !fastcgi.cache_background_update,
+        "fastcgi background_update остаётся off"
+    );
+}
+
+#[tokio::test]
+async fn fastcgi_cache_bypass_contacts_backend_after_hit() {
+    let door = cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_key $uri;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_bypass $arg_bypass;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("cache-ok"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let bypass = ask(running.addr, &get("/same?bypass=1")).await;
+    assert!(bypass.contains("cache-ok"), "{bypass}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_bypass_stores_immediately_despite_min_uses() {
+    let door = counting_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_key $uri;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_min_uses 2;\nfastcgi_cache_bypass $arg_bypass;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let bypass = ask(running.addr, &get("/same?bypass=1")).await;
+    assert!(bypass.contains("cache-01"), "{bypass}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("cache-01"), "{hit}");
+    assert!(!hit.contains("cache-02"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_no_cache_skips_store_but_serves_existing_hit() {
+    let door = counting_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_key $uri;\nfastcgi_cache_valid 200 10s;\nfastcgi_no_cache $arg_nocache;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let skipped = ask(running.addr, &get("/same?nocache=1")).await;
+    assert!(skipped.contains("cache-01"), "{skipped}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let miss = ask(running.addr, &get("/same")).await;
+    assert!(miss.contains("cache-02"), "{miss}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    let hit = ask(running.addr, &get("/same?nocache=1")).await;
+    assert!(hit.contains("cache-02"), "{hit}");
+    assert!(!hit.contains("cache-03"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_min_uses_two_stores_on_second_lookup() {
+    let door = counting_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_cache_min_uses 2;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-01"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-02"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    let third = ask(running.addr, &get("/same")).await;
+    assert!(third.contains("cache-02"), "{third}");
+    assert!(!third.contains("cache-03"), "{third}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+/// SCGI/uWSGI-заглушка: тело меняется на каждый accept, чтобы HIT отличался от backend.
+async fn counting_http_cache_door() -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = format!("cache-{n:02}");
+            let page = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\n{body}"
+            );
+            let _ = socket.write_all(page.as_bytes()).await;
+        });
+    })
+    .await
+}
+
+fn app_cache_policy_load_inherit_and_accumulate(family: &str, pass: &str) {
+    let config = load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ {family}_cache_bypass $arg_hb; {family}_no_cache $arg_hn; {family}_cache_min_uses 4; server {{ listen 127.0.0.1:0; location /inherit {{ {pass} 127.0.0.1:9; }} location /own {{ {family}_cache_bypass $cookie_a $arg_b; {family}_cache_bypass $http_c; {family}_no_cache $arg_z; {family}_cache_min_uses 2; {pass} 127.0.0.1:9; }} location /host {{ {family}_cache_bypass $proxy_host; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    let inherit = config.sites[0].locations[0].app.as_ref().unwrap();
+    assert_eq!(
+        inherit.cache_bypass.len(),
+        1,
+        "{family}: наследуется весь массив"
+    );
+    assert_eq!(inherit.cache_no_cache.len(), 1);
+    assert_eq!(inherit.cache_min_uses, 4);
+    let own = config.sites[0].locations[1].app.as_ref().unwrap();
+    assert_eq!(
+        own.cache_bypass.len(),
+        3,
+        "{family}: свой уровень заменяет унаследованный, повторы накапливаются"
+    );
+    assert_eq!(own.cache_no_cache.len(), 1);
+    assert_eq!(own.cache_min_uses, 2);
+    let host = config.sites[0].locations[2].app.as_ref().unwrap();
+    assert_eq!(
+        host.cache_bypass.len(),
+        1,
+        "{family}: $proxy_host принимается"
+    );
+    load_ok(&conf(
+        "",
+        &format!(
+            "{family}_cache_bypass $arg_a; {family}_no_cache $arg_n; {family}_cache_min_uses 1; {pass} 127.0.0.1:9;"
+        ),
+    ));
+}
+
+#[test]
+fn scgi_cache_policy_load_inherit_and_accumulate() {
+    app_cache_policy_load_inherit_and_accumulate("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_policy_load_inherit_and_accumulate() {
+    app_cache_policy_load_inherit_and_accumulate("uwsgi", "uwsgi_pass");
+}
+
+fn app_cache_policy_parser_rejects_bad_values(family: &str, pass: &str) {
+    let bad = [
+        format!("{family}_cache_bypass;"),
+        format!("{family}_cache_bypass $arg_a $unknown_var;"),
+        format!("{family}_no_cache;"),
+        format!("{family}_no_cache $arg_a $unknown_var;"),
+        format!("{family}_cache_min_uses;"),
+        format!("{family}_cache_min_uses -1;"),
+        format!("{family}_cache_min_uses abc;"),
+        format!("{family}_cache_min_uses 1.5;"),
+        format!("{family}_cache_min_uses 1 2;"),
+        format!("{family}_cache_min_uses 0x10;"),
+        format!("{family}_cache_min_uses 18446744073709551616;"),
+        format!("{family}_cache_min_uses $arg_n;"),
+        format!("{family}_cache_min_uses 2;\n{family}_cache_min_uses 3;"),
+    ];
+    for directive in bad {
+        let rejected = load_err(&conf("", &format!("{directive}\n{pass} 127.0.0.1:9;")));
+        assert!(!rejected.is_empty(), "{directive}");
+    }
+}
+
+#[test]
+fn scgi_cache_policy_parser_rejects_bad_values() {
+    app_cache_policy_parser_rejects_bad_values("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_policy_parser_rejects_bad_values() {
+    app_cache_policy_parser_rejects_bad_values("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_policy_does_not_enable_uwsgi_or_fastcgi_policy() {
+    let config = load_ok(
+        "events { worker_connections 8; } http { scgi_cache_bypass $arg_b; scgi_no_cache $arg_n; scgi_cache_min_uses 2; server { listen 127.0.0.1:0; location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; } location /fcgi { fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let apps: Vec<_> = config.sites[0]
+        .locations
+        .iter()
+        .filter_map(|location| location.app.as_ref())
+        .collect();
+    let scgi = apps.iter().find(|app| app.kind == Kind::Scgi).unwrap();
+    let uwsgi = apps.iter().find(|app| app.kind == Kind::Uwsgi).unwrap();
+    let fastcgi = apps.iter().find(|app| app.kind == Kind::Fastcgi).unwrap();
+    assert_eq!(
+        scgi.cache_bypass.len(),
+        1,
+        "scgi_cache_bypass включает только SCGI"
+    );
+    assert_eq!(scgi.cache_no_cache.len(), 1);
+    assert_eq!(scgi.cache_min_uses, 2);
+    assert!(
+        uwsgi.cache_bypass.is_empty(),
+        "uwsgi bypass остаётся пустым"
+    );
+    assert!(uwsgi.cache_no_cache.is_empty());
+    assert_eq!(uwsgi.cache_min_uses, 1);
+    assert!(
+        fastcgi.cache_bypass.is_empty(),
+        "fastcgi bypass остаётся пустым"
+    );
+    assert!(fastcgi.cache_no_cache.is_empty());
+    assert_eq!(fastcgi.cache_min_uses, 1);
+}
+
+async fn app_cache_bypass_contacts_backend_after_hit(family: &str, pass: &str) {
+    let door = http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_key $uri;\n{family}_cache_valid 200 10s;\n{family}_cache_bypass $arg_bypass;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-ok"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("cache-ok"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let bypass = ask(running.addr, &get("/same?bypass=1")).await;
+    assert!(bypass.contains("cache-ok"), "{bypass}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_bypass_contacts_backend_after_hit() {
+    app_cache_bypass_contacts_backend_after_hit("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_bypass_contacts_backend_after_hit() {
+    app_cache_bypass_contacts_backend_after_hit("uwsgi", "uwsgi_pass").await;
+}
+
+async fn app_cache_bypass_stores_immediately_despite_min_uses(family: &str, pass: &str) {
+    let door = counting_http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_key $uri;\n{family}_cache_valid 200 10s;\n{family}_cache_min_uses 2;\n{family}_cache_bypass $arg_bypass;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let bypass = ask(running.addr, &get("/same?bypass=1")).await;
+    assert!(bypass.contains("cache-01"), "{bypass}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("cache-01"), "{hit}");
+    assert!(!hit.contains("cache-02"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_bypass_stores_immediately_despite_min_uses() {
+    app_cache_bypass_stores_immediately_despite_min_uses("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_bypass_stores_immediately_despite_min_uses() {
+    app_cache_bypass_stores_immediately_despite_min_uses("uwsgi", "uwsgi_pass").await;
+}
+
+async fn app_no_cache_skips_store_but_serves_existing_hit(family: &str, pass: &str) {
+    let door = counting_http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_key $uri;\n{family}_cache_valid 200 10s;\n{family}_no_cache $arg_nocache;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let skipped = ask(running.addr, &get("/same?nocache=1")).await;
+    assert!(skipped.contains("cache-01"), "{skipped}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let miss = ask(running.addr, &get("/same")).await;
+    assert!(miss.contains("cache-02"), "{miss}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    let hit = ask(running.addr, &get("/same?nocache=1")).await;
+    assert!(hit.contains("cache-02"), "{hit}");
+    assert!(!hit.contains("cache-03"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_no_cache_skips_store_but_serves_existing_hit() {
+    app_no_cache_skips_store_but_serves_existing_hit("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_no_cache_skips_store_but_serves_existing_hit() {
+    app_no_cache_skips_store_but_serves_existing_hit("uwsgi", "uwsgi_pass").await;
+}
+
+async fn app_cache_min_uses_two_stores_on_second_lookup(family: &str, pass: &str) {
+    let door = counting_http_cache_door().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{family}_cache_min_uses 2;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-01"), "{first}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 1);
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("cache-02"), "{second}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    let third = ask(running.addr, &get("/same")).await;
+    assert!(third.contains("cache-02"), "{third}");
+    assert!(!third.contains("cache-03"), "{third}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_min_uses_two_stores_on_second_lookup() {
+    app_cache_min_uses_two_stores_on_second_lookup("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_min_uses_two_stores_on_second_lookup() {
+    app_cache_min_uses_two_stores_on_second_lookup("uwsgi", "uwsgi_pass").await;
+}
+
+#[test]
+fn fastcgi_cache_revalidate_load_inherit_duplicate_and_bad_value() {
+    load_ok(
+        "events { worker_connections 8; } http { fastcgi_cache_revalidate on; server { listen 127.0.0.1:0; location /inherit { fastcgi_pass 127.0.0.1:9; } location /own { fastcgi_cache_revalidate off; fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    load_ok(&conf(
+        "",
+        "fastcgi_cache_revalidate on;\nfastcgi_pass 127.0.0.1:9;",
+    ));
+    load_ok(&conf(
+        "",
+        "fastcgi_cache_revalidate off;\nfastcgi_pass 127.0.0.1:9;",
+    ));
+    let duplicate = load_err(&conf(
+        "",
+        "fastcgi_cache_revalidate on;\nfastcgi_cache_revalidate off;\nfastcgi_pass 127.0.0.1:9;",
+    ));
+    assert!(
+        duplicate.contains("fastcgi_cache_revalidate"),
+        "{duplicate}"
+    );
+    for directive in [
+        "fastcgi_cache_revalidate;",
+        "fastcgi_cache_revalidate maybe;",
+        "fastcgi_cache_revalidate on off;",
+    ] {
+        let rejected = load_err(&conf(
+            "",
+            &format!("{directive}\nfastcgi_pass 127.0.0.1:9;"),
+        ));
+        assert!(!rejected.is_empty(), "{directive}");
+    }
+}
+
+#[test]
+fn scgi_uwsgi_cache_purge_still_unready() {
+    for directive in [
+        "scgi_cache_purge on;",
+        "uwsgi_cache_purge on;",
+        "fastcgi_cache_purge on;",
+    ] {
+        let pass = if directive.starts_with("uwsgi") {
+            "uwsgi_pass 127.0.0.1:9;"
+        } else if directive.starts_with("scgi") {
+            "scgi_pass 127.0.0.1:9;"
+        } else {
+            "fastcgi_pass 127.0.0.1:9;"
+        };
+        let rejected = load_err(&conf("", &format!("{directive}\n{pass}")));
+        assert!(
+            rejected.contains("ещё не принимается"),
+            "{directive}: {rejected}"
+        );
+    }
+}
+
+const FCGI_ETAG_V1: &str = "\"v1\"";
+const FCGI_LAST_MODIFIED_V1: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+
+fn fcgi_cached_page(body: &str, etag: &str, last_modified: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nETag: {etag}\r\nLast-Modified: {last_modified}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+async fn revalidate_door(replace: Arc<AtomicBool>) -> Door {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen_hits = Arc::clone(&hits);
+    let mut door = accept_loop(move |mut socket: TcpStream| {
+        let hits = Arc::clone(&seen_hits);
+        let replace = Arc::clone(&replace);
+        tokio::spawn(async move {
+            let raw = read_some(&mut socket, Duration::from_millis(200)).await;
+            let dump = fcgi_params(&raw)
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let inm = dump_value(&dump, "HTTP_IF_NONE_MATCH");
+            push_hit(&hits, dump);
+            let page = if replace.load(Ordering::SeqCst) {
+                fcgi_cached_page("payload-v2", "\"v2\"", "Thu, 22 Oct 2015 07:28:00 GMT")
+            } else if inm == FCGI_ETAG_V1 {
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nX-Revalidated: yes\r\n\r\n"
+                    .to_string()
+            } else {
+                fcgi_cached_page("payload-v1", FCGI_ETAG_V1, FCGI_LAST_MODIFIED_V1)
+            };
+            let _ = socket.write_all(&fcgi_stdout(&page)).await;
+        });
+    })
+    .await;
+    door.hits = hits;
+    door
+}
+
+async fn validator_dump_door(with_validators: bool) -> Door {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen_hits = Arc::clone(&hits);
+    let mut door = accept_loop(move |mut socket: TcpStream| {
+        let hits = Arc::clone(&seen_hits);
+        tokio::spawn(async move {
+            let raw = read_some(&mut socket, Duration::from_millis(200)).await;
+            let dump = fcgi_params(&raw)
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            push_hit(&hits, dump);
+            let page = if with_validators {
+                fcgi_cached_page("payload-v1", FCGI_ETAG_V1, FCGI_LAST_MODIFIED_V1)
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\npayload-1"
+                    .to_string()
+            };
+            let _ = socket.write_all(&fcgi_stdout(&page)).await;
+        });
+    })
+    .await;
+    door.hits = hits;
+    door
+}
+
+#[tokio::test]
+async fn fastcgi_cache_revalidate_sends_cached_validators_after_expiry() {
+    let replace = Arc::new(AtomicBool::new(false));
+    let door = revalidate_door(Arc::clone(&replace)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_revalidate on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.contains("payload-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(
+        running.addr,
+        "GET /same HTTP/1.1\r\nHost: t\r\nConnection: close\r\nIf-None-Match: \"client-bogus\"\r\nIf-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n",
+    )
+    .await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("payload-v1"), "{second}");
+    assert!(!second.contains("304"), "{second}");
+    assert!(
+        second.to_ascii_lowercase().contains("x-revalidated: yes"),
+        "{second}"
+    );
+    let dump = last_dump(&door);
+    assert_eq!(
+        dump_value(&dump, "HTTP_IF_NONE_MATCH"),
+        FCGI_ETAG_V1,
+        "{dump}"
+    );
+    assert_eq!(
+        dump_value(&dump, "HTTP_IF_MODIFIED_SINCE"),
+        FCGI_LAST_MODIFIED_V1,
+        "{dump}"
+    );
+    assert!(
+        !dump.contains("client-bogus") && !dump.contains("1970"),
+        "{dump}"
+    );
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("payload-v1"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_revalidate_200_replaces_expired_entry() {
+    let replace = Arc::new(AtomicBool::new(false));
+    let door = revalidate_door(Arc::clone(&replace)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_revalidate on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("payload-v1"), "{first}");
+    replace.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("payload-v2"), "{second}");
+    let dump = last_dump(&door);
+    assert_eq!(
+        dump_value(&dump, "HTTP_IF_NONE_MATCH"),
+        FCGI_ETAG_V1,
+        "{dump}"
+    );
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("payload-v2"), "{hit}");
+    assert_eq!(door.accepts.load(Ordering::SeqCst), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_revalidate_without_validators_stays_plain() {
+    let door = validator_dump_door(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_revalidate on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/plain")).await;
+    assert!(first.contains("payload-1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/plain")).await;
+    assert!(second.contains("payload-1"), "{second}");
+    let dump = last_dump(&door);
+    assert!(dump_value(&dump, "HTTP_IF_NONE_MATCH").is_empty(), "{dump}");
+    assert!(
+        dump_value(&dump, "HTTP_IF_MODIFIED_SINCE").is_empty(),
+        "{dump}"
+    );
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_does_not_forward_client_if_none_match() {
+    let door = validator_dump_door(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 10s;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(
+        running.addr,
+        "GET /same HTTP/1.1\r\nHost: t\r\nConnection: close\r\nIf-None-Match: \"client-bogus\"\r\n\r\n",
+    )
+    .await;
+    assert!(first.contains("payload-v1"), "{first}");
+    let dump = last_dump(&door);
+    assert!(dump_value(&dump, "HTTP_IF_NONE_MATCH").is_empty(), "{dump}");
+    assert!(!dump.contains("client-bogus"), "{dump}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_revalidate_default_off_does_not_send_cache_validators() {
+    let door = validator_dump_door(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("payload-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("payload-v1"), "{second}");
+    let dump = last_dump(&door);
+    assert!(dump_value(&dump, "HTTP_IF_NONE_MATCH").is_empty(), "{dump}");
+    assert!(
+        dump_value(&dump, "HTTP_IF_MODIFIED_SINCE").is_empty(),
+        "{dump}"
+    );
+    running.stop().await;
+    door.stop().await;
+}
+
+fn app_kind(family: &str) -> Kind {
+    match family {
+        "scgi" => Kind::Scgi,
+        "uwsgi" => Kind::Uwsgi,
+        _ => Kind::Fastcgi,
+    }
+}
+
+fn app_cache_revalidate_load_inherit_duplicate_and_bad_value(family: &str, pass: &str) {
+    let inherited = load_ok(&format!(
+        "events {{ worker_connections 8; }} http {{ {family}_cache_revalidate on; server {{ listen 127.0.0.1:0; location /inherit {{ {pass} 127.0.0.1:9; }} location /own {{ {family}_cache_revalidate off; {pass} 127.0.0.1:9; }} }} }}"
+    ));
+    let inherit = inherited.sites[0].locations[0].app.as_ref().unwrap();
+    assert!(
+        inherit.cache_revalidate,
+        "{family}: revalidate on наследуется из http"
+    );
+    let own = inherited.sites[0].locations[1].app.as_ref().unwrap();
+    assert!(
+        !own.cache_revalidate,
+        "{family}: location перекрывает revalidate"
+    );
+    load_ok(&conf(
+        "",
+        &format!("{family}_cache_revalidate on;\n{pass} 127.0.0.1:9;"),
+    ));
+    load_ok(&conf(
+        "",
+        &format!("{family}_cache_revalidate off;\n{pass} 127.0.0.1:9;"),
+    ));
+    let defaults = load_ok(&conf("", &format!("{pass} 127.0.0.1:9;")));
+    assert!(
+        !defaults.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .cache_revalidate,
+        "{family}: revalidate по умолчанию off"
+    );
+    let duplicate = load_err(&conf(
+        "",
+        &format!(
+            "{family}_cache_revalidate on;\n{family}_cache_revalidate off;\n{pass} 127.0.0.1:9;"
+        ),
+    ));
+    assert!(
+        duplicate.contains(&format!("{family}_cache_revalidate")),
+        "{duplicate}"
+    );
+    for directive in [
+        format!("{family}_cache_revalidate;"),
+        format!("{family}_cache_revalidate maybe;"),
+        format!("{family}_cache_revalidate on off;"),
+    ] {
+        let rejected = load_err(&conf("", &format!("{directive}\n{pass} 127.0.0.1:9;")));
+        assert!(!rejected.is_empty(), "{directive}");
+    }
+}
+
+#[test]
+fn scgi_cache_revalidate_load_inherit_duplicate_and_bad_value() {
+    app_cache_revalidate_load_inherit_duplicate_and_bad_value("scgi", "scgi_pass");
+}
+
+#[test]
+fn uwsgi_cache_revalidate_load_inherit_duplicate_and_bad_value() {
+    app_cache_revalidate_load_inherit_duplicate_and_bad_value("uwsgi", "uwsgi_pass");
+}
+
+#[test]
+fn scgi_cache_revalidate_does_not_enable_uwsgi_or_fastcgi_revalidate() {
+    let config = load_ok(
+        "events { worker_connections 8; } http { scgi_cache_revalidate on; server { listen 127.0.0.1:0; location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; } location /fcgi { fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let apps: Vec<_> = config.sites[0]
+        .locations
+        .iter()
+        .filter_map(|location| location.app.as_ref())
+        .collect();
+    let scgi = apps.iter().find(|app| app.kind == Kind::Scgi).unwrap();
+    let uwsgi = apps.iter().find(|app| app.kind == Kind::Uwsgi).unwrap();
+    let fastcgi = apps.iter().find(|app| app.kind == Kind::Fastcgi).unwrap();
+    assert!(
+        scgi.cache_revalidate,
+        "scgi_cache_revalidate on включает только SCGI"
+    );
+    assert!(!uwsgi.cache_revalidate, "uwsgi revalidate остаётся off");
+    assert!(!fastcgi.cache_revalidate, "fastcgi revalidate остаётся off");
+}
+
+fn adapter_cached_page(body: &str, etag: &str, last_modified: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nETag: {etag}\r\nLast-Modified: {last_modified}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+async fn adapter_revalidate_door(kind: Kind, replace: Arc<AtomicBool>) -> Door {
+    adapter_door(kind, move |record| {
+        let inm = record.param("HTTP_IF_NONE_MATCH");
+        if replace.load(Ordering::SeqCst) {
+            adapter_cached_page("payload-v2", "\"v2\"", "Thu, 22 Oct 2015 07:28:00 GMT")
+        } else if inm == FCGI_ETAG_V1 {
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nX-Revalidated: yes\r\n\r\n".to_vec()
+        } else {
+            adapter_cached_page("payload-v1", FCGI_ETAG_V1, FCGI_LAST_MODIFIED_V1)
+        }
+    })
+    .await
+}
+
+async fn adapter_validator_dump_door(kind: Kind, with_validators: bool) -> Door {
+    adapter_door(kind, move |_record| {
+        if with_validators {
+            adapter_cached_page("payload-v1", FCGI_ETAG_V1, FCGI_LAST_MODIFIED_V1)
+        } else {
+            adapter_http("200 OK", "payload-1")
+        }
+    })
+    .await
+}
+
+async fn app_cache_revalidate_sends_cached_validators_after_expiry(family: &str, pass: &str) {
+    let replace = Arc::new(AtomicBool::new(false));
+    let door = adapter_revalidate_door(app_kind(family), Arc::clone(&replace)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_revalidate on;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.contains("payload-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(
+        running.addr,
+        "GET /same HTTP/1.1\r\nHost: t\r\nConnection: close\r\nIf-None-Match: \"client-bogus\"\r\nIf-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n",
+    )
+    .await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(second.contains("payload-v1"), "{second}");
+    assert!(!second.contains("304"), "{second}");
+    assert!(
+        second.to_ascii_lowercase().contains("x-revalidated: yes"),
+        "{second}"
+    );
+    let dump = last_dump(&door);
+    assert_eq!(
+        dump_value(&dump, "HTTP_IF_NONE_MATCH"),
+        FCGI_ETAG_V1,
+        "{dump}"
+    );
+    assert_eq!(
+        dump_value(&dump, "HTTP_IF_MODIFIED_SINCE"),
+        FCGI_LAST_MODIFIED_V1,
+        "{dump}"
+    );
+    assert!(
+        !dump.contains("client-bogus") && !dump.contains("1970"),
+        "{dump}"
+    );
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("payload-v1"), "{hit}");
+    assert_eq!(hit_count(&door), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_revalidate_200_replaces_expired_entry(family: &str, pass: &str) {
+    let replace = Arc::new(AtomicBool::new(false));
+    let door = adapter_revalidate_door(app_kind(family), Arc::clone(&replace)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_revalidate on;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("payload-v1"), "{first}");
+    replace.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("payload-v2"), "{second}");
+    let dump = last_dump(&door);
+    assert_eq!(
+        dump_value(&dump, "HTTP_IF_NONE_MATCH"),
+        FCGI_ETAG_V1,
+        "{dump}"
+    );
+    let hit = ask(running.addr, &get("/same")).await;
+    assert!(hit.contains("payload-v2"), "{hit}");
+    assert_eq!(hit_count(&door), 2);
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_revalidate_without_validators_stays_plain(family: &str, pass: &str) {
+    let door = adapter_validator_dump_door(app_kind(family), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_revalidate on;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/plain")).await;
+    assert!(first.contains("payload-1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/plain")).await;
+    assert!(second.contains("payload-1"), "{second}");
+    let dump = last_dump(&door);
+    assert!(dump_value(&dump, "HTTP_IF_NONE_MATCH").is_empty(), "{dump}");
+    assert!(
+        dump_value(&dump, "HTTP_IF_MODIFIED_SINCE").is_empty(),
+        "{dump}"
+    );
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_does_not_forward_client_if_none_match(family: &str, pass: &str) {
+    let door = adapter_validator_dump_door(app_kind(family), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 10s;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(
+        running.addr,
+        "GET /same HTTP/1.1\r\nHost: t\r\nConnection: close\r\nIf-None-Match: \"client-bogus\"\r\n\r\n",
+    )
+    .await;
+    assert!(first.contains("payload-v1"), "{first}");
+    let dump = last_dump(&door);
+    assert!(dump_value(&dump, "HTTP_IF_NONE_MATCH").is_empty(), "{dump}");
+    assert!(!dump.contains("client-bogus"), "{dump}");
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_revalidate_default_off_does_not_send_cache_validators(family: &str, pass: &str) {
+    let door = adapter_validator_dump_door(app_kind(family), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("payload-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(second.contains("payload-v1"), "{second}");
+    let dump = last_dump(&door);
+    assert!(dump_value(&dump, "HTTP_IF_NONE_MATCH").is_empty(), "{dump}");
+    assert!(
+        dump_value(&dump, "HTTP_IF_MODIFIED_SINCE").is_empty(),
+        "{dump}"
+    );
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_revalidate_sends_cached_validators_after_expiry() {
+    app_cache_revalidate_sends_cached_validators_after_expiry("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_revalidate_sends_cached_validators_after_expiry() {
+    app_cache_revalidate_sends_cached_validators_after_expiry("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_revalidate_200_replaces_expired_entry() {
+    app_cache_revalidate_200_replaces_expired_entry("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_revalidate_200_replaces_expired_entry() {
+    app_cache_revalidate_200_replaces_expired_entry("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_revalidate_without_validators_stays_plain() {
+    app_cache_revalidate_without_validators_stays_plain("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_revalidate_without_validators_stays_plain() {
+    app_cache_revalidate_without_validators_stays_plain("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_does_not_forward_client_if_none_match() {
+    app_cache_does_not_forward_client_if_none_match("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_does_not_forward_client_if_none_match() {
+    app_cache_does_not_forward_client_if_none_match("uwsgi", "uwsgi_pass").await;
+}
+
+#[tokio::test]
+async fn scgi_cache_revalidate_default_off_does_not_send_cache_validators() {
+    app_cache_revalidate_default_off_does_not_send_cache_validators("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_revalidate_default_off_does_not_send_cache_validators() {
+    app_cache_revalidate_default_off_does_not_send_cache_validators("uwsgi", "uwsgi_pass").await;
+}
+
+#[test]
+fn fastcgi_cache_background_update_does_not_enable_scgi_or_uwsgi() {
+    let config = load_ok(
+        "events { worker_connections 8; } http { fastcgi_cache_background_update on; server { listen 127.0.0.1:0; location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; } location /fcgi { fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let apps: Vec<_> = config.sites[0]
+        .locations
+        .iter()
+        .filter_map(|location| location.app.as_ref())
+        .collect();
+    let scgi = apps.iter().find(|app| app.kind == Kind::Scgi).unwrap();
+    let uwsgi = apps.iter().find(|app| app.kind == Kind::Uwsgi).unwrap();
+    let fastcgi = apps.iter().find(|app| app.kind == Kind::Fastcgi).unwrap();
+    assert!(fastcgi.cache_background_update);
+    assert!(!scgi.cache_background_update);
+    assert!(!uwsgi.cache_background_update);
+}
+
+#[test]
+fn uwsgi_cache_background_update_does_not_enable_scgi_or_fastcgi() {
+    let config = load_ok(
+        "events { worker_connections 8; } http { uwsgi_cache_background_update on; server { listen 127.0.0.1:0; location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; } location /fcgi { fastcgi_pass 127.0.0.1:9; } } }",
+    );
+    let apps: Vec<_> = config.sites[0]
+        .locations
+        .iter()
+        .filter_map(|location| location.app.as_ref())
+        .collect();
+    let scgi = apps.iter().find(|app| app.kind == Kind::Scgi).unwrap();
+    let uwsgi = apps.iter().find(|app| app.kind == Kind::Uwsgi).unwrap();
+    let fastcgi = apps.iter().find(|app| app.kind == Kind::Fastcgi).unwrap();
+    assert!(uwsgi.cache_background_update);
+    assert!(!scgi.cache_background_update);
+    assert!(!fastcgi.cache_background_update);
+}
+
+/// Первый ответ cache-v1, следующие ждут gate и отдают cache-v2.
+async fn cache_door_gated(gate: Arc<tokio::sync::Notify>, fastcgi: bool) -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let body = if n == 0 {
+                "cache-v1"
+            } else {
+                gate.notified().await;
+                "cache-v2"
+            };
+            let page = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\n{body}"
+            );
+            if fastcgi {
+                let _ = socket.write_all(&fcgi_stdout(&page)).await;
+            } else {
+                let _ = socket.write_all(page.as_bytes()).await;
+            }
+        });
+    })
+    .await
+}
+
+/// Первый ответ cache-v1, следующие задерживаются и отдают cache-v2.
+async fn cache_door_then_delay(delay: Duration, fastcgi: bool) -> Door {
+    let seen = Arc::new(AtomicU32::new(0));
+    accept_loop(move |mut socket: TcpStream| {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let _ = read_some(&mut socket, Duration::from_millis(200)).await;
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let body = if n == 0 {
+                "cache-v1"
+            } else {
+                tokio::time::sleep(delay).await;
+                "cache-v2"
+            };
+            let page = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\n{body}"
+            );
+            if fastcgi {
+                let _ = socket.write_all(&fcgi_stdout(&page)).await;
+            } else {
+                let _ = socket.write_all(page.as_bytes()).await;
+            }
+        });
+    })
+    .await
+}
+
+async fn ask_before(addr: SocketAddr, request: &str, limit: Duration) -> String {
+    timeout(limit, ask(addr, request))
+        .await
+        .unwrap_or_else(|_| String::new())
+}
+
+#[tokio::test]
+async fn fastcgi_cache_background_update_serves_stale_while_backend_stalls() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let door = cache_door_gated(Arc::clone(&gate), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale updating;\nfastcgi_cache_background_update on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stale = ask_before(running.addr, &get("/same"), Duration::from_secs(2)).await;
+    assert!(stale.starts_with("HTTP/1.1 200"), "{stale}");
+    assert!(
+        stale.contains("cache-v1"),
+        "просроченный запрос должен сразу отдать старое тело: {stale}"
+    );
+    assert!(!stale.contains("cache-v2"), "{stale}");
+    wait_accepts(&door, 2).await;
+    gate.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let fresh = loop {
+        let response = ask(running.addr, &get("/same")).await;
+        if response.contains("cache-v2") {
+            break response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "фон не обновил запись: {response}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(fresh.contains("cache-v2"), "{fresh}");
+    running.stop().await;
+    door.stop().await;
+}
+
+/// Как `cache_door_gated`, но ещё записывает FCGI_PARAMS каждого запроса.
+async fn cache_params_door_gated(gate: Arc<tokio::sync::Notify>) -> Door {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let seen_hits = Arc::clone(&hits);
+    let seen = Arc::new(AtomicU32::new(0));
+    let mut door = accept_loop(move |mut socket: TcpStream| {
+        let hits = Arc::clone(&seen_hits);
+        let seen = Arc::clone(&seen);
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            let Some(raw) = read_fcgi_request(&mut socket).await else {
+                return;
+            };
+            let dump = fcgi_params(&raw)
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            push_hit(&hits, dump);
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let body = if n == 0 {
+                "cache-v1"
+            } else {
+                gate.notified().await;
+                "cache-v2"
+            };
+            let page = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\n{body}"
+            );
+            let _ = socket.write_all(&fcgi_stdout(&page)).await;
+        });
+    })
+    .await;
+    door.hits = hits;
+    door
+}
+
+async fn wait_hits(door: &Door, want: usize) {
+    let started = Instant::now();
+    loop {
+        let n = door
+            .hits
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len();
+        if n >= want {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "не дождались dump {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn nth_dump(door: &Door, index: usize) -> String {
+    door.hits
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(index)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn fastcgi_cache_background_update_keeps_request_params() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let door = cache_params_door_gated(Arc::clone(&gate)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!(
+            "map $uri $picked {{ default picked-ok; }}\nfastcgi_cache_path {cache} keys_zone=one:1m;"
+        ),
+        &format!(
+            "root \"/srv/www\";\nfastcgi_index index.php;\nfastcgi_split_path_info ^(.+?\\.php)(/.*)$;\nset $mark kept;\nfastcgi_param MARK $mark;\nfastcgi_param DOC $document_root;\nfastcgi_param SCRIPT $fastcgi_script_name;\nfastcgi_param PICK $picked;\nfastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale updating;\nfastcgi_cache_background_update on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/app.php/extra")).await;
+    assert!(first.contains("cache-v1"), "{first}");
+    wait_hits(&door, 1).await;
+    let first_dump = nth_dump(&door, 0);
+    assert_eq!(dump_value(&first_dump, "MARK"), "kept", "{first_dump}");
+    assert_eq!(dump_value(&first_dump, "DOC"), "/srv/www", "{first_dump}");
+    assert_eq!(
+        dump_value(&first_dump, "SCRIPT"),
+        "/app.php",
+        "{first_dump}"
+    );
+    assert_eq!(dump_value(&first_dump, "PICK"), "picked-ok", "{first_dump}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stale = ask_before(running.addr, &get("/app.php/extra"), Duration::from_secs(2)).await;
+    assert!(stale.starts_with("HTTP/1.1 200"), "{stale}");
+    assert!(
+        stale.contains("cache-v1"),
+        "просроченный запрос должен сразу отдать старое тело: {stale}"
+    );
+    assert!(!stale.contains("cache-v2"), "{stale}");
+    wait_accepts(&door, 2).await;
+    wait_hits(&door, 2).await;
+    let background = nth_dump(&door, 1);
+    for name in ["MARK", "DOC", "SCRIPT", "PICK"] {
+        let foreground = dump_value(&first_dump, name);
+        let refreshed = dump_value(&background, name);
+        assert!(
+            !foreground.is_empty() && !refreshed.is_empty(),
+            "{name} пуст: first={first_dump} background={background}"
+        );
+        assert_eq!(
+            refreshed, foreground,
+            "{name}: фон должен повторить параметры исходного запроса: first={first_dump} background={background}"
+        );
+    }
+    assert_eq!(dump_value(&background, "MARK"), "kept", "{background}");
+    assert_eq!(dump_value(&background, "DOC"), "/srv/www", "{background}");
+    assert_eq!(
+        dump_value(&background, "SCRIPT"),
+        "/app.php",
+        "{background}"
+    );
+    assert_eq!(dump_value(&background, "PICK"), "picked-ok", "{background}");
+    gate.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let fresh = loop {
+        let response = ask(running.addr, &get("/app.php/extra")).await;
+        if response.contains("cache-v2") {
+            break response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "фон не обновил запись: {response}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(fresh.contains("cache-v2"), "{fresh}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_background_update_keeps_proxy_protocol_params() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let door = cache_params_door_gated(Arc::clone(&gate)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&format!(
+        "events {{ worker_connections 64; }}\nhttp {{\nfastcgi_connect_timeout 2s;\nfastcgi_read_timeout 2s;\nfastcgi_send_timeout 2s;\nfastcgi_cache_path {cache} keys_zone=one:1m;\nserver {{\nlisten 127.0.0.1:0 proxy_protocol;\nlocation / {{\nfastcgi_param PP $proxy_protocol_addr;\nfastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale updating;\nfastcgi_cache_background_update on;\nfastcgi_pass {};\n}}\n}}\n}}\n",
+        door.addr
+    ))
+    .await;
+    let request = format!(
+        "PROXY TCP4 203.0.113.9 127.0.0.1 12345 80\r\n{}",
+        get("/same")
+    );
+    let first = ask(running.addr, &request).await;
+    assert!(first.contains("cache-v1"), "{first}");
+    wait_hits(&door, 1).await;
+    let first_dump = nth_dump(&door, 0);
+    assert_eq!(dump_value(&first_dump, "PP"), "203.0.113.9", "{first_dump}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stale = ask_before(running.addr, &request, Duration::from_secs(2)).await;
+    assert!(stale.starts_with("HTTP/1.1 200"), "{stale}");
+    assert!(
+        stale.contains("cache-v1"),
+        "просроченный запрос должен сразу отдать старое тело: {stale}"
+    );
+    wait_accepts(&door, 2).await;
+    wait_hits(&door, 2).await;
+    let background = nth_dump(&door, 1);
+    assert_eq!(
+        dump_value(&background, "PP"),
+        "203.0.113.9",
+        "фон должен повторить $proxy_protocol_addr: {background}"
+    );
+    gate.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let response = ask(running.addr, &request).await;
+        if response.contains("cache-v2") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "фон не обновил запись: {response}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_background_update_single_flight() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let door = cache_door_gated(Arc::clone(&gate), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale updating;\nfastcgi_cache_background_update on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let addr = running.addr;
+        tasks.push(tokio::spawn(async move {
+            ask_before(addr, &get("/same"), Duration::from_secs(2)).await
+        }));
+    }
+    for task in tasks {
+        let response = task.await.unwrap();
+        assert!(response.contains("cache-v1"), "{response}");
+        assert!(!response.contains("cache-v2"), "{response}");
+    }
+    wait_accepts(&door, 2).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        door.accepts.load(Ordering::SeqCst),
+        2,
+        "на один ключ должна быть ровно одна фоновая задача"
+    );
+    gate.notify_one();
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_background_update_without_use_stale_updating_waits() {
+    let door = cache_door_then_delay(Duration::from_millis(400), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale error;\nfastcgi_cache_background_update on;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(
+        second.contains("cache-v2"),
+        "без use_stale updating клиент ждёт backend: {second}"
+    );
+    assert!(!second.contains("cache-v1"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn fastcgi_cache_use_stale_updating_without_background_update_waits() {
+    let door = cache_door_then_delay(Duration::from_millis(400), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("fastcgi_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "fastcgi_cache one;\nfastcgi_cache_valid 200 1s;\nfastcgi_cache_use_stale updating;\nfastcgi_pass {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let second = ask(running.addr, &get("/same")).await;
+    assert!(
+        second.contains("cache-v2"),
+        "updating без background_update не отдаёт stale сразу: {second}"
+    );
+    assert!(!second.contains("cache-v1"), "{second}");
+    running.stop().await;
+    door.stop().await;
+}
+
+async fn app_cache_background_update_serves_stale_while_backend_stalls(family: &str, pass: &str) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let door = cache_door_gated(Arc::clone(&gate), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_path_text(&dir);
+    let running = Running::boot(&conf(
+        &format!("{family}_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "{family}_cache one;\n{family}_cache_valid 200 1s;\n{family}_cache_use_stale updating;\n{family}_cache_background_update on;\n{pass} {};",
+            door.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get("/same")).await;
+    assert!(first.contains("cache-v1"), "{first}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stale = ask_before(running.addr, &get("/same"), Duration::from_secs(2)).await;
+    assert!(stale.starts_with("HTTP/1.1 200"), "{stale}");
+    assert!(
+        stale.contains("cache-v1"),
+        "{family}: просроченный запрос должен сразу отдать старое тело: {stale}"
+    );
+    wait_accepts(&door, 2).await;
+    gate.notify_one();
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn scgi_cache_background_update_serves_stale_while_backend_stalls() {
+    app_cache_background_update_serves_stale_while_backend_stalls("scgi", "scgi_pass").await;
+}
+
+#[tokio::test]
+async fn uwsgi_cache_background_update_serves_stale_while_backend_stalls() {
+    app_cache_background_update_serves_stale_while_backend_stalls("uwsgi", "uwsgi_pass").await;
+}
+
 include!("tests_fastcgi_buffering.rs");
 include!("tests_app_buffering.rs");
+include!("tests_request_buffering.rs");
+include!("tests_ignore_headers.rs");
+include!("tests_buffer_sizes.rs");
+include!("tests_temp_files.rs");
+include!("tests_socket_opts.rs");
+include!("tests_busy_send.rs");
+include!("tests_accel_buffering.rs");

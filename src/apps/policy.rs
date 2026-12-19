@@ -15,6 +15,19 @@ pub(super) fn build_outgoing(
     body: &Bytes,
     headers: &HeaderMap,
 ) -> Result<Outgoing, ()> {
+    build_outgoing_with_length(app, req, body, headers, Some(body.len() as u64))
+}
+
+/// Prelude for `*_request_buffering off`. `content_length` is the declared
+/// client length when known. `None` omits FastCGI `CONTENT_LENGTH` so a
+/// chunked body is not given an invented length (nginx ticket 2287).
+pub(super) fn build_outgoing_with_length(
+    app: &App,
+    req: &mut vars::Req<'_>,
+    body: &Bytes,
+    headers: &HeaderMap,
+    content_length: Option<u64>,
+) -> Result<Outgoing, ()> {
     if app.kind == Kind::Memcached {
         let key = memcached_key(app, req)?;
         let prelude = format!("get {key}\r\n").into_bytes();
@@ -26,7 +39,7 @@ pub(super) fn build_outgoing(
         });
     }
     req.set_fastcgi(app.fastcgi_policy());
-    let pairs = merged_params(app, req, body.len(), headers)?;
+    let pairs = merged_params(app, req, content_length, headers)?;
     match app.kind {
         Kind::Fastcgi => build_fastcgi(&pairs, body, app.keep_conn),
         Kind::Scgi => build_scgi(&pairs, body),
@@ -56,7 +69,7 @@ fn memcached_key(app: &App, req: &mut vars::Req<'_>) -> Result<String, ()> {
 fn merged_params(
     app: &App,
     req: &mut vars::Req<'_>,
-    body_len: usize,
+    content_length: Option<u64>,
     headers: &HeaderMap,
 ) -> Result<Vec<(String, String)>, ()> {
     // nginx (`ngx_http_fastcgi_init_params`) emits the explicitly configured
@@ -73,7 +86,7 @@ fn merged_params(
         }
         pairs.push((param.name.clone(), value));
     }
-    for (name, value) in default_params(app, req, body_len, headers) {
+    for (name, value) in default_params(app, req, content_length, headers) {
         if pairs
             .iter()
             .any(|(explicit, _)| explicit.eq_ignore_ascii_case(&name))
@@ -88,10 +101,10 @@ fn merged_params(
 fn default_params(
     app: &App,
     req: &vars::Req<'_>,
-    body_len: usize,
+    content_length: Option<u64>,
     headers: &HeaderMap,
 ) -> Vec<(String, String)> {
-    let len = body_len.to_string();
+    let len = content_length.map(|value| value.to_string());
     let script = if req.uri.is_empty() {
         "/".to_string()
     } else {
@@ -118,8 +131,10 @@ fn default_params(
                     app.root.clone().unwrap_or_default(),
                 ),
                 ("QUERY_STRING".to_string(), req.args.clone()),
-                ("CONTENT_LENGTH".to_string(), len),
             ];
+            if let Some(len) = len.clone() {
+                params.push(("CONTENT_LENGTH".to_string(), len));
+            }
             // Content-Type and Content-Length are CGI parameters, not HTTP_*
             // copies. They are always derived from the actual request body
             // length / media type, independently of pass_request_headers.
@@ -138,7 +153,10 @@ fn default_params(
         }
         Kind::Scgi => {
             let mut params = vec![
-                ("CONTENT_LENGTH".to_string(), len),
+                (
+                    "CONTENT_LENGTH".to_string(),
+                    len.clone().unwrap_or_else(|| "0".to_string()),
+                ),
                 ("SCGI".to_string(), "1".to_string()),
                 ("REQUEST_METHOD".to_string(), req.method.clone()),
                 ("REQUEST_URI".to_string(), req.request_uri.clone()),
@@ -154,7 +172,10 @@ fn default_params(
                 ("REQUEST_METHOD".to_string(), req.method.clone()),
                 ("REQUEST_URI".to_string(), req.request_uri.clone()),
                 ("QUERY_STRING".to_string(), req.args.clone()),
-                ("CONTENT_LENGTH".to_string(), len),
+                (
+                    "CONTENT_LENGTH".to_string(),
+                    len.unwrap_or_else(|| "0".to_string()),
+                ),
             ];
             params.extend(content_type(headers));
             if app.pass_request_headers {

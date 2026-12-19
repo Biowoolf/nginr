@@ -9,6 +9,98 @@ pub struct ProxyBind {
     pub port: u16,
 }
 
+impl ProxyBind {
+    /// Parse a literal `address[:port]` with the same rules as a static
+    /// `proxy_bind`: IPv4, bracketed IPv6, optional port `0..=65535`.
+    /// Hostnames and unbracketed IPv6 are rejected.
+    pub fn parse_literal(text: &str) -> Result<Self, ()> {
+        if text.is_empty() || text.contains('$') {
+            return Err(());
+        }
+        if let Some(rest) = text.strip_prefix('[') {
+            let Some(end) = rest.find(']') else {
+                return Err(());
+            };
+            let (address, after) = (&rest[..end], &rest[end + 1..]);
+            let ip: std::net::Ipv6Addr = address.parse().map_err(|_| ())?;
+            let port = if after.is_empty() {
+                0
+            } else if let Some(port) = after.strip_prefix(':') {
+                parse_literal_bind_port(port)?
+            } else {
+                return Err(());
+            };
+            return Ok(Self {
+                ip: IpAddr::V6(ip),
+                port,
+            });
+        }
+        if let Some((address, port)) = text.rsplit_once(':') {
+            if address.is_empty() || address.contains(':') {
+                return Err(());
+            }
+            let ip: std::net::Ipv4Addr = address.parse().map_err(|_| ())?;
+            return Ok(Self {
+                ip: IpAddr::V4(ip),
+                port: parse_literal_bind_port(port)?,
+            });
+        }
+        let ip: std::net::Ipv4Addr = text.parse().map_err(|_| ())?;
+        Ok(Self {
+            ip: IpAddr::V4(ip),
+            port: 0,
+        })
+    }
+}
+
+fn parse_literal_bind_port(text: &str) -> Result<u16, ()> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    text.parse::<u16>().map_err(|_| ())
+}
+
+/// Configured `proxy_bind`: a parsed literal, or a template expanded on each
+/// new upstream connection attempt and then parsed with [`ProxyBind::parse_literal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyBindSpec {
+    Literal(ProxyBind),
+    Variable(Template),
+}
+
+impl ProxyBindSpec {
+    pub fn literal(&self) -> Option<ProxyBind> {
+        match self {
+            Self::Literal(bind) => Some(*bind),
+            Self::Variable(_) => None,
+        }
+    }
+
+    pub fn resolve_with(
+        &self,
+        expand: impl FnOnce(&Template) -> Result<String, ()>,
+    ) -> Result<ProxyBind, ()> {
+        match self {
+            Self::Literal(bind) => Ok(*bind),
+            Self::Variable(template) => {
+                let text = expand(template)?;
+                ProxyBind::parse_literal(&text)
+            }
+        }
+    }
+}
+
+/// Resolve a configured bind for one connection attempt. `None` is `off` or
+/// an absent directive. A leftover variable template is an error so the
+/// caller cannot silently fall back to the OS default source address.
+pub fn resolve_attempt_bind(bind: Option<&ProxyBindSpec>) -> Result<Option<ProxyBind>, ()> {
+    match bind {
+        None => Ok(None),
+        Some(ProxyBindSpec::Literal(local)) => Ok(Some(*local)),
+        Some(ProxyBindSpec::Variable(_)) => Err(()),
+    }
+}
+
 /// Open a new plain TCP connection to `addr`. With a static `proxy_bind`
 /// address the local socket is bound before connect and its family is chosen
 /// from the bind address: a peer of the other family, an unavailable local
@@ -51,6 +143,7 @@ impl Proxy {
     /// (id профиля покрывает версии, доверие/verifier, ALPN, SNI и mTLS;
     /// имя и флаги продублированы явно). Для plain HTTP профиль пустой.
     pub(super) fn pool_key(&self, addr: SocketAddr) -> PoolKey {
+        let bind = self.bind.as_ref().and_then(ProxyBindSpec::literal);
         match &self.tls {
             Some(tls) => PoolKey {
                 addr,
@@ -59,7 +152,7 @@ impl Proxy {
                 server_name: tls.name_label.clone(),
                 verify: tls.verify,
                 mtls: tls.mtls,
-                bind: self.bind,
+                bind,
                 socket_keepalive: self.socket_keepalive,
             },
             None => PoolKey {
@@ -69,10 +162,50 @@ impl Proxy {
                 server_name: String::new(),
                 verify: false,
                 mtls: false,
-                bind: self.bind,
+                bind,
                 socket_keepalive: self.socket_keepalive,
             },
         }
+    }
+
+    /// Expand a variable `proxy_bind` with the full request variable set.
+    /// `Ok(None)` means the bind is already a literal or absent.
+    pub fn resolve_bind_with_req(
+        &self,
+        req: &mut crate::vars::Req<'_>,
+    ) -> Result<Option<Box<Proxy>>, ()> {
+        let Some(ProxyBindSpec::Variable(template)) = &self.bind else {
+            return Ok(None);
+        };
+        let text = req.expand(template)?;
+        let mut resolved = self.clone();
+        resolved.bind = Some(ProxyBindSpec::Literal(ProxyBind::parse_literal(&text)?));
+        Ok(Some(Box::new(resolved)))
+    }
+
+    /// Expand a leftover variable bind from request fields available to the
+    /// proxy (`$remote_addr`, `$arg_*`, headers). Used when the HTTP layer
+    /// did not already resolve the template.
+    pub(super) fn resolve_bind_rewrite(
+        &self,
+        input: &Drive,
+        decoded: &str,
+        ctx: &Ctx,
+    ) -> Result<Option<Box<Proxy>>, ()> {
+        let Some(ProxyBindSpec::Variable(template)) = &self.bind else {
+            return Ok(None);
+        };
+        let vars = RewriteVars::new(input, decoded, ctx);
+        let text = vars.expand(template).ok_or(())?;
+        let mut resolved = self.clone();
+        resolved.bind = Some(ProxyBindSpec::Literal(ProxyBind::parse_literal(&text)?));
+        Ok(Some(Box::new(resolved)))
+    }
+
+    /// Literal bind for this attempt after expansion. An unresolved variable
+    /// template is a per-attempt error.
+    pub fn connect_bind(&self) -> Result<Option<ProxyBind>, ()> {
+        resolve_attempt_bind(self.bind.as_ref())
     }
 }
 
@@ -351,6 +484,14 @@ pub(super) async fn send_once(
     let addr = choice.addr();
     let group = choice.group();
     let mut trace = AttemptTrace::start(attempt, addr);
+    let bind = match proxy.connect_bind() {
+        Ok(bind) => bind,
+        Err(()) => {
+            ProxyStats::add(&proxy.stats.connect_failures, 1);
+            trace.error("connect_reset", None);
+            return Attempt::ConnectReset;
+        }
+    };
     let pool_key = proxy.pool_key(addr);
     let reusable = carry.is_none();
     if reusable && proxy.http_11 {
@@ -397,7 +538,7 @@ pub(super) async fn send_once(
     let deadline = tokio::time::Instant::now() + proxy.connect_timeout;
     let connected = tokio::time::timeout_at(
         deadline,
-        connect_upstream(addr, proxy.bind, proxy.socket_keepalive),
+        connect_upstream(addr, bind, proxy.socket_keepalive),
     )
     .await;
     let connect_micros = ProxyStats::add_duration(

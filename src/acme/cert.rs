@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn install(job: &Job, cert_pem: &str, key_pem: &str) -> Result<i64, String> {
-    let certified = tls::certified_from_pem(cert_pem, key_pem)?;
+    let mut certified = tls::certified_from_pem(cert_pem, key_pem)?;
     let der = certified
         .cert
         .first()
@@ -9,6 +9,14 @@ pub(super) fn install(job: &Job, cert_pem: &str, key_pem: &str) -> Result<i64, S
         .as_ref()
         .to_vec();
     let not_after = not_after_unix(&der)?;
+    let (cert_path, _) = cert_paths(job);
+    certified.ocsp = tls::resolve_staple(
+        &cert_path,
+        job.stapling.as_deref(),
+        job.stapling_enabled,
+        job.stapling_verify,
+        job.stapling_responder.as_deref(),
+    );
     job.slots
         .install(&job.names, Arc::new(certified), job.default_server);
     Ok(not_after)
@@ -34,7 +42,7 @@ pub(super) fn write_issued(job: &Job, issued: &Issued) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn cert_paths(job: &Job) -> (PathBuf, PathBuf) {
+pub(crate) fn cert_paths(job: &Job) -> (PathBuf, PathBuf) {
     let mut stem = job.names.join("_");
     stem.retain(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
     if stem.is_empty() {

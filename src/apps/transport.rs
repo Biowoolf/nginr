@@ -15,8 +15,9 @@ use tokio::time::{timeout, Instant};
 use crate::http::{text_response, RespBody};
 
 use super::fastcgi::{
-    fastcgi_response, read_fcgi, read_fcgi_stream_head, stream_fcgi_body, with_optional_context,
-    FcgiStreamBody, FcgiStreamHead,
+    continue_fcgi_buffered, continue_fcgi_busy, encode_stdin, fastcgi_response, read_fcgi,
+    read_fcgi_stream_head, stream_fcgi_body, with_optional_context, FcgiBuffered, FcgiStreamBody,
+    FcgiStreamHead,
 };
 use super::memcached::read_memcached;
 use super::observe::{
@@ -24,8 +25,9 @@ use super::observe::{
     ResponseTrace,
 };
 use super::response::{
-    bytes_response, http_stream_body, parse_response_head, read_http, read_http_head,
-    stream_http_body, stream_response,
+    attach_upstream_headers, buffer_http_body, busy_stream_response, bytes_response,
+    continue_http_busy, effective_response_buffering, http_stream_body, parse_response_head,
+    read_http, read_http_head, stream_http_body, stream_response, HttpBuffered,
 };
 use super::{App, Endpoint, Kind};
 
@@ -50,6 +52,18 @@ pub(super) struct Miss {
     pub(super) fail: Fail,
     pub(super) sent: bool,
     pub(super) saw_response: bool,
+}
+
+pub(super) enum AttemptError {
+    Miss(Miss),
+    Client(crate::client_body::BodyError),
+}
+
+pub(super) struct StreamPump<'a> {
+    pub(super) incoming: &'a mut Incoming,
+    pub(super) max_body: u64,
+    pub(super) started: &'a mut bool,
+    pub(super) timeout: Duration,
 }
 
 pub(super) struct Outgoing {
@@ -114,31 +128,127 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// Effective `*_socket_rcvbuf`, `*_socket_sndbuf` and `*_send_lowat` for one
+/// outgoing app connection. `0` means leave the OS default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SocketOpts {
+    pub rcvbuf: usize,
+    pub sndbuf: usize,
+    pub send_lowat: usize,
+}
+
 pub(super) async fn connect_endpoint(
     addr: &Endpoint,
     bind: Option<crate::proxy::ProxyBind>,
     socket_keepalive: bool,
+    opts: SocketOpts,
 ) -> io::Result<Stream> {
     match addr {
         Endpoint::Tcp(addr) => {
             let stream = crate::proxy::connect_upstream(*addr, bind, socket_keepalive).await?;
             crate::http::disable_nagle(&stream);
+            apply_socket_opts(socket2::SockRef::from(&stream), opts, true)?;
             Ok(Stream::Tcp(stream))
         }
         Endpoint::Unix(path) => {
             #[cfg(unix)]
             {
-                Ok(Stream::Unix(tokio::net::UnixStream::connect(path).await?))
+                let stream = tokio::net::UnixStream::connect(path).await?;
+                apply_socket_opts(socket2::SockRef::from(&stream), opts, false)?;
+                Ok(Stream::Unix(stream))
             }
             #[cfg(not(unix))]
             {
                 let _ = path;
+                let _ = opts;
                 Err(io::Error::new(
                     ErrorKind::Unsupported,
                     "unix domain sockets are not supported on this platform",
                 ))
             }
         }
+    }
+}
+
+/// Apply non-zero buffer sizes with `socket2::SockRef`. TCP treats any
+/// setsockopt failure as a connect error. Unix sockets leave the OS default
+/// when the option is unsupported.
+fn apply_socket_opts(
+    sock: socket2::SockRef<'_>,
+    opts: SocketOpts,
+    required: bool,
+) -> io::Result<()> {
+    if opts.rcvbuf != 0 {
+        set_socket_size(&sock, opts.rcvbuf, true, required)?;
+    }
+    if opts.sndbuf != 0 {
+        set_socket_size(&sock, opts.sndbuf, false, required)?;
+    }
+    apply_send_lowat(&sock, opts.send_lowat, required)
+}
+
+fn set_socket_size(
+    sock: &socket2::SockRef<'_>,
+    size: usize,
+    recv: bool,
+    required: bool,
+) -> io::Result<()> {
+    let result = if recv {
+        sock.set_recv_buffer_size(size)
+    } else {
+        sock.set_send_buffer_size(size)
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if !required && socket_opt_unsupported(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// nginx ignores `*_send_lowat` on Linux, Solaris and Windows. Other
+/// platforms would use `SO_SNDLOWAT`; `socket2` does not expose that option
+/// and this crate forbids `unsafe`, so a non-zero value is stored and left
+/// as the OS default rather than failing the request.
+fn apply_send_lowat(sock: &socket2::SockRef<'_>, lowat: usize, required: bool) -> io::Result<()> {
+    let _ = (sock, required);
+    if lowat == 0 {
+        return Ok(());
+    }
+    if send_lowat_ignored() {
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn send_lowat_ignored() -> bool {
+    cfg!(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos"
+    ))
+}
+
+fn socket_opt_unsupported(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::Unsupported {
+        return true;
+    }
+    match err.raw_os_error() {
+        #[cfg(windows)]
+        Some(10042 | 10045) => true, // WSAENOPROTOOPT, WSAEOPNOTSUPP
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(92 | 95) => true, // ENOPROTOOPT, EOPNOTSUPP
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        Some(42 | 45) => true, // ENOPROTOOPT, EOPNOTSUPP on BSD
+        _ => false,
     }
 }
 
@@ -271,13 +381,17 @@ pub(super) fn body_status(error: crate::client_body::BodyError) -> StatusCode {
 }
 
 enum FastcgiRead {
-    /// `fastcgi_buffering on`: complete stdout collected by `read_fcgi`.
+    /// Buffered reply: complete stdout collected by `read_fcgi`.
     Full(Vec<u8>),
-    /// `fastcgi_buffering off`: CGI header plus first body bytes; the rest
+    /// Buffered reply after `*_busy_buffers_size` (or memory full
+    /// with temp files disabled) while the reply is still outstanding.
+    Busy(super::fastcgi::FcgiBusy),
+    /// Streamed reply: CGI header plus first body bytes; the rest
     /// is streamed by the spawned body task.
     Stream(FcgiStreamHead),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_one(
     app: &App,
     addr: &Endpoint,
@@ -286,7 +400,8 @@ pub(super) async fn try_one(
     addrs_count: usize,
     budget: &mut RetryBudget,
     head_only: bool,
-) -> Result<Response<RespBody>, Miss> {
+    mut pump: Option<StreamPump<'_>>,
+) -> Result<Response<RespBody>, AttemptError> {
     let request_bytes = outgoing
         .prelude
         .len()
@@ -296,6 +411,9 @@ pub(super) async fn try_one(
     let key = super::pool::Key {
         kind: app.kind,
         addr: addr.clone(),
+        socket_rcvbuf: app.socket_rcvbuf,
+        socket_sndbuf: app.socket_sndbuf,
+        send_lowat: app.send_lowat,
     };
     let group = app.fastcgi_pool_group(addr);
     let mut recycled = match group {
@@ -312,7 +430,7 @@ pub(super) async fn try_one(
                 let connect = attempt.child("app.connect");
                 match timeout(
                     app.connect_timeout,
-                    connect_endpoint(addr, app.bind, app.socket_keepalive),
+                    connect_endpoint(addr, app.bind, app.socket_keepalive, app.socket_opts()),
                 )
                 .await
                 {
@@ -327,20 +445,20 @@ pub(super) async fn try_one(
                     Ok(Err(_)) => {
                         finish_traced(connect, AppOutcome::Error("connect"));
                         attempt.finish(AppOutcome::Error("connect"));
-                        return Err(Miss {
+                        return Err(AttemptError::Miss(Miss {
                             fail: Fail::Error,
                             sent: false,
                             saw_response: false,
-                        });
+                        }));
                     }
                     Err(_) => {
                         finish_traced(connect, AppOutcome::Timeout("timeout"));
                         attempt.finish(AppOutcome::Timeout("timeout"));
-                        return Err(Miss {
+                        return Err(AttemptError::Miss(Miss {
                             fail: Fail::Timeout,
                             sent: false,
                             saw_response: false,
-                        });
+                        }));
                     }
                 }
             }
@@ -351,56 +469,119 @@ pub(super) async fn try_one(
             send.set_i64("request.bytes", usize_i64(request_bytes));
         }
         let send_deadline = Instant::now() + app.send_timeout;
-        match send_outgoing(&mut conn.stream, outgoing, send_deadline).await {
+        match send_outgoing(
+            &mut conn.stream,
+            outgoing,
+            send_deadline,
+            pump.as_mut(),
+            app,
+        )
+        .await
+        {
             Ok(()) => finish_traced(send, AppOutcome::Complete),
-            Err((fail, sent)) => {
+            Err(AttemptError::Client(fail)) => {
+                finish_traced(send, AppOutcome::Error("client"));
+                drop(conn);
+                attempt.finish(AppOutcome::Error("client"));
+                return Err(AttemptError::Client(fail));
+            }
+            Err(AttemptError::Miss(Miss { fail, sent, .. })) => {
                 let outcome = outcome_for_io_fail(fail);
                 finish_traced(send, outcome);
                 drop(conn);
+                let body_started = pump.as_ref().is_some_and(|item| *item.started);
                 // Idle-соединение могло быть закрыто сервером прямо перед
                 // отправкой (гонка с FIN). Ровно один раз пробуем свежее
-                // соединение к тому же адресу.
-                if was_reused && !retried_fresh && fail == Fail::Error && budget.retry_allowed() {
+                // соединение к тому же адресу. После начала тела повтор
+                // невозможен: клиентский поток уже частично прочитан.
+                if was_reused
+                    && !retried_fresh
+                    && fail == Fail::Error
+                    && budget.retry_allowed()
+                    && !body_started
+                {
                     retried_fresh = true;
                     budget.record();
                     continue;
                 }
                 attempt.finish(outcome);
-                return Err(Miss {
+                return Err(AttemptError::Miss(Miss {
                     fail,
                     sent,
                     saw_response: false,
-                });
+                }));
             }
         }
         let mut response_trace = ResponseTrace::start(&attempt);
         let read_deadline = Instant::now() + app.read_timeout;
         return match app.kind {
             Kind::Fastcgi => {
-                // `fastcgi_buffering on` (default) keeps the historical
-                // full-buffer path. `off` only waits for the complete CGI
-                // header block, then hands the connection to a bounded
-                // streaming body task; the attempt is committed at that point
-                // (errors after the header are never retried, exactly like
-                // the buffered path).
+                // Buffering is decided only after the complete CGI header.
+                // `*_buffering on` (default) keeps the historical full-buffer
+                // path unless `X-Accel-Buffering: no` switches this reply to
+                // stream. `off` waits for the header, then streams unless
+                // `X-Accel-Buffering: yes` continues on the buffered reader.
+                // The attempt is committed once the header is accepted.
                 let read = if app.buffering {
                     read_fcgi(
                         &mut conn.stream,
                         read_deadline,
                         &app.hide,
                         &mut response_trace,
+                        app.header_buffer_size,
+                        app.spill_cfg(),
+                        app.ignore_headers,
+                        app.buffering,
+                        app.intercept_errors(),
+                        head_only,
                     )
                     .await
-                    .map(FastcgiRead::Full)
+                    .map(|item| match item {
+                        FcgiBuffered::Full(stdout) => FastcgiRead::Full(stdout),
+                        FcgiBuffered::Busy(busy) => FastcgiRead::Busy(busy),
+                        FcgiBuffered::Stream(head) => FastcgiRead::Stream(head),
+                    })
                 } else {
-                    read_fcgi_stream_head(
+                    match read_fcgi_stream_head(
                         &mut conn.stream,
                         read_deadline,
                         &app.hide,
                         &mut response_trace,
+                        app.header_buffer_size,
                     )
                     .await
-                    .map(FastcgiRead::Stream)
+                    {
+                        Ok(head) => {
+                            if effective_response_buffering(
+                                app.buffering,
+                                app.intercept_errors(),
+                                app.ignore_headers,
+                                &head.raw,
+                                head.status,
+                                head_only,
+                            ) {
+                                continue_fcgi_buffered(
+                                    &mut conn.stream,
+                                    read_deadline,
+                                    &mut response_trace,
+                                    app.spill_cfg(),
+                                    head.saved_head,
+                                    &head.first,
+                                    head.status,
+                                    !app.intercept_errors() && !head_only,
+                                )
+                                .await
+                                .map(|item| match item {
+                                    FcgiBuffered::Full(stdout) => FastcgiRead::Full(stdout),
+                                    FcgiBuffered::Busy(busy) => FastcgiRead::Busy(busy),
+                                    FcgiBuffered::Stream(head) => FastcgiRead::Stream(head),
+                                })
+                            } else {
+                                Ok(FastcgiRead::Stream(head))
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
                 };
                 match read {
                     Ok(FastcgiRead::Full(stdout)) => {
@@ -437,12 +618,69 @@ pub(super) async fn try_one(
                             .finish_with_release(outcome, if pooled { "pooled" } else { "closed" });
                         Ok(response)
                     }
+                    Ok(FastcgiRead::Busy(busy)) => {
+                        match parse_response_head(&busy.saved_head, &[]) {
+                            Ok((status, raw)) => {
+                                let headers = parse_response_head(&busy.saved_head, &app.hide)
+                                    .map(|(_, headers)| headers)
+                                    .unwrap_or_else(|_| raw.clone());
+                                let (tx, rx) =
+                                    tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+                                let cache = super::cache::BusyCacheHandle::new();
+                                let mut response = attach_upstream_headers(
+                                    busy_stream_response(
+                                        status,
+                                        headers,
+                                        FcgiStreamBody::new(rx).boxed(),
+                                        busy.content_length,
+                                    ),
+                                    raw,
+                                );
+                                response.extensions_mut().insert(cache.clone());
+                                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                                    cache.skip();
+                                    drop(conn);
+                                    let outcome = AppOutcome::Error("runtime");
+                                    response_trace.finish(outcome, Some(status), None);
+                                    attempt.finish(outcome);
+                                    return Ok(text_response(StatusCode::BAD_GATEWAY));
+                                };
+                                let context = crate::trace::current();
+                                handle.spawn(with_optional_context(
+                                    context,
+                                    continue_fcgi_busy(
+                                        conn,
+                                        busy,
+                                        read_deadline,
+                                        tx,
+                                        group.cloned(),
+                                        key.clone(),
+                                        response_trace,
+                                        attempt,
+                                        status,
+                                        Some(cache),
+                                    ),
+                                ));
+                                Ok(response)
+                            }
+                            Err(()) => {
+                                drop(conn);
+                                let outcome = AppOutcome::Error("protocol");
+                                response_trace.finish(outcome, None, None);
+                                attempt.finish(outcome);
+                                Ok(text_response(StatusCode::BAD_GATEWAY))
+                            }
+                        }
+                    }
                     Ok(FastcgiRead::Stream(head)) => {
                         let status = head.status;
                         let (tx, rx) =
                             tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
                         let body = FcgiStreamBody::new(rx).boxed();
-                        let response = stream_response(status, head.headers, body);
+                        let response = attach_upstream_headers(
+                            stream_response(status, head.headers, body),
+                            head.raw,
+                        );
                         let Ok(handle) = tokio::runtime::Handle::try_current() else {
                             // Unreachable while polling inside a runtime, but
                             // keep a non-panicking fallback for direct polls.
@@ -482,143 +720,244 @@ pub(super) async fn try_one(
                         drop(conn);
                         // Закрытое сервером idle-соединение упало до первых
                         // байтов ответа: одна попытка на свежем соединении.
+                        // После начала потокового тела повтор невозможен:
+                        // клиентский поток уже частично прочитан.
+                        let body_started = pump.as_ref().is_some_and(|item| *item.started);
                         if was_reused
                             && !retried_fresh
                             && !saw_response
                             && error.fail == Fail::Error
                             && budget.retry_allowed()
+                            && !body_started
                         {
                             retried_fresh = true;
                             budget.record();
                             continue;
                         }
                         attempt.finish(outcome);
-                        Err(Miss {
+                        Err(AttemptError::Miss(Miss {
                             fail: error.fail,
                             sent: body_sent,
                             saw_response,
-                        })
+                        }))
                     }
                 }
             }
             Kind::Scgi | Kind::Uwsgi => {
-                if app.buffering {
-                    match read_http(
+                let buffered = if app.buffering {
+                    read_http(
                         &mut conn.stream,
                         read_deadline,
                         &app.hide,
                         &mut response_trace,
+                        app.header_buffer_size,
+                        app.spill_cfg(),
+                        app.ignore_headers,
+                        app.buffering,
+                        app.intercept_errors(),
+                        head_only,
                     )
                     .await
-                    {
-                        Ok((head, body)) => match parse_response_head(&head, &app.hide) {
-                            Ok((status, headers)) => {
-                                drop(conn);
-                                let bytes = body.len();
-                                attempt.record_response(status, bytes);
-                                response_trace.finish(
-                                    AppOutcome::Complete,
-                                    Some(status),
-                                    Some(bytes),
-                                );
-                                attempt.finish(AppOutcome::Complete);
-                                Ok(bytes_response(status, headers, Bytes::from(body)))
-                            }
-                            Err(()) => {
-                                drop(conn);
-                                let outcome = AppOutcome::Error("protocol");
-                                response_trace.finish(outcome, None, None);
-                                attempt.finish(outcome);
-                                Err(Miss {
-                                    fail: Fail::InvalidHeader,
-                                    sent: body_sent,
-                                    saw_response: false,
-                                })
-                            }
-                        },
-                        Err((error, saw_response)) => {
-                            drop(conn);
-                            let outcome = outcome_for_failure(error.fail, error.kind);
-                            response_trace.finish(outcome, None, None);
-                            attempt.finish(outcome);
-                            Err(Miss {
-                                fail: error.fail,
-                                sent: body_sent,
-                                saw_response,
-                            })
-                        }
-                    }
                 } else {
                     match read_http_head(
                         &mut conn.stream,
                         read_deadline,
                         &app.hide,
                         &mut response_trace,
+                        app.header_buffer_size,
                     )
                     .await
                     {
                         Ok((head, first, content_length)) => {
-                            match parse_response_head(&head, &app.hide) {
-                                Ok((status, headers)) => {
-                                    let (tx, rx) = tokio::sync::mpsc::channel::<
-                                        Result<Bytes, std::io::Error>,
-                                    >(2);
-                                    let response =
-                                        stream_response(status, headers, http_stream_body(rx));
-                                    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                                        drop(conn);
-                                        let outcome = AppOutcome::Error("runtime");
-                                        response_trace.finish(outcome, Some(status), None);
-                                        attempt.finish(outcome);
-                                        return Ok(text_response(StatusCode::BAD_GATEWAY));
-                                    };
-                                    let discard = matches!(
+                            match parse_response_head(&head, &[]) {
+                                Ok((status, raw)) => {
+                                    if effective_response_buffering(
+                                        app.buffering,
+                                        app.intercept_errors(),
+                                        app.ignore_headers,
+                                        &raw,
                                         status,
-                                        StatusCode::NO_CONTENT
-                                            | StatusCode::NOT_MODIFIED
-                                            | StatusCode::RESET_CONTENT
-                                    );
-                                    let context = crate::trace::current();
-                                    handle.spawn(with_optional_context(
-                                        context,
-                                        stream_http_body(
-                                            conn,
+                                        head_only,
+                                    ) {
+                                        buffer_http_body(
+                                            &mut conn.stream,
+                                            read_deadline,
+                                            &mut response_trace,
+                                            head,
+                                            first,
+                                            status,
+                                            app.spill_cfg(),
+                                            !app.intercept_errors() && !head_only,
+                                        )
+                                        .await
+                                    } else {
+                                        Ok(HttpBuffered::Stream {
+                                            head,
                                             first,
                                             content_length,
-                                            app.read_timeout,
-                                            tx,
-                                            response_trace,
-                                            attempt,
-                                            status,
-                                            discard,
-                                        ),
-                                    ));
-                                    Ok(response)
+                                            raw,
+                                        })
+                                    }
                                 }
-                                Err(()) => {
-                                    drop(conn);
-                                    let outcome = AppOutcome::Error("protocol");
-                                    response_trace.finish(outcome, None, None);
-                                    attempt.finish(outcome);
-                                    Err(Miss {
+                                Err(()) => Err((
+                                    ReadFailure {
                                         fail: Fail::InvalidHeader,
-                                        sent: body_sent,
-                                        saw_response: false,
-                                    })
-                                }
+                                        kind: "protocol",
+                                    },
+                                    false,
+                                )),
                             }
                         }
-                        Err((error, saw_response)) => {
+                        Err(error) => Err(error),
+                    }
+                };
+                match buffered {
+                    Ok(HttpBuffered::Full(head, body)) => match parse_response_head(&head, &[]) {
+                        Ok((status, raw)) => {
+                            let headers = parse_response_head(&head, &app.hide)
+                                .map(|(_, headers)| headers)
+                                .unwrap_or_else(|_| raw.clone());
                             drop(conn);
-                            let outcome = outcome_for_failure(error.fail, error.kind);
+                            let bytes = body.len();
+                            attempt.record_response(status, bytes);
+                            response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
+                            attempt.finish(AppOutcome::Complete);
+                            Ok(attach_upstream_headers(
+                                bytes_response(status, headers, Bytes::from(body)),
+                                raw,
+                            ))
+                        }
+                        Err(()) => {
+                            drop(conn);
+                            let outcome = AppOutcome::Error("protocol");
                             response_trace.finish(outcome, None, None);
                             attempt.finish(outcome);
-                            Err(Miss {
-                                fail: error.fail,
+                            Err(AttemptError::Miss(Miss {
+                                fail: Fail::InvalidHeader,
                                 sent: body_sent,
-                                saw_response,
-                            })
+                                saw_response: false,
+                            }))
                         }
+                    },
+                    Ok(HttpBuffered::Busy(busy)) => match parse_response_head(&busy.head, &[]) {
+                        Ok((status, raw)) => {
+                            let headers = parse_response_head(&busy.head, &app.hide)
+                                .map(|(_, headers)| headers)
+                                .unwrap_or_else(|_| raw.clone());
+                            let (tx, rx) =
+                                tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+                            let cache = super::cache::BusyCacheHandle::new();
+                            let mut response = attach_upstream_headers(
+                                busy_stream_response(
+                                    status,
+                                    headers,
+                                    http_stream_body(rx),
+                                    Some(busy.need),
+                                ),
+                                raw,
+                            );
+                            response.extensions_mut().insert(cache.clone());
+                            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                                cache.skip();
+                                drop(conn);
+                                let outcome = AppOutcome::Error("runtime");
+                                response_trace.finish(outcome, Some(status), None);
+                                attempt.finish(outcome);
+                                return Ok(text_response(StatusCode::BAD_GATEWAY));
+                            };
+                            let context = crate::trace::current();
+                            handle.spawn(with_optional_context(
+                                context,
+                                continue_http_busy(
+                                    conn,
+                                    busy,
+                                    read_deadline,
+                                    tx,
+                                    response_trace,
+                                    attempt,
+                                    status,
+                                    Some(cache),
+                                ),
+                            ));
+                            Ok(response)
+                        }
+                        Err(()) => {
+                            drop(conn);
+                            let outcome = AppOutcome::Error("protocol");
+                            response_trace.finish(outcome, None, None);
+                            attempt.finish(outcome);
+                            Err(AttemptError::Miss(Miss {
+                                fail: Fail::InvalidHeader,
+                                sent: body_sent,
+                                saw_response: false,
+                            }))
+                        }
+                    },
+                    Ok(HttpBuffered::Stream {
+                        head,
+                        first,
+                        content_length,
+                        raw,
+                    }) => match parse_response_head(&head, &app.hide) {
+                        Ok((status, headers)) => {
+                            let (tx, rx) =
+                                tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+                            let response = attach_upstream_headers(
+                                stream_response(status, headers, http_stream_body(rx)),
+                                raw,
+                            );
+                            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                                drop(conn);
+                                let outcome = AppOutcome::Error("runtime");
+                                response_trace.finish(outcome, Some(status), None);
+                                attempt.finish(outcome);
+                                return Ok(text_response(StatusCode::BAD_GATEWAY));
+                            };
+                            let discard = matches!(
+                                status,
+                                StatusCode::NO_CONTENT
+                                    | StatusCode::NOT_MODIFIED
+                                    | StatusCode::RESET_CONTENT
+                            );
+                            let context = crate::trace::current();
+                            handle.spawn(with_optional_context(
+                                context,
+                                stream_http_body(
+                                    conn,
+                                    first,
+                                    content_length,
+                                    app.read_timeout,
+                                    tx,
+                                    response_trace,
+                                    attempt,
+                                    status,
+                                    discard,
+                                ),
+                            ));
+                            Ok(response)
+                        }
+                        Err(()) => {
+                            drop(conn);
+                            let outcome = AppOutcome::Error("protocol");
+                            response_trace.finish(outcome, None, None);
+                            attempt.finish(outcome);
+                            Err(AttemptError::Miss(Miss {
+                                fail: Fail::InvalidHeader,
+                                sent: body_sent,
+                                saw_response: false,
+                            }))
+                        }
+                    },
+                    Err((error, saw_response)) => {
+                        drop(conn);
+                        let outcome = outcome_for_failure(error.fail, error.kind);
+                        response_trace.finish(outcome, None, None);
+                        attempt.finish(outcome);
+                        Err(AttemptError::Miss(Miss {
+                            fail: error.fail,
+                            sent: body_sent,
+                            saw_response,
+                        }))
                     }
                 }
             }
@@ -653,11 +992,11 @@ pub(super) async fn try_one(
                         attempt.record_response(status, 0);
                         response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
                         attempt.finish(AppOutcome::Complete);
-                        Err(Miss {
+                        Err(AttemptError::Miss(Miss {
                             fail: Fail::NotFound,
                             sent: body_sent,
                             saw_response: true,
-                        })
+                        }))
                     }
                     Err((error, saw_response)) => {
                         drop(conn);
@@ -669,11 +1008,11 @@ pub(super) async fn try_one(
                         } else {
                             error.fail
                         };
-                        Err(Miss {
+                        Err(AttemptError::Miss(Miss {
                             fail,
                             sent: body_sent,
                             saw_response,
-                        })
+                        }))
                     }
                 }
             }
@@ -685,19 +1024,93 @@ async fn send_outgoing(
     stream: &mut Stream,
     outgoing: &Outgoing,
     send_deadline: Instant,
-) -> Result<(), (Fail, bool)> {
+    pump: Option<&mut StreamPump<'_>>,
+    app: &App,
+) -> Result<(), AttemptError> {
     if let Err(fail) = write_deadline(stream, &outgoing.prelude, send_deadline).await {
-        return Err((fail, false));
+        return Err(AttemptError::Miss(Miss {
+            fail,
+            sent: false,
+            saw_response: false,
+        }));
     }
     let mut sent = false;
-    if !outgoing.body.is_empty() {
+    let streamed = pump.is_some();
+    if let Some(pump) = pump {
+        pump_client_body(stream, app, pump).await?;
+        sent = *pump.started;
+    } else if !outgoing.body.is_empty() {
         sent = true;
         if let Err(fail) = write_deadline(stream, &outgoing.body, send_deadline).await {
-            return Err((fail, sent));
+            return Err(AttemptError::Miss(Miss {
+                fail,
+                sent,
+                saw_response: false,
+            }));
         }
     }
-    if let Err(fail) = write_deadline(stream, &outgoing.epilogue, send_deadline).await {
-        return Err((fail, sent));
+    let epilogue_deadline = if streamed {
+        Instant::now() + app.send_timeout
+    } else {
+        send_deadline
+    };
+    if let Err(fail) = write_deadline(stream, &outgoing.epilogue, epilogue_deadline).await {
+        return Err(AttemptError::Miss(Miss {
+            fail,
+            sent,
+            saw_response: false,
+        }));
+    }
+    Ok(())
+}
+
+async fn pump_client_body(
+    stream: &mut Stream,
+    app: &App,
+    pump: &mut StreamPump<'_>,
+) -> Result<(), AttemptError> {
+    let mut total = 0u64;
+    loop {
+        let next = match timeout(pump.timeout, pump.incoming.frame()).await {
+            Ok(frame) => frame,
+            Err(_) => return Err(AttemptError::Client(crate::client_body::BodyError::Timeout)),
+        };
+        let Some(next) = next else {
+            break;
+        };
+        let frame = next.map_err(|_| AttemptError::Client(crate::client_body::BodyError::Io))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(data.len() as u64);
+        if total > pump.max_body {
+            return Err(AttemptError::Client(crate::client_body::BodyError::Limit));
+        }
+        let payload = if app.kind == Kind::Fastcgi {
+            encode_stdin(&data).map_err(|_| {
+                AttemptError::Miss(Miss {
+                    fail: Fail::Error,
+                    sent: *pump.started,
+                    saw_response: false,
+                })
+            })?
+        } else {
+            data.to_vec()
+        };
+        if !payload.is_empty() {
+            *pump.started = true;
+        }
+        let write_deadline_at = Instant::now() + app.send_timeout;
+        if let Err(fail) = write_deadline(stream, &payload, write_deadline_at).await {
+            return Err(AttemptError::Miss(Miss {
+                fail,
+                sent: true,
+                saw_response: false,
+            }));
+        }
     }
     Ok(())
 }

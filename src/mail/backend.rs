@@ -141,13 +141,12 @@ where
         effective.login = login.clone();
     }
     effective.passwd = auth.passwd.clone();
-    let needs_passwd = match session.protocol {
-        Protocol::Smtp => session.proxy_smtp_auth && effective.method != AuthMethod::None,
-        Protocol::Pop3 | Protocol::Imap => true,
-    };
-    if needs_passwd && effective.passwd.is_none() {
-        // Как nginx (`no password available` / `did not send password`):
-        // без эффективного пароля reauth невозможен. Backend не открываем.
+    // POP3/IMAP: nginx `did not send password` до ngx_mail_proxy_init —
+    // без эффективного пароля backend не открываем. SMTP без пароля
+    // подключается (greeting, EHLO/HELO, XCLIENT); отказ — позже, перед
+    // AUTH PLAIN, если proxy_smtp_auth on. smtp_auth none и proxy_smtp_auth
+    // off пароль для backend-диалога не требуют.
+    if matches!(session.protocol, Protocol::Pop3 | Protocol::Imap) && effective.passwd.is_none() {
         let _ = send(io, mail_internal_error(session), session.command_timeout).await;
         return Action::Stop(End::error("credentials"));
     }

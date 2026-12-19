@@ -73,7 +73,15 @@ impl GeoIp {
         Ok(())
     }
 
-    fn country_code(&self, addr: &str) -> String {
+    pub(crate) fn country_installed(&self) -> bool {
+        self.country.is_some()
+    }
+
+    pub(crate) fn city_installed(&self) -> bool {
+        self.city.is_some()
+    }
+
+    pub(crate) fn country_code(&self, addr: &str) -> String {
         let Some(reader) = &self.country else {
             return String::new();
         };
@@ -82,7 +90,7 @@ impl GeoIp {
         })
     }
 
-    fn city_name(&self, addr: &str) -> String {
+    pub(crate) fn city_name(&self, addr: &str) -> String {
         let Some(reader) = &self.city else {
             return String::new();
         };
@@ -260,6 +268,108 @@ pub struct Req<'a> {
     otel: crate::otel::context::RequestState,
 }
 
+/// Снимок запроса, который переживает клиентский future. `Req` заимствует
+/// `HttpVars`, поэтому фоновая задача кэша держит их клон и собирает `Req`
+/// заново, не теряя `set`, root, map/geo и политики FastCGI/secure_link.
+pub(crate) struct DetachedReq {
+    uri: String,
+    args: String,
+    request_uri: String,
+    host: String,
+    remote_addr: String,
+    scheme: String,
+    method: String,
+    server_name: String,
+    content_length: String,
+    protocol: String,
+    remote_port: String,
+    server_addr: String,
+    server_port: String,
+    https: bool,
+    request_id: String,
+    request_length: u64,
+    headers: HeaderMap,
+    assigned: HashMap<String, String>,
+    auth_captured: HashMap<String, String>,
+    computed: HashMap<String, String>,
+    captures: [String; 9],
+    extra: Vec<HeaderAdd>,
+    http: HttpVars,
+    secure: Option<SecureLink>,
+    secure_cache: Option<SecureValues>,
+    secure_evaluating: bool,
+    fastcgi: Option<FastcgiPolicy>,
+    redirect_location: String,
+    body_text: String,
+    internal_request: bool,
+    document_root: Option<(FileBase, LocationKind)>,
+    access: Option<AccessValues>,
+    upstream_headers: Option<HeaderMap>,
+    upstream_status: Option<u16>,
+    referers: Option<Referers>,
+    browser: Browser,
+    otel: crate::otel::context::RequestState,
+    /// `$proxy_protocol_*` читаются из task-local соединения, не из полей `Req`.
+    proxy: Option<crate::server::proxy_protocol::ProxyInfo>,
+}
+
+impl DetachedReq {
+    /// Безусловный внутренний GET: метод и длина тела как у фонового
+    /// обновления, заголовки уже без клиентских валидаторов и Range.
+    pub(crate) fn prepare_unconditional_get(&mut self, headers: HeaderMap) {
+        self.method = "GET".to_string();
+        self.content_length = "0".to_string();
+        self.headers = headers;
+    }
+
+    pub(crate) fn proxy(&self) -> Option<crate::server::proxy_protocol::ProxyInfo> {
+        self.proxy
+    }
+
+    pub(crate) fn as_req(&self) -> Req<'_> {
+        Req {
+            uri: self.uri.clone(),
+            args: self.args.clone(),
+            request_uri: self.request_uri.clone(),
+            host: self.host.clone(),
+            remote_addr: self.remote_addr.clone(),
+            scheme: self.scheme.clone(),
+            method: self.method.clone(),
+            server_name: self.server_name.clone(),
+            content_length: self.content_length.clone(),
+            protocol: self.protocol.clone(),
+            remote_port: self.remote_port.clone(),
+            server_addr: self.server_addr.clone(),
+            server_port: self.server_port.clone(),
+            https: self.https,
+            request_id: self.request_id.clone(),
+            request_length: self.request_length,
+            headers: self.headers.clone(),
+            assigned: self.assigned.clone(),
+            auth_captured: self.auth_captured.clone(),
+            computed: self.computed.clone(),
+            stack: Vec::new(),
+            captures: self.captures.clone(),
+            extra: self.extra.clone(),
+            http: &self.http,
+            secure: self.secure.clone(),
+            secure_cache: self.secure_cache.clone(),
+            secure_evaluating: self.secure_evaluating,
+            fastcgi: self.fastcgi.clone(),
+            redirect_location: self.redirect_location.clone(),
+            body_text: self.body_text.clone(),
+            internal_request: self.internal_request,
+            document_root: self.document_root.clone(),
+            access: self.access.clone(),
+            upstream_headers: self.upstream_headers.clone(),
+            upstream_status: self.upstream_status,
+            referers: self.referers.clone(),
+            browser: self.browser.clone(),
+            otel: self.otel.clone(),
+        }
+    }
+}
+
 impl<'a> Req<'a> {
     pub fn from_parts(parts: Parts, headers: HeaderMap, http: &'a HttpVars) -> Self {
         Self {
@@ -301,6 +411,58 @@ impl<'a> Req<'a> {
             referers: None,
             browser: Browser::default(),
             otel: crate::otel::context::RequestState::default(),
+        }
+    }
+
+    /// Клон карт `map`/`geo`/`split_clients`/GeoIP этого запроса. Поле
+    /// `http` закрыто, а фоновый снимок не может держать исходную ссылку.
+    pub(crate) fn clone_http_vars(&self) -> HttpVars {
+        self.http.clone()
+    }
+
+    /// Снять состояние раскрытия переменных для задачи, которая переживёт
+    /// клиентский запрос. `HttpVars` копируется: исходная ссылка умрёт вместе
+    /// с запросом.
+    pub(crate) fn detach(&self) -> DetachedReq {
+        DetachedReq {
+            uri: self.uri.clone(),
+            args: self.args.clone(),
+            request_uri: self.request_uri.clone(),
+            host: self.host.clone(),
+            remote_addr: self.remote_addr.clone(),
+            scheme: self.scheme.clone(),
+            method: self.method.clone(),
+            server_name: self.server_name.clone(),
+            content_length: self.content_length.clone(),
+            protocol: self.protocol.clone(),
+            remote_port: self.remote_port.clone(),
+            server_addr: self.server_addr.clone(),
+            server_port: self.server_port.clone(),
+            https: self.https,
+            request_id: self.request_id.clone(),
+            request_length: self.request_length,
+            headers: self.headers.clone(),
+            assigned: self.assigned.clone(),
+            auth_captured: self.auth_captured.clone(),
+            computed: self.computed.clone(),
+            captures: self.captures.clone(),
+            extra: self.extra.clone(),
+            http: self.clone_http_vars(),
+            secure: self.secure.clone(),
+            secure_cache: self.secure_cache.clone(),
+            secure_evaluating: self.secure_evaluating,
+            fastcgi: self.fastcgi.clone(),
+            redirect_location: self.redirect_location.clone(),
+            body_text: self.body_text.clone(),
+            internal_request: self.internal_request,
+            document_root: self.document_root.clone(),
+            access: self.access.clone(),
+            upstream_headers: self.upstream_headers.clone(),
+            upstream_status: self.upstream_status,
+            referers: self.referers.clone(),
+            browser: self.browser.clone(),
+            otel: self.otel.clone(),
+            proxy: crate::server::proxy_protocol::current(),
         }
     }
 
@@ -417,6 +579,12 @@ impl<'a> Req<'a> {
 
     pub fn bind(&mut self, name: &str, value: String) {
         self.assigned.insert(name.to_string(), value);
+    }
+
+    /// Copy assigned variables from the parent request onto a subrequest.
+    /// Auth `proxy_bind` uses this so a parent-location `set` is visible.
+    pub(crate) fn inherit_assigned(&mut self, parent: &Req<'_>) {
+        self.assigned = parent.assigned.clone();
     }
 
     /// Явное сохранение `auth_request_set`: в отличие от обычного `bind`,

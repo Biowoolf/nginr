@@ -10,7 +10,11 @@ mod transport;
 mod upstream;
 
 pub use buffer::ProxyBuffers;
-pub(crate) use cache::{cache_methods, default_cache_key, CacheStats, CacheStatus};
+pub(crate) use cache::{
+    accel_buffering_override, acquire_cache_refresh, cache_methods, cache_upstream_headers,
+    default_cache_key, header_cache_ttl, hit_response, valid_ttl, wait_cache_lock, CacheFillLock,
+    CacheLockWait, CacheStats, CacheStatus, CachedHit,
+};
 pub use cache::{CacheTime, CacheZone};
 pub use rewrite::{
     CookieFlagsRule, CookieName, ProxyRedirect, RewriteRule, COOKIE_HTTPONLY_OFF,
@@ -18,7 +22,7 @@ pub use rewrite::{
     COOKIE_SAMESITE_STRICT, COOKIE_SECURE_OFF, COOKIE_SECURE_ON,
 };
 pub(crate) use transport::connect_upstream;
-pub use transport::ProxyBind;
+pub use transport::{ProxyBind, ProxyBindSpec};
 pub use upstream::{
     ignore_header_bit, Group, HeaderVal, HostTarget, Peer, ProxyBody, ProxyMethod, SetHeader,
     Target, DEFAULT_HIDE_HEADERS, IGNORE_CACHE_CONTROL, IGNORE_EXPIRES, IGNORE_SET_COOKIE,
@@ -121,11 +125,12 @@ pub struct Proxy {
     pub limit_rate: u64,
     /// `proxy_force_ranges on` (default off).
     pub force_ranges: bool,
-    /// `proxy_bind`: static local IP address and optional port (0 = ephemeral)
-    /// for every new upstream TCP connection. `None` lets the OS choose the
+    /// `proxy_bind`: local IP address and optional port (0 = ephemeral) for
+    /// every new upstream TCP connection. `None` lets the OS choose the
     /// source address, exactly like an absent directive or explicit `off`.
-    /// Dynamic (variable) bindings are not supported.
-    pub bind: Option<ProxyBind>,
+    /// A [`ProxyBindSpec::Variable`] template is expanded with request
+    /// variables on each new connection attempt, then parsed as a literal.
+    pub bind: Option<ProxyBindSpec>,
     /// `proxy_socket_keepalive on` (default off): set SO_KEEPALIVE on new
     /// upstream TCP sockets (plain HTTP and HTTPS).
     pub socket_keepalive: bool,
@@ -431,7 +436,7 @@ pub async fn forward(
     let (parts, incoming) = request.into_parts();
     let empty = request_is_empty(&parts.headers);
     let carry = if empty { None } else { Some(incoming) };
-    drive(
+    Box::pin(drive(
         Drive {
             method,
             version,
@@ -449,7 +454,7 @@ pub async fn forward(
         mirror,
         ctx,
         decoded,
-    )
+    ))
     .await
 }
 
@@ -479,7 +484,7 @@ pub async fn forward_buffered(
         .split_once('?')
         .map(|(_, query)| query.to_string());
     let empty = body.is_empty();
-    drive(
+    Box::pin(drive(
         Drive {
             method,
             version,
@@ -501,7 +506,7 @@ pub async fn forward_buffered(
         mirror,
         ctx,
         decoded,
-    )
+    ))
     .await
 }
 
@@ -518,7 +523,7 @@ pub async fn forward_empty(
     let query = path_and_query
         .split_once('?')
         .map(|(_, query)| query.to_string());
-    drive(
+    Box::pin(drive(
         Drive {
             method,
             version: Version::HTTP_11,
@@ -536,7 +541,7 @@ pub async fn forward_empty(
         None,
         ctx,
         decoded,
-    )
+    ))
     .await
 }
 
@@ -576,7 +581,16 @@ async fn drive(
     decoded: &str,
 ) -> Response<RespBody> {
     let mut cache_status = None;
-    let response = drive_inner(input, kind, proxy, mirror, ctx, decoded, &mut cache_status).await;
+    let response = Box::pin(drive_inner(
+        input,
+        kind,
+        proxy,
+        mirror,
+        ctx,
+        decoded,
+        &mut cache_status,
+    ))
+    .await;
     if let Some(status) = cache_status {
         let mut response = response;
         response.extensions_mut().insert(status);
@@ -605,6 +619,15 @@ async fn drive_inner(
         &input.raw,
         input.query.as_deref(),
     );
+    let resolved_bind;
+    let proxy = match proxy.resolve_bind_rewrite(&input, decoded, &ctx) {
+        Ok(Some(resolved)) => {
+            resolved_bind = resolved;
+            resolved_bind.as_ref()
+        }
+        Ok(None) => proxy,
+        Err(()) => return text_response(StatusCode::BAD_GATEWAY),
+    };
     let rewrite_vars = rules_need_vars(proxy).then(|| RewriteVars::new(&input, decoded, &ctx));
     if !ctx.mirror_hop {
         if let (Some(spec), Some(dest)) = (proxy.mirror.clone(), mirror) {
@@ -1605,7 +1628,7 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         };
         let _ = with_optional_context(
             trace_context,
-            drive(drive_input, &kind, &proxy, None, ctx, &decoded),
+            Box::pin(drive(drive_input, &kind, &proxy, None, ctx, &decoded)),
         )
         .await;
     });

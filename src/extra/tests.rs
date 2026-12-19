@@ -2081,11 +2081,6 @@ async fn second_request_keeps_the_same_uid_cookie() {
 
 #[test]
 fn not_yet_accepted_directive_fails_load() {
-    let err = load_err(
-        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; secure_link a; } } }\n",
-    );
-    assert!(err.contains("secure_link"), "{err}");
-    assert!(err.contains("ещё не принимается"), "{err}");
     let geoip = load_err(
         "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; geoip_org country.dat; } } }\n",
     );
@@ -2120,6 +2115,8 @@ fn secure_link_config_validation_and_inheritance() {
         "secure_link $arg_a; secure_link_md5 \"$unknown_secret\";",
     ));
     assert!(unknown.contains("unknown_secret"), "{unknown}");
+    let unknown_link = load_err(&base("secure_link $unknown_secret; secure_link_md5 hello;"));
+    assert!(unknown_link.contains("unknown_secret"), "{unknown_link}");
     let mixed = load_err(&base(
         "secure_link_secret s; secure_link $arg_a; secure_link_md5 hello;",
     ));
@@ -2145,6 +2142,16 @@ fn secure_link_config_validation_and_inheritance() {
     load_ok(
         "events { worker_connections 8; } http { secure_link $arg_a,$arg_b; secure_link_md5 hello; server { listen 127.0.0.1:9; root /tmp; location / { secure_link $arg_c,$arg_d; } } }",
     );
+    // Константа без переменных — допустимое complex value, как в nginx.
+    load_ok(&base(
+        "secure_link XUFAKrxLKna5cZ2REBfFkg; secure_link_md5 hello;",
+    ));
+    load_ok(&base(
+        "secure_link XUFAKrxLKna5cZ2REBfFkg,4102444800; secure_link_md5 hello;",
+    ));
+    load_ok(&base(
+        "secure_link \"XUFAKrxLKna5cZ2REBfFkg\"; secure_link_md5 hello;",
+    ));
 }
 
 #[test]
@@ -4112,7 +4119,11 @@ fn geoip_url_and_bad_file_do_not_start() {
     )
     .unwrap();
     let err = crate::config::load(dir.path().join("nginx.conf")).unwrap_err();
-    assert!(err.to_string().contains("ещё не принимается"), "{err}");
+    let text = err.to_string();
+    assert!(
+        text.contains("нет файла") || text.contains("нужен файл mmdb"),
+        "{text}"
+    );
 }
 
 struct MmdbNode {

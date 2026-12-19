@@ -12,15 +12,15 @@
 | Путь | Назначение |
 |---|---|
 | [`main.rs`](main.rs) | Интеграционный тест `cargo test --test compat` (9 тестов). |
-| [`inventory.tsv`](inventory.tsv) | Авторитетный список: `fixture<TAB>directive`, по строке на каждую ожидаемую директиву принятой фикстуры (блоки и `include` считаются). Сейчас 193 строки, 106 уникальных имён. |
-| [`fixtures/accepted/`](fixtures/accepted) | 7 принятых шаблонов; вход — `nginx.conf` в каталоге фикстуры. |
-| [`fixtures/rejected/`](fixtures/rejected) | 9 отвергаемых шаблонов; [`cases.tsv`](fixtures/rejected/cases.tsv) задаёт `case<TAB>expected_error_contains`. |
+| [`inventory.tsv`](inventory.tsv) | Авторитетный список: `fixture<TAB>directive`, по строке на каждую ожидаемую директиву принятой фикстуры (блоки и `include` считаются). Сейчас 217 строк, 110 уникальных имён. |
+| [`fixtures/accepted/`](fixtures/accepted) | 9 принятых шаблонов; вход — `nginx.conf` в каталоге фикстуры. |
+| [`fixtures/rejected/`](fixtures/rejected) | 7 отвергаемых шаблонов; [`cases.tsv`](fixtures/rejected/cases.tsv) задаёт `case<TAB>expected_error_contains`. |
 | [`fixtures/pki/`](fixtures/pki) | Тестовый self-signed CA + серверный сертификат/ключ (`example.test`, `localhost`). Сгенерированы `rcgen` только для этих тестов; **не секрет и не для повторного использования**. |
 | [`scripts/compat/`](../../scripts/compat) | Обёртки `run.ps1` / `run.sh` вокруг `cargo test --offline --locked --test compat`. |
 
 ### Принятые шаблоны
 
-Всего 7 фикстур / 106 уникальных директив / 193 строки инвентаря.
+Всего 9 фикстур / 110 уникальных директив / 217 строк инвентаря.
 
 | Фикстура | Что покрывает |
 |---|---|
@@ -31,6 +31,8 @@
 | `stream-tcp` | Блок `stream`: `upstream` с `least_conn`/weight/backup, TCP-listen, `proxy_pass`, `allow`/`deny`, таймауты/`proxy_next_upstream`, отдельный listener с `ssl_preread on` (passthrough без терминации TLS). |
 | `mail-submission` | Блок `mail`: `auth_http`, `auth_http_timeout`, `timeout`, `proxy_timeout`, `max_errors`, `starttls on`, `ssl_certificate*`, `ssl_protocols`; SMTP/IMAP/POP3 listeners. |
 | `mail-auth-masks` | P2-04 M3a: `smtp_auth`, `pop3_auth`, `imap_auth` в mail server; конфиг принимает все три директивы, команды аутентификации этих механизмов реализуются отдельными M4–M7. |
+| `fastcgi-cache` | P2-03: `fastcgi_cache_path`, `fastcgi_cache` и `fastcgi_cache_valid` принимаются, зона объявлена заранее. |
+| `tls-stapling` | P2-07: `ssl_stapling on` и `ssl_stapling_file` принимаются. Файл нужен, чтобы загрузка не ходила в сеть за OCSP. |
 
 ### Отвергаемые шаблоны
 
@@ -40,15 +42,12 @@ stderr `nginr --test`; CLI обязан вернуть код 1 и ничего 
 | Case | Причина отказа | Ожидаемая подстрока |
 |---|---|---|
 | `brotli` | Сторонняя модульная директива; неизвестная директива. | `brotli` |
-| `fastcgi-cache` | Кэш FastCGI вне текущего профиля (P2-03). | `fastcgi_cache` |
 | `hint-invalid-value` | Compatibility hint `sendfile` с неверным значением: no-op всё равно валидируется строго. | `sendfile` |
 | `http2-push` | `http2_push on` намеренно не поддержан (принимается только `off`). | `http2_push` |
 | `included-unknown` | Неподдерживаемая директива лежит во включаемом файле: include не обходит gate, ошибка указывает на включённый файл. | `client_body_in_file_only` |
-| `proxy-buffering` | Stock-директива не входит в P0-04 hint allowlist. | `proxy_buffering` |
 | `stream-ssl` | `listen ... ssl` в stream — открытый P2-04. | `ssl:` |
 | `tls-missing-certificate` | Загрузчик читает cert при `load`; отсутствующий файл — ошибка с именем директивы. | `ssl_certificate` |
 | `tls-missing-key` | То же для ключа. | `ssl_certificate_key` |
-| `tls-stapling` | OCSP/stapling — открытый P2-07; не no-op. | `ssl_stapling` |
 
 ## Контракт, который проверяют тесты
 
@@ -119,9 +118,8 @@ NGINR_COMPAT_BINARY=/path/to/nginr sh scripts/compat/run.sh
 * **Реализовали ранее отвергнутую директиву.** Перенесите case из
   `fixtures/rejected/<case>/` в `fixtures/accepted/<новое-имя>/` (или замените
   фикстуру на положительную), удалите строку из `cases.tsv`, добавьте имена
-  директив в `inventory.tsv` и обновите README. Для `fastcgi-cache`,
-  `tls-stapling`, `stream-ssl` сначала проверьте, что пакет
-  действительно закрыт, а не просто «скрыт» из фикстур.
+  директив в `inventory.tsv` и обновите README. Для `stream-ssl` сначала
+  проверьте, что пакет действительно закрыт, а не просто «скрыт» из фикстур.
 * **Новый rejected case.** Создайте `fixtures/rejected/<case>/nginx.conf` с
   минимальным валидным окружением вокруг одной неподдерживаемой директивы и
   добавьте строку в `cases.tsv` (обычно подстрока = имя директивы). Для

@@ -1,4 +1,4 @@
-//! Minimal DNS wire format support for A/AAAA/PTR lookups.
+//! Minimal DNS wire format support for A/AAAA/PTR/SRV lookups.
 //!
 //! This module deliberately has no IDNA or character-set conversion. Query
 //! names are ASCII host names; names inside responses must also be ASCII.
@@ -8,6 +8,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub(super) const QTYPE_A: u16 = 1;
 pub(super) const QTYPE_PTR: u16 = 12;
 pub(super) const QTYPE_AAAA: u16 = 28;
+pub(super) const QTYPE_SRV: u16 = 33;
 const QTYPE_CNAME: u16 = 5;
 const QTYPE_SOA: u16 = 6;
 const QCLASS_IN: u16 = 1;
@@ -32,7 +33,15 @@ pub(super) enum RecordData {
     Aaaa(Ipv6Addr),
     Ptr(String),
     Cname(String),
-    Soa { minimum: u32 },
+    Soa {
+        minimum: u32,
+    },
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +336,24 @@ fn parse_record(packet: &[u8], offset: &mut usize) -> Result<Option<Record>, &'s
                 }
                 Some(RecordData::Soa {
                     minimum: read_u32(packet, after_rname + 16)?,
+                })
+            }
+            QTYPE_SRV => {
+                if rdata_end < rdata_start.saturating_add(7) {
+                    return Err("SRV RDATA is truncated");
+                }
+                let priority = read_u16(packet, rdata_start)?;
+                let weight = read_u16(packet, rdata_start + 2)?;
+                let port = read_u16(packet, rdata_start + 4)?;
+                let (target, consumed) = decode_name(packet, rdata_start + 6)?;
+                if consumed != rdata_end {
+                    return Err("SRV RDATA length mismatch");
+                }
+                Some(RecordData::Srv {
+                    priority,
+                    weight,
+                    port,
+                    target,
                 })
             }
             _ => None,

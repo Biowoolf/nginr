@@ -30,6 +30,7 @@ pub use parser::{
     parse_stream_template, parse_template, stream_var_known, var_known,
 };
 pub(crate) use parser::{otel_var_seen, reset_otel_var_seen};
+pub(crate) use runtime::DetachedReq;
 pub use runtime::{FastcgiPolicy, HttpVars, Parts, Req};
 pub use script::{run_ops, Cond, Effect, FileTest, Op, ReturnTo, RewriteFlag};
 pub use template::Template;

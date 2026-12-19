@@ -1,4 +1,5 @@
 mod client;
+mod ocsp;
 mod quic;
 mod server;
 mod session;
@@ -47,6 +48,26 @@ pub(crate) enum ClientVerify {
     Off,
     On,
     Optional,
+}
+
+/// `ssl_ocsp off|on|leaf` для клиентского сертификата после проверки цепочки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ClientOcsp {
+    #[default]
+    Off,
+    On,
+    Leaf,
+}
+
+/// `ssl_ocsp_cache off|shared:name:size` для клиентского OCSP.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) enum OcspCache {
+    #[default]
+    Off,
+    Shared {
+        name: String,
+        bytes: usize,
+    },
 }
 
 /// Разобранный `ssl_ciphers`: точные TLS1.2-наборы в порядке из конфигурации и
@@ -109,11 +130,169 @@ pub struct TlsSetup {
     pub(crate) ignore_client_order: bool,
     /// WARN, порождённые эффективной TLS-политикой (DHE, shared-кэш, ...).
     pub(crate) warnings: Vec<String>,
+    /// TCP listener объявляет `acme-tls/1` для ACME TLS-ALPN-01.
+    pub(crate) acme_tls_alpn: bool,
+    /// HTTP ALPN без `acme-tls/1`, чтобы обычный клиент не получил challenge-протокол.
+    pub(crate) http_alpn: Vec<Vec<u8>>,
+    /// Сетевые staple файловых сертификатов: обновление после `nextUpdate` или 300 с.
+    pub(crate) staples: Vec<NetworkStaple>,
+}
+
+/// Цель фонового обновления сетевого staple. Файл `ssl_stapling_file` сюда не попадает.
+#[derive(Clone, Debug)]
+pub(crate) struct NetworkStaple {
+    pub cert: PathBuf,
+    pub names: Vec<String>,
+    pub default: bool,
+    pub verify: bool,
+    pub responder: Option<String>,
+}
+
+const STAPLE_RETRY: Duration = Duration::from_secs(300);
+
+impl TlsSetup {
+    /// Один проход обновления сетевых staple этого профиля.
+    pub(crate) fn refresh_staples_now(&self) {
+        for target in &self.staples {
+            refresh_file_staple(&self.slots, target);
+        }
+    }
+
+    pub(crate) fn staple_refresh_wait(&self) -> Duration {
+        self.staples
+            .iter()
+            .map(|target| {
+                let current = self.slots.current_ocsp(&target.names);
+                staple_refresh_wait(&target.cert, current.as_deref())
+            })
+            .min()
+            .unwrap_or(STAPLE_RETRY)
+    }
+}
+
+/// Пауза до следующего обновления: `nextUpdate`, иначе 300 секунд.
+pub(crate) fn staple_refresh_wait(cert: &Path, staple: Option<&[u8]>) -> Duration {
+    let Some(bytes) = staple else {
+        return STAPLE_RETRY;
+    };
+    match ocsp::staple_next_unix(cert, bytes) {
+        Some(next) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            Duration::from_secs(next.saturating_sub(now))
+        }
+        None => STAPLE_RETRY,
+    }
+}
+
+pub(crate) fn refresh_file_staple(slots: &CertSlots, target: &NetworkStaple) {
+    refresh_live_staple(
+        slots,
+        &target.names,
+        target.default,
+        &target.cert,
+        target.verify,
+        target.responder.as_deref(),
+    );
+}
+
+/// Обновить сетевой staple в живых слотах. Рукопожатие этот вызов не ждёт.
+pub(crate) fn refresh_live_staple(
+    slots: &CertSlots,
+    names: &[String],
+    default: bool,
+    cert_path: &Path,
+    verify: bool,
+    responder: Option<&str>,
+) {
+    if slots.current_key(names).is_none() {
+        return;
+    }
+    let previous = slots.current_ocsp(names);
+    let next = match ocsp::network_staple_fresh(cert_path, responder) {
+        Some(bytes) if verify && !staple_verified(cert_path, &bytes) => {
+            keep_time_valid(cert_path, previous)
+        }
+        Some(bytes) => Some(bytes),
+        None => keep_time_valid(cert_path, previous),
+    };
+    slots.replace_ocsp(names, default, next);
+}
+
+fn keep_time_valid(cert_path: &Path, previous: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let bytes = previous?;
+    if ocsp::staple_expired(cert_path, &bytes) {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+/// Фоновый цикл обновления файловых сертификатов профиля.
+pub(crate) async fn run_staple_refresh(setup: TlsSetup, stop: tokio_util::sync::CancellationToken) {
+    if setup.staples.is_empty() {
+        return;
+    }
+    loop {
+        let wait = setup.staple_refresh_wait();
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        if stop.is_cancelled() {
+            return;
+        }
+        let setup = setup.clone();
+        let _ = tokio::task::spawn_blocking(move || setup.refresh_staples_now()).await;
+    }
 }
 
 impl std::fmt::Debug for TlsSetup {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("tls")
+    }
+}
+
+impl TlsSetup {
+    /// Конфиг рукопожатия: при активной TLS-ALPN-01 проверке выбирает `acme-tls/1`.
+    pub(crate) fn handshake_config(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Arc<ServerConfig> {
+        if !self.acme_tls_alpn {
+            return Arc::clone(&self.config);
+        }
+        let offered: Vec<&[u8]> = client_hello
+            .alpn()
+            .map(|protocols| protocols.collect())
+            .unwrap_or_default();
+        let wants_acme = offered.iter().any(|protocol| *protocol == b"acme-tls/1");
+        if !wants_acme {
+            return Arc::clone(&self.config);
+        }
+        let challenge = client_hello
+            .server_name()
+            .and_then(|name| self.slots.challenge(name));
+        if challenge.is_some() {
+            let mut config = (*self.config).clone();
+            config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+            return Arc::new(config);
+        }
+        let http_overlap = offered.iter().any(|protocol| {
+            self.http_alpn
+                .iter()
+                .any(|supported| supported.as_slice() == *protocol)
+        });
+        if http_overlap {
+            let mut config = (*self.config).clone();
+            config.alpn_protocols = self.http_alpn.clone();
+            return Arc::new(config);
+        }
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        Arc::new(config)
     }
 }
 
@@ -126,6 +305,69 @@ pub(crate) struct Identity {
     pub stapling: Option<Vec<u8>>,
 }
 
+/// Сетевой staple по AIA листа или по `ssl_stapling_responder`. Ошибка оставляет `None`.
+pub(crate) fn network_staple(cert_path: &Path, responder: Option<&str>) -> Option<Vec<u8>> {
+    ocsp::network_staple(cert_path, responder)
+}
+
+/// Файл важнее сети. Сеть только при `enabled`. При `verify` непроверенный staple отбрасывается.
+/// Любая ошибка сети или проверки оставляет `None`.
+pub(crate) fn resolve_staple(
+    cert_path: &Path,
+    file: Option<&[u8]>,
+    enabled: bool,
+    verify: bool,
+    responder: Option<&str>,
+) -> Option<Vec<u8>> {
+    let bytes = if let Some(bytes) = file {
+        bytes.to_vec()
+    } else if enabled {
+        network_staple(cert_path, responder)?
+    } else {
+        return None;
+    };
+    if verify && !staple_verified(cert_path, &bytes) {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// `true`, если staple — успешный OCSP для serial листа с подписью к издателю.
+pub(crate) fn staple_verified(cert_path: &Path, staple: &[u8]) -> bool {
+    ocsp::staple_verified(cert_path, staple)
+}
+
+/// Проверить OCSP клиентской цепочки. Любая ошибка даёт `false`.
+pub(crate) fn client_ocsp_ok(
+    mode: ClientOcsp,
+    end_entity: &[u8],
+    intermediates: &[Vec<u8>],
+    trust: &[Vec<u8>],
+    now_unix: u64,
+    responder: Option<&str>,
+    cache: &OcspCache,
+) -> bool {
+    ocsp::client_ocsp_ok(
+        mode,
+        end_entity,
+        intermediates,
+        trust,
+        now_unix,
+        responder,
+        cache,
+    )
+}
+
+/// Зарегистрировать зону `ssl_ocsp_cache shared`. Одно имя с другим размером — ошибка.
+pub(crate) fn ensure_client_ocsp_cache(name: &str, bytes: usize) -> Result<(), String> {
+    ocsp::ensure_client_ocsp_cache(name, bytes)
+}
+
+/// `true`, если `ssl_ocsp_responder` — `http://` с непустым host.
+pub(crate) fn ocsp_responder_url_ok(url: &str) -> bool {
+    ocsp::responder_url_ok(url)
+}
+
 pub(crate) struct TlsRequest {
     pub identities: Vec<Identity>,
     pub tls12: bool,
@@ -135,12 +377,22 @@ pub(crate) struct TlsRequest {
     /// по-прежнему берутся только из `client_ca`.
     pub trusted_ca: Option<std::path::PathBuf>,
     pub verify_client: ClientVerify,
+    /// Проверка OCSP клиентской цепочки. По умолчанию выключена.
+    pub ocsp: ClientOcsp,
+    /// URL `ssl_ocsp_responder`. `None` оставляет AIA сертификата.
+    pub ocsp_responder: Option<String>,
+    /// Кэш клиентского OCSP. По умолчанию выключен.
+    pub ocsp_cache: OcspCache,
     /// PEM-список или одиночный DER CRL.
     pub crl: Option<std::path::PathBuf>,
     pub http2: bool,
     /// Явный список ALPN (stream `ssl_alpn`). `None` — прежний HTTP-выбор
     /// по флагу `http2`.
     pub alpn: Option<Vec<Vec<u8>>>,
+    /// HTTP TCP listener обслуживает ACME TLS-ALPN-01 и объявляет `acme-tls/1`.
+    pub acme_tls_alpn: bool,
+    /// Сетевое обновление staple файловых сертификатов. Пусто, если сети нет.
+    pub staple_refresh: Vec<NetworkStaple>,
     pub ciphers: Option<CipherPolicy>,
     pub prefer_server_ciphers: bool,
     pub curves: CurveChoice,
@@ -164,9 +416,14 @@ impl TlsRequest {
             client_ca,
             trusted_ca: None,
             verify_client,
+            ocsp: ClientOcsp::Off,
+            ocsp_responder: None,
+            ocsp_cache: OcspCache::Off,
             crl: None,
             http2,
             alpn: None,
+            acme_tls_alpn: false,
+            staple_refresh: Vec::new(),
             ciphers: None,
             prefer_server_ciphers: false,
             curves: CurveChoice::Auto,
@@ -232,6 +489,7 @@ pub(crate) fn alpn_name(protocol: Option<&[u8]>) -> &'static str {
         Some(b"h2") => "h2",
         Some(b"http/1.1") => "http/1.1",
         Some(b"h3") => "h3",
+        Some(b"acme-tls/1") => "acme-tls/1",
         Some(_) => "other",
         None => "none",
     }

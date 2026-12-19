@@ -72,13 +72,22 @@ pub(super) async fn spawn(
         }
     }
     for job in &config.acme {
-        let job = job.clone();
+        let refresh = crate::acme::job_refreshes_staple(job);
+        let maintain_job = job.clone();
+        let refresh_job = job.clone();
         let board = config.challenges.clone();
         let stop = shutdown.clone();
         tasks.spawn(async move {
-            crate::acme::maintain(job, board, stop).await;
+            crate::acme::maintain(maintain_job, board, stop).await;
         });
+        if refresh {
+            let stop = shutdown.clone();
+            tasks.spawn(async move {
+                crate::acme::maintain_staple(refresh_job, stop).await;
+            });
+        }
     }
+    spawn_file_staple_refresh(tasks, config, shutdown);
     for door in streams {
         let Some(socket) = door.udp() else {
             continue;
@@ -137,5 +146,35 @@ pub(super) async fn spawn(
                 });
             }
         }
+    }
+}
+
+fn spawn_file_staple_refresh(
+    tasks: &mut JoinSet<()>,
+    config: &Config,
+    shutdown: &CancellationToken,
+) {
+    let mut setups = Vec::new();
+    if let Some(tls) = &config.tls {
+        setups.push(tls.clone());
+    }
+    for extra in &config.others {
+        if let Some(tls) = &extra.tls {
+            setups.push(tls.clone());
+        }
+    }
+    for spec in &config.stream.specs {
+        if let Some(tls) = &spec.tls {
+            setups.push(tls.clone());
+        }
+    }
+    for setup in setups {
+        if setup.staples.is_empty() {
+            continue;
+        }
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            crate::tls::run_staple_refresh(setup, stop).await;
+        });
     }
 }

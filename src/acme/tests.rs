@@ -1,12 +1,15 @@
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http;
 use hyper::service::service_fn;
 use hyper::{Response, StatusCode};
 use ring::rand::SecureRandom;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::CertificateDer;
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -51,9 +54,42 @@ async fn missing_terms_and_dns_challenge_do_not_start() {
     let dns = sample_config("http://127.0.0.1:9/directory", "state", true, "dns");
     let err = load_text(&dns).unwrap_err().to_string();
     assert!(err.contains("ещё не принимается"), "{err}");
+    let tls_alpn = sample_config("http://127.0.0.1:9/directory", "state", true, "tls-alpn-01");
+    load_text(&tls_alpn).unwrap();
+    let tls_alpn_short = sample_config("http://127.0.0.1:9/directory", "state", true, "tls-alpn");
+    load_text(&tls_alpn_short).unwrap();
     let http = sample_config("http://example.test/directory", "state", true, "http-01");
     let err = load_text(&http).unwrap_err().to_string();
     assert!(err.contains("https"), "{err}");
+}
+
+#[test]
+fn tls_alpn_challenge_is_accepted() {
+    let tls_alpn = sample_config("http://127.0.0.1:9/directory", "state", true, "tls-alpn-01");
+    load_text(&tls_alpn).unwrap();
+    let tls_alpn_short = sample_config("http://127.0.0.1:9/directory", "state", true, "tls-alpn");
+    load_text(&tls_alpn_short).unwrap();
+    let dns = sample_config("http://127.0.0.1:9/directory", "state", true, "dns");
+    let err = load_text(&dns).unwrap_err().to_string();
+    assert!(err.contains("ещё не принимается"), "{err}");
+    let only_ssl = "events { worker_connections 64; }
+http {
+acme_issuer test {
+    uri https://ca.example/directory;
+    state_path state;
+    accept_terms_of_service;
+    challenge tls-alpn-01;
+}
+server {
+    listen 127.0.0.1:9 ssl;
+    server_name localhost;
+    acme_certificate test;
+    root public;
+    index index.html;
+}
+}
+";
+    load_text(only_ssl).unwrap();
 }
 
 #[tokio::test]
@@ -98,6 +134,26 @@ async fn replaces_a_certificate_inside_thirty_days() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn issues_with_tls_alpn_without_plain_listen() {
+    let ca = FakeCa::start_tls_alpn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = boot_tls_alpn_server(&ca, dir.path()).await;
+    ca.set_tls(running.addrs[0]);
+    let (body, _) = wait_https(&ca, running.addrs[0]).await;
+    assert_eq!(body, "файл\n");
+    assert_eq!(ca.accounts(), 1);
+    running.stop().await;
+}
+
+#[test]
+fn tls_alpn_certificate_carries_critical_identifier() {
+    let key_auth = "token.thumbprint";
+    let certified = challenge_certificate("localhost", key_auth).unwrap();
+    let der = certified.cert.first().unwrap().as_ref();
+    assert_challenge_certificate(der, "localhost", key_auth);
+}
+
 fn sample_config(uri: &str, state: &str, terms: bool, challenge: &str) -> String {
     let terms = if terms {
         "accept_terms_of_service;"
@@ -140,6 +196,7 @@ fn load_text(text: &str) -> Result<crate::config::Config, crate::config::ConfigE
 
 struct Running {
     addrs: Vec<SocketAddr>,
+    slots: Arc<CertSlots>,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -151,7 +208,57 @@ impl Running {
     }
 }
 
+async fn boot_tls_alpn_server(ca: &FakeCa, dir: &Path) -> Running {
+    let public = dir.join("public");
+    std::fs::create_dir_all(&public).unwrap();
+    std::fs::write(public.join("index.html"), "файл\n").unwrap();
+    let state = dir.join("state");
+    let text = format!(
+        "events {{ worker_connections 64; }}
+http {{
+acme_issuer test {{
+    uri {};
+    state_path \"{}\";
+    accept_terms_of_service;
+    challenge tls-alpn-01;
+}}
+server {{
+    listen 127.0.0.1:0 ssl;
+    server_name localhost;
+    acme_certificate test;
+    root \"{}\";
+    index index.html;
+}}
+}}
+",
+        ca.directory,
+        conf_path(&state),
+        conf_path(&public),
+    );
+    let path = dir.join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let slots = Arc::clone(&config.tls.as_ref().unwrap().slots);
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addrs = server.local_addrs();
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    Running {
+        addrs,
+        slots,
+        shutdown,
+        task,
+    }
+}
+
 async fn boot_server(ca: &FakeCa, dir: &Path) -> Running {
+    boot_server_ssl(ca, dir, "").await
+}
+
+async fn boot_server_ssl(ca: &FakeCa, dir: &Path, ssl_extra: &str) -> Running {
     let public = dir.join("public");
     std::fs::create_dir_all(&public).unwrap();
     std::fs::write(public.join("index.html"), "файл\n").unwrap();
@@ -175,6 +282,7 @@ server {{
     listen 127.0.0.2:0 ssl default_server;
     server_name localhost;
     acme_certificate test;
+    {ssl_extra}
     root \"{}\";
     index index.html;
 }}
@@ -188,6 +296,7 @@ server {{
     let path = dir.join("nginx.conf");
     std::fs::write(&path, text).unwrap();
     let config = crate::config::load(&path).unwrap();
+    let slots = tls_slots(&config);
     let server = crate::server::Server::bind(config).await.unwrap();
     let addrs = server.local_addrs();
     let shutdown = CancellationToken::new();
@@ -197,9 +306,22 @@ server {{
     });
     Running {
         addrs,
+        slots,
         shutdown,
         task,
     }
+}
+
+fn tls_slots(config: &crate::config::Config) -> Arc<CertSlots> {
+    if let Some(tls) = &config.tls {
+        return Arc::clone(&tls.slots);
+    }
+    let tls = config
+        .others
+        .iter()
+        .find_map(|endpoint| endpoint.tls.as_ref())
+        .expect("нет TLS");
+    Arc::clone(&tls.slots)
 }
 
 fn conf_path(path: &Path) -> String {
@@ -313,6 +435,7 @@ struct FakeCa {
     directory: String,
     ca_der: Vec<u8>,
     plain: Arc<AtomicU16>,
+    tls: Arc<Mutex<Option<SocketAddr>>>,
     accounts: Arc<AtomicU32>,
     orders: Arc<AtomicU32>,
     task: tokio::task::JoinHandle<()>,
@@ -320,6 +443,18 @@ struct FakeCa {
 
 impl FakeCa {
     async fn start(short_first: bool) -> Self {
+        Self::start_with(short_first, false, None).await
+    }
+
+    async fn start_tls_alpn() -> Self {
+        Self::start_with(false, true, None).await
+    }
+
+    async fn start_with_ocsp(ocsp_url: String) -> Self {
+        Self::start_with(false, false, Some(ocsp_url)).await
+    }
+
+    async fn start_with(short_first: bool, tls_alpn: bool, ocsp_url: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let directory = format!("http://127.0.0.1:{port}/directory");
@@ -337,11 +472,14 @@ impl FakeCa {
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_der = ca_cert.der().as_ref().to_vec();
         let plain = Arc::new(AtomicU16::new(0));
+        let tls = Arc::new(Mutex::new(None));
         let accounts = Arc::new(AtomicU32::new(0));
         let orders = Arc::new(AtomicU32::new(0));
         let state = Arc::new(CaState {
             base: format!("http://127.0.0.1:{port}"),
             short_first,
+            tls_alpn,
+            ocsp_url,
             ca_params,
             ca_key,
             ca_pem: ca_cert.pem(),
@@ -351,6 +489,7 @@ impl FakeCa {
             account_count: Arc::clone(&accounts),
             order_count: Arc::clone(&orders),
             plain: Arc::clone(&plain),
+            tls: Arc::clone(&tls),
         });
         let task = tokio::spawn(async move {
             loop {
@@ -374,6 +513,7 @@ impl FakeCa {
             directory,
             ca_der,
             plain,
+            tls,
             accounts,
             orders,
             task,
@@ -382,6 +522,10 @@ impl FakeCa {
 
     fn set_plain(&self, port: u16) {
         self.plain.store(port, Ordering::Relaxed);
+    }
+
+    fn set_tls(&self, addr: SocketAddr) {
+        *self.tls.lock().unwrap_or_else(|err| err.into_inner()) = Some(addr);
     }
 
     fn accounts(&self) -> u32 {
@@ -402,6 +546,8 @@ impl Drop for FakeCa {
 struct CaState {
     base: String,
     short_first: bool,
+    tls_alpn: bool,
+    ocsp_url: Option<String>,
     ca_params: rcgen::CertificateParams,
     ca_key: rcgen::KeyPair,
     ca_pem: String,
@@ -411,6 +557,7 @@ struct CaState {
     account_count: Arc<AtomicU32>,
     order_count: Arc<AtomicU32>,
     plain: Arc<AtomicU16>,
+    tls: Arc<Mutex<Option<SocketAddr>>>,
 }
 
 struct CaAccount {
@@ -630,11 +777,16 @@ fn authz_json(state: &CaState, id: &str) -> Response<Full<Bytes>> {
     } else {
         "valid"
     };
+    let challenge_type = if state.tls_alpn {
+        "tls-alpn-01"
+    } else {
+        "http-01"
+    };
     let body = json!({
         "status": status,
         "identifier": {"type": "dns", "value": name},
         "challenges": [{
-            "type": "http-01",
+            "type": challenge_type,
             "url": format!("{}/chall/{id}", state.base),
             "token": order.token,
             "status": status,
@@ -660,20 +812,30 @@ async fn accept_challenge(state: &Arc<CaState>, id: &str) -> Response<Full<Bytes
         )
     };
     let expected = format!("{token}.{thumb}");
-    let mut seen = String::new();
+    let mut seen = false;
     for _ in 0..30 {
-        let port = state.plain.load(Ordering::Relaxed);
-        if port != 0 {
-            if let Ok(body) = fetch_challenge(port, &token, &name).await {
-                seen = body;
-                if seen == expected {
+        if state.tls_alpn {
+            let addr = *state.tls.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(addr) = addr {
+                if fetch_tls_alpn(addr, &name, &expected).await.is_ok() {
+                    seen = true;
                     break;
+                }
+            }
+        } else {
+            let port = state.plain.load(Ordering::Relaxed);
+            if port != 0 {
+                if let Ok(body) = fetch_challenge(port, &token, &name).await {
+                    if body == expected {
+                        seen = true;
+                        break;
+                    }
                 }
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    if seen != expected {
+    if !seen {
         return ca_problem(state, "urn:ietf:params:acme:error:unauthorized");
     }
     if let Some(order) = state
@@ -685,6 +847,112 @@ async fn accept_challenge(state: &Arc<CaState>, id: &str) -> Response<Full<Bytes
         order.status = "ready".into();
     }
     authz_json(state, id)
+}
+
+async fn fetch_tls_alpn(addr: SocketAddr, name: &str, key_auth: &str) -> Result<(), ()> {
+    let versions: &[&SupportedProtocolVersion] =
+        &[&rustls::version::TLS12, &rustls::version::TLS13];
+    let mut config = ClientConfig::builder_with_provider(tls::ring_provider())
+        .with_protocol_versions(versions)
+        .map_err(|_| ())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+    let connector = TlsConnector::from(Arc::new(config));
+    let tcp = TcpStream::connect(addr).await.map_err(|_| ())?;
+    let server_name = ServerName::try_from(name.to_string()).map_err(|_| ())?;
+    let stream = connector.connect(server_name, tcp).await.map_err(|_| ())?;
+    if stream.get_ref().1.alpn_protocol() != Some(b"acme-tls/1") {
+        return Err(());
+    }
+    let der = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or(())?
+        .as_ref()
+        .to_vec();
+    challenge_certificate_ok(&der, name, key_auth)
+}
+
+fn challenge_certificate_ok(der: &[u8], name: &str, key_auth: &str) -> Result<(), ()> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| ())?;
+    let san = cert.subject_alternative_name().map_err(|_| ())?.ok_or(())?;
+    let dns: Vec<String> = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|item| match item {
+            x509_parser::extensions::GeneralName::DNSName(value) => Some((*value).to_string()),
+            _ => None,
+        })
+        .collect();
+    if dns != [name.to_string()] {
+        return Err(());
+    }
+    let oid =
+        x509_parser::oid_registry::Oid::from(&[1, 3, 6, 1, 5, 5, 7, 1, 31]).map_err(|_| ())?;
+    let extension = cert
+        .extensions()
+        .iter()
+        .find(|item| item.oid == oid)
+        .ok_or(())?;
+    if !extension.critical {
+        return Err(());
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, key_auth.as_bytes());
+    let mut expected = vec![0x04, 0x20];
+    expected.extend_from_slice(digest.as_ref());
+    if extension.value != expected.as_slice() {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn assert_challenge_certificate(der: &[u8], name: &str, key_auth: &str) {
+    challenge_certificate_ok(der, name, key_auth).expect("challenge certificate");
+}
+
+#[derive(Debug)]
+struct AcceptAny;
+
+impl ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        tls::ring_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 async fn fetch_challenge(port: u16, token: &str, host: &str) -> Result<String, ()> {
@@ -745,6 +1013,12 @@ fn finalize_order(state: &CaState, id: &str, payload: &[u8]) -> Response<Full<By
     };
     parsed.params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 3600).unwrap();
     parsed.params.not_after = time::OffsetDateTime::from_unix_timestamp(when).unwrap();
+    if let Some(url) = &state.ocsp_url {
+        parsed
+            .params
+            .custom_extensions
+            .push(aia_ocsp_extension(url));
+    }
     let issuer = rcgen::Issuer::from_params(&state.ca_params, &state.ca_key);
     let cert = match parsed.signed_by(&issuer) {
         Ok(cert) => cert,
@@ -891,9 +1165,14 @@ async fn trace_order_http_hierarchy_is_safe() {
         state: state.path().to_path_buf(),
         contact: None,
         account_key: None,
+        challenge: ChallengeKind::Http01,
         names: vec!["trace.example".into()],
         slots: setup.slots,
         default_server: true,
+        stapling: None,
+        stapling_enabled: false,
+        stapling_verify: false,
+        stapling_responder: None,
     };
     let board = ChallengeBoard::new();
     let stop = CancellationToken::new();
@@ -948,4 +1227,282 @@ async fn trace_order_http_hierarchy_is_safe() {
         attribute.key == "acme.phase"
             && attribute.value == crate::trace::AttributeValue::Str("directory".into())
     }));
+}
+
+fn aia_ocsp_extension(url: &str) -> rcgen::CustomExtension {
+    let method = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+    let uri = der_tlv(0x86, url.as_bytes());
+    let mut access = Vec::new();
+    access.extend_from_slice(&method);
+    access.extend_from_slice(&uri);
+    let access = der_tlv(0x30, &access);
+    let aia = der_tlv(0x30, &access);
+    rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], aia)
+}
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if content.len() < 128 {
+        out.push(content.len() as u8);
+    } else {
+        out.push(0x81);
+        out.push(content.len() as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+struct OcspResponder {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+    saw_ocsp: Arc<AtomicBool>,
+    body: Arc<std::sync::Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OcspResponder {
+    fn spawn(body: Vec<u8>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let saw_ocsp = Arc::new(AtomicBool::new(false));
+        let body = Arc::new(std::sync::Mutex::new(body));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_t = Arc::clone(&hits);
+        let saw_t = Arc::clone(&saw_ocsp);
+        let body_t = Arc::clone(&body);
+        let stop_t = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 512];
+                        loop {
+                            match std::io::Read::read(&mut stream, &mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        if text.contains("content-type: application/ocsp-request")
+                            && text.starts_with("post ")
+                        {
+                            saw_t.store(true, Ordering::SeqCst);
+                        }
+                        hits_t.fetch_add(1, Ordering::SeqCst);
+                        let body = body_t.lock().unwrap_or_else(|err| err.into_inner()).clone();
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        let _ = std::io::Write::write_all(&mut stream, &response);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            hits,
+            saw_ocsp,
+            body,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn set_body(&self, body: Vec<u8>) {
+        *self.body.lock().unwrap_or_else(|err| err.into_inner()) = body;
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/ocsp", self.port)
+    }
+}
+
+impl Drop for OcspResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn wait_https_for(ca: &FakeCa, addr: SocketAddr, secs: u64) -> (String, i64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    let mut last = String::from("нет сертификата");
+    while std::time::Instant::now() < deadline {
+        match https_get(&ca.ca_der, addr).await {
+            Ok(value) => return value,
+            Err(err) => last = err,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{last}");
+}
+
+#[tokio::test]
+async fn acme_ssl_stapling_on_fetches_http_ocsp_and_installs_staple() {
+    let staple = b"acme-ocsp-staple-bytes".to_vec();
+    let responder = OcspResponder::spawn(staple.clone());
+    let ca = FakeCa::start_with_ocsp(responder.url()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = boot_server_ssl(&ca, dir.path(), "ssl_stapling on;").await;
+    ca.set_plain(running.addrs[0].port());
+    let (body, _) = wait_https(&ca, running.addrs[1]).await;
+    assert_eq!(body, "файл\n");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 1);
+    assert!(responder.saw_ocsp.load(Ordering::SeqCst));
+    assert_eq!(running.slots.fallback_ocsp(), Some(staple));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn acme_ssl_stapling_off_does_not_contact_responder() {
+    let responder = OcspResponder::spawn(b"unused".to_vec());
+    let ca = FakeCa::start_with_ocsp(responder.url()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = boot_server_ssl(&ca, dir.path(), "ssl_stapling off;").await;
+    ca.set_plain(running.addrs[0].port());
+    let (body, _) = wait_https(&ca, running.addrs[1]).await;
+    assert_eq!(body, "файл\n");
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(running.slots.fallback_ocsp(), None);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn acme_ssl_stapling_file_wins_over_network() {
+    let responder = OcspResponder::spawn(b"network-staple".to_vec());
+    let ca = FakeCa::start_with_ocsp(responder.url()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let staple_path = dir.path().join("staple.der");
+    std::fs::write(&staple_path, [1u8, 2, 3, 4]).unwrap();
+    let extra = format!(
+        "ssl_stapling on; ssl_stapling_file \"{}\";",
+        conf_path(&staple_path)
+    );
+    let running = boot_server_ssl(&ca, dir.path(), &extra).await;
+    ca.set_plain(running.addrs[0].port());
+    let (body, _) = wait_https(&ca, running.addrs[1]).await;
+    assert_eq!(body, "файл\n");
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(running.slots.fallback_ocsp(), Some(vec![1, 2, 3, 4]));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn acme_ssl_stapling_verify_on_rejects_garbage_and_still_serves() {
+    let responder = OcspResponder::spawn(b"not-a-valid-ocsp-response".to_vec());
+    let ca = FakeCa::start_with_ocsp(responder.url()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let running =
+        boot_server_ssl(&ca, dir.path(), "ssl_stapling on; ssl_stapling_verify on;").await;
+    ca.set_plain(running.addrs[0].port());
+    let (body, _) = wait_https(&ca, running.addrs[1]).await;
+    assert_eq!(body, "файл\n");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(running.slots.fallback_ocsp(), None);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn acme_ssl_stapling_closed_responder_still_installs_cert() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let ca = FakeCa::start_with_ocsp(format!("http://127.0.0.1:{port}/ocsp")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = boot_server_ssl(&ca, dir.path(), "ssl_stapling on;").await;
+    ca.set_plain(running.addrs[0].port());
+    let (body, _) = wait_https_for(&ca, running.addrs[1], 20).await;
+    assert_eq!(body, "файл\n");
+    assert_eq!(running.slots.fallback_ocsp(), None);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn acme_ssl_stapling_refresh_replaces_network_staple() {
+    let first = b"acme-ocsp-staple-a".to_vec();
+    let second = b"acme-ocsp-staple-b".to_vec();
+    let responder = OcspResponder::spawn(first.clone());
+    let ca = FakeCa::start_with_ocsp(responder.url()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir_all(&public).unwrap();
+    std::fs::write(public.join("index.html"), "файл\n").unwrap();
+    let state = dir.path().join("state");
+    let text = format!(
+        "events {{ worker_connections 64; }}
+http {{
+acme_issuer test {{
+    uri {};
+    state_path \"{}\";
+    accept_terms_of_service;
+    challenge http-01;
+}}
+server {{
+    listen 127.0.0.1:0;
+    server_name localhost;
+    root \"{}\";
+    index index.html;
+}}
+server {{
+    listen 127.0.0.2:0 ssl default_server;
+    server_name localhost;
+    acme_certificate test;
+    ssl_stapling on;
+    root \"{}\";
+    index index.html;
+}}
+}}
+",
+        ca.directory,
+        conf_path(&state),
+        conf_path(&public),
+        conf_path(&public),
+    );
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let job = config.acme[0].clone();
+    let slots = tls_slots(&config);
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addrs = server.local_addrs();
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    let running = Running {
+        addrs,
+        slots: Arc::clone(&slots),
+        shutdown,
+        task,
+    };
+    ca.set_plain(running.addrs[0].port());
+    let (body, _) = wait_https(&ca, running.addrs[1]).await;
+    assert_eq!(body, "файл\n");
+    assert_eq!(running.slots.fallback_ocsp(), Some(first));
+    responder.set_body(second.clone());
+    refresh_staple(&job);
+    assert_eq!(running.slots.fallback_ocsp(), Some(second));
+    running.stop().await;
 }

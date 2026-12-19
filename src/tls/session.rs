@@ -211,8 +211,14 @@ pub(super) fn policy_fingerprint(request: &TlsRequest) -> Result<String, String>
     hash_field(
         &mut ctx,
         format!(
-            "{:?}|{:?}|{:?}|{:?}",
-            request.verify_client, request.ciphers, request.curves, request.sessions
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            request.verify_client,
+            request.ocsp,
+            request.ocsp_responder,
+            request.ocsp_cache,
+            request.ciphers,
+            request.curves,
+            request.sessions
         )
         .as_bytes(),
     );

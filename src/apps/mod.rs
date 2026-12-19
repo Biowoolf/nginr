@@ -1,5 +1,6 @@
 //! FastCGI, SCGI, uwsgi, memcached и туннель CONNECT к уже настроенному прокси.
 
+mod cache;
 mod fastcgi;
 mod memcached;
 mod observe;
@@ -7,6 +8,7 @@ mod policy;
 pub(crate) mod pool;
 mod response;
 mod scgi;
+mod temp;
 mod transport;
 mod tunnel;
 mod uwsgi;
@@ -19,7 +21,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::body::Incoming;
+use bytes::Bytes;
+use hyper::body::{Body, Incoming};
+use hyper::header::{self, HeaderMap};
 use hyper::{Method, Request, Response, StatusCode};
 
 use crate::http::{text_response, RespBody};
@@ -28,10 +32,10 @@ use crate::trace::{self, SpanKind};
 use crate::vars::{self, Template};
 
 use self::observe::usize_i64;
-use self::policy::build_outgoing;
+use self::policy::{build_outgoing, build_outgoing_with_length};
 use self::transport::{
     body_status, content_length, drain_body, may_retry, method_not_allowed, read_body, status_of,
-    try_one, Fail, RetryBudget,
+    try_one, AttemptError, Fail, RetryBudget, StreamPump,
 };
 
 pub(crate) use self::tunnel::connect;
@@ -83,7 +87,8 @@ pub(crate) enum Endpoint {
     Unix(PathBuf),
 }
 
-/// Один из четырёх прокси приложения. Тело запроса читается до соединения.
+/// Один из четырёх прокси приложения. При `*_request_buffering on` тело
+/// читается до соединения; при `off` оно уходит в апстрим по мере прихода.
 #[derive(Clone)]
 pub struct App {
     kind: Kind,
@@ -121,6 +126,13 @@ pub struct App {
     /// behaviour); `off` forwards `FCGI_STDOUT` chunks to the client as soon
     /// as the CGI header block is complete, with bounded backpressure.
     buffering: bool,
+    /// `*_request_buffering on|off` (nginx default on). `on` reads the whole
+    /// client body before connecting. `off` sends the protocol prelude and
+    /// then streams the body as it arrives.
+    request_buffering: bool,
+    /// `*_ignore_headers` bit mask (`IGNORE_*`). Empty default processes
+    /// every listed upstream field for cacheability.
+    ignore_headers: u32,
     /// `uwsgi_modifier1` / `uwsgi_modifier2` (nginx defaults 0). They only
     /// affect the uWSGI protocol packet; the other protocols ignore them.
     modifier1: u8,
@@ -138,6 +150,65 @@ pub struct App {
     /// `upstream`-блок, на который смотрит `fastcgi_pass u`. Только он даёт
     /// пул: прямой `fastcgi_pass host:port` в nginx пула не имеет.
     group: Option<Arc<Group>>,
+    /// Метка `$proxy_host` для ключа кэша: адрес `host:port`, имя upstream,
+    /// `host:port` прямого имени или `unix:/path`.
+    host_label: String,
+    cache: Option<Arc<crate::proxy::CacheZone>>,
+    cache_key: Template,
+    cache_valid: Vec<crate::proxy::CacheTime>,
+    cache_methods: Vec<Method>,
+    /// `*_cache_lock on|off` семейства FastCGI/SCGI/uWSGI (nginx default off).
+    cache_lock: bool,
+    /// `*_cache_lock_timeout` (nginx default 5s).
+    cache_lock_timeout: Duration,
+    /// `*_cache_lock_age` (nginx default 5s).
+    cache_lock_age: Duration,
+    /// `*_cache_use_stale` terms for FastCGI, SCGI and uWSGI (nginx default: empty set).
+    cache_stale_error: bool,
+    cache_stale_timeout: bool,
+    cache_stale_invalid_header: bool,
+    /// `updating`: вместе с `*_cache_background_update on` отдаёт stale сразу.
+    cache_stale_updating: bool,
+    cache_stale_http_500: bool,
+    cache_stale_http_502: bool,
+    cache_stale_http_503: bool,
+    cache_stale_http_504: bool,
+    cache_stale_http_403: bool,
+    cache_stale_http_404: bool,
+    cache_stale_http_429: bool,
+    /// `*_cache_bypass`: запрос не читает ответ из кэша, но ответ
+    /// всё равно может быть сохранён, если не сработал `*_no_cache`.
+    cache_bypass: Vec<Template>,
+    /// `*_no_cache`: ответ с таким запросом не сохраняется в кэш.
+    cache_no_cache: Vec<Template>,
+    /// `*_cache_min_uses` (по умолчанию 1).
+    cache_min_uses: u64,
+    /// `*_cache_revalidate on|off` (nginx default off).
+    cache_revalidate: bool,
+    /// `*_cache_background_update on|off` (nginx default off).
+    cache_background_update: bool,
+    /// Effective `*_buffer_size` header accumulation cap. Unset keeps 64 KiB.
+    header_buffer_size: usize,
+    /// Effective buffered body cap: `*_buffers number * size`, or 8 MiB unset.
+    reply_buffer_size: usize,
+    /// Effective `*_busy_buffers_size`. With `*_buffering on`, body send
+    /// starts once received body bytes reach this size.
+    busy_buffers_size: usize,
+    /// `*_max_temp_file_size`; 0 disables response temp files.
+    max_temp_file_size: u64,
+    /// `*_temp_file_write_size`.
+    temp_file_write_size: usize,
+    /// `*_temp_path` base directory for response spill files.
+    temp_path: PathBuf,
+    /// `*_temp_path` directory levels.
+    temp_levels: Vec<usize>,
+    /// `*_socket_rcvbuf`; 0 leaves the OS receive buffer.
+    socket_rcvbuf: usize,
+    /// `*_socket_sndbuf`; 0 leaves the OS send buffer.
+    socket_sndbuf: usize,
+    /// `*_send_lowat`; 0 disables. Linux, Solaris and Windows ignore a
+    /// non-zero value at runtime, matching nginx.
+    send_lowat: usize,
 }
 
 impl std::fmt::Debug for App {
@@ -176,6 +247,8 @@ pub(crate) struct Spec {
     pub pass_request_body: bool,
     pub keep_conn: bool,
     pub buffering: bool,
+    pub request_buffering: bool,
+    pub ignore_headers: u32,
     pub modifier1: u8,
     pub modifier2: u8,
     pub gzip_flag: u32,
@@ -184,6 +257,40 @@ pub(crate) struct Spec {
     pub next_invalid_response: bool,
     pub next_not_found: bool,
     pub group: Option<Arc<Group>>,
+    pub host_label: String,
+    pub cache: Option<Arc<crate::proxy::CacheZone>>,
+    pub cache_key: Template,
+    pub cache_valid: Vec<crate::proxy::CacheTime>,
+    pub cache_methods: Vec<Method>,
+    pub cache_lock: bool,
+    pub cache_lock_timeout: Duration,
+    pub cache_lock_age: Duration,
+    pub cache_stale_error: bool,
+    pub cache_stale_timeout: bool,
+    pub cache_stale_invalid_header: bool,
+    pub cache_stale_updating: bool,
+    pub cache_stale_http_500: bool,
+    pub cache_stale_http_502: bool,
+    pub cache_stale_http_503: bool,
+    pub cache_stale_http_504: bool,
+    pub cache_stale_http_403: bool,
+    pub cache_stale_http_404: bool,
+    pub cache_stale_http_429: bool,
+    pub cache_bypass: Vec<Template>,
+    pub cache_no_cache: Vec<Template>,
+    pub cache_min_uses: u64,
+    pub cache_revalidate: bool,
+    pub cache_background_update: bool,
+    pub header_buffer_size: usize,
+    pub reply_buffer_size: usize,
+    pub busy_buffers_size: usize,
+    pub max_temp_file_size: u64,
+    pub temp_file_write_size: usize,
+    pub temp_path: PathBuf,
+    pub temp_levels: Vec<usize>,
+    pub socket_rcvbuf: usize,
+    pub socket_sndbuf: usize,
+    pub send_lowat: usize,
 }
 
 pub(crate) fn open(spec: Spec) -> App {
@@ -210,6 +317,8 @@ pub(crate) fn open(spec: Spec) -> App {
         pass_request_body: spec.pass_request_body,
         keep_conn: spec.keep_conn,
         buffering: spec.buffering,
+        request_buffering: spec.request_buffering,
+        ignore_headers: spec.ignore_headers,
         modifier1: spec.modifier1,
         modifier2: spec.modifier2,
         gzip_flag: spec.gzip_flag,
@@ -218,6 +327,40 @@ pub(crate) fn open(spec: Spec) -> App {
         next_invalid_response: spec.next_invalid_response,
         next_not_found: spec.next_not_found,
         group: spec.group,
+        host_label: spec.host_label,
+        cache: spec.cache,
+        cache_key: spec.cache_key,
+        cache_valid: spec.cache_valid,
+        cache_methods: spec.cache_methods,
+        cache_lock: spec.cache_lock,
+        cache_lock_timeout: spec.cache_lock_timeout,
+        cache_lock_age: spec.cache_lock_age,
+        cache_stale_error: spec.cache_stale_error,
+        cache_stale_timeout: spec.cache_stale_timeout,
+        cache_stale_invalid_header: spec.cache_stale_invalid_header,
+        cache_stale_updating: spec.cache_stale_updating,
+        cache_stale_http_500: spec.cache_stale_http_500,
+        cache_stale_http_502: spec.cache_stale_http_502,
+        cache_stale_http_503: spec.cache_stale_http_503,
+        cache_stale_http_504: spec.cache_stale_http_504,
+        cache_stale_http_403: spec.cache_stale_http_403,
+        cache_stale_http_404: spec.cache_stale_http_404,
+        cache_stale_http_429: spec.cache_stale_http_429,
+        cache_bypass: spec.cache_bypass,
+        cache_no_cache: spec.cache_no_cache,
+        cache_min_uses: spec.cache_min_uses,
+        cache_revalidate: spec.cache_revalidate,
+        cache_background_update: spec.cache_background_update,
+        header_buffer_size: spec.header_buffer_size,
+        reply_buffer_size: spec.reply_buffer_size,
+        busy_buffers_size: spec.busy_buffers_size,
+        max_temp_file_size: spec.max_temp_file_size,
+        temp_file_write_size: spec.temp_file_write_size,
+        temp_path: spec.temp_path,
+        temp_levels: spec.temp_levels,
+        socket_rcvbuf: spec.socket_rcvbuf,
+        socket_sndbuf: spec.socket_sndbuf,
+        send_lowat: spec.send_lowat,
     }
 }
 
@@ -266,6 +409,49 @@ impl App {
     #[cfg(test)]
     pub(crate) fn test_buffering(&self) -> bool {
         self.buffering
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_buffer_caps(&self) -> (usize, usize, usize) {
+        (
+            self.header_buffer_size,
+            self.reply_buffer_size,
+            self.busy_buffers_size,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_temp_caps(&self) -> (u64, usize, PathBuf, Vec<usize>) {
+        (
+            self.max_temp_file_size,
+            self.temp_file_write_size,
+            self.temp_path.clone(),
+            self.temp_levels.clone(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_socket_opts(&self) -> (usize, usize, usize) {
+        (self.socket_rcvbuf, self.socket_sndbuf, self.send_lowat)
+    }
+
+    pub(crate) fn socket_opts(&self) -> transport::SocketOpts {
+        transport::SocketOpts {
+            rcvbuf: self.socket_rcvbuf,
+            sndbuf: self.socket_sndbuf,
+            send_lowat: self.send_lowat,
+        }
+    }
+
+    pub(crate) fn spill_cfg(&self) -> temp::SpillCfg {
+        temp::SpillCfg {
+            memory: self.reply_buffer_size,
+            max_temp: self.max_temp_file_size,
+            write_size: self.temp_file_write_size,
+            path: self.temp_path.clone(),
+            levels: self.temp_levels.clone(),
+            busy: self.busy_buffers_size,
+        }
     }
 
     /// `fastcgi_intercept_errors` / `scgi_intercept_errors` /
@@ -367,11 +553,11 @@ pub(crate) async fn forward(
     max_body: u64,
     client_body: &crate::config::ClientBody,
 ) -> Response<RespBody> {
-    match content_length(request.headers()) {
+    let declared = match content_length(request.headers()) {
         Err(()) => return text_response(StatusCode::BAD_REQUEST),
         Ok(Some(len)) if len > max_body => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
-        Ok(_) => {}
-    }
+        Ok(len) => len,
+    };
     // nginx's memcached handler accepts GET and HEAD only
     // (`r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)`); it still sends `get`.
     if app.kind == Kind::Memcached
@@ -380,14 +566,15 @@ pub(crate) async fn forward(
     {
         return method_not_allowed();
     }
-    let head_only = request.method() == Method::HEAD;
+    let method = request.method().clone();
+    let head_only = method == Method::HEAD;
     let (parts, incoming) = request.into_parts();
     // `fastcgi_pass_request_body off`: тело не прикладывается к запросу
     // приложения, но обязательно дочитывается с проверкой лимита: иначе
     // chunked-тело сверх `client_max_body_size` не дало бы 413. Объявленный
     // Content-Length проверен выше по заголовку, такое тело (как в nginx) не
     // ждём: его можно не отправлять и получить ответ.
-    let body = if app.kind != Kind::Memcached && !app.pass_request_body {
+    if app.kind != Kind::Memcached && !app.pass_request_body {
         if !parts.headers.contains_key(hyper::header::CONTENT_LENGTH) {
             if let Err(fail) = drain_body(incoming, max_body, app.send_timeout).await {
                 return text_response(body_status(fail));
@@ -395,14 +582,220 @@ pub(crate) async fn forward(
         } else {
             drop(incoming);
         }
-        bytes::Bytes::new()
-    } else {
-        match read_body(incoming, max_body, app.send_timeout, client_body).await {
-            Ok(body) => body,
-            Err(fail) => return text_response(body_status(fail)),
-        }
+        return forward_ready(
+            app,
+            req,
+            method,
+            head_only,
+            parts.headers,
+            Bytes::new(),
+            false,
+            None,
+            None,
+        )
+        .await;
+    }
+    let has_payload = match declared {
+        Some(0) => false,
+        Some(_) => true,
+        None => !incoming.is_end_stream(),
     };
-    let outgoing = match build_outgoing(app, req, &body, &parts.headers) {
+    if !app.request_buffering && app.kind != Kind::Memcached && has_payload {
+        if matches!(app.kind, Kind::Scgi | Kind::Uwsgi) && declared.is_none() {
+            // SCGI and uWSGI put the body length in the protocol header, so an
+            // unknown chunked length is buffered first and then sent. FastCGI
+            // STDIN is framed and can stream without CONTENT_LENGTH.
+            let body = match read_body(incoming, max_body, app.send_timeout, client_body).await {
+                Ok(body) => body,
+                Err(fail) => return text_response(body_status(fail)),
+            };
+            return forward_ready(
+                app,
+                req,
+                method,
+                head_only,
+                parts.headers,
+                body,
+                false,
+                None,
+                None,
+            )
+            .await;
+        }
+        return forward_ready(
+            app,
+            req,
+            method,
+            head_only,
+            parts.headers,
+            Bytes::new(),
+            false,
+            None,
+            Some(StreamBody {
+                incoming,
+                declared,
+                max_body,
+            }),
+        )
+        .await;
+    }
+    let body = match read_body(incoming, max_body, app.send_timeout, client_body).await {
+        Ok(body) => body,
+        Err(fail) => return text_response(body_status(fail)),
+    };
+    forward_ready(
+        app,
+        req,
+        method,
+        head_only,
+        parts.headers,
+        body,
+        false,
+        None,
+        None,
+    )
+    .await
+}
+
+struct StreamBody {
+    incoming: Incoming,
+    declared: Option<u64>,
+    max_body: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_ready(
+    app: &App,
+    req: &mut vars::Req<'_>,
+    method: Method,
+    head_only: bool,
+    headers: HeaderMap,
+    body: Bytes,
+    cache_refresh: bool,
+    refresh_key: Option<String>,
+    stream: Option<StreamBody>,
+) -> Response<RespBody> {
+    let cache_on = cache::cache_applicable(app, &method);
+    let cache_key = if cache_refresh {
+        refresh_key.filter(|_| cache_on)
+    } else if cache_on {
+        cache::expand_key(app, req)
+    } else {
+        None
+    };
+    let cache_bypass =
+        !cache_refresh && cache_key.is_some() && cache::predicate(app, &app.cache_bypass, req);
+    let cache_no_cache =
+        !cache_refresh && cache_key.is_some() && cache::predicate(app, &app.cache_no_cache, req);
+    let fill_status = if cache_bypass {
+        crate::proxy::CacheStatus::Bypass
+    } else {
+        crate::proxy::CacheStatus::Miss
+    };
+    // Bypass сохраняет ответ без порога min_uses; обычный запрос должен
+    // набрать `*_cache_min_uses`. `*_no_cache` запрещает запись.
+    let mut cache_save = cache_bypass;
+    let mut cache_fill: Option<crate::proxy::CacheFillLock> = None;
+    let mut stale_hit: Option<crate::proxy::CachedHit> = None;
+    if let Some(key) = cache_key.as_deref() {
+        if cache_bypass {
+            // Bypass не читает кэш, не берёт lock и не отдаёт stale.
+            cache_save = !cache_no_cache;
+        } else if cache_refresh {
+            // Фоновое обновление не проходит min_uses и не берёт lock:
+            // оно уже владеет слотом ключа. Свежая запись — HIT, исчезнувшая
+            // заполняется как холодный промах, просроченная обновляется.
+            cache_save = true;
+            if let Some(hit) = cache::lookup(app, key, &method).await {
+                if hit.fresh {
+                    req.bind(
+                        "upstream_cache_status",
+                        crate::proxy::CacheStatus::Hit.as_str().to_string(),
+                    );
+                    return cache::fresh_response(hit, &method);
+                }
+                stale_hit = Some(hit);
+            }
+        } else {
+            let uses = cache::note_use(app, key);
+            if let Some(hit) = cache::lookup(app, key, &method).await {
+                if hit.fresh {
+                    req.bind(
+                        "upstream_cache_status",
+                        crate::proxy::CacheStatus::Hit.as_str().to_string(),
+                    );
+                    return cache::fresh_response(hit, &method);
+                }
+                // Просроченная запись: держим тело, пока идём на backend.
+                // Это не cold miss, поэтому `*_cache_lock` не берём.
+                // Обновление уже существующей записи не набирает min_uses снова.
+                // `updating` без background_update сразу stale не отдаёт.
+                stale_hit = Some(hit);
+                cache_save = true;
+            } else {
+                cache_save = uses >= app.cache_min_uses;
+                if app.cache_lock && cache_save {
+                    let (hit, guard, save) = cache::acquire_fill_lock(app, key, &method).await;
+                    if let Some(hit) = hit {
+                        req.bind(
+                            "upstream_cache_status",
+                            crate::proxy::CacheStatus::Hit.as_str().to_string(),
+                        );
+                        return hit;
+                    }
+                    cache_fill = guard;
+                    cache_save = save;
+                }
+            }
+            if cache_no_cache {
+                cache_save = false;
+            }
+        }
+    }
+    // `*_cache_use_stale updating` + background update: отдаём старую
+    // запись сразу и запускаем не больше одной фоновой задачи на ключ.
+    // Одного `background_update on` мало: без `updating` просроченная
+    // запись идёт обычным путём в upstream.
+    if !cache_refresh && stale_hit.is_some() && app.cache_stale_updating {
+        if let Some(key) = cache_key.as_deref() {
+            let refreshing = app
+                .cache
+                .as_ref()
+                .is_some_and(|zone| zone.is_refreshing(key));
+            if refreshing {
+                let hit = stale_hit.take().expect("checked above");
+                return cache::updating_response(req, hit, &method);
+            }
+            if app.cache_background_update && method == Method::GET {
+                spawn_cache_refresh(app, req, &headers, key);
+                let hit = stale_hit.take().expect("checked above");
+                return cache::updating_response(req, hit, &method);
+            }
+        }
+    }
+    // Применимый кэш приложения снимает клиентские условные заголовки и Range.
+    // Revalidate подставляет валидаторы просроченной записи; bypass их не шлёт.
+    let cache_headers = cache_on.then(|| {
+        cache::cache_request_headers(
+            &headers,
+            app.cache_revalidate,
+            cache_bypass,
+            stale_hit.as_ref(),
+        )
+    });
+    let revalidate_used = cache_headers.as_ref().is_some_and(cache::revalidate_used);
+    let outgoing_headers = cache_headers.as_ref().unwrap_or(&headers);
+    let outgoing = match if stream.is_some() {
+        build_outgoing_with_length(
+            app,
+            req,
+            &body,
+            outgoing_headers,
+            stream.as_ref().and_then(|item| item.declared),
+        )
+    } else {
+        build_outgoing(app, req, &body, outgoing_headers)
+    } {
         Ok(outgoing) => outgoing,
         Err(()) => return text_response(StatusCode::BAD_REQUEST),
     };
@@ -437,11 +830,24 @@ pub(crate) async fn forward(
         }
         span.record_error("no_upstream");
         span.finish();
-        return text_response(StatusCode::BAD_GATEWAY);
+        if let Some(response) =
+            cache::maybe_stale(req, &mut stale_hit, &method, app.cache_stale_error)
+        {
+            drop(cache_fill);
+            return response;
+        }
+        let mut response = text_response(StatusCode::BAD_GATEWAY);
+        if cache_key.is_some() {
+            cache::mark_status(&mut response, fill_status);
+            req.bind("upstream_cache_status", fill_status.as_str().to_string());
+        }
+        return response;
     }
     let mut last = Fail::Error;
     let mut budget = RetryBudget::new(app);
     let mut started = false;
+    let mut stream = stream;
+    let mut body_started = false;
     // Пассивная проверка max_fails/fail_timeout общая с HTTP-группой и
     // применяется к FastCGI-upstream (SCGI/uWSGI не имеют keepalive-семантики
     // и здесь остаются в прежнем порядке адресов).
@@ -463,6 +869,12 @@ pub(crate) async fn forward(
         };
         budget.record();
         started = true;
+        let pump = stream.as_mut().map(|item| StreamPump {
+            incoming: &mut item.incoming,
+            max_body: item.max_body,
+            started: &mut body_started,
+            timeout: app.send_timeout,
+        });
         let missed = match try_one(
             app,
             addr,
@@ -471,6 +883,7 @@ pub(crate) async fn forward(
             addrs.len(),
             &mut budget,
             head_only,
+            pump,
         )
         .await
         {
@@ -478,9 +891,51 @@ pub(crate) async fn forward(
                 if let Some(guard) = health.as_mut() {
                     guard.ok();
                 }
+                if cache::stale_http_allowed(app, response.status().as_u16()) {
+                    if let Some(stale) = cache::maybe_stale(req, &mut stale_hit, &method, true) {
+                        cache::skip_busy_store(&response);
+                        drop(cache_fill);
+                        return stale;
+                    }
+                }
+                if response.status() == StatusCode::NOT_MODIFIED && revalidate_used {
+                    if let (Some(key), Some(hit)) = (cache_key.as_deref(), stale_hit.take()) {
+                        req.bind(
+                            "upstream_cache_status",
+                            crate::proxy::CacheStatus::Revalidated.as_str().to_string(),
+                        );
+                        cache::skip_busy_store(&response);
+                        let response = cache::revalidated_response(
+                            app,
+                            key,
+                            &method,
+                            hit,
+                            response.headers(),
+                            cache_save,
+                        )
+                        .await;
+                        drop(cache_fill);
+                        return response;
+                    }
+                }
+                let response = finish_cache(
+                    app,
+                    req,
+                    cache_key.as_deref(),
+                    &method,
+                    response,
+                    cache_save,
+                    fill_status,
+                )
+                .await;
+                drop(cache_fill);
                 return response;
             }
-            Err(missed) => {
+            Err(AttemptError::Client(fail)) => {
+                drop(cache_fill);
+                return text_response(body_status(fail));
+            }
+            Err(AttemptError::Miss(missed)) => {
                 if let Some(guard) = health.as_mut() {
                     guard.fail();
                 }
@@ -489,9 +944,122 @@ pub(crate) async fn forward(
         };
         last = missed.fail;
         let more = index + 1 < addrs.len();
-        if !more || !may_retry(&missed, app) {
-            return text_response(status_of(missed.fail));
+        // After any request-body byte has gone upstream the client body is
+        // consumed and nginx cannot pass the request to the next server.
+        if body_started || !more || !may_retry(&missed, app) {
+            if let Some(response) = cache::maybe_stale(
+                req,
+                &mut stale_hit,
+                &method,
+                cache::stale_fail_allowed(app, missed.fail),
+            ) {
+                drop(cache_fill);
+                return response;
+            }
+            let mut response = text_response(status_of(missed.fail));
+            if cache_key.is_some() {
+                cache::mark_status(&mut response, fill_status);
+                req.bind("upstream_cache_status", fill_status.as_str().to_string());
+            }
+            drop(cache_fill);
+            return response;
         }
     }
-    text_response(status_of(last))
+    if let Some(response) = cache::maybe_stale(
+        req,
+        &mut stale_hit,
+        &method,
+        cache::stale_fail_allowed(app, last),
+    ) {
+        drop(cache_fill);
+        return response;
+    }
+    let mut response = text_response(status_of(last));
+    if cache_key.is_some() {
+        cache::mark_status(&mut response, fill_status);
+        req.bind("upstream_cache_status", fill_status.as_str().to_string());
+    }
+    drop(cache_fill);
+    response
+}
+
+async fn finish_cache(
+    app: &App,
+    req: &mut vars::Req<'_>,
+    cache_key: Option<&str>,
+    method: &Method,
+    response: Response<RespBody>,
+    save: bool,
+    status: crate::proxy::CacheStatus,
+) -> Response<RespBody> {
+    let Some(key) = cache_key else {
+        cache::skip_busy_store(&response);
+        return response;
+    };
+    req.bind("upstream_cache_status", status.as_str().to_string());
+    cache::store_buffered(app, key, method, response, save, status).await
+}
+
+/// Отвязанное фоновое обновление просроченной записи. Задача не зависит от
+/// клиентского future: обрыв клиента её не отменяет. Слот берётся из общей
+/// таблицы зоны; если ключ занят или лимит исчерпан, задача не создаётся.
+fn spawn_cache_refresh(app: &App, req: &vars::Req<'_>, headers: &HeaderMap, key: &str) {
+    let Some(zone) = app.cache.as_ref() else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(guard) = crate::proxy::acquire_cache_refresh(zone, key) else {
+        return;
+    };
+    let app = app.clone();
+    let snapshot: vars::DetachedReq = req.detach();
+    let mut headers = headers.clone();
+    // Фоновый запрос — внутренний безусловный GET; revalidate сам добавит
+    // валидаторы кэшированной записи.
+    for name in [
+        header::IF_MODIFIED_SINCE,
+        header::IF_NONE_MATCH,
+        header::IF_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+        header::IF_RANGE,
+        header::RANGE,
+    ] {
+        headers.remove(name);
+    }
+    let key = key.to_string();
+    let trace_context = trace::current();
+    runtime.spawn(async move {
+        let _guard = guard;
+        let mut snapshot = snapshot;
+        snapshot.prepare_unconditional_get(headers.clone());
+        let proxy = snapshot.proxy();
+        let mut req = snapshot.as_req();
+        let refresh = forward_ready(
+            &app,
+            &mut req,
+            Method::GET,
+            false,
+            headers,
+            Bytes::new(),
+            true,
+            Some(key),
+            None,
+        );
+        // Фоновая задача не наследует task-local PROXY protocol клиентского
+        // соединения, а `$proxy_protocol_*` могут входить в параметры апстрима.
+        let refresh = async move {
+            match proxy {
+                Some(info) => crate::server::proxy_protocol::scope(info, refresh).await,
+                None => refresh.await,
+            }
+        };
+        let response = match trace_context {
+            Some(context) => trace::in_context(context, refresh).await,
+            None => refresh.await,
+        };
+        // store_buffered уже собрал тело; ошибки фона оставляют старую запись.
+        drop(response);
+    });
 }

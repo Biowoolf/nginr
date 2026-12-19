@@ -205,7 +205,6 @@ async fn loader_ignores_and_never_deletes_junk_temp_staging_short_deep_entries()
         format!(".{}.1234567890.tmp", "a".repeat(64)),
         format!(".{}.staging.tmp", "b".repeat(64)),
         "not-a-hash".to_string(),
-        cache_hash("keep-a").to_uppercase(),
     ] {
         let path = parent_a.join(name);
         tokio::fs::write(&path, b"junk that must stay")
@@ -213,6 +212,21 @@ async fn loader_ignores_and_never_deletes_junk_temp_staging_short_deep_entries()
             .unwrap();
         junk.push(path);
     }
+    // На регистронезависимой ФС имя в верхнем регистре — тот же файл, что
+    // валидная запись keep-a. Такой мусор кладём в чужой каталог: loader
+    // всё равно не должен его импортировать и не должен удалять.
+    let upper_name = cache_hash("keep-a").to_uppercase();
+    let upper_path = if cfg!(windows) {
+        let foreign = root.join("ff");
+        tokio::fs::create_dir_all(&foreign).await.unwrap();
+        foreign.join(&upper_name)
+    } else {
+        parent_a.join(&upper_name)
+    };
+    tokio::fs::write(&upper_path, b"junk that must stay")
+        .await
+        .unwrap();
+    junk.push(upper_path);
 
     // Каноническое имя, но файл короче 16-байтового заголовка.
     let short_key = "too-short";

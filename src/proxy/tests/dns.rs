@@ -2,10 +2,12 @@
 // `config::nginx_conf::tests`; these tests exercise runtime hostname
 // resolution through the async DNS core with a local fake DNS server.
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 
 const QTYPE_A: u16 = 1;
+const QTYPE_SRV: u16 = 33;
 
 fn ipv4(text: &str) -> Ipv4Addr {
     text.parse().expect("valid IPv4 test address")
@@ -904,6 +906,480 @@ async fn upstream_hostname_without_resolve_still_uses_startup_os_resolution() {
     assert!(response.contains("200") && response.contains("static-os"), "{response}");
     assert_eq!(dns.queries(), 0, "without resolve the upstream resolver is unused");
 
+    running.stop().await;
+    backend.stop().await;
+    dns.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// DNS-04: `upstream { server hostname service=... resolve; }`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct SrvAnswer {
+    priority: u16,
+    weight: u16,
+    port: u16,
+    target: String,
+}
+
+struct SrvDnsState {
+    srv: HashMap<String, Vec<SrvAnswer>>,
+    a: HashMap<String, Vec<Ipv4Addr>>,
+    ttl: u32,
+    nxdomain: bool,
+    queries: Vec<(String, u16)>,
+}
+
+struct SrvFakeDns {
+    addr: SocketAddr,
+    state: Arc<Mutex<SrvDnsState>>,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SrvFakeDns {
+    async fn start(ttl: u32) -> Self {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(SrvDnsState {
+            srv: HashMap::new(),
+            a: HashMap::new(),
+            ttl,
+            nxdomain: false,
+            queries: Vec::new(),
+        }));
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let received = tokio::select! {
+                    () = stop.cancelled() => break,
+                    result = socket.recv_from(&mut buffer) => result,
+                };
+                let Ok((len, peer)) = received else {
+                    break;
+                };
+                let reply = {
+                    let mut inner = task_state.lock().unwrap_or_else(|err| err.into_inner());
+                    if let Some((name, qtype)) = dns_question_name(&buffer[..len]) {
+                        inner.queries.push((name, qtype));
+                    }
+                    srv_dns_response(&buffer[..len], &inner)
+                };
+                if let Some(reply) = reply {
+                    let _ = socket.send_to(&reply, peer).await;
+                }
+            }
+        });
+        Self {
+            addr,
+            state,
+            shutdown,
+            task,
+        }
+    }
+
+    fn set_srv(&self, name: &str, records: Vec<SrvAnswer>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .srv
+            .insert(name.to_owned(), records);
+    }
+
+    fn set_a(&self, name: &str, addrs: &[&str]) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .a
+            .insert(name.to_owned(), addrs.iter().map(|text| ipv4(text)).collect());
+    }
+
+    fn set_nxdomain(&self, value: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .nxdomain = value;
+    }
+
+    fn queries(&self) -> Vec<(String, u16)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .queries
+            .clone()
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+fn dns_wire_name(name: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if !name.is_empty() {
+        for label in name.split('.') {
+            bytes.push(label.len() as u8);
+            bytes.extend_from_slice(label.as_bytes());
+        }
+    }
+    bytes.push(0);
+    bytes
+}
+
+fn dns_question_name(packet: &[u8]) -> Option<(String, u16)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut labels = Vec::new();
+    loop {
+        let len = usize::from(*packet.get(pos)?);
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            return None;
+        }
+        pos += 1;
+        let label = packet.get(pos..pos + len)?;
+        labels.push(std::str::from_utf8(label).ok()?.to_ascii_lowercase());
+        pos += len;
+    }
+    let qtype = u16::from_be_bytes([*packet.get(pos)?, *packet.get(pos + 1)?]);
+    Some((labels.join("."), qtype))
+}
+
+fn srv_dns_response(packet: &[u8], state: &SrvDnsState) -> Option<Vec<u8>> {
+    let (question_end, qtype) = dns_question(packet)?;
+    let (name, _) = dns_question_name(packet)?;
+    let mut response = Vec::with_capacity(160);
+    response.extend_from_slice(&packet[..2]);
+    let flags: u16 = if state.nxdomain { 0x8183 } else { 0x8180 };
+    response.extend_from_slice(&flags.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    let mut answers = Vec::new();
+    if !state.nxdomain {
+        if qtype == QTYPE_SRV {
+            if let Some(records) = state.srv.get(&name) {
+                for record in records {
+                    answers.push((QTYPE_SRV, {
+                        let mut rdata = Vec::new();
+                        rdata.extend_from_slice(&record.priority.to_be_bytes());
+                        rdata.extend_from_slice(&record.weight.to_be_bytes());
+                        rdata.extend_from_slice(&record.port.to_be_bytes());
+                        rdata.extend_from_slice(&dns_wire_name(&record.target));
+                        rdata
+                    }));
+                }
+            }
+        } else if qtype == QTYPE_A {
+            if let Some(addrs) = state.a.get(&name) {
+                for ip in addrs {
+                    answers.push((QTYPE_A, ip.octets().to_vec()));
+                }
+            }
+        }
+    }
+    response.extend_from_slice(&u16::try_from(answers.len()).ok()?.to_be_bytes());
+    response.extend_from_slice(&0u16.to_be_bytes());
+    response.extend_from_slice(&0u16.to_be_bytes());
+    response.extend_from_slice(packet.get(12..question_end)?);
+    for (rtype, rdata) in answers {
+        response.push(0xC0);
+        response.push(0x0C);
+        response.extend_from_slice(&rtype.to_be_bytes());
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&state.ttl.to_be_bytes());
+        response.extend_from_slice(&u16::try_from(rdata.len()).ok()?.to_be_bytes());
+        response.extend_from_slice(&rdata);
+    }
+    Some(response)
+}
+
+fn srv_answer(priority: u16, weight: u16, port: u16, target: &str) -> SrvAnswer {
+    SrvAnswer {
+        priority,
+        weight,
+        port,
+        target: target.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_srv_service_http_queries_rfc_name_and_dials_record_port() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = Backend::serve(listener, "srv-port").await;
+    let dns = SrvFakeDns::start(30).await;
+    dns.set_srv(
+        "_http._tcp.backend.test",
+        vec![srv_answer(1, 1, backend.addr.port(), "one.backend.test")],
+    );
+    dns.set_a("one.backend.test", &["127.0.0.1"]);
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server backend.test service=http resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+    let response = http_get(running.addr, "/").await;
+    assert!(
+        response.contains("200") && response.contains("srv-port"),
+        "SRV port must be dialled: {response}"
+    );
+    let queries = dns.queries();
+    assert!(
+        queries
+            .iter()
+            .any(|(name, qtype)| name == "_http._tcp.backend.test" && *qtype == QTYPE_SRV),
+        "service=http must query _http._tcp.backend.test: {queries:?}"
+    );
+    running.stop().await;
+    backend.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_srv_dotted_service_is_prefixed_to_hostname() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = Backend::serve(listener, "dotted").await;
+    let dns = SrvFakeDns::start(30).await;
+    dns.set_srv(
+        "server1.backend.example.test",
+        vec![srv_answer(1, 1, backend.addr.port(), "one.backend.test")],
+    );
+    dns.set_a("one.backend.test", &["127.0.0.1"]);
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server example.test service=server1.backend resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("200") && response.contains("dotted"), "{response}");
+    let queries = dns.queries();
+    assert!(
+        queries.iter().any(|(name, qtype)| {
+            name == "server1.backend.example.test" && *qtype == QTYPE_SRV
+        }),
+        "dotted service must be queried as service.host: {queries:?}"
+    );
+    running.stop().await;
+    backend.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_srv_min_priority_is_primary_and_worse_is_backup() {
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup = Backend::serve(backup_listener, "backup").await;
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    drop(primary_listener);
+    let dns = SrvFakeDns::start(30).await;
+    dns.set_srv(
+        "_http._tcp.prio.test",
+        vec![
+            srv_answer(1, 1, primary_port, "pri.prio.test"),
+            srv_answer(10, 1, backup.addr.port(), "bak.prio.test"),
+        ],
+    );
+    dns.set_a("pri.prio.test", &["127.0.0.1"]);
+    dns.set_a("bak.prio.test", &["127.0.0.1"]);
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server prio.test service=http resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let (running, proxy, _metrics) = Running::boot_watched(&config).await;
+    let response = http_get(running.addr, "/").await;
+    assert!(
+        response.contains("200") && response.contains("backup"),
+        "failed primary SRV address must fall through to backup priority: {response}"
+    );
+    match &proxy.target {
+        Target::Group(group) => {
+            let live = group.live_addrs();
+            assert_eq!(live.len(), 2, "{live:?}");
+            assert_eq!(live[0].port(), primary_port);
+            assert_eq!(live[1], backup.addr);
+        }
+        other => panic!("expected upstream group, got {other:?}"),
+    }
+    running.stop().await;
+    backup.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_srv_configured_backup_ignores_worse_priority() {
+    let kept_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ignored_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kept = Backend::serve(kept_listener, "kept").await;
+    let ignored = Backend::serve(ignored_listener, "ignored").await;
+    let dns = SrvFakeDns::start(30).await;
+    dns.set_srv(
+        "_http._tcp.onlybest.test",
+        vec![
+            srv_answer(1, 1, kept.addr.port(), "best.onlybest.test"),
+            srv_answer(20, 1, ignored.addr.port(), "worse.onlybest.test"),
+        ],
+    );
+    dns.set_a("best.onlybest.test", &["127.0.0.1"]);
+    dns.set_a("worse.onlybest.test", &["127.0.0.1"]);
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server onlybest.test service=http resolve backup; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let (running, proxy, _metrics) = Running::boot_watched(&config).await;
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("200") && response.contains("kept"), "{response}");
+    match &proxy.target {
+        Target::Group(group) => {
+            assert_eq!(group.live_addrs(), vec![kept.addr]);
+        }
+        other => panic!("expected upstream group, got {other:?}"),
+    }
+    running.stop().await;
+    kept.stop().await;
+    ignored.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_srv_default_weight_uses_record_weight() {
+    let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let one = Backend::serve(first_listener, "w1").await;
+    let two = Backend::serve(second_listener, "w3").await;
+    let dns = SrvFakeDns::start(30).await;
+    dns.set_srv(
+        "_http._tcp.weight.test",
+        vec![
+            srv_answer(1, 1, one.addr.port(), "one.weight.test"),
+            srv_answer(1, 3, two.addr.port(), "two.weight.test"),
+        ],
+    );
+    dns.set_a("one.weight.test", &["127.0.0.1"]);
+    dns.set_a("two.weight.test", &["127.0.0.1"]);
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server weight.test service=http resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+    let mut one_hits = 0;
+    let mut two_hits = 0;
+    for _ in 0..8 {
+        let response = http_get(running.addr, "/").await;
+        assert!(response.contains("200"), "{response}");
+        if response.contains("w1") {
+            one_hits += 1;
+        } else if response.contains("w3") {
+            two_hits += 1;
+        } else {
+            panic!("unexpected body: {response}");
+        }
+    }
+    assert_eq!((one_hits, two_hits), (2, 6), "default weight 1 uses SRV weights");
+    running.stop().await;
+    one.stop().await;
+    two.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_srv_configured_weight_overrides_record_weight() {
+    let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let one = Backend::serve(first_listener, "w1").await;
+    let two = Backend::serve(second_listener, "w3").await;
+    let dns = SrvFakeDns::start(30).await;
+    dns.set_srv(
+        "_http._tcp.override.test",
+        vec![
+            srv_answer(1, 1, one.addr.port(), "one.override.test"),
+            srv_answer(1, 9, two.addr.port(), "two.override.test"),
+        ],
+    );
+    dns.set_a("one.override.test", &["127.0.0.1"]);
+    dns.set_a("two.override.test", &["127.0.0.1"]);
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; server override.test service=http resolve weight=3; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+    let mut one_hits = 0;
+    let mut two_hits = 0;
+    for _ in 0..8 {
+        let response = http_get(running.addr, "/").await;
+        assert!(response.contains("200"), "{response}");
+        if response.contains("w1") {
+            one_hits += 1;
+        } else if response.contains("w3") {
+            two_hits += 1;
+        } else {
+            panic!("unexpected body: {response}");
+        }
+    }
+    assert_eq!(
+        (one_hits, two_hits),
+        (4, 4),
+        "configured weight 3 overrides SRV weight"
+    );
+    running.stop().await;
+    one.stop().await;
+    two.stop().await;
+    dns.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_srv_keeps_last_known_addresses_on_refresh_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = Backend::serve(listener, "kept-srv").await;
+    let dns = SrvFakeDns::start(1).await;
+    dns.set_srv(
+        "_http._tcp.keep.test",
+        vec![srv_answer(1, 1, backend.addr.port(), "one.keep.test")],
+    );
+    dns.set_a("one.keep.test", &["127.0.0.1"]);
+    let config = conf(
+        &format!(
+            "upstream backends {{ resolver 127.0.0.1:{} ipv6=off; resolver_timeout 200ms; server keep.test service=http resolve; }}",
+            dns.addr.port()
+        ),
+        "proxy_pass http://backends;",
+    );
+    let running = Running::boot(&config).await;
+    let response = http_get(running.addr, "/").await;
+    assert!(response.contains("200") && response.contains("kept-srv"), "{response}");
+
+    dns.set_nxdomain(true);
+    sleep(Duration::from_millis(1300)).await;
+    let stale = http_get(running.addr, "/").await;
+    assert!(
+        stale.contains("200") && stale.contains("kept-srv"),
+        "last-known SRV addresses survive a later failed refresh: {stale}"
+    );
     running.stop().await;
     backend.stop().await;
     dns.stop().await;

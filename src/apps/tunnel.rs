@@ -32,9 +32,13 @@ pub(crate) async fn connect(
     // now honours `proxy_bind` and `proxy_socket_keepalive` through the shared
     // upstream transport. A bind/peer family mismatch is a per-attempt connect
     // error here (502); the tunnel historically does not retry another address.
+    let bind = match proxy.connect_bind() {
+        Ok(bind) => bind,
+        Err(()) => return text_response(StatusCode::BAD_GATEWAY),
+    };
     let upstream = match timeout(
         proxy.connect_timeout,
-        connect_upstream(addr, proxy.bind, proxy.socket_keepalive),
+        connect_upstream(addr, bind, proxy.socket_keepalive),
     )
     .await
     {

@@ -1,6 +1,17 @@
 # COMPAT-01 directive coverage inventory for accepted fixtures.
 # One row per directive spelling expected in an accepted fixture (blocks and include included).
 # `include` files are followed by the test; see README.md before editing.
+fastcgi-cache	events
+fastcgi-cache	fastcgi_cache
+fastcgi-cache	fastcgi_cache_path
+fastcgi-cache	fastcgi_cache_valid
+fastcgi-cache	fastcgi_pass
+fastcgi-cache	http
+fastcgi-cache	listen
+fastcgi-cache	location
+fastcgi-cache	root
+fastcgi-cache	server
+fastcgi-cache	worker_connections
 fastcgi-php	access_log
 fastcgi-php	client_max_body_size
 fastcgi-php	default_type
@@ -153,6 +164,19 @@ stream-tcp	ssl_preread
 stream-tcp	stream
 stream-tcp	upstream
 stream-tcp	worker_connections
+tls-stapling	events
+tls-stapling	http
+tls-stapling	listen
+tls-stapling	location
+tls-stapling	return
+tls-stapling	root
+tls-stapling	server
+tls-stapling	server_name
+tls-stapling	ssl_certificate
+tls-stapling	ssl_certificate_key
+tls-stapling	ssl_stapling
+tls-stapling	ssl_stapling_file
+tls-stapling	worker_connections
 tls-https	add_header
 tls-https	default_type
 tls-https	events

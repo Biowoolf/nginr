@@ -55,7 +55,9 @@ async fn scgi_uwsgi_buffering_on_rejects_oversized_body_without_failover() {
                 "upstream u {{ server {}; server {}; }}",
                 first.addr, second.addr
             ),
-            &format!("{pass} u;\n{family}_buffering on;\n{family}_next_upstream error;"),
+            &format!(
+                "{pass} u;\n{family}_buffering on;\n{family}_max_temp_file_size 0;\n{family}_next_upstream error;"
+            ),
         ))
         .await;
         let response = ask(running.addr, &get("/app")).await;

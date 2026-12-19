@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{self, Access};
 use crate::config::AccessLogSink;
-use crate::proxy::Group;
+use crate::proxy::{Group, ProxyBind, ProxyBindSpec};
 use crate::trace::{self, SpanKind};
 
 mod preread;
@@ -36,7 +36,7 @@ pub use self::reply::*;
 use self::route::*;
 pub use self::tcp::*;
 pub use self::udp::*;
-pub use self::variables::{StreamSet, StreamVarsCatalog};
+pub use self::variables::{StreamSet, StreamVars, StreamVarsCatalog};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindAddr {
@@ -78,10 +78,12 @@ pub struct Virt {
     pub session_timeout: Duration,
     pub protocol_timeout: Duration,
     pub next_upstream: bool,
-    /// Static local source address for upstream TCP/UDP sockets
-    /// (`proxy_bind`). `None` lets the OS choose the source address, exactly
-    /// like an absent directive or explicit `off`.
-    pub bind: Option<crate::proxy::ProxyBind>,
+    /// Local source address for upstream TCP/UDP sockets (`proxy_bind`).
+    /// `None` lets the OS choose the source address, exactly like an absent
+    /// directive or explicit `off`. A variable template is expanded with
+    /// session variables on each new upstream attempt, then parsed as a
+    /// literal address.
+    pub bind: Option<ProxyBindSpec>,
     /// `proxy_socket_keepalive on` (default off): SO_KEEPALIVE on new TCP
     /// upstream sockets.
     pub socket_keepalive: bool,
@@ -317,4 +319,18 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
     }
     let (result, _, _) = futures_util::future::select_all(waits).await;
     result
+}
+
+/// Expand `proxy_bind` with session variables and parse the result as a
+/// literal address. `None` is `off` or an absent directive.
+pub(super) fn resolve_stream_bind(
+    bind: Option<&ProxyBindSpec>,
+    variables: &mut StreamVars,
+) -> Result<Option<ProxyBind>, ()> {
+    match bind {
+        None => Ok(None),
+        Some(spec) => spec
+            .resolve_with(|template| variables.expand(template))
+            .map(Some),
+    }
 }

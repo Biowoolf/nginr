@@ -203,7 +203,7 @@ impl Drop for CacheLockGuard {
 }
 
 /// Верхняя граница одновременных фоновых обновлений: на зону и глобально.
-pub(super) const CACHE_REFRESH_MAX: usize = 32;
+pub(crate) const CACHE_REFRESH_MAX: usize = 32;
 
 /// Глобальный счётчик активных фоновых обновлений всех зон. Задача-обновление
 /// обязана держать `CacheRefreshGuard`: его Drop уменьшает счётчик, даже
@@ -212,7 +212,7 @@ static CACHE_REFRESH_ACTIVE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// RAII-запись о фоновом обновлении ключа.
-pub(super) struct CacheRefreshGuard {
+pub(crate) struct CacheRefreshGuard {
     pub(super) zone: Arc<CacheZone>,
     pub(super) hash: String,
 }
@@ -231,7 +231,7 @@ impl Drop for CacheRefreshGuard {
 /// ключ уже обновляется, или если исчерпан лимит зоны/глобальный лимит:
 /// вызывающий в этом случае не создаёт задачу (никакой очереди ожидания,
 /// которая могла бы расти безгранично).
-pub(super) fn acquire_cache_refresh(zone: &Arc<CacheZone>, key: &str) -> Option<CacheRefreshGuard> {
+pub(crate) fn acquire_cache_refresh(zone: &Arc<CacheZone>, key: &str) -> Option<CacheRefreshGuard> {
     let hash = cache_hash(key);
     {
         let state = lock(&zone.state);
@@ -457,6 +457,12 @@ impl CacheZone {
         &self.name
     }
 
+    /// Каталог зоны. Нужен, чтобы `fastcgi_cache_path` мог разделить уже
+    /// открытую `proxy_cache_path` зону при совпадении пути и `keys_zone`.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Включить/выключить temp-каталог для записи (`use_temp_path` из
     /// `proxy_cache_path`). Вызывается парсером до начала работы сервера.
     pub(crate) fn set_use_temp_path(&self, on: bool) {
@@ -558,6 +564,12 @@ impl CacheZone {
         derived.clamp(64, 65_536)
     }
 
+    /// FastCGI и другие потребители вне модуля proxy считают тот же
+    /// per-key порог `*_cache_min_uses`, не меняя алгоритм счётчика.
+    pub(crate) fn note_min_use(&self, key: &str) -> u64 {
+        self.note_use(key)
+    }
+
     /// Увеличить счётчик использований ключа и вернуть его новое значение.
     /// При переполнении таблицы вытесняется самая давно использованная
     /// запись. Вызывается под тем же мьютексом, что и состояние кэша.
@@ -594,7 +606,7 @@ impl CacheZone {
     }
 
     /// Идёт ли сейчас фоновое обновление этого ключа.
-    pub(super) fn is_refreshing(&self, key: &str) -> bool {
+    pub(crate) fn is_refreshing(&self, key: &str) -> bool {
         let hash = cache_hash(key);
         lock(&self.state).refreshing.contains(&hash)
     }
@@ -952,6 +964,95 @@ pub(super) async fn lookup_cache_counted(
     (found, uses)
 }
 
+/// Запись кэша, отданная наружу модуля proxy без внутренних типов `Found`.
+pub(crate) struct CachedHit {
+    pub(crate) fresh: bool,
+    pub(crate) status: u16,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Bytes,
+    pub(crate) body_len: u64,
+}
+
+/// Непрозрачный владелец cold-miss lock для потребителей вне модуля proxy.
+pub(crate) struct CacheFillLock {
+    _guard: CacheLockGuard,
+}
+
+/// Итог ожидания общего cache-lock без внутренних `Found`/`LockWait`.
+pub(crate) enum CacheLockWait {
+    /// Пока ждали, появилась свежая запись.
+    Hit(CachedHit),
+    /// Этот запрос стал заполняющим.
+    Holder(CacheFillLock),
+    /// `lock_timeout` истёк при живом чужом lock: идти в backend без записи.
+    Timeout,
+    /// Просроченная запись: lock этого среза не применяется.
+    Stale,
+}
+
+async fn found_to_cached_hit(found: Found) -> Option<CachedHit> {
+    let body = match found.body {
+        FoundBody::Bytes(bytes) => bytes,
+        FoundBody::File(mut reader) => {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await.ok()?;
+            Bytes::from(buf)
+        }
+    };
+    Some(CachedHit {
+        fresh: found.fresh,
+        status: found.status,
+        headers: found.headers,
+        body,
+        body_len: found.body_len,
+    })
+}
+
+/// Ожидание общего cache-lock после холодного промаха. Возвращает HIT,
+/// владение заполнением или timeout без внутренних типов proxy.
+pub(crate) async fn wait_cache_lock(
+    zone: &Arc<CacheZone>,
+    key: &str,
+    want_body: bool,
+    age: Duration,
+    timeout: Duration,
+) -> CacheLockWait {
+    match wait_for_cache_lock(zone, key, want_body, age, timeout).await {
+        LockWait::Hit(found) => match found_to_cached_hit(found).await {
+            Some(hit) => CacheLockWait::Hit(hit),
+            None => CacheLockWait::Timeout,
+        },
+        LockWait::Expired(_, guard) => {
+            drop(guard);
+            CacheLockWait::Stale
+        }
+        LockWait::Holder(guard) => CacheLockWait::Holder(CacheFillLock { _guard: guard }),
+        LockWait::Timeout => CacheLockWait::Timeout,
+    }
+}
+
+/// Собрать HTTP-ответ из [`CachedHit`]. HEAD отдаёт пустое тело, как proxy.
+pub(crate) fn hit_response(hit: CachedHit, method: &Method) -> Response<RespBody> {
+    let body = if method == Method::HEAD {
+        empty_body()
+    } else {
+        full_bytes(hit.body)
+    };
+    cache_response(hit.status, hit.headers, body, hit.body_len)
+}
+
+/// Срок хранения по правилам `*_cache_valid`. Без подходящего правила — `None`.
+pub(crate) fn valid_ttl(rules: &[CacheTime], status: u16) -> Option<Duration> {
+    if let Some(rule) = rules.iter().rev().find(|rule| rule.codes.contains(&status)) {
+        return Some(rule.time);
+    }
+    rules
+        .iter()
+        .rev()
+        .find(|rule| rule.any)
+        .map(|rule| rule.time)
+}
+
 pub(super) fn response_from_cache(found: Found, method: &Method) -> Response<RespBody> {
     let Found {
         fresh: _,
@@ -996,7 +1097,7 @@ pub(super) fn cache_response(
 /// заголовки и Range убираются: иначе `304` мог бы быть ответом на чужой
 /// `If-None-Match`. Если передан `cached` (revalidate просроченной записи),
 /// вместо них подставляются ETag и Last-Modified самой записи.
-pub(super) fn cache_upstream_headers(base: &HeaderMap, cached: Option<&HeaderMap>) -> HeaderMap {
+pub(crate) fn cache_upstream_headers(base: &HeaderMap, cached: Option<&HeaderMap>) -> HeaderMap {
     let mut headers = base.clone();
     for name in [
         header::IF_MODIFIED_SINCE,
@@ -1176,7 +1277,7 @@ pub(super) fn cache_plan(
 }
 
 /// `X-Accel-Buffering: no|yes` (регистр не важен), если поле не игнорируется.
-pub(super) fn accel_buffering_override(headers: &HeaderMap, ignore: u32) -> Option<bool> {
+pub(crate) fn accel_buffering_override(headers: &HeaderMap, ignore: u32) -> Option<bool> {
     if ignore & IGNORE_X_ACCEL_BUFFERING != 0 {
         return None;
     }
@@ -1217,7 +1318,7 @@ pub(super) fn fresh_for(proxy: &Proxy, status: u16) -> Option<Duration> {
 /// Заголовки кэшируемости ответа как в `ngx_http_upstream_process_headers`:
 /// `Err(())` — ответ не кэшируется, `Ok(Some(ttl))` — явный TTL из заголовка,
 /// `Ok(None)` — заголовки TTL не задают (действует `proxy_cache_valid`).
-fn header_cache_ttl(headers: &HeaderMap, ignore: u32) -> Result<Option<Duration>, ()> {
+pub(crate) fn header_cache_ttl(headers: &HeaderMap, ignore: u32) -> Result<Option<Duration>, ()> {
     if ignore & IGNORE_SET_COOKIE == 0 && headers.contains_key(header::SET_COOKIE) {
         return Err(());
     }
@@ -2712,6 +2813,14 @@ impl CacheZone {
         found
     }
 
+    /// Свежая или просроченная запись для потребителей вне модуля proxy
+    /// (FastCGI-кэш). Тело файла собирается в память: приложения кэшируют
+    /// только буферизованный ответ.
+    pub(crate) async fn lookup_hit(&self, key: &str, want_body: bool) -> Option<CachedHit> {
+        let found = self.lookup(key, want_body).await?;
+        found_to_cached_hit(found).await
+    }
+
     pub(super) async fn lookup_inner(&self, key: &str, want_body: bool) -> Option<Found> {
         let path = self.file_path(&cache_hash(key))?;
         if let Some(found) = self.lookup_hot(&path, want_body) {
@@ -2829,6 +2938,23 @@ impl CacheZone {
     #[allow(dead_code)]
     pub(super) async fn store_encoded(self: &Arc<Self>, key: &str, entry: Bytes) {
         let _ = self.store_encoded_result(key, entry).await;
+    }
+
+    /// Сохранить статус, заголовки и тело в том же формате, что и proxy-кэш.
+    pub(crate) async fn store_hit(
+        self: &Arc<Self>,
+        key: &str,
+        status: u16,
+        headers: &HeaderMap,
+        body: &[u8],
+        ttl: Duration,
+    ) {
+        let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let fresh_until = now_ms().saturating_add(millis);
+        let Some(entry) = encode_entry(status, fresh_until, headers, body) else {
+            return;
+        };
+        self.store_encoded(key, Bytes::from(entry)).await;
     }
 
     pub(super) async fn store_encoded_result(

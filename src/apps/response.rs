@@ -16,18 +16,75 @@ use crate::http::RespBody;
 
 use super::observe::{AppOutcome, AttemptTrace, ResponseTrace};
 use super::pool::Pooled;
-use super::transport::{read_failure, Fail, ReadFailure, Stream, MAX_HEADER, MAX_REPLY};
+use super::temp::{ReplyStore, SpillCfg};
+use super::transport::{read_failure, Fail, ReadFailure, Stream};
 
+pub(super) enum HttpBuffered {
+    Full(Vec<u8>, Vec<u8>),
+    Busy(HttpBusy),
+    /// Header accepted and this reply streams (`buffering off` or
+    /// `X-Accel-Buffering: no`).
+    Stream {
+        head: Vec<u8>,
+        first: Vec<u8>,
+        content_length: Option<usize>,
+        raw: HeaderMap,
+    },
+}
+
+pub(super) struct HttpBusy {
+    pub head: Vec<u8>,
+    pub store: ReplyStore,
+    pub need: usize,
+}
+
+pub(super) fn empty_body_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::RESET_CONTENT
+    )
+}
+
+/// Effective buffering for this reply. `X-Accel-Buffering` is read from the
+/// raw upstream header (hide may drop `X-Accel-*`). HEAD and 204/304/205 keep
+/// the configured complete/drain path. `*_intercept_errors on` keeps a
+/// configured buffered path so `error_page` can replace the body.
+pub(super) fn effective_response_buffering(
+    configured: bool,
+    intercept_errors: bool,
+    ignore_headers: u32,
+    raw: &HeaderMap,
+    status: StatusCode,
+    head_only: bool,
+) -> bool {
+    if head_only || empty_body_status(status) {
+        return configured;
+    }
+    let buffering =
+        crate::proxy::accel_buffering_override(raw, ignore_headers).unwrap_or(configured);
+    if !buffering && intercept_errors && configured {
+        return true;
+    }
+    buffering
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn read_http(
     stream: &mut Stream,
     deadline: Instant,
     hide: &[String],
     trace: &mut ResponseTrace,
-) -> Result<(Vec<u8>, Vec<u8>), (ReadFailure, bool)> {
+    max_header: usize,
+    spill: SpillCfg,
+    ignore_headers: u32,
+    configured_buffering: bool,
+    intercept_errors: bool,
+    head_only: bool,
+) -> Result<HttpBuffered, (ReadFailure, bool)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let (head_end, body_at) = loop {
-        if buf.len() > MAX_HEADER {
+        if buf.len() > max_header {
             return Err((ReadFailure::protocol(), true));
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -46,13 +103,7 @@ pub(super) async fn read_http(
             break split;
         }
     };
-    let head = buf[..head_end].to_vec();
-    let mut body = buf[body_at..].to_vec();
-    // A syntactically malformed HTTP header block is nginx's
-    // NGX_HTTP_UPSTREAM_INVALID_HEADER (`invalid_header`), not a generic I/O
-    // error: detect it before the Content-Length requirement below so the
-    // response can still be retried on the next upstream when configured.
-    if parse_response_head(&head, &[]).is_err() {
+    if head_end > max_header {
         return Err((
             ReadFailure {
                 fail: Fail::InvalidHeader,
@@ -61,12 +112,21 @@ pub(super) async fn read_http(
             false,
         ));
     }
-    let Some(need) = content_length_header(&head) else {
-        return Err((ReadFailure::protocol(), true));
+    let head = buf[..head_end].to_vec();
+    let mut body = buf[body_at..].to_vec();
+    // A syntactically malformed HTTP header block is nginx's
+    // NGX_HTTP_UPSTREAM_INVALID_HEADER (`invalid_header`), not a generic I/O
+    // error: detect it before the Content-Length requirement below so the
+    // response can still be retried on the next upstream when configured.
+    let Ok((parsed_status, raw)) = parse_response_head(&head, &[]) else {
+        return Err((
+            ReadFailure {
+                fail: Fail::InvalidHeader,
+                kind: "protocol",
+            },
+            false,
+        ));
     };
-    if need > MAX_REPLY {
-        return Err((ReadFailure::protocol(), true));
-    }
     let status = if trace.is_recording() {
         parse_response_head(&head, hide)
             .ok()
@@ -74,26 +134,282 @@ pub(super) async fn read_http(
     } else {
         None
     };
-    trace.headers_ready(status, body_at);
-    while body.len() < need {
+    trace.headers_ready(status.or(Some(parsed_status)), body_at);
+    if !effective_response_buffering(
+        configured_buffering,
+        intercept_errors,
+        ignore_headers,
+        &raw,
+        parsed_status,
+        head_only,
+    ) {
+        let content_length = content_length_header(&head);
+        if let Some(need) = content_length {
+            if body.len() > need {
+                body.truncate(need);
+            }
+        }
+        return Ok(HttpBuffered::Stream {
+            head,
+            first: body,
+            content_length,
+            raw,
+        });
+    }
+    buffer_http_body(
+        stream,
+        deadline,
+        trace,
+        head,
+        body,
+        parsed_status,
+        spill,
+        !intercept_errors && !head_only,
+    )
+    .await
+}
+
+/// Finish a buffered SCGI/uWSGI body after the header was accepted.
+/// Content-Length is required except 204/304/205. Busy send and temp spill
+/// match `*_buffering on`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn buffer_http_body(
+    stream: &mut Stream,
+    deadline: Instant,
+    trace: &mut ResponseTrace,
+    head: Vec<u8>,
+    mut body: Vec<u8>,
+    parsed_status: StatusCode,
+    spill: SpillCfg,
+    allow_early: bool,
+) -> Result<HttpBuffered, (ReadFailure, bool)> {
+    let mut tmp = [0u8; 4096];
+    // 204/304/205 не несут тела: Content-Length может отсутствовать.
+    // Остальные буферизованные ответы SCGI/uWSGI по-прежнему требуют длину.
+    let need = match content_length_header(&head) {
+        Some(need) => need,
+        None if empty_body_status(parsed_status) => 0,
+        None => return Err((ReadFailure::protocol(), true)),
+    };
+    if spill.rejects_known_length(need) {
+        return Err((ReadFailure::protocol(), true));
+    }
+    let early = allow_early && !empty_body_status(parsed_status);
+    if need <= spill.memory {
+        while body.len() < need {
+            if early && spill.should_start_send(body.len(), false) {
+                let mut store = ReplyStore::new(spill.clone());
+                if store.push(&body, body.len()).await.is_err() {
+                    return Err((ReadFailure::protocol(), true));
+                }
+                return Ok(HttpBuffered::Busy(HttpBusy { head, store, need }));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err((read_failure(Fail::Timeout), true));
+            }
+            match timeout(left, stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => return Err((read_failure(Fail::Error), true)),
+                Ok(Ok(n)) => body.extend_from_slice(&tmp[..n]),
+                Ok(Err(_)) => return Err((read_failure(Fail::Error), true)),
+                Err(_) => return Err((read_failure(Fail::Timeout), true)),
+            }
+        }
+        body.truncate(need);
+        trace.body_ready(body.len());
+        return Ok(HttpBuffered::Full(head, body));
+    }
+    let mut store = ReplyStore::new(spill.clone());
+    let first = body.len().min(need);
+    if store.push(&body[..first], first).await.is_err() {
+        return Err((ReadFailure::protocol(), true));
+    }
+    if early && store.len() < need && spill.should_start_send(store.len(), false) {
+        return Ok(HttpBuffered::Busy(HttpBusy { head, store, need }));
+    }
+    while store.len() < need {
+        if early && spill.should_start_send(store.len(), false) {
+            return Ok(HttpBuffered::Busy(HttpBusy { head, store, need }));
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err((read_failure(Fail::Timeout), true));
         }
         match timeout(left, stream.read(&mut tmp)).await {
             Ok(Ok(0)) => return Err((read_failure(Fail::Error), true)),
-            Ok(Ok(n)) => body.extend_from_slice(&tmp[..n]),
+            Ok(Ok(n)) => {
+                let take = n.min(need.saturating_sub(store.len()));
+                let next = store.len().saturating_add(take);
+                if store.push(&tmp[..take], next).await.is_err() {
+                    return Err((ReadFailure::protocol(), true));
+                }
+            }
             Ok(Err(_)) => return Err((read_failure(Fail::Error), true)),
             Err(_) => return Err((read_failure(Fail::Timeout), true)),
         }
     }
-    body.truncate(need);
+    let body = store
+        .finish()
+        .await
+        .map_err(|_| (ReadFailure::protocol(), true))?;
     trace.body_ready(body.len());
-    Ok((head, body))
+    Ok(HttpBuffered::Full(head, body))
+}
+
+/// Continue an SCGI/uWSGI buffered reply after busy send has started.
+/// Memory/temp limits stay in force. After client bytes have gone out, a
+/// later overflow or read error ends the body instead of inventing a second
+/// status.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn continue_http_busy(
+    mut conn: super::pool::Pooled,
+    mut busy: HttpBusy,
+    deadline: Instant,
+    tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    response_trace: ResponseTrace,
+    mut attempt: super::observe::AttemptTrace,
+    status: StatusCode,
+    cache: Option<super::cache::BusyCacheHandle>,
+) {
+    let mut sent = false;
+    let mut client_gone = false;
+    let mut total = 0usize;
+    let mut held = None;
+    let hold_last = cache.is_some();
+    if let Err(outcome) = async {
+        let prefix = busy
+            .store
+            .copy_all()
+            .await
+            .map_err(|_| AppOutcome::Error("protocol"))?;
+        send_busy_chunk(
+            &tx,
+            prefix,
+            &mut total,
+            &mut sent,
+            &mut client_gone,
+            hold_last,
+            &mut held,
+        )
+        .await;
+        let mut tmp = [0u8; 8192];
+        while busy.store.len() < busy.need {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(AppOutcome::Timeout("timeout"));
+            }
+            match timeout(left, conn.stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => return Err(AppOutcome::Error("io")),
+                Ok(Ok(n)) => {
+                    let take = n.min(busy.need.saturating_sub(busy.store.len()));
+                    let next = busy.store.len().saturating_add(take);
+                    if busy.store.push(&tmp[..take], next).await.is_err() {
+                        return Err(AppOutcome::Error("protocol"));
+                    }
+                    if !client_gone {
+                        send_busy_chunk(
+                            &tx,
+                            tmp[..take].to_vec(),
+                            &mut total,
+                            &mut sent,
+                            &mut client_gone,
+                            hold_last,
+                            &mut held,
+                        )
+                        .await;
+                    } else {
+                        total = total.saturating_add(take);
+                    }
+                }
+                Ok(Err(_)) => return Err(AppOutcome::Error("io")),
+                Err(_) => return Err(AppOutcome::Timeout("timeout")),
+            }
+        }
+        Ok(())
+    }
+    .await
+    {
+        if let Some(cache) = cache {
+            cache.finish(None).await;
+        }
+        if sent && !client_gone {
+            let _ = tx
+                .send(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upstream response failed",
+                )))
+                .await;
+        }
+        attempt.record_response(status, total);
+        response_trace.finish(outcome, Some(status), Some(total));
+        attempt.finish(outcome);
+        drop(conn);
+        return;
+    }
+    let body = busy.store.finish().await.ok();
+    if let Some(cache) = cache {
+        cache.finish(body.as_deref()).await;
+    }
+    if let Some(byte) = held.take() {
+        if !client_gone {
+            send_busy_chunk(
+                &tx,
+                vec![byte],
+                &mut total,
+                &mut sent,
+                &mut client_gone,
+                false,
+                &mut held,
+            )
+            .await;
+        } else {
+            total = total.saturating_add(1);
+        }
+    }
+    attempt.record_response(status, total);
+    response_trace.finish(AppOutcome::Complete, Some(status), Some(total));
+    attempt.finish(AppOutcome::Complete);
+    drop(conn);
+}
+
+async fn send_busy_chunk(
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    mut bytes: Vec<u8>,
+    total: &mut usize,
+    sent: &mut bool,
+    client_gone: &mut bool,
+    hold_last: bool,
+    held: &mut Option<u8>,
+) {
+    if hold_last {
+        if let Some(prev) = held.take() {
+            let mut out = Vec::with_capacity(bytes.len().saturating_add(1));
+            out.push(prev);
+            if let Some((last, rest)) = bytes.split_last() {
+                out.extend_from_slice(rest);
+                *held = Some(*last);
+            } else {
+                *held = Some(prev);
+                return;
+            }
+            bytes = out;
+        } else if let Some((last, rest)) = bytes.split_last() {
+            *held = Some(*last);
+            bytes = rest.to_vec();
+        }
+    }
+    if bytes.is_empty() {
+        return;
+    }
+    *total = total.saturating_add(bytes.len());
+    *sent = true;
+    if tx.send(Ok(Bytes::from(bytes))).await.is_err() {
+        *client_gone = true;
+    }
 }
 
 /// Заголовок HTTP-ответа SCGI/uWSGI без требования Content-Length и без
-/// предела `MAX_REPLY`. Уже прочитанный кусок тела после разделителя
+/// предела buffered body cap. Уже прочитанный кусок тела после разделителя
 /// возвращается как есть. Если Content-Length есть и этот кусок длиннее
 /// него, заголовок считается битым (`invalid_header`, повтор возможен).
 pub(super) async fn read_http_head(
@@ -101,11 +417,12 @@ pub(super) async fn read_http_head(
     deadline: Instant,
     hide: &[String],
     trace: &mut ResponseTrace,
+    max_header: usize,
 ) -> Result<(Vec<u8>, Vec<u8>, Option<usize>), (ReadFailure, bool)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let (head_end, body_at) = loop {
-        if buf.len() > MAX_HEADER {
+        if buf.len() > max_header {
             return Err((ReadFailure::protocol(), true));
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -124,6 +441,15 @@ pub(super) async fn read_http_head(
             break split;
         }
     };
+    if head_end > max_header {
+        return Err((
+            ReadFailure {
+                fail: Fail::InvalidHeader,
+                kind: "protocol",
+            },
+            false,
+        ));
+    }
     let head = buf[..head_end].to_vec();
     let body = buf[body_at..].to_vec();
     if parse_response_head(&head, &[]).is_err() {
@@ -360,7 +686,7 @@ async fn read_body_chunk(
     }
 }
 
-fn content_length_header(head: &[u8]) -> Option<usize> {
+pub(super) fn content_length_header(head: &[u8]) -> Option<usize> {
     let text = String::from_utf8_lossy(head);
     let value = header_value(&text, "content-length")?;
     value.parse().ok()
@@ -372,6 +698,20 @@ pub(super) fn find_split(buf: &[u8]) -> Option<(usize, usize)> {
     buf.windows(2)
         .position(|part| part == b"\n\n")
         .map(|pos| (pos, pos + 2))
+}
+
+/// Original CGI/HTTP response headers before `*_hide_header`. Cacheability
+/// (`X-Accel-Expires`, Set-Cookie, Vary, …) uses this map even if a later
+/// hide removes the field from the client response.
+#[derive(Clone)]
+pub(super) struct UpstreamHeaders(pub HeaderMap);
+
+pub(super) fn attach_upstream_headers(
+    mut response: Response<RespBody>,
+    headers: HeaderMap,
+) -> Response<RespBody> {
+    response.extensions_mut().insert(UpstreamHeaders(headers));
+    response
 }
 
 pub(super) fn parse_response_head(
@@ -483,4 +823,20 @@ pub(super) fn stream_response(
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+/// Busy send with a length already known from the upstream header keeps
+/// `Content-Length`. Unknown length stays chunked, matching buffering off.
+pub(super) fn busy_stream_response(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    body: RespBody,
+    content_length: Option<usize>,
+) -> Response<RespBody> {
+    if let Some(len) = content_length {
+        if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, value);
+        }
+    }
+    stream_response(status, headers, body)
 }

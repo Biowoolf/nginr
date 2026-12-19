@@ -49,29 +49,47 @@ impl HostTarget {
     }
 }
 
-/// One `server hostname:port ... resolve` slot from an upstream block.
+/// One resolved address of a `resolve` slot. Non-SRV slots share the
+/// configured port, weight and backup flag. SRV slots carry the record port,
+/// the effective weight and whether this address is a backup (worse SRV
+/// priority, or the configured server is already `backup`).
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedAddr {
+    pub(crate) addr: SocketAddr,
+    pub(crate) weight: u32,
+    pub(crate) backup: bool,
+    current_weight: i32,
+}
+
+/// One `server hostname ... resolve` slot from an upstream block.
 ///
-/// The configured slot (weight, passive-health settings, backup/down, route)
-/// never changes; only [`DynamicState::addrs`] is replaced when the async DNS
-/// core returns a new address set. The core owns the DNS TTL cache,
-/// negative caching and single-flight coalescing, so callers may refresh on
-/// every request: an unexpired record is a cheap cached lookup and concurrent
-/// refreshes after TTL expiry share one network query.
+/// The configured slot (passive-health settings, down, route) never changes;
+/// only [`DynamicState`] is replaced when the async DNS core returns a new
+/// address set. The core owns the DNS TTL cache, negative caching and
+/// single-flight coalescing, so callers may refresh on every request: an
+/// unexpired record is a cheap cached lookup and concurrent refreshes after
+/// TTL expiry share one network query.
 #[derive(Debug)]
 pub(crate) struct DynamicPeer {
     pub(crate) host: String,
     pub(crate) port: u16,
+    /// Present for `server hostname service=... resolve`. The SRV owner name
+    /// is built from this value and [`Self::host`].
+    pub(crate) service: Option<String>,
     pub(crate) resolver: Arc<crate::dns::Resolver>,
     pub(crate) state: Mutex<DynamicState>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct DynamicState {
-    /// Last successfully resolved addresses (`host` + configured port). Kept
-    /// when a later refresh fails, so a transient DNS outage does not remove a
-    /// working backend.
+    /// Last successfully resolved addresses. For non-SRV this is `host` plus
+    /// the configured port. For SRV each entry carries the record port.
+    /// Kept when a later refresh fails, so a transient DNS outage does not
+    /// remove a working backend.
     pub(crate) addrs: Vec<SocketAddr>,
-    /// Round-robin cursor for addresses of this slot.
+    /// Per-address metadata aligned with [`Self::addrs`].
+    pub(crate) resolved: Vec<ResolvedAddr>,
+    /// Round-robin cursor for addresses of a non-SRV slot.
     pub(crate) cursor: usize,
 }
 
@@ -80,9 +98,28 @@ impl DynamicPeer {
         Arc::new(Self {
             host,
             port,
+            service: None,
             resolver,
             state: Mutex::new(DynamicState::default()),
         })
+    }
+
+    pub(crate) fn with_service(
+        host: String,
+        service: String,
+        resolver: Arc<crate::dns::Resolver>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            port: 0,
+            service: Some(service),
+            resolver,
+            state: Mutex::new(DynamicState::default()),
+        })
+    }
+
+    pub(crate) fn is_srv(&self) -> bool {
+        self.service.is_some()
     }
 }
 
@@ -352,6 +389,19 @@ impl Group {
             if peer.down || peer.unix.is_some() {
                 continue;
             }
+            if let Some(dynamic) = &peer.dynamic {
+                let state = lock(&dynamic.state);
+                if dynamic.is_srv() {
+                    for resolved in &state.resolved {
+                        if peer.backup || resolved.backup {
+                            backup.push(resolved.addr);
+                        } else {
+                            primary.push(resolved.addr);
+                        }
+                    }
+                    continue;
+                }
+            }
             let target = if peer.backup {
                 &mut backup
             } else {
@@ -378,6 +428,20 @@ impl Group {
         for peer in &self.peers {
             if peer.down {
                 continue;
+            }
+            if let Some(dynamic) = &peer.dynamic {
+                if dynamic.is_srv() {
+                    let state = lock(&dynamic.state);
+                    for resolved in &state.resolved {
+                        let endpoint = crate::apps::Endpoint::Tcp(resolved.addr);
+                        if peer.backup || resolved.backup {
+                            backup.push(endpoint);
+                        } else {
+                            primary.push(endpoint);
+                        }
+                    }
+                    continue;
+                }
             }
             let target = if peer.backup {
                 &mut backup
@@ -437,22 +501,34 @@ impl Group {
                 continue;
             };
             saw_dynamic = true;
-            // Keep the DNS core's combined-family future off the caller's
-            // stack: it is ~10 KiB and proxy/app request futures are large.
-            let resolved = Box::pin(dynamic.resolver.resolve(&dynamic.host)).await;
-            match resolved {
-                Ok(addresses) if !addresses.is_empty() => {
-                    let mut next: Vec<SocketAddr> = addresses
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, dynamic.port))
-                        .collect();
-                    next.sort();
-                    next.dedup();
+            let refreshed = if dynamic.is_srv() {
+                Box::pin(refresh_srv_slot(dynamic, peer.weight, peer.backup)).await
+            } else {
+                Box::pin(refresh_addr_slot(dynamic)).await
+            };
+            match refreshed {
+                Ok(next) if !next.is_empty() => {
                     {
                         let mut state = lock(&dynamic.state);
-                        if state.addrs != next {
-                            state.addrs = next;
+                        let next_addrs: Vec<SocketAddr> =
+                            next.iter().map(|entry| entry.addr).collect();
+                        if state.addrs != next_addrs {
+                            state.addrs = next_addrs;
+                            state.resolved = next;
                             state.cursor = 0;
+                        } else {
+                            // Keep smooth weighted round-robin counters when
+                            // the address set is unchanged. Refresh runs on
+                            // every request, including cached DNS hits.
+                            let mut next = next;
+                            for entry in &mut next {
+                                if let Some(old) =
+                                    state.resolved.iter().find(|old| old.addr == entry.addr)
+                                {
+                                    entry.current_weight = old.current_weight;
+                                }
+                            }
+                            state.resolved = next;
                         }
                     }
                     // Drop passive-health entries for addresses that are no
@@ -482,7 +558,101 @@ impl Group {
         }
         Ok(())
     }
+}
 
+async fn refresh_addr_slot(
+    dynamic: &DynamicPeer,
+) -> Result<Vec<ResolvedAddr>, crate::dns::ResolveError> {
+    // Keep the DNS core's combined-family future off the caller's
+    // stack: it is ~10 KiB and proxy/app request futures are large.
+    let resolved = Box::pin(dynamic.resolver.resolve(&dynamic.host)).await?;
+    if resolved.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut next: Vec<SocketAddr> = resolved
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, dynamic.port))
+        .collect();
+    next.sort();
+    next.dedup();
+    Ok(next
+        .into_iter()
+        .map(|addr| ResolvedAddr {
+            addr,
+            weight: 1,
+            backup: false,
+            current_weight: 0,
+        })
+        .collect())
+}
+
+async fn refresh_srv_slot(
+    dynamic: &DynamicPeer,
+    configured_weight: u32,
+    configured_backup: bool,
+) -> Result<Vec<ResolvedAddr>, crate::dns::ResolveError> {
+    let service = dynamic
+        .service
+        .as_deref()
+        .ok_or(crate::dns::ResolveError::NoData)?;
+    let qname = crate::dns::srv_query_name(service, &dynamic.host);
+    let records = Box::pin(dynamic.resolver.resolve_srv(&qname)).await?;
+    let usable: Vec<_> = records
+        .into_iter()
+        .filter(|record| !record.target.is_empty())
+        .collect();
+    if usable.is_empty() {
+        return Err(crate::dns::ResolveError::NoData);
+    }
+    let min_priority = usable
+        .iter()
+        .map(|record| record.priority)
+        .min()
+        .unwrap_or(0);
+    let mut next = Vec::new();
+    let mut last_error: Option<crate::dns::ResolveError> = None;
+    for record in usable {
+        if configured_backup && record.priority != min_priority {
+            continue;
+        }
+        let backup = configured_backup || record.priority != min_priority;
+        let weight = if configured_weight != 1 {
+            configured_weight
+        } else {
+            u32::from(record.weight.max(1))
+        };
+        match Box::pin(dynamic.resolver.resolve(&record.target)).await {
+            Ok(addresses) if !addresses.is_empty() => {
+                for ip in addresses {
+                    next.push(ResolvedAddr {
+                        addr: SocketAddr::new(ip, record.port),
+                        weight,
+                        backup,
+                        current_weight: 0,
+                    });
+                }
+            }
+            Ok(_) => {
+                last_error.get_or_insert(crate::dns::ResolveError::NoData);
+            }
+            Err(error) => {
+                last_error.get_or_insert(error);
+            }
+        }
+    }
+    if next.is_empty() {
+        return Err(last_error.unwrap_or(crate::dns::ResolveError::NoData));
+    }
+    next.sort_by(|left, right| {
+        left.backup
+            .cmp(&right.backup)
+            .then(left.addr.cmp(&right.addr))
+    });
+    next.dedup_by(|left, right| left.addr == right.addr);
+    Ok(next)
+}
+
+impl Group {
     /// `tried` holds the `(slot, actual address)` attempts already made in
     /// this request. A static peer has one address; a `resolve` slot exposes
     /// each currently resolved address as a separate tryable peer.
@@ -493,33 +663,7 @@ impl Group {
     ) -> Option<ConnGuard> {
         let mut inner = lock(&self.inner);
         let now = Instant::now();
-        let mut blocked = Vec::new();
-        for (index, peer) in self.peers.iter().enumerate() {
-            if peer.down {
-                continue;
-            }
-            if peer.unix.is_some() {
-                blocked.push(index);
-                continue;
-            }
-            let any = match &peer.dynamic {
-                Some(dynamic) => {
-                    let state = lock(&dynamic.state);
-                    state.addrs.iter().any(|addr| {
-                        !tried.contains(&(index, *addr))
-                            && addr_available(&inner, index, *addr, now)
-                    })
-                }
-                None => {
-                    !tried.contains(&(index, peer.addr))
-                        && addr_available(&inner, index, peer.addr, now)
-                }
-            };
-            if !any {
-                blocked.push(index);
-            }
-        }
-        let index = select(self, &mut inner, &blocked, key)?;
+        let index = select_available(self, &mut inner, tried, key, now)?;
         let (addr, probe) = pick_peer_addr(self, &mut inner, index, tried, now)?;
         inner.conns[index] = inner.conns[index].saturating_add(1);
         drop(inner);
@@ -692,27 +836,93 @@ fn addr_available(inner: &Inner, index: usize, addr: SocketAddr, now: Instant) -
         .is_none_or(|fail| available(fail, now))
 }
 
-/// Whether the slot has at least one currently available address.
-fn peer_available(peers: &[Peer], inner: &Inner, index: usize, now: Instant) -> bool {
-    let peer = &peers[index];
+fn slot_addrs_for_phase(peer: &Peer, backup: bool) -> Vec<SocketAddr> {
     if peer.down || peer.unix.is_some() {
-        return false;
+        return Vec::new();
     }
     match &peer.dynamic {
-        Some(dynamic) => {
+        Some(dynamic) if dynamic.is_srv() => {
             let state = lock(&dynamic.state);
             state
-                .addrs
+                .resolved
                 .iter()
-                .any(|addr| addr_available(inner, index, *addr, now))
+                .filter(|resolved| (peer.backup || resolved.backup) == backup)
+                .map(|resolved| resolved.addr)
+                .collect()
         }
-        None => addr_available(inner, index, peer.addr, now),
+        Some(dynamic) if peer.backup == backup => lock(&dynamic.state).addrs.clone(),
+        Some(_) => Vec::new(),
+        None if peer.backup == backup => vec![peer.addr],
+        None => Vec::new(),
     }
 }
 
+fn slot_weight_for_phase(peer: &Peer, backup: bool) -> u32 {
+    match &peer.dynamic {
+        Some(dynamic) if dynamic.is_srv() => {
+            let state = lock(&dynamic.state);
+            let total: u32 = state
+                .resolved
+                .iter()
+                .filter(|resolved| (peer.backup || resolved.backup) == backup)
+                .map(|resolved| resolved.weight.max(1))
+                .sum();
+            total.max(1)
+        }
+        _ => peer.weight,
+    }
+}
+
+/// Whether the slot has at least one currently available address in `backup`.
+fn peer_available(peers: &[Peer], inner: &Inner, index: usize, now: Instant, backup: bool) -> bool {
+    slot_addrs_for_phase(&peers[index], backup)
+        .into_iter()
+        .any(|addr| addr_available(inner, index, addr, now))
+}
+
+fn slot_has_untried(
+    peer: &Peer,
+    inner: &Inner,
+    index: usize,
+    tried: &[(usize, SocketAddr)],
+    now: Instant,
+    backup: bool,
+) -> bool {
+    slot_addrs_for_phase(peer, backup)
+        .into_iter()
+        .any(|addr| !tried.contains(&(index, addr)) && addr_available(inner, index, addr, now))
+}
+
+fn select_available(
+    group: &Group,
+    inner: &mut Inner,
+    tried: &[(usize, SocketAddr)],
+    key: &Pick<'_>,
+    now: Instant,
+) -> Option<usize> {
+    let mut blocked_primary = Vec::new();
+    let mut blocked_backup = Vec::new();
+    for (index, peer) in group.peers.iter().enumerate() {
+        if !slot_has_untried(peer, inner, index, tried, now, false) {
+            blocked_primary.push(index);
+        }
+        if !slot_has_untried(peer, inner, index, tried, now, true) {
+            blocked_backup.push(index);
+        }
+    }
+    if let Some(index) = sticky_peer(group, inner, &blocked_primary, key) {
+        return Some(index);
+    }
+    if let Some(index) = method_peer(group, inner, &blocked_primary, false, key) {
+        return Some(index);
+    }
+    method_peer(group, inner, &blocked_backup, true, key)
+}
+
 /// Pick one untried, available address for the selected slot and reserve its
-/// half-open probe when its `fail_timeout` has expired. For a dynamic slot the
-/// per-slot cursor rotates the first address tried between attempts.
+/// half-open probe when its `fail_timeout` has expired. A non-SRV dynamic slot
+/// rotates addresses with a cursor. An SRV slot uses smooth weighted
+/// round-robin among the addresses of the current primary/backup phase.
 fn pick_peer_addr(
     group: &Group,
     inner: &mut Inner,
@@ -723,6 +933,39 @@ fn pick_peer_addr(
     let peer = &group.peers[index];
     if let Some(dynamic) = &peer.dynamic {
         let mut state = lock(&dynamic.state);
+        if dynamic.is_srv() {
+            let backup_phase = peer.backup
+                || !state.resolved.iter().any(|resolved| {
+                    !resolved.backup
+                        && !tried.contains(&(index, resolved.addr))
+                        && addr_available(inner, index, resolved.addr, now)
+                });
+            let mut total = 0i32;
+            let mut best: Option<usize> = None;
+            let mut best_weight = i32::MIN;
+            for (slot, resolved) in state.resolved.iter_mut().enumerate() {
+                if (peer.backup || resolved.backup) != backup_phase {
+                    continue;
+                }
+                if tried.contains(&(index, resolved.addr))
+                    || !addr_available(inner, index, resolved.addr, now)
+                {
+                    continue;
+                }
+                let weight = i32::try_from(resolved.weight.max(1)).unwrap_or(i32::MAX);
+                resolved.current_weight += weight;
+                total += weight;
+                if best.is_none() || resolved.current_weight > best_weight {
+                    best = Some(slot);
+                    best_weight = resolved.current_weight;
+                }
+            }
+            let slot = best?;
+            state.resolved[slot].current_weight -= total;
+            let addr = state.resolved[slot].addr;
+            let probe = reserve_probe(fail_entry(inner, index, addr), now)?;
+            return Some((addr, probe));
+        }
         let len = state.addrs.len();
         if len == 0 {
             return None;
@@ -759,13 +1002,16 @@ pub(super) fn choose(
     let mut best: Option<usize> = None;
     let mut best_weight = i32::MIN;
     for (index, peer) in peers.iter().enumerate() {
-        if tried.contains(&index) || peer.down || peer.unix.is_some() || peer.backup != backup {
+        if tried.contains(&index) || peer.down || peer.unix.is_some() {
             continue;
         }
-        if !peer_available(peers, inner, index, now) {
+        if slot_addrs_for_phase(peer, backup).is_empty() {
             continue;
         }
-        let weight = i32::try_from(peer.weight).unwrap_or(i32::MAX);
+        if !peer_available(peers, inner, index, now, backup) {
+            continue;
+        }
+        let weight = i32::try_from(slot_weight_for_phase(peer, backup)).unwrap_or(i32::MAX);
         inner.weights[index] += weight;
         total += weight;
         if best.is_none() || inner.weights[index] > best_weight {
@@ -827,6 +1073,7 @@ impl Drop for ConnGuard {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn select(
     group: &Group,
     inner: &mut Inner,
@@ -906,12 +1153,11 @@ pub(super) fn sticky_peer(
                 if tried.contains(&index)
                     || peer.down
                     || peer.unix.is_some()
-                    || peer.backup
                     || peer_id(peer) != value
                 {
                     return None;
                 }
-                if !peer_available(&group.peers, inner, index, now) {
+                if !peer_available(&group.peers, inner, index, now, false) {
                     return None;
                 }
                 Some(index)
@@ -923,12 +1169,11 @@ pub(super) fn sticky_peer(
                 if tried.contains(&index)
                     || peer.down
                     || peer.unix.is_some()
-                    || peer.backup
                     || peer.route.as_deref() != Some(value)
                 {
                     return None;
                 }
-                if !peer_available(&group.peers, inner, index, now) {
+                if !peer_available(&group.peers, inner, index, now, false) {
                     return None;
                 }
                 Some(index)
@@ -951,8 +1196,8 @@ pub(super) fn eligible(
             !tried.contains(index)
                 && !peer.down
                 && peer.unix.is_none()
-                && peer.backup == backup
-                && peer_available(peers, inner, *index, now)
+                && !slot_addrs_for_phase(peer, backup).is_empty()
+                && peer_available(peers, inner, *index, now, backup)
         })
         .map(|(index, _)| index)
         .collect()
@@ -961,14 +1206,14 @@ pub(super) fn eligible(
 pub(super) fn by_weight(peers: &[Peer], eligible: &[usize], hash: u32) -> Option<usize> {
     let total = eligible
         .iter()
-        .map(|index| peers[*index].weight)
+        .map(|index| slot_weight_for_phase(&peers[*index], peers[*index].backup))
         .sum::<u32>();
     if total == 0 {
         return None;
     }
     let mut slot = hash % total;
     for index in eligible {
-        let weight = peers[*index].weight;
+        let weight = slot_weight_for_phase(&peers[*index], peers[*index].backup);
         if slot < weight {
             return Some(*index);
         }
@@ -1173,7 +1418,10 @@ fn peer_identity(peer: &Peer) -> String {
         return format!("unix:{}", unix.display());
     }
     match &peer.dynamic {
-        Some(dynamic) => format!("{}:{}", dynamic.host, dynamic.port),
+        Some(dynamic) => match &dynamic.service {
+            Some(service) => format!("{} service={service}", dynamic.host),
+            None => format!("{}:{}", dynamic.host, dynamic.port),
+        },
         None => peer.addr.to_string(),
     }
 }

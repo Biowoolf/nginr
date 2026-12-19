@@ -1,10 +1,15 @@
 //! Серверный TLS-профиль: сборка rustls `ServerConfig`, загрузка сертификатов/ключей, SNI-resolver, клиентский verifier, CRL, ciphers и curves.
 
 use super::*;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::server::danger::ClientCertVerified;
+use rustls::{DistinguishedName, Error as TlsError};
 
 pub(crate) struct CertSlots {
     keys: Mutex<HashMap<String, Arc<CertifiedKey>>>,
     fallback: Mutex<Option<Arc<CertifiedKey>>>,
+    /// Сертификаты TLS-ALPN-01 по SNI. Не попадают в обычные слоты HTTPS.
+    challenges: Mutex<HashMap<String, Arc<CertifiedKey>>>,
 }
 
 impl CertSlots {
@@ -12,7 +17,32 @@ impl CertSlots {
         Self {
             keys: Mutex::new(HashMap::new()),
             fallback: Mutex::new(None),
+            challenges: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn post_challenge(&self, name: &str, key: Arc<CertifiedKey>) {
+        let mut challenges = self
+            .challenges
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        challenges.insert(name.to_ascii_lowercase(), key);
+    }
+
+    pub(crate) fn clear_challenge(&self, name: &str) {
+        let mut challenges = self
+            .challenges
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        challenges.remove(&name.to_ascii_lowercase());
+    }
+
+    pub(crate) fn challenge(&self, name: &str) -> Option<Arc<CertifiedKey>> {
+        let challenges = self
+            .challenges
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        challenges.get(&name.to_ascii_lowercase()).cloned()
     }
 
     pub(crate) fn install(&self, names: &[String], key: Arc<CertifiedKey>, default: bool) {
@@ -35,6 +65,34 @@ impl CertSlots {
             .as_ref()
             .and_then(|key| key.ocsp.clone())
     }
+
+    pub(crate) fn current_key(&self, names: &[String]) -> Option<Arc<CertifiedKey>> {
+        let keys = self.keys.lock().unwrap_or_else(|err| err.into_inner());
+        for name in names {
+            if let Some(key) = keys.get(&name.to_ascii_lowercase()) {
+                return Some(Arc::clone(key));
+            }
+        }
+        self.fallback
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn current_ocsp(&self, names: &[String]) -> Option<Vec<u8>> {
+        self.current_key(names).and_then(|key| key.ocsp.clone())
+    }
+
+    /// Подменить staple у уже установленного ключа. Следующее рукопожатие видит новые байты.
+    pub(crate) fn replace_ocsp(&self, names: &[String], default: bool, ocsp: Option<Vec<u8>>) {
+        let Some(current) = self.current_key(names) else {
+            return;
+        };
+        let mut next = CertifiedKey::new(current.cert.clone(), Arc::clone(&current.key));
+        next.ocsp = ocsp;
+        let next = Arc::new(next);
+        self.install(names, next, default);
+    }
 }
 
 pub(super) const MAX_PEM_BYTES: u64 = 1024 * 1024;
@@ -50,6 +108,9 @@ pub(super) fn finish(slots: Arc<CertSlots>, request: TlsRequest) -> Result<TlsSe
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .map_err(|_| "ssl_protocols не поддерживаются".to_string())?;
+    if let OcspCache::Shared { name, bytes } = &request.ocsp_cache {
+        ensure_client_ocsp_cache(name, *bytes)?;
+    }
     let client_verifier = build_client_verifier(&request, Arc::clone(&provider))?;
     let builder = match &client_verifier {
         Some(verifier) => builder.with_client_cert_verifier(Arc::clone(verifier)),
@@ -58,11 +119,16 @@ pub(super) fn finish(slots: Arc<CertSlots>, request: TlsRequest) -> Result<TlsSe
     let mut config = builder.with_cert_resolver(Arc::new(NamedCerts {
         slots: Arc::clone(&slots),
     }));
-    config.alpn_protocols = match &request.alpn {
+    let mut alpn_protocols = match &request.alpn {
         Some(protocols) => protocols.clone(),
         None if request.http2 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         None => vec![b"http/1.1".to_vec()],
     };
+    let http_alpn = alpn_protocols.clone();
+    if request.acme_tls_alpn && request.alpn.is_none() {
+        alpn_protocols.push(b"acme-tls/1".to_vec());
+    }
+    config.alpn_protocols = alpn_protocols;
     config.ignore_client_order = request.prefer_server_ciphers;
     let mut warnings = Vec::new();
     if let Some(ciphers) = &request.ciphers {
@@ -89,6 +155,9 @@ pub(super) fn finish(slots: Arc<CertSlots>, request: TlsRequest) -> Result<TlsSe
         send_tls13_tickets,
         ignore_client_order,
         warnings,
+        acme_tls_alpn: request.acme_tls_alpn && request.alpn.is_none(),
+        http_alpn,
+        staples: request.staple_refresh,
     })
 }
 
@@ -153,6 +222,9 @@ pub(super) fn build_client_verifier(
         if request.crl.is_some() {
             return Err("ssl_crl без ssl_verify_client on|optional".into());
         }
+        if request.ocsp != ClientOcsp::Off {
+            return Err("ssl_ocsp без ssl_verify_client on|optional".into());
+        }
         return Ok(None);
     }
     let ca_roots = match &request.client_ca {
@@ -198,7 +270,110 @@ pub(super) fn build_client_verifier(
     let verifier = builder
         .build()
         .map_err(|_| "клиентский verifier: ssl_client_certificate/ssl_crl не принят".to_string())?;
-    Ok(Some(verifier))
+    if request.ocsp == ClientOcsp::Off {
+        return Ok(Some(verifier));
+    }
+    let mut trust = Vec::new();
+    if let Some(path) = &request.client_ca {
+        for cert in load_certs(path, "ssl_client_certificate")? {
+            trust.push(cert.as_ref().to_vec());
+        }
+    }
+    if let Some(path) = &request.trusted_ca {
+        for cert in load_certs(path, "ssl_trusted_certificate")? {
+            trust.push(cert.as_ref().to_vec());
+        }
+    }
+    Ok(Some(Arc::new(OcspClientVerifier {
+        inner: verifier,
+        mode: request.ocsp,
+        trust,
+        responder: request.ocsp_responder.clone(),
+        cache: request.ocsp_cache.clone(),
+    })))
+}
+
+struct OcspClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    mode: ClientOcsp,
+    trust: Vec<Vec<u8>>,
+    responder: Option<String>,
+    cache: OcspCache,
+}
+
+impl std::fmt::Debug for OcspClientVerifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ocsp-client")
+    }
+}
+
+impl ClientCertVerifier for OcspClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let chain: Vec<Vec<u8>> = intermediates
+            .iter()
+            .map(|cert| cert.as_ref().to_vec())
+            .collect();
+        if !client_ocsp_ok(
+            self.mode,
+            end_entity.as_ref(),
+            &chain,
+            &self.trust,
+            now.as_secs(),
+            self.responder.as_deref(),
+            &self.cache,
+        ) {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::UnknownRevocationStatus,
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
 }
 
 pub(crate) fn certified_from_pem(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, String> {
@@ -308,8 +483,23 @@ impl std::fmt::Debug for NamedCerts {
     }
 }
 
+pub(super) fn hello_offers(client_hello: &ClientHello<'_>, wanted: &[u8]) -> bool {
+    client_hello
+        .alpn()
+        .map(|mut protocols| protocols.any(|protocol| protocol == wanted))
+        .unwrap_or(false)
+}
+
 impl ResolvesServerCert for NamedCerts {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // QUIC предлагает h3; TLS-ALPN-01 только для TCP ClientHello с acme-tls/1.
+        if hello_offers(&client_hello, b"acme-tls/1") && !hello_offers(&client_hello, b"h3") {
+            if let Some(name) = client_hello.server_name() {
+                if let Some(key) = self.slots.challenge(name) {
+                    return Some(key);
+                }
+            }
+        }
         let keys = self
             .slots
             .keys

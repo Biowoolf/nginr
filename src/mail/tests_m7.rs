@@ -744,16 +744,25 @@ async fn smtp_proxy_smtp_auth_without_password_is_internal_error() {
         .await
         .unwrap();
     // auth_http OK без Auth-Pass: digest не может стать паролем.
+    // SMTP как nginx: сначала connect, greeting, EHLO/XCLIENT; отказ
+    // перед AUTH PLAIN, без отправки digest.
     assert_eq!(
         m7_read_line(&mut client).await,
         "451 4.3.2 Internal server error"
     );
-    assert_eq!(
-        lab.backend_hits(),
-        0,
-        "без пароля backend не открывается и digest не отправляется"
+    assert!(
+        lab.backend_hits() >= 1,
+        "SMTP без пароля сначала подключается к backend"
     );
-    assert!(!lab.backend().contains(&"0".repeat(32)));
+    let backend = lab.backend();
+    assert!(
+        !backend.contains("AUTH PLAIN"),
+        "без пароля AUTH PLAIN не отправляется: {backend:?}"
+    );
+    assert!(
+        !backend.contains(&"0".repeat(32)),
+        "digest не должен попасть в backend: {backend:?}"
+    );
 
     drop(client);
     running.stop().await;

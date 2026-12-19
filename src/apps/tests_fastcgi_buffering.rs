@@ -193,7 +193,10 @@ async fn fastcgi_buffering_off_streams_large_body_past_buffered_cap() {
     .await;
     let running = Running::boot(&conf(
         "",
-        &format!("fastcgi_pass {};\nfastcgi_buffering on;", door.addr),
+        &format!(
+            "fastcgi_pass {};\nfastcgi_buffering on;\nfastcgi_max_temp_file_size 0;",
+            door.addr
+        ),
     ))
     .await;
     let response = ask(running.addr, &get("/app")).await;

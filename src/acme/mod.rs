@@ -24,6 +24,7 @@ use crate::tls::{self, CertSlots};
 use crate::trace::{self, SpanKind};
 
 mod account;
+mod alpn;
 mod cert;
 mod http;
 mod order;
@@ -31,6 +32,7 @@ mod order;
 mod tests;
 
 use self::account::*;
+use self::alpn::*;
 use self::cert::*;
 use self::http::*;
 use self::order::*;
@@ -157,15 +159,63 @@ impl Drop for Posted {
     }
 }
 
+struct AlpnPosted {
+    slots: Arc<CertSlots>,
+    name: String,
+}
+
+impl Drop for AlpnPosted {
+    fn drop(&mut self) {
+        self.slots.clear_challenge(&self.name);
+    }
+}
+
+enum PostedChallenge {
+    Http(Posted),
+    Alpn(AlpnPosted),
+}
+
+/// Тип ACME-проверки у `acme_issuer`. По умолчанию HTTP-01.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChallengeKind {
+    Http01,
+    TlsAlpn01,
+}
+
+impl ChallengeKind {
+    pub(crate) fn acme_type(self) -> &'static str {
+        match self {
+            Self::Http01 => "http-01",
+            Self::TlsAlpn01 => "tls-alpn-01",
+        }
+    }
+
+    pub(crate) fn missing(self) -> &'static str {
+        match self {
+            Self::Http01 => "нет http-01",
+            Self::TlsAlpn01 => "нет tls-alpn-01",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Job {
     pub(crate) directory: String,
     pub(crate) state: PathBuf,
     pub(crate) contact: Option<String>,
     pub(crate) account_key: Option<PathBuf>,
+    pub(crate) challenge: ChallengeKind,
     pub(crate) names: Vec<String>,
     pub(crate) slots: Arc<CertSlots>,
     pub(crate) default_server: bool,
+    /// Байты `ssl_stapling_file`. `None` — файла нет.
+    pub(crate) stapling: Option<Vec<u8>>,
+    /// `ssl_stapling on`.
+    pub(crate) stapling_enabled: bool,
+    /// `ssl_stapling_verify on`.
+    pub(crate) stapling_verify: bool,
+    /// `ssl_stapling_responder` URL.
+    pub(crate) stapling_responder: Option<String>,
 }
 
 impl std::fmt::Debug for Job {
@@ -175,6 +225,58 @@ impl std::fmt::Debug for Job {
             .field("directory", &self.directory)
             .field("names", &self.names)
             .finish()
+    }
+}
+
+/// `true`, если ACME-сертификат обновляет сетевой staple: `ssl_stapling on` без файла.
+pub(crate) fn job_refreshes_staple(job: &Job) -> bool {
+    job.stapling_enabled && job.stapling.is_none()
+}
+
+/// Один проход обновления staple уже установленного ACME-сертификата.
+pub(crate) fn refresh_staple(job: &Job) {
+    if !job_refreshes_staple(job) {
+        return;
+    }
+    let (cert_path, _) = cert_paths(job);
+    tls::refresh_live_staple(
+        &job.slots,
+        &job.names,
+        job.default_server,
+        &cert_path,
+        job.stapling_verify,
+        job.stapling_responder.as_deref(),
+    );
+}
+
+/// Фоновый цикл обновления staple ACME-сертификата после выпуска.
+pub(crate) async fn maintain_staple(job: Job, stop: CancellationToken) {
+    if !job_refreshes_staple(&job) {
+        return;
+    }
+    loop {
+        if stop.is_cancelled() {
+            return;
+        }
+        let (cert_path, _) = cert_paths(&job);
+        if job.slots.current_key(&job.names).is_none() || !cert_path.exists() {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+            continue;
+        }
+        let current = job.slots.current_ocsp(&job.names);
+        let wait = tls::staple_refresh_wait(&cert_path, current.as_deref());
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        if stop.is_cancelled() {
+            return;
+        }
+        let job_refresh = job.clone();
+        let _ = tokio::task::spawn_blocking(move || refresh_staple(&job_refresh)).await;
     }
 }
 

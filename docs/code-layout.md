@@ -173,7 +173,8 @@ P2-06 OTel parity (2026-12-17; P2-06 remains open for прочие parts): `mod.
 |---|---|---|
 | [mod.rs](../src/acme/mod.rs) | Объявления подмодулей и реэкспорты; публичный API `ChallengeBoard`, `Job`, `maintain`; `challenge`/`Posted`, `loopback_directory`, `due`; жизненный цикл продления (`maintain`, `ensure`, `renew_wait`), классификация ошибок и атрибуты span (`error_kind`, `set_domains`, `finish_acme_result`). | 275 |
 | [account.rs](../src/acme/account.rs) | Аккаунт ACME: ключ P-256 (`generate_pkcs8`, `load_pkcs8`, `AccountMaterial`, JWK thumbprint), `fresh_nonce`, `register`, подпись JWS (`signed_json`/`signed_body`/`signed_post`/`signed_post_once`), повтор при `badNonce` и разбор problem. | 204 |
-| [order.rs](../src/acme/order.rs) | Заказ и проверки: `Issued`, `Directory`, `place_order`/`place_order_inner`, http-01-challenge, опрос `wait_status`/`wait_certificate`, выпуск и скачивание сертификата, CSR `certificate_request`, `fetch_directory`. | 252 |
+| [order.rs](../src/acme/order.rs) | Заказ и проверки: `Issued`, `Directory`, `place_order`/`place_order_inner`, http-01 и tls-alpn-01, опрос `wait_status`/`wait_certificate`, выпуск и скачивание сертификата, CSR `certificate_request`, `fetch_directory`. | 252 |
+| [alpn.rs](../src/acme/alpn.rs) | Самоподписанный сертификат TLS-ALPN-01: SAN имени и критическое расширение `id-pe-acmeIdentifier`. | — |
 | [http.rs](../src/acme/http.rs) | HTTP-клиент ACME: `HttpReply`, `Target`/`parse_target`, `http_exchange` с таймаутом и спанами, TCP/TLS-соединение и `https_config`, HTTP/1.1-запрос и чтение ответа. | 203 |
 | [cert.rs](../src/acme/cert.rs) | Сертификаты и состояние на диске: установка в `CertSlots`, срок действия из X.509, чтение/запись `Issued`, пути и атомарная запись файлов, PEM/base64 (включая test-only декодеры), `unix_now`. | 185 |
 | [tests.rs](../src/acme/tests.rs) | Модульные тесты ACME (6 тестов, включая локальный fake CA; сценарии перенесены без изменений). | 951 |
@@ -188,7 +189,7 @@ Async DNS-модуль DNS-01/02/03: `resolver`/`resolver_timeout` в parser, pe
 | [wire.rs](../src/dns/wire.rs) | DNS wire: нормализация имени, encode query, разбор response/records A/AAAA/CNAME/SOA, compression pointers/loop limits. | 340 |
 | [tests.rs](../src/dns/tests.rs) | 26 модульных тестов с fake UDP+TCP: TTL/valid/negative/NODATA/NXDOMAIN/failover/timeout/malformed/TC TCP/CNAME/loop/concurrent/bounded/ipv4=false. | 1 206 |
 
-DNS-03-R: upstream hostname с `resolve` делает TTL dynamic re-resolution (см. новый блок ниже); без `resolve` — ОС при старте; `proxy_pass` с `$` не поддержан; CONNECT только startup addrs; dynamic upstream не подключён к grpc_pass/stream (gRPC config-time live_addrs); apps получают live_addrs через upstream group; EDNS0/DNSSEC/SRV/search/persistent cache отсутствуют.
+DNS-03-R: upstream hostname с `resolve` делает TTL dynamic re-resolution (см. новый блок ниже); без `resolve` — ОС при старте; `proxy_pass` с `$` не поддержан; CONNECT только startup addrs; dynamic upstream не подключён к grpc_pass/stream (gRPC config-time live_addrs); apps получают live_addrs через upstream group. DNS-04 добавляет SRV для HTTP `server hostname service=... resolve`. EDNS0/DNSSEC/search/persistent cache отсутствуют.
 
 ## Каталог `mail/`
 

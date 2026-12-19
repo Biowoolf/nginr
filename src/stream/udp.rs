@@ -21,7 +21,52 @@ pub async fn run_udp(
     shutdown: CancellationToken,
     active: Arc<AtomicUsize>,
 ) {
-    let mut span = trace::start_root("stream.udp.worker", 0);
+    run_udp_with_span(
+        trace::start_root("stream.udp.worker", 0),
+        socket,
+        meta,
+        slots,
+        shutdown,
+        active,
+    )
+    .await;
+}
+
+/// Общий жизненный цикл спана. В тестах `run_udp` по-прежнему зовёт
+/// `start_root` (no-op без глобальной трассировки); тест передаёт capture-спан
+/// из `build_test_root`, чтобы увидеть настоящий `finish_with`.
+#[cfg(test)]
+pub(super) async fn run_udp_with_span(
+    span: trace::Span,
+    socket: Arc<UdpSocket>,
+    meta: Meta,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    active: Arc<AtomicUsize>,
+) {
+    run_udp_recorded(span, socket, meta, slots, shutdown, active).await;
+}
+
+#[cfg(not(test))]
+async fn run_udp_with_span(
+    span: trace::Span,
+    socket: Arc<UdpSocket>,
+    meta: Meta,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    active: Arc<AtomicUsize>,
+) {
+    run_udp_recorded(span, socket, meta, slots, shutdown, active).await;
+}
+
+async fn run_udp_recorded(
+    mut span: trace::Span,
+    socket: Arc<UdpSocket>,
+    meta: Meta,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    active: Arc<AtomicUsize>,
+) {
     if span.is_recording() {
         span.set_bool("background", true);
         span.set_str("network", "udp");
@@ -286,6 +331,16 @@ pub(super) async fn forward_udp(
         }
         pass => pass,
     };
+    let bind = match resolve_stream_bind(virt.bind.as_ref(), &mut variables) {
+        Ok(bind) => bind,
+        Err(()) => {
+            tracing::debug!("stream proxy_bind: раскрытие не дало литеральный адрес");
+            let mut outcome = UdpOutcome::new(502, received);
+            outcome.vars = Some(variables);
+            outcome.logs = Some(virt.access_logs.clone());
+            return outcome;
+        }
+    };
     let mut attempts = Vec::new();
     let mut binding = match bindings.remove(&peer) {
         Some(existing) => match existing.socket.send(payload).await {
@@ -317,7 +372,7 @@ pub(super) async fn forward_udp(
                 pass,
                 virt.next_upstream,
                 payload,
-                virt.bind,
+                bind,
                 virt.connect_timeout,
                 &mut attempts,
             )

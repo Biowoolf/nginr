@@ -74,9 +74,8 @@ pub(super) async fn drive(
                 handshake.set_str("network", "tcp");
                 handshake.set_bool("mtls", mtls);
             }
-            let acceptor = tokio_rustls::TlsAcceptor::from(setup.config);
-            match timeout(config.read_timeout, acceptor.accept(stream)).await {
-                Ok(Ok(stream)) => {
+            match accept_tls(&setup, stream, config.read_timeout).await {
+                Ok(stream) => {
                     if handshake.is_recording() {
                         let connection = stream.get_ref().1;
                         handshake.set_str(
@@ -149,14 +148,14 @@ pub(super) async fn drive(
                         _ => {}
                     }
                 }
-                Ok(Err(err)) => {
+                Err(TlsAccept::Failed(err)) => {
                     if handshake.is_recording() {
                         handshake.record_error("tls");
                     }
                     handshake.finish_with("error");
                     tracing::debug!(%peer, %err, "tls");
                 }
-                Err(_) => {
+                Err(TlsAccept::Timeout) => {
                     if handshake.is_recording() {
                         handshake.record_error("timeout");
                     }
@@ -228,6 +227,43 @@ pub(super) async fn drive(
     match proxy {
         Some(info) => crate::server::proxy_protocol::scope(info, run).await,
         None => run.await,
+    }
+}
+
+enum TlsAccept {
+    Failed(io::Error),
+    Timeout,
+}
+
+async fn accept_tls<S>(
+    setup: &TlsSetup,
+    stream: S,
+    read_timeout: Duration,
+) -> Result<tokio_rustls::server::TlsStream<S>, TlsAccept>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !setup.acme_tls_alpn {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&setup.config));
+        return match timeout(read_timeout, acceptor.accept(stream)).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(err)) => Err(TlsAccept::Failed(err)),
+            Err(_) => Err(TlsAccept::Timeout),
+        };
+    }
+    let deadline = tokio::time::Instant::now() + read_timeout;
+    let acceptor =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+    let start = match tokio::time::timeout_at(deadline, acceptor).await {
+        Ok(Ok(start)) => start,
+        Ok(Err(err)) => return Err(TlsAccept::Failed(err)),
+        Err(_) => return Err(TlsAccept::Timeout),
+    };
+    let chosen = setup.handshake_config(start.client_hello());
+    match tokio::time::timeout_at(deadline, start.into_stream(chosen)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) => Err(TlsAccept::Failed(err)),
+        Err(_) => Err(TlsAccept::Timeout),
     }
 }
 

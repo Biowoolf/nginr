@@ -333,6 +333,55 @@ fn secure_link_md5_expands_expires_uri_and_remote_addr() {
 }
 
 #[test]
+fn secure_link_constant_hash_matches_md5_expression() {
+    let http = HttpVars::default();
+    let hash = "XUFAKrxLKna5cZ2REBfFkg"; // MD5("hello"), base64url без '='.
+
+    let mut req = secure_req(&http, "/file", "", hash, "hello");
+    assert_eq!(req.get("secure_link"), "1");
+    assert_eq!(req.get("secure_link_expires"), "");
+
+    let with_expiry = format!("{hash},4102444800");
+    let mut req = secure_req(&http, "/file", "", &with_expiry, "hello");
+    assert_eq!(req.get("secure_link"), "1");
+    assert_eq!(req.get("secure_link_expires"), "4102444800");
+
+    let mut req = secure_req(&http, "/file", "", "AAAAAAAAAAAAAAAAAAAAAA", "hello");
+    assert_eq!(req.get("secure_link"), "");
+    assert_eq!(req.get("secure_link_expires"), "");
+}
+
+#[test]
+fn secure_link_hash_longer_than_24_is_empty() {
+    let http = HttpVars::default();
+    let hash = "XUFAKrxLKna5cZ2REBfFkg";
+    // 22 символа валидного хеша плюс хвост: длина > 24, даже если префикс декодируется.
+    let long = format!("{hash}AAA");
+    assert!(long.len() > 24, "{long}");
+
+    let args = format!("md5={long}");
+    let mut req = secure_req(&http, "/file", &args, "$arg_md5", "hello");
+    assert_eq!(req.get("secure_link"), "");
+    assert_eq!(req.get("secure_link_expires"), "");
+
+    // Срок разбирается до проверки длины хеша: expires остаётся, $secure_link пуст.
+    let args = format!("md5={long}&expires=4102444800");
+    let mut req = secure_req(&http, "/file", &args, "$arg_md5,$arg_expires", "hello");
+    assert_eq!(req.get("secure_link"), "");
+    assert_eq!(req.get("secure_link_expires"), "4102444800");
+}
+
+#[test]
+fn secure_link_expiry_zero_is_not_found() {
+    let http = HttpVars::default();
+    let hash = "XUFAKrxLKna5cZ2REBfFkg";
+    let args = format!("md5={hash}&expires=0");
+    let mut req = secure_req(&http, "/file", &args, "$arg_md5,$arg_expires", "hello");
+    assert_eq!(req.get("secure_link"), "");
+    assert_eq!(req.get("secure_link_expires"), "");
+}
+
+#[test]
 fn fastcgi_index_split_and_no_match_values() {
     let policy = FastcgiPolicy {
         index: Some("index.php".into()),

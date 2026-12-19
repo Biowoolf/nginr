@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -574,7 +574,7 @@ fn unready_directive_fails_load() {
         "server { listen 127.0.0.1:9; geoip_country /tmp/GeoIP.dat; proxy_pass 127.0.0.1:9; }\n",
     ));
     assert!(err.contains("geoip_country"), "{err}");
-    assert!(err.contains("ещё не принимается"), "{err}");
+    assert!(err.contains("не в этом блоке"), "{err}");
 }
 
 #[test]
@@ -809,6 +809,84 @@ async fn trace_splice_counts_bytes_without_payload_attrs() {
         for attribute in &span.attributes {
             assert!(!format!("{:?}", attribute.value).contains("SPLICE-CANARY"));
         }
+    }
+}
+
+#[tokio::test]
+async fn trace_udp_worker_span_finishes_complete_without_payload() {
+    let echo = Echo::udp().await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_pass {}; }}",
+        echo.addr
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let spec = config.stream.specs.into_iter().next().unwrap();
+    let meta = Meta {
+        proxy_protocol: spec.proxy_protocol,
+        preread: spec.preread,
+        seats: Arc::new(spec.seats),
+        tls: None,
+        handshake_timeout: Duration::from_secs(60),
+    };
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = socket.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    let slots = Arc::new(Semaphore::new(64));
+    let active = Arc::new(AtomicUsize::new(0));
+    let (span, capture) = crate::trace::build_test_root("stream.udp.worker", 0, None, true, 0, 64);
+    let worker = tokio::spawn(run_udp_with_span(
+        span, socket, meta, slots, shutdown, active,
+    ));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let payload = b"password=UDP-CANARY-TOKEN";
+    timeout(Duration::from_secs(3), async {
+        loop {
+            client.send_to(payload, addr).await.unwrap();
+            let mut buf = [0u8; 64];
+            match timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await {
+                Ok(Ok((n, _))) if &buf[..n] == payload => break,
+                _ => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await
+    .expect("UDP worker did not echo the canary datagram");
+    stop.cancel();
+    timeout(Duration::from_secs(3), worker)
+        .await
+        .expect("UDP worker did not finish after shutdown")
+        .unwrap();
+    echo.shutdown().await;
+    let batches = capture.lock().unwrap_or_else(|err| err.into_inner());
+    let spans: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| batch.spans.iter())
+        .collect();
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    let recorded = spans[0];
+    assert_eq!(recorded.name, "stream.udp.worker");
+    assert_eq!(recorded.outcome, "complete");
+    assert!(recorded.attributes.iter().any(|attribute| {
+        attribute.key == "background" && attribute.value == crate::trace::AttributeValue::Bool(true)
+    }));
+    assert!(recorded.attributes.iter().any(|attribute| {
+        attribute.key == "network"
+            && attribute.value == crate::trace::AttributeValue::Str("udp".into())
+    }));
+    assert!(!recorded.name.contains("UDP-CANARY"));
+    assert!(!recorded.name.contains("password"));
+    for attribute in &recorded.attributes {
+        let rendered = format!("{:?}", attribute.value);
+        assert!(!rendered.contains("UDP-CANARY"), "{attribute:?}");
+        assert!(!rendered.contains("password"), "{attribute:?}");
+        assert!(
+            crate::trace::is_allowed_attribute(attribute.key),
+            "{attribute:?}"
+        );
     }
 }
 
@@ -1491,9 +1569,14 @@ fn backend_tls_config(
         } else {
             crate::tls::ClientVerify::Off
         },
+        ocsp: crate::tls::ClientOcsp::Off,
+        ocsp_responder: None,
+        ocsp_cache: crate::tls::OcspCache::Off,
         crl: None,
         http2: false,
         alpn: Some(alpn),
+        acme_tls_alpn: false,
+        staple_refresh: Vec::new(),
         ciphers: None,
         prefer_server_ciphers: false,
         curves: crate::tls::CurveChoice::Auto,
@@ -2650,10 +2733,12 @@ fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
     let inherited = stream_virt_on(&config, 19301);
     assert_eq!(
         inherited.bind,
-        Some(crate::proxy::ProxyBind {
-            ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
-            port: 0,
-        })
+        Some(crate::proxy::ProxyBindSpec::Literal(
+            crate::proxy::ProxyBind {
+                ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                port: 0,
+            }
+        ))
     );
     assert!(inherited.socket_keepalive);
     assert_eq!(inherited.connect_timeout, Duration::from_millis(1500));
@@ -2677,10 +2762,12 @@ fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
     let partial = stream_virt_on(&config, 19303);
     assert_eq!(
         partial.bind,
-        Some(crate::proxy::ProxyBind {
-            ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            port: 2345,
-        })
+        Some(crate::proxy::ProxyBindSpec::Literal(
+            crate::proxy::ProxyBind {
+                ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                port: 2345,
+            }
+        ))
     );
     assert!(partial.socket_keepalive);
     assert_eq!(partial.connect_timeout, Duration::from_secs(700));
@@ -2706,7 +2793,7 @@ fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
         ("proxy_bind off transparent;", "proxy_bind"),
         ("proxy_bind 127.0.0.1 transparent;", "proxy_bind"),
         ("proxy_bind localhost;", "proxy_bind"),
-        ("proxy_bind $remote_addr;", "proxy_bind"),
+        ("proxy_bind $no_such_bind;", "proxy_bind"),
         ("proxy_bind 127.0.0.1:65536;", "proxy_bind"),
         ("proxy_bind [::1;", "proxy_bind"),
         ("proxy_socket_keepalive;", ""),
@@ -2747,6 +2834,14 @@ fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
             "{directive} -> {err:?} (want {needle:?})"
         );
     }
+
+    let variable = load_config(&stream_conf(
+        "server { listen 127.0.0.1:19313; proxy_bind $remote_addr; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(matches!(
+        stream_virt_on(&variable, 19313).bind,
+        Some(crate::proxy::ProxyBindSpec::Variable(_))
+    ));
 
     for directive in [
         "proxy_bind 127.0.0.1",
@@ -2960,6 +3055,48 @@ async fn stream_proxy_bind_is_used_before_tls_upstream_handshake() {
     );
     running.stop().await;
     backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_proxy_bind_remote_addr_uses_client_source() {
+    let echo = Echo::tcp(true).await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0; proxy_bind $remote_addr; proxy_pass {}; }}\n",
+        echo.addr
+    ));
+    let running = Running::boot(&text).await;
+    roundtrip(running.addr, b"bind-remote").await;
+    assert_eq!(echo.peers().last().unwrap().ip().to_string(), "127.0.0.1");
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_proxy_bind_variable_expansion_applies_to_udp() {
+    let echo = Echo::udp().await;
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; set $src 127.0.0.2; proxy_bind $src; proxy_pass {}; }}\n",
+        echo.addr
+    ));
+    if TcpListener::bind("127.0.0.2:0").await.is_err() {
+        echo.shutdown().await;
+        return;
+    }
+    let running = Running::boot(&text).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(b"udp-var-bound", running.addr)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"udp-var-bound");
+    assert_eq!(echo.peers().last().unwrap().ip().to_string(), "127.0.0.2");
+    running.stop().await;
+    echo.shutdown().await;
 }
 
 #[tokio::test]
@@ -4191,4 +4328,1520 @@ async fn stream_tls_handshake_failure_is_logged_as_500() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0], "500|TCP|0|0|127.0.0.1");
     running.stop().await;
+}
+
+fn load_stream_conf(path: &Path) -> crate::config::Config {
+    crate::config::load(path).unwrap()
+}
+
+async fn tcp_return_body(addr: SocketAddr) -> Vec<u8> {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    got
+}
+
+#[test]
+fn stream_geoip_country_and_city_mmdb_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let country = dir.path().join("country.mmdb");
+    let city = dir.path().join("city.mmdb");
+    std::fs::write(&country, country_mmdb(std::net::Ipv4Addr::LOCALHOST, "FI")).unwrap();
+    std::fs::write(&city, city_mmdb(std::net::Ipv4Addr::LOCALHOST, "Helsinki")).unwrap();
+    let conf = dir.path().join("nginx.conf");
+    std::fs::write(
+        &conf,
+        stream_conf(&format!(
+            "geoip_country \"{}\"; geoip_city \"{}\";\n\
+             server {{ listen 127.0.0.1:9; return $geoip_country_code; }}\n",
+            tls_path(&country),
+            tls_path(&city)
+        )),
+    )
+    .unwrap();
+    let config = load_stream_conf(&conf);
+    assert_eq!(config.stream.specs.len(), 1);
+}
+
+#[tokio::test]
+async fn stream_return_geoip_country_code_for_known_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let country = dir.path().join("country.mmdb");
+    std::fs::write(&country, country_mmdb(std::net::Ipv4Addr::LOCALHOST, "FI")).unwrap();
+    let running = Running::boot(&stream_conf(&format!(
+        "geoip_country \"{}\";\nserver {{ listen 127.0.0.1:0; return $geoip_country_code; }}\n",
+        tls_path(&country)
+    )))
+    .await;
+    assert_eq!(tcp_return_body(running.addr).await, b"FI");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn stream_return_geoip_country_code_empty_for_unknown_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let country = dir.path().join("country.mmdb");
+    std::fs::write(
+        &country,
+        country_mmdb(std::net::Ipv4Addr::new(10, 1, 2, 3), "FI"),
+    )
+    .unwrap();
+    let running = Running::boot(&stream_conf(&format!(
+        "geoip_country \"{}\";\nserver {{ listen 127.0.0.1:0; return $geoip_country_code; }}\n",
+        tls_path(&country)
+    )))
+    .await;
+    assert_eq!(tcp_return_body(running.addr).await, b"");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn stream_return_geoip_city_english_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let city = dir.path().join("city.mmdb");
+    std::fs::write(&city, city_mmdb(std::net::Ipv4Addr::LOCALHOST, "Helsinki")).unwrap();
+    let running = Running::boot(&stream_conf(&format!(
+        "geoip_city \"{}\";\nserver {{ listen 127.0.0.1:0; return $geoip_city; }}\n",
+        tls_path(&city)
+    )))
+    .await;
+    assert_eq!(tcp_return_body(running.addr).await, b"Helsinki");
+    running.stop().await;
+}
+
+#[test]
+fn stream_server_geoip_country_fails_load() {
+    let err = load_err(&stream_conf(
+        "server { listen 127.0.0.1:9; geoip_country country.mmdb; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(err.contains("geoip_country"), "{err}");
+    assert!(err.contains("не в этом блоке"), "{err}");
+}
+
+#[test]
+fn stream_geoip_org_fails_load() {
+    let err = load_err(&stream_conf(
+        "geoip_org org.mmdb;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(err.contains("geoip_org"), "{err}");
+    assert!(err.contains("ещё не принимается"), "{err}");
+}
+
+#[test]
+fn stream_geoip_missing_file_fails_load() {
+    let err = load_err(&stream_conf(
+        "geoip_country a.mmdb;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(
+        err.contains("нет файла") || err.contains("нужен файл mmdb"),
+        "{err}"
+    );
+}
+
+struct MmdbNode {
+    left: u32,
+    right: u32,
+}
+
+fn country_mmdb(ip: std::net::Ipv4Addr, code: &str) -> Vec<u8> {
+    let mut record = Vec::new();
+    mmdb_size(&mut record, 7, 1);
+    mmdb_string(&mut record, "country");
+    mmdb_size(&mut record, 7, 1);
+    mmdb_string(&mut record, "iso_code");
+    mmdb_string(&mut record, code);
+    mmdb_file(&[(ip, record)], "GeoIP2-Country")
+}
+
+fn city_mmdb(ip: std::net::Ipv4Addr, name: &str) -> Vec<u8> {
+    let mut record = Vec::new();
+    mmdb_size(&mut record, 7, 1);
+    mmdb_string(&mut record, "city");
+    mmdb_size(&mut record, 7, 1);
+    mmdb_string(&mut record, "names");
+    mmdb_size(&mut record, 7, 1);
+    mmdb_string(&mut record, "en");
+    mmdb_string(&mut record, name);
+    mmdb_file(&[(ip, record)], "GeoIP2-City")
+}
+
+fn mmdb_file(rows: &[(std::net::Ipv4Addr, Vec<u8>)], database_type: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut leaves = Vec::new();
+    for (ip, record) in rows {
+        leaves.push((u32::from(*ip), data.len() as u32));
+        data.extend_from_slice(record);
+    }
+    let mut nodes = vec![MmdbNode {
+        left: u32::MAX,
+        right: u32::MAX,
+    }];
+    for (ip, offset) in leaves {
+        mmdb_insert(&mut nodes, ip, offset);
+    }
+    let node_count = nodes.len() as u32;
+    for node in &mut nodes {
+        mmdb_fix(&mut node.left, node_count);
+        mmdb_fix(&mut node.right, node_count);
+    }
+    let mut file = Vec::new();
+    for node in &nodes {
+        mmdb_u24(&mut file, node.left);
+        mmdb_u24(&mut file, node.right);
+    }
+    file.extend(std::iter::repeat_n(0u8, 16));
+    file.extend_from_slice(&data);
+    file.extend_from_slice(&[0xab, 0xcd, 0xef]);
+    file.extend_from_slice(b"MaxMind.com");
+    let mut meta = Vec::new();
+    mmdb_size(&mut meta, 7, 9);
+    mmdb_string(&mut meta, "node_count");
+    mmdb_uint(&mut meta, 6, u64::from(node_count));
+    mmdb_string(&mut meta, "record_size");
+    mmdb_uint(&mut meta, 5, 24);
+    mmdb_string(&mut meta, "ip_version");
+    mmdb_uint(&mut meta, 5, 4);
+    mmdb_string(&mut meta, "database_type");
+    mmdb_string(&mut meta, database_type);
+    mmdb_string(&mut meta, "languages");
+    mmdb_size(&mut meta, 11, 1);
+    mmdb_string(&mut meta, "en");
+    mmdb_string(&mut meta, "binary_format_major_version");
+    mmdb_uint(&mut meta, 5, 2);
+    mmdb_string(&mut meta, "binary_format_minor_version");
+    mmdb_uint(&mut meta, 5, 0);
+    mmdb_string(&mut meta, "build_epoch");
+    mmdb_uint(&mut meta, 9, 1_700_000_000);
+    mmdb_string(&mut meta, "description");
+    mmdb_size(&mut meta, 7, 1);
+    mmdb_string(&mut meta, "en");
+    mmdb_string(&mut meta, "test");
+    file.extend_from_slice(&meta);
+    file
+}
+
+fn mmdb_insert(nodes: &mut Vec<MmdbNode>, ip: u32, offset: u32) {
+    let mut index = 0usize;
+    for bit in (0..32).rev() {
+        let right = (ip >> bit) & 1 == 1;
+        if bit == 0 {
+            let pointer = (1 << 31) | offset;
+            if right {
+                nodes[index].right = pointer;
+            } else {
+                nodes[index].left = pointer;
+            }
+            return;
+        }
+        let child = if right {
+            nodes[index].right
+        } else {
+            nodes[index].left
+        };
+        if child == u32::MAX {
+            let next = nodes.len();
+            nodes.push(MmdbNode {
+                left: u32::MAX,
+                right: u32::MAX,
+            });
+            if right {
+                nodes[index].right = next as u32;
+            } else {
+                nodes[index].left = next as u32;
+            }
+            index = next;
+        } else {
+            index = child as usize;
+        }
+    }
+}
+
+fn mmdb_fix(slot: &mut u32, node_count: u32) {
+    if *slot == u32::MAX {
+        *slot = node_count;
+    } else if *slot & (1 << 31) != 0 {
+        let offset = *slot & !(1 << 31);
+        *slot = node_count + 16 + offset;
+    }
+}
+
+fn mmdb_u24(out: &mut Vec<u8>, value: u32) {
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+}
+
+fn mmdb_size(out: &mut Vec<u8>, type_id: u8, size: usize) {
+    let stored = if type_id < 8 { type_id } else { 0 };
+    if size < 29 {
+        out.push((stored << 5) | size as u8);
+    } else {
+        out.push((stored << 5) | 29);
+    }
+    if type_id >= 8 {
+        out.push(type_id - 7);
+    }
+    if size >= 29 {
+        out.push((size - 29) as u8);
+    }
+}
+
+fn mmdb_string(out: &mut Vec<u8>, text: &str) {
+    mmdb_size(out, 2, text.len());
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn mmdb_uint(out: &mut Vec<u8>, type_id: u8, value: u64) {
+    if value == 0 {
+        mmdb_size(out, type_id, 0);
+        return;
+    }
+    let bytes = value.to_be_bytes();
+    let start = bytes.iter().position(|byte| *byte != 0).unwrap();
+    mmdb_size(out, type_id, bytes.len() - start);
+    out.extend_from_slice(&bytes[start..]);
+}
+
+fn stream_fallback_ocsp(config: &crate::config::Config) -> Option<Vec<u8>> {
+    config.stream.specs[0]
+        .tls
+        .as_ref()
+        .unwrap()
+        .slots
+        .fallback_ocsp()
+}
+
+fn issue_server_chain(ca: &Ca, dir: &Path, stem: &str, names: &[&str]) -> (PathBuf, PathBuf) {
+    let (cert, key, _) = issue_server(ca, dir, stem, names);
+    let mut pem = std::fs::read(&cert).unwrap();
+    pem.extend(std::fs::read(&ca.pem).unwrap());
+    std::fs::write(&cert, pem).unwrap();
+    (cert, key)
+}
+
+struct StreamOcspResponder {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+    body: Arc<Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StreamOcspResponder {
+    fn spawn(body: Vec<u8>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::serve(listener, body)
+    }
+
+    fn serve(listener: std::net::TcpListener, body: Vec<u8>) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let body = Arc::new(Mutex::new(body));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_t = Arc::clone(&hits);
+        let body_t = Arc::clone(&body);
+        let stop_t = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 512];
+                        loop {
+                            match std::io::Read::read(&mut stream, &mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        hits_t.fetch_add(1, Ordering::SeqCst);
+                        let body = body_t.lock().unwrap_or_else(|err| err.into_inner()).clone();
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        let _ = std::io::Write::write_all(&mut stream, &response);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            hits,
+            body,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn set_body(&self, body: Vec<u8>) {
+        *self.body.lock().unwrap_or_else(|err| err.into_inner()) = body;
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/ocsp", self.port)
+    }
+}
+
+impl Drop for StreamOcspResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn stream_ssl_stapling_parser_inherits_overrides_and_rejects_bad_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "staple-parser-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "staple-parser", &["localhost"]);
+    let c = tls_path(&cert);
+    let k = tls_path(&key);
+
+    let inherit = stream_conf(&format!(
+        "ssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_stapling on;\nserver {{\nlisten 127.0.0.1:0 ssl;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&inherit).stream.specs[0].tls.is_some(),
+        "{inherit}"
+    );
+
+    let override_off = stream_conf(&format!(
+        "ssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_stapling on;\nserver {{\nlisten 127.0.0.1:0 ssl;\nssl_stapling off;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&override_off).stream.specs[0].tls.is_some(),
+        "{override_off}"
+    );
+
+    let inherit_verify = stream_conf(&format!(
+        "ssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_stapling_verify on;\nserver {{\nlisten 127.0.0.1:0 ssl;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&inherit_verify).stream.specs[0].tls.is_some(),
+        "{inherit_verify}"
+    );
+
+    let inherit_responder = stream_conf(&format!(
+        "ssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_stapling_responder http://127.0.0.1/;\nserver {{\nlisten 127.0.0.1:0 ssl;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&inherit_responder).stream.specs[0]
+            .tls
+            .is_some(),
+        "{inherit_responder}"
+    );
+
+    for (text, needle) in [
+        (
+            stream_conf("ssl_stapling on;\nssl_stapling off;\nserver { listen 127.0.0.1:9; return \"ok\"; }\n"),
+            "повторяется",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_stapling maybe; return \"ok\"; }}"
+            )),
+            "on или off",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_stapling_verify maybe; return \"ok\"; }}"
+            )),
+            "on или off",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_stapling_responder https://127.0.0.1/; return \"ok\"; }}"
+            )),
+            "ssl_stapling_responder",
+        ),
+        (
+            "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_stapling on; } }"
+                .to_string(),
+            "ssl_stapling",
+        ),
+    ] {
+        let err = load_err(&text);
+        assert!(err.contains(needle), "{text} -> {err}");
+    }
+}
+
+#[test]
+fn stream_ssl_stapling_file_installs_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "staple-file-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "staple-file", &["localhost"]);
+    let staple = dir.path().join("staple.der");
+    std::fs::write(&staple, [1, 2, 3, 4]).unwrap();
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_stapling_file \"{}\";\nreturn \"ok\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&staple)
+    ));
+    let config = load_config(&text);
+    assert_eq!(stream_fallback_ocsp(&config), Some(vec![1, 2, 3, 4]));
+}
+
+#[test]
+fn stream_ssl_stapling_on_installs_responder_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "staple-net-ca");
+    let (cert, key) = issue_server_chain(&ca, dir.path(), "staple-net", &["localhost"]);
+    let staple = b"stream-ocsp-staple".to_vec();
+    let responder = StreamOcspResponder::spawn(staple.clone());
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_stapling on;\nssl_stapling_responder {};\nreturn \"ok\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        responder.url()
+    ));
+    let config = load_config(&text);
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(stream_fallback_ocsp(&config), Some(staple));
+}
+
+#[test]
+fn stream_ssl_stapling_off_does_not_contact_responder() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "staple-off-ca");
+    let (cert, key) = issue_server_chain(&ca, dir.path(), "staple-off", &["localhost"]);
+    let responder = StreamOcspResponder::spawn(b"unused".to_vec());
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_stapling off;\nssl_stapling_responder {};\nreturn \"ok\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        responder.url()
+    ));
+    let config = load_config(&text);
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(stream_fallback_ocsp(&config), None);
+}
+
+#[test]
+fn stream_ssl_stapling_file_wins_over_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "staple-win-ca");
+    let (cert, key) = issue_server_chain(&ca, dir.path(), "staple-win", &["localhost"]);
+    let responder = StreamOcspResponder::spawn(b"from-network".to_vec());
+    let staple = dir.path().join("staple.der");
+    std::fs::write(&staple, [9, 8, 7, 6]).unwrap();
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_stapling on;\nssl_stapling_file \"{}\";\nssl_stapling_responder {};\nreturn \"ok\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&staple),
+        responder.url()
+    ));
+    let config = load_config(&text);
+    assert_eq!(responder.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(stream_fallback_ocsp(&config), Some(vec![9, 8, 7, 6]));
+}
+
+#[test]
+fn stream_ssl_stapling_verify_on_rejects_garbage_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "staple-verify-ca");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "staple-verify", &["localhost"]);
+    let staple = dir.path().join("staple.der");
+    std::fs::write(&staple, [1, 2, 3, 4]).unwrap();
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_stapling_file \"{}\";\nssl_stapling_verify on;\nreturn \"ok\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&staple)
+    ));
+    let config = load_config(&text);
+    assert_eq!(stream_fallback_ocsp(&config), None);
+}
+
+#[test]
+fn stream_ssl_stapling_closed_responder_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_ca(dir.path(), "staple-closed-ca");
+    let (cert, key) = issue_server_chain(&ca, dir.path(), "staple-closed", &["localhost"]);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_stapling on;\nssl_stapling_responder http://127.0.0.1:{port}/ocsp;\nreturn \"ok\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key)
+    ));
+    let config = load_config(&text);
+    assert!(config.stream.specs[0].tls.is_some());
+    assert_eq!(stream_fallback_ocsp(&config), None);
+}
+
+fn bind_stream_ocsp_listener() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, format!("http://127.0.0.1:{port}/ocsp"))
+}
+
+fn der_len(len: usize) -> Vec<u8> {
+    if len < 128 {
+        vec![len as u8]
+    } else if len < 256 {
+        vec![0x81, len as u8]
+    } else {
+        vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+    }
+}
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&der_len(content.len()));
+    out.extend_from_slice(content);
+    out
+}
+
+fn der_seq(content: &[u8]) -> Vec<u8> {
+    der_tlv(0x30, content)
+}
+
+fn der_octet(content: &[u8]) -> Vec<u8> {
+    der_tlv(0x04, content)
+}
+
+fn der_int(content: &[u8]) -> Vec<u8> {
+    let mut bytes = content;
+    while bytes.len() > 1 && bytes[0] == 0 && bytes[1] & 0x80 == 0 {
+        bytes = &bytes[1..];
+    }
+    if bytes.is_empty() {
+        return der_tlv(0x02, &[0]);
+    }
+    if bytes[0] & 0x80 != 0 {
+        let mut padded = Vec::with_capacity(bytes.len() + 1);
+        padded.push(0);
+        padded.extend_from_slice(bytes);
+        return der_tlv(0x02, &padded);
+    }
+    der_tlv(0x02, bytes)
+}
+
+fn der_bit_string(content: &[u8]) -> Vec<u8> {
+    let mut body = vec![0];
+    body.extend_from_slice(content);
+    der_tlv(0x03, &body)
+}
+
+fn sha1(data: &[u8]) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data)
+        .as_ref()
+        .to_vec()
+}
+
+fn aia_ocsp_extension(url: &str) -> rcgen::CustomExtension {
+    let method = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+    let uri = der_tlv(0x86, url.as_bytes());
+    let mut access = Vec::new();
+    access.extend_from_slice(&method);
+    access.extend_from_slice(&uri);
+    let access = der_tlv(0x30, &access);
+    let aia = der_tlv(0x30, &access);
+    rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], aia)
+}
+
+fn make_client_ocsp_ca(dir: &Path, stem: &str) -> Ca {
+    let mut params = rcgen::CertificateParams::new(vec![format!("{stem}.ca.test")]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, format!("{stem}-ca"));
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let pem = dir.join(format!("{stem}.ca.pem"));
+    std::fs::write(&pem, cert.pem()).unwrap();
+    Ca {
+        der: CertificateDer::from(cert.der().to_vec()),
+        params,
+        key,
+        pem,
+    }
+}
+
+fn issue_client_aia(ca: &Ca, dir: &Path, stem: &str, ocsp_url: Option<&str>) -> ClientIdentity {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![format!("{stem}.client.test")]).unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, format!("{stem}-client"));
+    if let Some(url) = ocsp_url {
+        params.custom_extensions.push(aia_ocsp_extension(url));
+    }
+    let issuer = rcgen::Issuer::from_params(&ca.params, &ca.key);
+    let cert = params.signed_by(&key, &issuer).unwrap();
+    let cert_path = dir.join(format!("{stem}.client.cert.pem"));
+    let key_path = dir.join(format!("{stem}.client.key.pem"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    ClientIdentity {
+        der: CertificateDer::from(cert.der().to_vec()),
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        cert_path,
+        key_path,
+    }
+}
+
+fn signed_ocsp_for(
+    leaf_der: &[u8],
+    issuer_der: &[u8],
+    signer: &rcgen::KeyPair,
+    good: bool,
+) -> Vec<u8> {
+    use x509_parser::certificate::X509Certificate;
+    use x509_parser::prelude::FromDer;
+
+    let (_, leaf) = X509Certificate::from_der(leaf_der).unwrap();
+    let (_, issuer) = X509Certificate::from_der(issuer_der).unwrap();
+    let sha1_alg = der_seq(&[0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
+    let mut cert_id = Vec::new();
+    cert_id.extend_from_slice(&sha1_alg);
+    cert_id.extend_from_slice(&der_octet(&sha1(issuer.subject().as_raw())));
+    cert_id.extend_from_slice(&der_octet(&sha1(
+        issuer.public_key().subject_public_key.data.as_ref(),
+    )));
+    cert_id.extend_from_slice(&der_int(leaf.raw_serial()));
+    let mut single = Vec::new();
+    single.extend_from_slice(&der_seq(&cert_id));
+    if good {
+        single.extend_from_slice(&[0x80, 0x00]);
+    } else {
+        let revoked = der_tlv(0x18, b"20260101000000Z");
+        single.extend_from_slice(&der_tlv(0xa1, &revoked));
+    }
+    single.extend_from_slice(&der_tlv(0x18, b"20260101000000Z"));
+    let responses = der_seq(&der_seq(&single));
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&der_tlv(0xa1, issuer.subject().as_raw()));
+    tbs_body.extend_from_slice(&der_tlv(0x18, b"20260101000000Z"));
+    tbs_body.extend_from_slice(&responses);
+    let tbs = der_seq(&tbs_body);
+    let rng = ring::rand::SystemRandom::new();
+    let pair = ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+        signer.serialized_der(),
+        &rng,
+    )
+    .unwrap();
+    let signature = pair.sign(&rng, &tbs).unwrap();
+    let ecdsa_alg = der_seq(&[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]);
+    let mut basic_body = Vec::new();
+    basic_body.extend_from_slice(&tbs);
+    basic_body.extend_from_slice(&ecdsa_alg);
+    basic_body.extend_from_slice(&der_bit_string(signature.as_ref()));
+    let basic = der_seq(&basic_body);
+    let mut response_bytes = Vec::new();
+    response_bytes.extend_from_slice(&[
+        0x06, 0x09, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01,
+    ]);
+    response_bytes.extend_from_slice(&der_octet(&basic));
+    let mut ocsp_body = Vec::new();
+    ocsp_body.extend_from_slice(&[0x0a, 0x01, 0x00]);
+    ocsp_body.extend_from_slice(&der_tlv(0xa0, &der_seq(&response_bytes)));
+    der_seq(&ocsp_body)
+}
+
+fn stream_ocsp_client(ca: &Ca, client_cert: &ClientIdentity) -> Arc<rustls::ClientConfig> {
+    tls_client_config(
+        roots_of(&[&ca.der]),
+        Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+        &[],
+    )
+}
+
+fn stream_ocsp_server_text(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+    extra: &str,
+    backend: SocketAddr,
+) -> String {
+    stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_client_certificate \"{}\";\n{extra}\nproxy_pass {backend};\n}}\n",
+        tls_path(cert),
+        tls_path(key),
+        tls_path(ca)
+    ))
+}
+
+#[test]
+fn stream_ssl_ocsp_parser_inherits_overrides_and_rejects_bad_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-parser");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-parser", &["localhost"]);
+    let c = tls_path(&cert);
+    let k = tls_path(&key);
+    let ca_shown = tls_path(&ca.pem);
+    let mtls = format!("ssl_client_certificate \"{ca_shown}\";\nssl_verify_client on;");
+
+    let inherit_on = stream_conf(&format!(
+        "ssl_ocsp on;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\n{mtls}\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&inherit_on).stream.specs[0].tls.is_some(),
+        "{inherit_on}"
+    );
+
+    let inherit_leaf = stream_conf(&format!(
+        "ssl_ocsp leaf;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\n{mtls}\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&inherit_leaf).stream.specs[0].tls.is_some(),
+        "{inherit_leaf}"
+    );
+
+    let server_off = stream_conf(&format!(
+        "ssl_ocsp on;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\n{mtls}\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_ocsp off;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&server_off).stream.specs[0].tls.is_some(),
+        "{server_off}"
+    );
+
+    let explicit_leaf = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp leaf;\n{mtls}\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&explicit_leaf).stream.specs[0].tls.is_some(),
+        "{explicit_leaf}"
+    );
+
+    for (text, needle) in [
+        (
+            stream_conf("ssl_ocsp on;\nssl_ocsp off;\nserver { listen 127.0.0.1:9; return \"ok\"; }\n"),
+            "повторяется",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp maybe; return \"ok\"; }}"
+            )),
+            "ssl_ocsp",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp on; return \"ok\"; }}"
+            )),
+            "ssl_ocsp без ssl_verify_client on|optional",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp leaf; return \"ok\"; }}"
+            )),
+            "ssl_ocsp без ssl_verify_client on|optional",
+        ),
+        (
+            "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_ocsp on; } }"
+                .to_string(),
+            "ssl_ocsp",
+        ),
+    ] {
+        let err = load_err(&text);
+        assert!(err.contains(needle), "{text} -> {err}");
+    }
+}
+
+#[test]
+fn stream_ssl_ocsp_same_address_must_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-addr");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-addr", &["localhost"]);
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name a.example;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_client_certificate \"{}\";\nssl_verify_client on;\nssl_ocsp leaf;\nreturn \"a\";\n}}\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name b.example;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_client_certificate \"{}\";\nssl_verify_client on;\nssl_ocsp off;\nreturn \"b\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&ca.pem),
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&ca.pem)
+    ));
+    let err = load_err(&text);
+    assert!(
+        err.contains("ssl_ocsp различается на одном адресе"),
+        "{text} -> {err}"
+    );
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_leaf_accepts_signed_good_client_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-leaf");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-leaf", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (listener, url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "good", Some(&url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), ca.der.as_ref(), &ca.key, true);
+    let responder = StreamOcspResponder::serve(listener, staple);
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client on;\nssl_ocsp leaf;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    let got = echo_over_tls(
+        running.addr,
+        tls_client_config(
+            roots_of(&[&ca.der]),
+            Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+            &[],
+        ),
+        "localhost",
+        b"ocsp-leaf-ok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, b"ocsp-leaf-ok");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 1);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_leaf_rejects_revoked_or_garbage_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-bad");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-bad", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+
+    let (listener, url) = bind_stream_ocsp_listener();
+    let revoked_client = issue_client_aia(&ca, dir.path(), "revoked", Some(&url));
+    let revoked = signed_ocsp_for(revoked_client.der.as_ref(), ca.der.as_ref(), &ca.key, false);
+    let responder = StreamOcspResponder::serve(listener, revoked);
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client on;\nssl_ocsp leaf;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(
+                roots_of(&[&ca.der]),
+                Some((
+                    vec![revoked_client.der.clone()],
+                    revoked_client.key.clone_key()
+                )),
+                &[],
+            ),
+            "localhost",
+        )
+        .await,
+        "revoked OCSP status was accepted"
+    );
+    assert_eq!(echo.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    drop(responder);
+
+    let (listener, url) = bind_stream_ocsp_listener();
+    let garbage_client = issue_client_aia(&ca, dir.path(), "garbage", Some(&url));
+    let responder = StreamOcspResponder::serve(listener, b"not-an-ocsp-response".to_vec());
+    let running = Running::boot(&text).await;
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(
+                roots_of(&[&ca.der]),
+                Some((
+                    vec![garbage_client.der.clone()],
+                    garbage_client.key.clone_key()
+                )),
+                &[],
+            ),
+            "localhost",
+        )
+        .await,
+        "garbage OCSP status was accepted"
+    );
+    assert_eq!(echo.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    drop(responder);
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_leaf_rejects_client_without_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-aia");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-aia", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let client_cert = issue_client_aia(&ca, dir.path(), "no-aia", None);
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client on;\nssl_ocsp leaf;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(
+                roots_of(&[&ca.der]),
+                Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+                &[],
+            ),
+            "localhost",
+        )
+        .await,
+        "client without AIA was accepted"
+    );
+    assert_eq!(echo.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_off_allows_client_without_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-off");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-off", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let client_cert = issue_client_aia(&ca, dir.path(), "off-client", None);
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client on;\nssl_ocsp off;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    let got = echo_over_tls(
+        running.addr,
+        tls_client_config(
+            roots_of(&[&ca.der]),
+            Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+            &[],
+        ),
+        "localhost",
+        b"ocsp-off-ok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, b"ocsp-off-ok");
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_optional_without_client_cert_skips_ocsp() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-opt");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-opt", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client optional;\nssl_ocsp leaf;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    let got = echo_over_tls(
+        running.addr,
+        tls_client_config(roots_of(&[&ca.der]), None, &[]),
+        "localhost",
+        b"ocsp-optional",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, b"ocsp-optional");
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[test]
+fn stream_ssl_ocsp_responder_parser_inherits_overrides_and_rejects_bad_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-resp-parser");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-resp-parser", &["localhost"]);
+    let c = tls_path(&cert);
+    let k = tls_path(&key);
+    let ca_shown = tls_path(&ca.pem);
+    let mtls = format!("ssl_client_certificate \"{ca_shown}\";\nssl_verify_client on;");
+
+    let inherit = stream_conf(&format!(
+        "ssl_ocsp_responder http://127.0.0.1/;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\n{mtls}\nssl_ocsp leaf;\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&inherit).stream.specs[0].tls.is_some(),
+        "{inherit}"
+    );
+
+    let unused = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_responder http://127.0.0.1/;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&unused).stream.specs[0].tls.is_some(),
+        "{unused}"
+    );
+
+    let server_override = stream_conf(&format!(
+        "ssl_ocsp_responder http://127.0.0.1/;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\n{mtls}\nssl_ocsp leaf;\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_ocsp_responder http://127.0.0.1:9/;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&server_override).stream.specs[0].tls.is_some(),
+        "{server_override}"
+    );
+
+    for (text, needle) in [
+        (
+            stream_conf(
+                "ssl_ocsp_responder http://127.0.0.1/;\nssl_ocsp_responder http://127.0.0.1:9/;\nserver { listen 127.0.0.1:9; return \"ok\"; }\n",
+            ),
+            "повторяется",
+        ),
+        (
+            stream_conf(
+                "server { listen 127.0.0.1:9 ssl; ssl_ocsp_responder https://127.0.0.1/; ssl_certificate \"c.pem\"; ssl_certificate_key \"k.pem\"; return \"ok\"; }\n",
+            ),
+            "ssl_ocsp_responder",
+        ),
+        (
+            stream_conf(
+                "server { listen 127.0.0.1:9 ssl; ssl_ocsp_responder http:///; ssl_certificate \"c.pem\"; ssl_certificate_key \"k.pem\"; return \"ok\"; }\n",
+            ),
+            "ssl_ocsp_responder",
+        ),
+        (
+            stream_conf(
+                "server { listen 127.0.0.1:9 ssl; ssl_ocsp_responder ftp://127.0.0.1/; ssl_certificate \"c.pem\"; ssl_certificate_key \"k.pem\"; return \"ok\"; }\n",
+            ),
+            "ssl_ocsp_responder",
+        ),
+        (
+            "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_ocsp_responder http://127.0.0.1/; } }"
+                .to_string(),
+            "ssl_ocsp_responder",
+        ),
+    ] {
+        let err = load_err(&text);
+        assert!(err.contains(needle), "{text} -> {err}");
+    }
+}
+
+#[test]
+fn stream_ssl_ocsp_responder_same_address_must_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-resp-addr");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-resp-addr", &["localhost"]);
+    let text = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name a.example;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_client_certificate \"{}\";\nssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_responder http://127.0.0.1:9/;\nreturn \"a\";\n}}\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name b.example;\nssl_certificate \"{}\";\nssl_certificate_key \"{}\";\nssl_client_certificate \"{}\";\nssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_responder http://127.0.0.1:10/;\nreturn \"b\";\n}}\n",
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&ca.pem),
+        tls_path(&cert),
+        tls_path(&key),
+        tls_path(&ca.pem)
+    ));
+    let err = load_err(&text);
+    assert!(
+        err.contains("ssl_ocsp_responder различается на одном адресе"),
+        "{text} -> {err}"
+    );
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_responder_accepts_client_without_aia() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-resp-good");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-resp-good", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (listener, url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "no-aia-good", None);
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), ca.der.as_ref(), &ca.key, true);
+    let responder = StreamOcspResponder::serve(listener, staple);
+    let extra = format!("ssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_responder {url};");
+    let text = stream_ocsp_server_text(&cert, &key, &ca.pem, &extra, echo.addr);
+    let running = Running::boot(&text).await;
+    let got = echo_over_tls(
+        running.addr,
+        tls_client_config(
+            roots_of(&[&ca.der]),
+            Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+            &[],
+        ),
+        "localhost",
+        b"ocsp-resp-ok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, b"ocsp-resp-ok");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 1);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_responder_rejects_garbage_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-resp-bad");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-resp-bad", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (listener, url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "no-aia-garbage", None);
+    let responder = StreamOcspResponder::serve(listener, b"not-an-ocsp-response".to_vec());
+    let extra = format!("ssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_responder {url};");
+    let text = stream_ocsp_server_text(&cert, &key, &ca.pem, &extra, echo.addr);
+    let running = Running::boot(&text).await;
+    assert!(
+        tls_rejected(
+            running.addr,
+            tls_client_config(
+                roots_of(&[&ca.der]),
+                Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+                &[],
+            ),
+            "localhost",
+        )
+        .await,
+        "garbage override OCSP status was accepted"
+    );
+    assert_eq!(echo.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    drop(responder);
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_responder_overrides_client_aia_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-resp-over");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-resp-over", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (aia_listener, aia_url) = bind_stream_ocsp_listener();
+    let (override_listener, override_url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "aia-over", Some(&aia_url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), ca.der.as_ref(), &ca.key, true);
+    let aia_responder = StreamOcspResponder::serve(aia_listener, b"not-an-ocsp-response".to_vec());
+    let override_responder = StreamOcspResponder::serve(override_listener, staple);
+    let extra =
+        format!("ssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_responder {override_url};");
+    let text = stream_ocsp_server_text(&cert, &key, &ca.pem, &extra, echo.addr);
+    let running = Running::boot(&text).await;
+    let got = echo_over_tls(
+        running.addr,
+        tls_client_config(
+            roots_of(&[&ca.der]),
+            Some((vec![client_cert.der.clone()], client_cert.key.clone_key())),
+            &[],
+        ),
+        "localhost",
+        b"ocsp-over-ok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, b"ocsp-over-ok");
+    assert!(override_responder.hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(aia_responder.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[test]
+fn stream_ssl_ocsp_cache_parser_inherits_overrides_and_rejects_bad_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-cache-parser");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-cache-parser", &["localhost"]);
+    let c = tls_path(&cert);
+    let k = tls_path(&key);
+    let ca_shown = tls_path(&ca.pem);
+    let mtls = format!("ssl_client_certificate \"{ca_shown}\";\nssl_verify_client on;");
+
+    let inherit = stream_conf(&format!(
+        "ssl_ocsp_cache shared:STREAMOCSP:1m;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\n{mtls}\nssl_ocsp leaf;\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&inherit).stream.specs[0].tls.is_some(),
+        "{inherit}"
+    );
+
+    let unused = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_cache shared:STREAMOCSP:1m;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&unused).stream.specs[0].tls.is_some(),
+        "{unused}"
+    );
+
+    let server_override = stream_conf(&format!(
+        "ssl_ocsp_cache shared:STREAMOCSP:1m;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\n{mtls}\nssl_ocsp leaf;\nserver {{\nlisten 127.0.0.1:0 ssl;\nserver_name localhost;\nssl_ocsp_cache off;\nreturn \"ok\";\n}}\n"
+    ));
+    assert!(
+        load_config(&server_override).stream.specs[0].tls.is_some(),
+        "{server_override}"
+    );
+
+    let same_zone = stream_conf(&format!(
+        "server {{\nlisten 127.0.0.1:9 ssl;\nserver_name a.example;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_cache shared:STREAMOCSP:1m;\nreturn \"a\";\n}}\nserver {{\nlisten 127.0.0.1:10 ssl;\nserver_name b.example;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_cache shared:STREAMOCSP:1m;\nreturn \"b\";\n}}\n"
+    ));
+    assert!(
+        load_config(&same_zone).stream.specs[0].tls.is_some(),
+        "{same_zone}"
+    );
+
+    for (text, needle) in [
+        (
+            stream_conf(
+                "ssl_ocsp_cache off;\nssl_ocsp_cache shared:STREAMOCSP:1m;\nserver { listen 127.0.0.1:9; return \"ok\"; }\n",
+            ),
+            "повторяется",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp_cache builtin; return \"ok\"; }}"
+            )),
+            "ssl_ocsp_cache",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp_cache none; return \"ok\"; }}"
+            )),
+            "ssl_ocsp_cache",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp_cache shared:STREAMOCSP; return \"ok\"; }}"
+            )),
+            "shared:name:size",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp_cache shared::1m; return \"ok\"; }}"
+            )),
+            "имя зоны",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp_cache shared:STREAMOCSP:0; return \"ok\"; }}"
+            )),
+            "> 0",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{ listen 127.0.0.1:9 ssl; ssl_certificate \"{c}\"; ssl_certificate_key \"{k}\"; ssl_ocsp_cache maybe; return \"ok\"; }}"
+            )),
+            "ssl_ocsp_cache",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{\nlisten 127.0.0.1:9 ssl;\nserver_name a.example;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_cache shared:STREAMOCSP:1m;\nreturn \"a\";\n}}\nserver {{\nlisten 127.0.0.1:10 ssl;\nserver_name b.example;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_cache shared:STREAMOCSP:2m;\nreturn \"b\";\n}}\n"
+            )),
+            "разным размером",
+        ),
+        (
+            stream_conf(&format!(
+                "server {{\nlisten 127.0.0.1:9 ssl;\nserver_name a.example;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_cache shared:STREAMOCSPA:1m;\nreturn \"a\";\n}}\nserver {{\nlisten 127.0.0.1:9 ssl;\nserver_name b.example;\nssl_certificate \"{c}\";\nssl_certificate_key \"{k}\";\nssl_ocsp_cache shared:STREAMOCSPB:1m;\nreturn \"b\";\n}}\n"
+            )),
+            "ssl_ocsp_cache различается на одном адресе",
+        ),
+        (
+            "events {} mail { server { listen 127.0.0.1:9; protocol smtp; ssl_ocsp_cache shared:STREAMOCSP:1m; } }"
+                .to_string(),
+            "ssl_ocsp_cache",
+        ),
+    ] {
+        let err = load_err(&text);
+        assert!(err.contains(needle), "{text} -> {err}");
+    }
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_cache_off_fetches_every_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-cache-off");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-cache-off", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (listener, url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "cache-off", Some(&url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), ca.der.as_ref(), &ca.key, true);
+    let responder = StreamOcspResponder::serve(listener, staple);
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client on;\nssl_ocsp leaf;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    let first = echo_over_tls(
+        running.addr,
+        stream_ocsp_client(&ca, &client_cert),
+        "localhost",
+        b"cache-off-1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, b"cache-off-1");
+    let second = echo_over_tls(
+        running.addr,
+        stream_ocsp_client(&ca, &client_cert),
+        "localhost",
+        b"cache-off-2",
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, b"cache-off-2");
+    assert!(responder.hits.load(Ordering::SeqCst) >= 2);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_cache_shared_skips_second_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-cache-hit");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-cache-hit", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (listener, url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "cache-hit", Some(&url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), ca.der.as_ref(), &ca.key, true);
+    let responder = StreamOcspResponder::serve(listener, staple);
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_cache shared:STREAMOCSP:1m;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    let first = echo_over_tls(
+        running.addr,
+        stream_ocsp_client(&ca, &client_cert),
+        "localhost",
+        b"cache-hit-1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, b"cache-hit-1");
+    let after_first = responder.hits.load(Ordering::SeqCst);
+    assert!(after_first >= 1);
+    let second = echo_over_tls(
+        running.addr,
+        stream_ocsp_client(&ca, &client_cert),
+        "localhost",
+        b"cache-hit-2",
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, b"cache-hit-2");
+    assert_eq!(responder.hits.load(Ordering::SeqCst), after_first);
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_cache_does_not_store_garbage_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-cache-bad");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-cache-bad", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (listener, url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "cache-bad", Some(&url));
+    let responder = StreamOcspResponder::serve(listener, b"not-an-ocsp-response".to_vec());
+    let text = stream_ocsp_server_text(
+        &cert,
+        &key,
+        &ca.pem,
+        "ssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_cache shared:STREAMOCSPBAD:1m;",
+        echo.addr,
+    );
+    let running = Running::boot(&text).await;
+    assert!(
+        tls_rejected(
+            running.addr,
+            stream_ocsp_client(&ca, &client_cert),
+            "localhost"
+        )
+        .await,
+        "garbage OCSP status was accepted"
+    );
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), ca.der.as_ref(), &ca.key, true);
+    responder.set_body(staple);
+    let good = echo_over_tls(
+        running.addr,
+        stream_ocsp_client(&ca, &client_cert),
+        "localhost",
+        b"cache-bad-ok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(good, b"cache-bad-ok");
+    running.stop().await;
+    echo.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_ssl_ocsp_cache_shared_skips_override_responder() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = make_client_ocsp_ca(dir.path(), "ocsp-cache-over");
+    let (cert, key, _) = issue_server(&ca, dir.path(), "ocsp-cache-over", &["localhost"]);
+    let echo = Echo::tcp(true).await;
+    let (aia_listener, aia_url) = bind_stream_ocsp_listener();
+    let (override_listener, override_url) = bind_stream_ocsp_listener();
+    let client_cert = issue_client_aia(&ca, dir.path(), "cache-over", Some(&aia_url));
+    let staple = signed_ocsp_for(client_cert.der.as_ref(), ca.der.as_ref(), &ca.key, true);
+    let aia_responder = StreamOcspResponder::serve(aia_listener, b"not-an-ocsp-response".to_vec());
+    let override_responder = StreamOcspResponder::serve(override_listener, staple);
+    let extra = format!(
+        "ssl_verify_client on;\nssl_ocsp leaf;\nssl_ocsp_responder {override_url};\nssl_ocsp_cache shared:STREAMOCSPOVER:1m;"
+    );
+    let text = stream_ocsp_server_text(&cert, &key, &ca.pem, &extra, echo.addr);
+    let running = Running::boot(&text).await;
+    let first = echo_over_tls(
+        running.addr,
+        stream_ocsp_client(&ca, &client_cert),
+        "localhost",
+        b"cache-over-1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, b"cache-over-1");
+    let after_first = override_responder.hits.load(Ordering::SeqCst);
+    assert!(after_first >= 1);
+    assert_eq!(aia_responder.hits.load(Ordering::SeqCst), 0);
+    let second = echo_over_tls(
+        running.addr,
+        stream_ocsp_client(&ca, &client_cert),
+        "localhost",
+        b"cache-over-2",
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, b"cache-over-2");
+    assert_eq!(override_responder.hits.load(Ordering::SeqCst), after_first);
+    assert_eq!(aia_responder.hits.load(Ordering::SeqCst), 0);
+    running.stop().await;
+    echo.shutdown().await;
 }

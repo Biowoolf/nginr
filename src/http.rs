@@ -530,7 +530,9 @@ async fn answer_h3(
         context,
         crate::config::with_request_error_log(
             error_log,
-            answer_h3_inner(request, body, request_id, peer, local, config, sites, live),
+            Box::pin(answer_h3_inner(
+                request, body, request_id, peer, local, config, sites, live,
+            )),
         ),
     )
     .await;
@@ -618,7 +620,9 @@ async fn answer_h3_inner(
                 },
                 None => {
                     let mut carried = None;
-                    route(
+                    // Box: в debug-сборке future маршрута с auth_request не
+                    // помещается в стек опроса вместе с answer_h3_inner.
+                    Box::pin(route(
                         &ask,
                         &mut carried,
                         Scope {
@@ -637,7 +641,7 @@ async fn answer_h3_inner(
                             h3_body: body,
                             live,
                         },
-                    )
+                    ))
                     .await
                 }
             },
@@ -1432,7 +1436,12 @@ async fn handle(request: Request<Incoming>, call: Call<'_>) -> Response<RespBody
     let error_log = reply_for(request.headers(), call.sites, request.uri().path()).error_log;
     let (response, mut fields) = trace::in_context(
         context,
-        crate::config::with_request_error_log(error_log, handle_inner(request, call)),
+        crate::config::with_request_error_log(
+            error_log,
+            // Box: handle уже на куче, но опрос handle_inner всё ещё держит
+            // крупный кадр маршрута и auth_request на стеке debug-сборки.
+            Box::pin(handle_inner(request, call)),
+        ),
     )
     .await;
     fields.trace_root = Some(root);
@@ -1571,7 +1580,9 @@ async fn handle_inner(
                 otel: None,
             },
             None => {
-                route(
+                // Box: future route с Req, location и auth_request в debug
+                // больше стека рабочего потока, даже если handle уже упакован.
+                Box::pin(route(
                     &ask,
                     &mut carried,
                     Scope {
@@ -1590,7 +1601,7 @@ async fn handle_inner(
                         h3_body: Bytes::new(),
                         live,
                     },
-                )
+                ))
                 .await
             }
         };
@@ -2391,6 +2402,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
         max_header,
         live,
         https,
+        http_vars,
     };
     let mut req = request_state(
         ask,
@@ -2609,10 +2621,27 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             }
         }
         let effective_access = site.locations[index].access.for_method(ask.method.as_str());
+        // Box: access-проверка с auth_request в debug не помещается в стек
+        // опроса route вместе с Req и выбранным location.
         let screened = if charged {
-            screen_req_uncharged(&effective_access, peer, &ask.headers, gate, &mut req).await
+            Box::pin(screen_req_uncharged(
+                &effective_access,
+                peer,
+                &ask.headers,
+                gate,
+                &mut req,
+            ))
+            .await
         } else {
-            screen_req(&effective_access, peer, &ask.headers, gate, true, &mut req).await
+            Box::pin(screen_req(
+                &effective_access,
+                peer,
+                &ask.headers,
+                gate,
+                true,
+                &mut req,
+            ))
+            .await
         };
         if let Some((status, realm)) = screened.stop {
             if !charged {
@@ -2734,6 +2763,23 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     if ask.method == Method::CONNECT {
                         return finish(method_not_allowed(), reply, true, guard, &req);
                     }
+                    let bind_proxy;
+                    let proxy: &crate::proxy::Proxy = match proxy.resolve_bind_with_req(&mut req) {
+                        Ok(Some(resolved)) => {
+                            bind_proxy = resolved;
+                            bind_proxy.as_ref()
+                        }
+                        Ok(None) => proxy,
+                        Err(()) => {
+                            return finish(
+                                text_response(StatusCode::BAD_GATEWAY),
+                                reply,
+                                false,
+                                guard,
+                                &req,
+                            )
+                        }
+                    };
                     let resolved_proxy;
                     let proxy: &crate::proxy::Proxy =
                         match resolve_proxy_request(proxy, &mut req, true) {
@@ -2913,6 +2959,23 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                 );
             };
             if request.method() == Method::CONNECT {
+                let bind_proxy;
+                let proxy: &crate::proxy::Proxy = match proxy.resolve_bind_with_req(&mut req) {
+                    Ok(Some(resolved)) => {
+                        bind_proxy = resolved;
+                        bind_proxy.as_ref()
+                    }
+                    Ok(None) => proxy,
+                    Err(()) => {
+                        return finish(
+                            text_response(StatusCode::BAD_GATEWAY),
+                            reply,
+                            true,
+                            guard,
+                            &req,
+                        )
+                    }
+                };
                 let response = crate::apps::connect(request, proxy, max_body).await;
                 return finish(response, reply, true, guard, &req);
             }
@@ -2923,6 +2986,23 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             // `proxy_set_header`/`proxy_method`/`proxy_set_body` с переменными
             // раскрываются здесь, ПОСЛЕ access/auth, поэтому видят значения
             // `auth_request_set`; legacy-значения раскрывает proxy::protocol.
+            let bind_proxy;
+            let proxy: &crate::proxy::Proxy = match proxy.resolve_bind_with_req(&mut req) {
+                Ok(Some(resolved)) => {
+                    bind_proxy = resolved;
+                    bind_proxy.as_ref()
+                }
+                Ok(None) => proxy,
+                Err(()) => {
+                    return finish(
+                        text_response(StatusCode::BAD_GATEWAY),
+                        reply,
+                        false,
+                        guard,
+                        &req,
+                    )
+                }
+            };
             let resolved_proxy;
             let proxy: &crate::proxy::Proxy = match resolve_proxy_request(proxy, &mut req, true) {
                 Ok(Some(resolved)) => {
@@ -2992,8 +3072,15 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 tokio::spawn(async move {
                     let forward = async move {
-                        crate::proxy::forward(request, &kind, &forward_proxy, mirror, ctx, &target)
-                            .await
+                        Box::pin(crate::proxy::forward(
+                            request,
+                            &kind,
+                            &forward_proxy,
+                            mirror,
+                            ctx,
+                            &target,
+                        ))
+                        .await
                     };
                     let response = match trace_context {
                         Some(context) => crate::trace::in_context(context, forward).await,
@@ -3024,8 +3111,15 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     }
                 }
             } else {
-                crate::proxy::forward(request, &location.kind, proxy, mirror, ctx, &target_uri)
-                    .await
+                Box::pin(crate::proxy::forward(
+                    request,
+                    &location.kind,
+                    proxy,
+                    mirror,
+                    ctx,
+                    &target_uri,
+                ))
+                .await
             };
             if !deferred_headers.is_empty() {
                 let status = response
@@ -3342,6 +3436,7 @@ struct Gate<'a> {
     max_header: usize,
     live: &'a extra::Live,
     https: bool,
+    http_vars: &'a HttpVars,
 }
 
 /// Итоговое решение `access.check` (статический allowlist значений).
@@ -3465,7 +3560,15 @@ async fn screen_with(
     let context = span.context();
     let outcome = trace::in_context(
         context,
-        screen_scoped(access, peer, headers, gate, run_auth, req, charge_limits),
+        Box::pin(screen_scoped(
+            access,
+            peer,
+            headers,
+            gate,
+            run_auth,
+            req,
+            charge_limits,
+        )),
     )
     .await;
     if span.is_recording() {
@@ -3764,8 +3867,11 @@ async fn satisfy(
         Check::Off
     } else if let Some(uri) = &access.auth_request {
         let mut auth = trace::start_child("access.auth_request", trace::SpanKind::Client);
-        let result =
-            trace::in_context(auth.context(), Box::pin(auth_sub(uri, peer, headers, gate))).await;
+        let result = trace::in_context(
+            auth.context(),
+            Box::pin(auth_sub(uri, peer, headers, gate, req.as_deref())),
+        )
+        .await;
         let status = result.status;
         // nginx вычисляет auth_request_set после завершения подзапроса, но до
         // проверки его статуса: поэтому 2xx/401/403 и даже ошибки upstream
@@ -3956,7 +4062,13 @@ impl AuthResult {
     }
 }
 
-async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'_>) -> AuthResult {
+async fn auth_sub(
+    uri: &str,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    gate: Gate<'_>,
+    parent: Option<&vars::Req<'_>>,
+) -> AuthResult {
     let path = uri.split('?').next().unwrap_or("/");
     let decoded = match percent_decode(path) {
         Ok(path) if !path.as_bytes().contains(&0) => path,
@@ -3986,10 +4098,42 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
         };
     }
     let client_peer = SocketAddr::new(screened.client, screened.client_port);
+    let resolved_bind;
+    let proxy = if let Some(proxy) = &location.proxy {
+        match resolve_auth_bind(
+            proxy,
+            location,
+            uri,
+            &decoded,
+            headers,
+            gate,
+            site,
+            parent,
+            screened.client,
+            screened.client_port,
+        ) {
+            Ok(Some(resolved)) => {
+                resolved_bind = resolved;
+                Some(resolved_bind.as_ref())
+            }
+            Ok(None) => Some(proxy),
+            Err(()) => {
+                return AuthResult {
+                    status: 502,
+                    headers: HeaderMap::new(),
+                    upstream: true,
+                };
+            }
+        }
+    } else {
+        None
+    };
     let headers = sub_headers(headers);
     let upstream = location.proxy.is_some();
-    let response = if let Some(proxy) = &location.proxy {
-        crate::proxy::forward_empty(
+    let response = if let Some(proxy) = proxy {
+        // Box: drive апстрима auth_request в debug держит крупный кадр
+        // вместе с auth_sub и разрешённым Proxy.
+        Box::pin(crate::proxy::forward_empty(
             Method::GET,
             uri,
             headers,
@@ -4013,7 +4157,7 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
                 cache_refresh: false,
             },
             &decoded,
-        )
+        ))
         .await
     } else {
         sub_file(
@@ -4035,6 +4179,120 @@ async fn auth_sub(uri: &str, peer: SocketAddr, headers: &HeaderMap, gate: Gate<'
         headers,
         upstream,
     }
+}
+
+/// Expand a variable `proxy_bind` on the auth location with a request
+/// variable set: client address, auth URI/args, headers, `HttpVars`, auth
+/// `set`, and parent assigned values when the parent `Req` is present.
+#[allow(clippy::too_many_arguments)]
+fn resolve_auth_bind(
+    proxy: &crate::proxy::Proxy,
+    location: &Location,
+    uri: &str,
+    decoded: &str,
+    headers: &HeaderMap,
+    gate: Gate<'_>,
+    site: &Site,
+    parent: Option<&vars::Req<'_>>,
+    client: std::net::IpAddr,
+    client_port: u16,
+) -> Result<Option<Box<crate::proxy::Proxy>>, ()> {
+    if !matches!(proxy.bind, Some(crate::proxy::ProxyBindSpec::Variable(_))) {
+        return Ok(None);
+    }
+    let mut req = Box::new(auth_bind_req(
+        uri,
+        decoded,
+        headers,
+        gate,
+        site,
+        parent,
+        client,
+        client_port,
+    ));
+    if !location.script.is_empty()
+        && matches!(
+            vars::run_ops(&location.script, &mut req, location.rewrite_log),
+            Effect::BadRequest
+        )
+    {
+        return Err(());
+    }
+    proxy.resolve_bind_with_req(&mut req)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn auth_bind_req<'a>(
+    uri: &str,
+    decoded: &str,
+    headers: &HeaderMap,
+    gate: Gate<'a>,
+    site: &Site,
+    parent: Option<&vars::Req<'_>>,
+    client: std::net::IpAddr,
+    client_port: u16,
+) -> vars::Req<'a> {
+    let args = uri
+        .split_once('?')
+        .map(|(_, query)| query.to_string())
+        .unwrap_or_default();
+    let mut req = if let Some(parent) = parent {
+        let mut req = vars::Req::from_parts(
+            vars::Parts {
+                uri: decoded.to_string(),
+                args,
+                request_uri: uri.to_string(),
+                host: parent.host.clone(),
+                remote_addr: parent.remote_addr.clone(),
+                scheme: parent.scheme.clone(),
+                method: Method::GET.as_str().to_string(),
+                server_name: parent.server_name.clone(),
+                content_length: String::new(),
+                protocol: parent.protocol.clone(),
+                remote_port: parent.remote_port.clone(),
+                server_addr: parent.server_addr.clone(),
+                server_port: parent.server_port.clone(),
+                https: parent.https,
+                request_id: parent.request_id.clone(),
+                request_length: parent.request_length,
+            },
+            headers.clone(),
+            gate.http_vars,
+        );
+        req.inherit_assigned(parent);
+        req
+    } else {
+        let host = host_name(headers).unwrap_or_default();
+        let server_name = if site.names.iter().any(|name| name == &host) {
+            host.clone()
+        } else {
+            site.names.first().cloned().unwrap_or_default()
+        };
+        vars::Req::from_parts(
+            vars::Parts {
+                uri: decoded.to_string(),
+                args,
+                request_uri: uri.to_string(),
+                host,
+                remote_addr: client.to_string(),
+                scheme: if gate.https { "https" } else { "http" }.to_string(),
+                method: Method::GET.as_str().to_string(),
+                server_name,
+                content_length: String::new(),
+                protocol: "HTTP/1.1".to_string(),
+                remote_port: client_port.to_string(),
+                server_addr: String::new(),
+                server_port: "0".to_string(),
+                https: gate.https,
+                request_id: String::new(),
+                request_length: 0,
+            },
+            headers.clone(),
+            gate.http_vars,
+        )
+    };
+    req.internal_request = true;
+    req
 }
 
 fn sub_headers(headers: &HeaderMap) -> HeaderMap {
@@ -4526,6 +4784,15 @@ fn mirror_dest(
     // Шаблоны заголовков/метода/тела зеркала раскрываются в контексте URI
     // зеркального подзапроса (`$uri` уже подменён выше). Ошибка раскрытия
     // пропускает зеркало, но не основной ответ.
+    let target = match target.resolve_bind_with_req(req) {
+        Ok(Some(resolved)) => *resolved,
+        Ok(None) => target,
+        Err(()) => {
+            req.uri = saved_uri;
+            req.request_uri = saved_request;
+            return None;
+        }
+    };
     let target = match resolve_proxy_request(&target, req, false) {
         Ok(Some(resolved)) => resolved,
         Ok(None) => target,
@@ -9064,6 +9331,7 @@ mod tests {
         let (root, capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 64);
         let context = root.context();
         let live = extra::Live::new();
+        let http_vars = HttpVars::default();
         let gate = Gate {
             sites,
             max_body: 1 << 20,
@@ -9071,6 +9339,7 @@ mod tests {
             max_header: 64 * 1024,
             live: &live,
             https: false,
+            http_vars: &http_vars,
         };
         let screened = trace::in_context(context, screen(access, peer, headers, gate, true)).await;
         let Screened { guard, stop, .. } = screened;
@@ -9517,6 +9786,7 @@ mod tests {
         let (root, capture) = trace::build_test_root("http.request", 7, None, true, 1_000, 64);
         let context = root.context();
         let live = extra::Live::new();
+        let http_vars = HttpVars::default();
         let gate = Gate {
             sites: &[],
             max_body: 1 << 20,
@@ -9524,6 +9794,7 @@ mod tests {
             max_header: 64 * 1024,
             live: &live,
             https: false,
+            http_vars: &http_vars,
         };
         let mut fut = Box::pin(trace::in_context(
             context,
