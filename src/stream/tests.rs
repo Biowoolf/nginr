@@ -2741,6 +2741,7 @@ fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
         ))
     );
     assert!(inherited.socket_keepalive);
+    assert!(!inherited.bind_transparent);
     assert_eq!(inherited.connect_timeout, Duration::from_millis(1500));
     assert_eq!(inherited.session_timeout, Duration::from_secs(90));
     assert_eq!(inherited.upload_rate, 2048);
@@ -2791,7 +2792,7 @@ fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
     let invalid: &[(&str, &str)] = &[
         ("proxy_bind;", ""),
         ("proxy_bind off transparent;", "proxy_bind"),
-        ("proxy_bind 127.0.0.1 transparent;", "proxy_bind"),
+        ("proxy_bind transparent;", "proxy_bind"),
         ("proxy_bind localhost;", "proxy_bind"),
         ("proxy_bind $no_such_bind;", "proxy_bind"),
         ("proxy_bind 127.0.0.1:65536;", "proxy_bind"),
@@ -2834,7 +2835,10 @@ fn stream_proxy_controls_parser_defaults_inheritance_and_validation() {
             "{directive} -> {err:?} (want {needle:?})"
         );
     }
-
+    let accepted = load_config(&stream_conf(
+        "server { listen 127.0.0.1:19311; proxy_bind 127.0.0.1 transparent; proxy_pass 127.0.0.1:9; }",
+    ));
+    assert!(stream_virt_on(&accepted, 19311).bind_transparent);
     let variable = load_config(&stream_conf(
         "server { listen 127.0.0.1:19313; proxy_bind $remote_addr; proxy_pass 127.0.0.1:9; }\n",
     ));
@@ -2953,8 +2957,11 @@ async fn stream_open_upstream_applies_bind_keepalive_and_zero_timeout() {
         Duration::ZERO,
         false,
         None,
-        Some(bound),
-        true,
+        StreamBind {
+            local: Some(bound),
+            keepalive: true,
+            transparent: false,
+        },
     )
     .await
     .unwrap();
@@ -2973,8 +2980,11 @@ async fn stream_open_upstream_applies_bind_keepalive_and_zero_timeout() {
         Duration::ZERO,
         false,
         None,
-        None,
-        false,
+        StreamBind {
+            local: None,
+            keepalive: false,
+            transparent: false,
+        },
     )
     .await
     .unwrap();
@@ -4428,6 +4438,16 @@ fn stream_geoip_org_fails_load() {
     ));
     assert!(err.contains("geoip_org"), "{err}");
     assert!(err.contains("ещё не принимается"), "{err}");
+    let proxy = load_err(&stream_conf(
+        "geoip_proxy 127.0.0.1;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(proxy.contains("geoip_proxy"), "{proxy}");
+    assert!(proxy.contains("ещё не принимается"), "{proxy}");
+    let recursive = load_err(&stream_conf(
+        "geoip_proxy_recursive on;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
+    ));
+    assert!(recursive.contains("geoip_proxy_recursive"), "{recursive}");
+    assert!(recursive.contains("ещё не принимается"), "{recursive}");
 }
 
 #[test]

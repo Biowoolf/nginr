@@ -10,7 +10,7 @@
 ARG VERSION=0.0.0-dev
 ARG NGINR_BUILD_COMMIT=unknown
 
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 ARG VERSION
 ARG NGINR_BUILD_COMMIT
 
@@ -18,8 +18,8 @@ WORKDIR /build
 
 # rust-toolchain.toml asks for Rust 1.100.1 (the same version as the image
 # tag). Resolve it once in its own layer so cargo does not have to sync
-# components again whenever src/ changes. No digest is invented here: pin the
-# image by tag until release engineering adds a reviewed digest.
+# components again whenever src/ changes. The builder and runtime images are
+# pinned to the multi-arch index digests inspected on 2026-12-20.
 COPY rust-toolchain.toml ./
 RUN rustup show active-toolchain
 
@@ -32,7 +32,7 @@ COPY src ./src
 RUN NGINR_BUILD_COMMIT="${NGINR_BUILD_COMMIT}" \
     cargo build --locked --release --bin nginr
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 ARG VERSION
 ARG NGINR_BUILD_COMMIT
 

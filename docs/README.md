@@ -30,8 +30,9 @@
 20. [OCI-образ nginr](../packaging/oci/README.md) — Dockerfile.release, compose, build-скрипты и границы D2 (частично)
 21. [COMPAT-01: stock-конфиги и fail-closed gate](../tests/compat/README.md) — 6 принятых/12 отвергнутых шаблонов, 183 строки/102 имени
 22. [Детерминированные архивы tar.gz/zip](../packaging/tar/README.md) — `scripts/build-archives.py`, раскладка, проверки и границы D1/D3
+22a. [Локальные apt/rpm репозитории](../packaging/repo/README.md) — сборка, подпись внешним ключом и локальная проверка PKG-D4; D4 не принят
 23. [PHP-FPM: фактическая проверка совместимости](php-fpm-status.md) — реальный PHP 8.3.37, **ROUTE-03 исправлен; P1-блокеры (stock `fastcgi_params`, include, Unix, direct hostname) исправлены — SMOKE OK 71 PASS**; типовой PHP работает TCP+Unix, остаются только P2/особые ограничения; [harness tests/php_fpm/README.md](../tests/php_fpm/README.md)
-24. [TRACE-PERF-01: методология и phase1-отчёт](trace-perf-report.md) — prior clean numbers iter25, план 5×30s A/B, heap/soak, acceptance; smoke iter41 mechanics valid=false (host_not_quiet), числа не доказательство; [harness](trace-perf-report.md) — фаза 1, задача остаётся open
+24. [TRACE-PERF-01: методология и отчёт](trace-perf-report.md) — тихий JSON и protobuf A/B 5×30 с и 30-минутный JSON soak выполнены 2026-12-20; defaults не менялись; JSON бюджет p95 не доказан; heap и soak protobuf/queue256 остаются; задача open
 25. [P2-04: оставшиеся mail-контракты — M1–M8](p2-04-remaining-contracts.md) — декомпозиция realip/XCLIENT/auth methods/backend-диалога; mail resolver P2-04i уже реализован отдельно, документ — планирование оставшегося объёма
 26. [P2-06: остаточный контракт OTel (`ngx_otel_module`)](p2-06-otel-contract.md) — план OT-1…OT-4: семь директив, `$otel_*`, head sampling, OTLP/gRPC; `P2-06` остаётся `[ ]`
 27. [P2/CACHE-04: контракт cache manager и loader](p2-cache04-manager-contract.md) — 7 параметров `proxy_cache_path`, фоновые loader/manager и `min_free` реализованы; CACHE-04 `[x]`, план и known non-goals сохранены

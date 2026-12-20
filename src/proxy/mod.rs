@@ -21,7 +21,7 @@ pub use rewrite::{
     COOKIE_HTTPONLY_ON, COOKIE_SAMESITE_LAX, COOKIE_SAMESITE_NONE, COOKIE_SAMESITE_OFF,
     COOKIE_SAMESITE_STRICT, COOKIE_SECURE_OFF, COOKIE_SECURE_ON,
 };
-pub(crate) use transport::connect_upstream;
+pub(crate) use transport::{connect_upstream, set_transparent};
 pub use transport::{ProxyBind, ProxyBindSpec};
 pub use upstream::{
     ignore_header_bit, Group, HeaderVal, HostTarget, Peer, ProxyBody, ProxyMethod, SetHeader,
@@ -131,6 +131,9 @@ pub struct Proxy {
     /// A [`ProxyBindSpec::Variable`] template is expanded with request
     /// variables on each new connection attempt, then parsed as a literal.
     pub bind: Option<ProxyBindSpec>,
+    /// `proxy_bind ... transparent`: before bind, ask the kernel to allow a
+    /// non-local source address. Default off.
+    pub bind_transparent: bool,
     /// `proxy_socket_keepalive on` (default off): set SO_KEEPALIVE on new
     /// upstream TCP sockets (plain HTTP and HTTPS).
     pub socket_keepalive: bool,

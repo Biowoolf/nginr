@@ -225,6 +225,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "bytes_sent"
             | "geoip_country_code"
             | "geoip_city"
+            | "geoip_org"
             | "secure_link"
             | "secure_link_expires"
             | "fastcgi_script_name"

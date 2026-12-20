@@ -402,6 +402,32 @@ async fn pool_key_includes_static_bind_and_socket_keepalive() {
     assert!(keys[9].bind.is_none() && keys[9].socket_keepalive);
 }
 
+#[test]
+fn pool_key_includes_transparent_flag() {
+    let text = "events {} http { server { listen 127.0.0.1:9; \
+        location /plain { proxy_bind 127.0.0.1; proxy_pass http://127.0.0.1:9; } \
+        location /trans { proxy_bind 127.0.0.1 transparent; proxy_pass http://127.0.0.1:9; } \
+        } }";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let plain = config.sites[0].locations[0]
+        .proxy
+        .as_ref()
+        .unwrap()
+        .pool_key(addr);
+    let trans = config.sites[0].locations[1]
+        .proxy
+        .as_ref()
+        .unwrap()
+        .pool_key(addr);
+    assert!(!plain.bind_transparent);
+    assert!(trans.bind_transparent);
+    assert_ne!(plain, trans);
+}
+
 /// End-to-end proof that a connection created under one bind/keepalive
 /// profile is not handed to a location with another profile, while a repeat
 /// of the same profile does reuse its pooled connection.
@@ -477,7 +503,7 @@ async fn connect_upstream_applies_keepalive_and_static_bind() {
         }
     });
 
-    let plain = connect_upstream(addr, None, false).await.unwrap();
+    let plain = connect_upstream(addr, None, false, false).await.unwrap();
     assert_eq!(plain.local_addr().unwrap().ip().to_string(), "127.0.0.1");
     assert!(
         !socket2::SockRef::from(&plain).keepalive().unwrap(),
@@ -485,7 +511,7 @@ async fn connect_upstream_applies_keepalive_and_static_bind() {
     );
     drop(plain);
 
-    let kept = connect_upstream(addr, None, true).await.unwrap();
+    let kept = connect_upstream(addr, None, true, false).await.unwrap();
     assert!(
         socket2::SockRef::from(&kept).keepalive().unwrap(),
         "on должен включать SO_KEEPALIVE"
@@ -500,6 +526,7 @@ async fn connect_upstream_applies_keepalive_and_static_bind() {
                 port: 0,
             }),
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1087,6 +1114,54 @@ async fn auth_request_proxy_bind_literal_uses_configured_ipv4_source_address() {
     let peers = mock.peers();
     assert_eq!(peers.len(), 1, "{peers:?}");
     assert_eq!(peers[0].ip().to_string(), "127.0.0.2");
+    running.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_bind_transparent_is_accepted_and_does_not_fall_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(
+        &path,
+        conf(
+            "",
+            "proxy_bind 127.0.0.1 transparent;\nproxy_pass http://127.0.0.1:9;",
+        ),
+    )
+    .unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let proxy = config.sites[0].locations[0].proxy.as_ref().unwrap();
+    assert!(proxy.bind_transparent);
+
+    let mock = BindMock::start().await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "proxy_bind 127.0.0.1 transparent;\nproxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let allowed = crate::proxy::set_transparent(&probe, "127.0.0.1".parse().unwrap()).is_ok();
+    if allowed {
+        assert!(
+            response.contains("200") && response.ends_with("ok"),
+            "{response}"
+        );
+        let peers = mock.peers();
+        assert_eq!(peers.len(), 1, "{peers:?}");
+        assert_eq!(peers[0].ip().to_string(), "127.0.0.1");
+    } else {
+        assert!(response.contains("502"), "{response}");
+        assert!(mock.peers().is_empty(), "{:?}", mock.peers());
+    }
     running.stop().await;
     mock.stop().await;
 }

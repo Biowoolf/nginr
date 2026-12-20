@@ -145,7 +145,8 @@ pub(super) async fn connect_endpoint(
 ) -> io::Result<Stream> {
     match addr {
         Endpoint::Tcp(addr) => {
-            let stream = crate::proxy::connect_upstream(*addr, bind, socket_keepalive).await?;
+            let stream =
+                crate::proxy::connect_upstream(*addr, bind, socket_keepalive, false).await?;
             crate::http::disable_nagle(&stream);
             apply_socket_opts(socket2::SockRef::from(&stream), opts, true)?;
             Ok(Stream::Tcp(stream))

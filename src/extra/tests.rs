@@ -2081,11 +2081,11 @@ async fn second_request_keeps_the_same_uid_cookie() {
 
 #[test]
 fn not_yet_accepted_directive_fails_load() {
-    let geoip = load_err(
-        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; geoip_org country.dat; } } }\n",
+    let mp4 = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; mp4_limit_rate 1; } } }\n",
     );
-    assert!(geoip.contains("geoip_org"), "{geoip}");
-    assert!(geoip.contains("ещё не принимается"), "{geoip}");
+    assert!(mp4.contains("mp4_limit_rate"), "{mp4}");
+    assert!(mp4.contains("ещё не принимается"), "{mp4}");
 }
 
 #[test]
@@ -2884,25 +2884,25 @@ fn huge_png_header_is_415_before_the_decoder_allocates() {
             width: 8,
             height: 8,
         },
-        75,
+        ImageEncode::default(),
     )
     .unwrap_err();
     assert!(matches!(err, ImageFail::TooBig), "{err:?}");
     let png = noisy_png(32, 32);
-    let jpeg = filter_image(
+    let resized = filter_image(
         &png,
         ImageFilter::Resize {
             width: 8,
             height: 8,
         },
-        75,
+        ImageEncode::default(),
     )
     .unwrap();
-    let ImageOut::Bytes { content_type, body } = jpeg else {
-        panic!("не jpeg");
+    let ImageOut::Bytes { content_type, body } = resized else {
+        panic!("не png");
     };
-    assert_eq!(content_type, "image/jpeg");
-    assert!(body.starts_with(&[0xFF, 0xD8]));
+    assert_eq!(content_type, "image/png");
+    assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(body.len() < png.len());
 }
 
@@ -2954,28 +2954,16 @@ fn image_and_xslt_directives_fail_closed() {
     );
     assert!(buffer.contains("неизвестная директива"), "{buffer}");
     assert!(buffer.contains("image_filter_buffer"), "{buffer}");
-    for (name, reason) in [
-        ("image_filter_interlace on", "progressive"),
-        ("image_filter_transparency on", "альфа-канал"),
-        ("image_filter_webp_quality 80", "WebP"),
-    ] {
-        let err = load_err(&format!(
-            "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:9; location / {{ {name}; }} }} }}\n"
-        ));
-        assert!(
-            err.contains(name.split_whitespace().next().unwrap()),
-            "{name}: {err}"
-        );
-        assert!(err.contains("не поддерживается"), "{name}: {err}");
-        assert!(err.contains(reason), "{name}: {err}");
-    }
-    // `image_filter_sharpen` и явные `off` у interlace/transparency теперь
-    // принимаются; их разбор проверяется отдельным тестом.
+    // `image_filter_sharpen` и interlace/transparency/webp теперь принимаются;
+    // их разбор проверяется отдельным тестом.
     for name in [
         "image_filter_sharpen 10",
         "image_filter_sharpen 0",
         "image_filter_interlace off",
+        "image_filter_interlace on",
         "image_filter_transparency off",
+        "image_filter_transparency on",
+        "image_filter_webp_quality 80",
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3169,6 +3157,10 @@ fn image_filter_sharpen_parses_inherits_overrides_and_rejects_bad_values() {
             "image_filter_jpeg_quality 80; image_filter_jpeg_quality 81",
             "image_filter_jpeg_quality",
         ),
+        (
+            "image_filter_webp_quality 80; image_filter_webp_quality 81",
+            "image_filter_webp_quality",
+        ),
     ] {
         let err = load_err(&inner(directive));
         assert!(err.contains(name), "{directive}: {err}");
@@ -3191,25 +3183,29 @@ fn image_filter_sharpen_parses_inherits_overrides_and_rejects_bad_values() {
         assert!(err.contains(name), "{directive}: {err}");
     }
     for directive in [
-        "image_filter_webp_quality 80",
         "image_filter_webp_quality 0",
+        "image_filter_webp_quality 101",
         "image_filter_webp_quality garbage",
-        "image_filter_interlace on",
-        "image_filter_transparency on",
+        "image_filter_interlace maybe",
+        "image_filter_transparency maybe",
     ] {
         let err = load_err(&inner(directive));
         let name = directive.split_whitespace().next().unwrap();
         assert!(err.contains(name), "{directive}: {err}");
-        assert!(err.contains("не поддерживается"), "{directive}: {err}");
     }
     // Эти директивы, как и в nginx, допустимы в http/server/location.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("nginx.conf"),
-        "events { worker_connections 8; } http { image_filter_sharpen 10; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 85; server { listen 127.0.0.1:9; root /tmp; image_filter_sharpen 20; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 80; location / { image_filter resize 8 8; image_filter_sharpen 30; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 70; } } }\n",
+        "events { worker_connections 8; } http { image_filter_sharpen 10; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 85; image_filter_webp_quality 70; server { listen 127.0.0.1:9; root /tmp; image_filter_sharpen 20; image_filter_interlace on; image_filter_transparency on; image_filter_jpeg_quality 80; image_filter_webp_quality 60; location / { image_filter resize 8 8; image_filter_sharpen 30; image_filter_interlace off; image_filter_transparency off; image_filter_jpeg_quality 70; image_filter_webp_quality 50; } } }\n",
     )
     .unwrap();
-    crate::config::load(dir.path().join("nginx.conf")).unwrap();
+    let config = crate::config::load(dir.path().join("nginx.conf")).unwrap();
+    let extra = extra_at(&config, "/");
+    assert!(!extra.image_interlace);
+    assert!(!extra.image_transparency);
+    assert_eq!(extra.jpeg_quality, 70);
+    assert_eq!(extra.webp_quality, 50);
 }
 
 #[test]
@@ -3562,11 +3558,11 @@ async fn image_filter_sharpen_reaches_http_output() {
         let (head, body) = split_raw(raw);
         let head = String::from_utf8_lossy(head);
         assert!(
-            head.to_ascii_lowercase().contains("image/jpeg"),
+            head.to_ascii_lowercase().contains("image/png"),
             "{name}: {head}"
         );
-        assert!(body.starts_with(&[0xFF, 0xD8]), "{name}");
-        assert!(image::load_from_memory(body).is_ok(), "{name}: не JPEG");
+        assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"), "{name}");
+        assert!(image::load_from_memory(body).is_ok(), "{name}: не PNG");
     }
     assert_eq!(
         split_raw(&plain).1,
@@ -3616,9 +3612,9 @@ async fn image_filter_resizes_and_stops_at_the_body_limit() {
     assert!(status_has(&raw, "200"), "{:?}", &raw[..80]);
     let (head, body) = split_raw(&raw);
     let head = String::from_utf8_lossy(head);
-    assert!(head.to_ascii_lowercase().contains("image/jpeg"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("image/png"), "{head}");
     assert!(
-        body.starts_with(&[0xFF, 0xD8]),
+        body.starts_with(b"\x89PNG\r\n\x1a\n"),
         "{:?}",
         &body[..body.len().min(8)]
     );
@@ -4092,6 +4088,126 @@ async fn geoip_resolves_a_known_address_and_leaves_unknown_empty() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn geoip_org_reads_mmdb_paths_and_proxy_uses_forwarded_for() {
+    let known = std::net::Ipv4Addr::new(10, 1, 2, 3);
+    let other = std::net::Ipv4Addr::new(10, 9, 9, 9);
+    let hop = std::net::Ipv4Addr::new(10, 8, 8, 8);
+    let dir = tempfile::tempdir().unwrap();
+    let org = dir.path().join("org.mmdb");
+    let country = dir.path().join("country.mmdb");
+    std::fs::write(
+        &org,
+        org_mmdb(&[
+            (known, "autonomous_system_organization", "Example ASN"),
+            (other, "organization", "Example Org"),
+        ]),
+    )
+    .unwrap();
+    std::fs::write(
+        &country,
+        country_rows(&[(known, "FI"), (other, "US"), (hop, "SE")]),
+    )
+    .unwrap();
+    let root = slash(dir.path());
+    let org_path = slash(&org);
+    let country_path = slash(&country);
+    write_conf(
+        dir.path(),
+        &format!(
+            "geoip_org \"{org_path}\"; geoip_country \"{country_path}\"; geoip_proxy 127.0.0.1; geoip_proxy 10.8.8.8; server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ return 200 $geoip_org; }} location /cc {{ return 200 $geoip_country_code; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let asn = ask(running.addr, &get("/", &["X-Forwarded-For: 10.1.2.3"])).await;
+    assert_eq!(body_of(&asn), "Example ASN", "{asn}");
+    let fallback = ask(running.addr, &get("/", &["X-Forwarded-For: 10.9.9.9"])).await;
+    assert_eq!(body_of(&fallback), "Example Org", "{fallback}");
+    let last = ask(
+        running.addr,
+        &get("/cc", &["X-Forwarded-For: 10.1.2.3, 10.9.9.9"]),
+    )
+    .await;
+    assert_eq!(body_of(&last), "US", "{last}");
+    let ignored = ask(running.addr, &get("/", &[])).await;
+    assert_eq!(body_of(&ignored), "", "{ignored}");
+    running.stop().await;
+
+    write_conf(
+        dir.path(),
+        &format!(
+            "geoip_country \"{country_path}\"; geoip_proxy 127.0.0.1; geoip_proxy 10.8.8.8; geoip_proxy_recursive on; server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ return 200 $geoip_country_code; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let walked = ask(
+        running.addr,
+        &get("/", &["X-Forwarded-For: 10.1.2.3, 10.8.8.8"]),
+    )
+    .await;
+    assert_eq!(body_of(&walked), "FI", "{walked}");
+    let leftmost = ask(
+        running.addr,
+        &get("/", &["X-Forwarded-For: 10.8.8.8, 127.0.0.1"]),
+    )
+    .await;
+    assert_eq!(body_of(&leftmost), "SE", "{leftmost}");
+    running.stop().await;
+
+    write_conf(
+        dir.path(),
+        &format!(
+            "geoip_country \"{country_path}\"; server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ return 200 $geoip_country_code; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let no_proxy = ask(running.addr, &get("/", &["X-Forwarded-For: 10.1.2.3"])).await;
+    assert_eq!(body_of(&no_proxy), "", "{no_proxy}");
+    running.stop().await;
+}
+
+#[test]
+fn geoip_org_and_proxy_config_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = slash(dir.path());
+    let org = dir.path().join("org.mmdb");
+    std::fs::write(
+        &org,
+        org_mmdb(&[(
+            std::net::Ipv4Addr::new(10, 1, 2, 3),
+            "autonomous_system_organization",
+            "Example ASN",
+        )]),
+    )
+    .unwrap();
+    let org_path = slash(&org);
+    write_conf(
+        dir.path(),
+        &format!(
+            "geoip_org \"{org_path}\"; geoip_proxy 192.168.0.0/16; geoip_proxy_recursive off; server {{ listen 127.0.0.1:9; root \"{root}\"; }}"
+        ),
+    );
+    crate::config::load(dir.path().join("nginx.conf")).unwrap();
+    let duplicate = load_err(&format!(
+        "events {{ worker_connections 8; }} http {{ geoip_org \"{org_path}\"; geoip_org \"{org_path}\"; server {{ listen 127.0.0.1:9; root \"{root}\"; }} }}\n"
+    ));
+    assert!(duplicate.contains("geoip_org"), "{duplicate}");
+    assert!(duplicate.contains("повторяется"), "{duplicate}");
+    let bad_proxy = load_err(
+        "events { worker_connections 8; } http { geoip_proxy not-an-address; server { listen 127.0.0.1:9; root /tmp; } }\n",
+    );
+    assert!(bad_proxy.contains("geoip_proxy"), "{bad_proxy}");
+    let bad_flag = load_err(
+        "events { worker_connections 8; } http { geoip_proxy_recursive maybe; server { listen 127.0.0.1:9; root /tmp; } }\n",
+    );
+    assert!(bad_flag.contains("geoip_proxy_recursive"), "{bad_flag}");
+    let location = load_err(
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; geoip_org country.dat; } } }\n",
+    );
+    assert!(location.contains("geoip_org"), "{location}");
+    assert!(location.contains("не в этом блоке"), "{location}");
+}
+
 #[test]
 fn geoip_url_and_bad_file_do_not_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -4132,13 +4248,37 @@ struct MmdbNode {
 }
 
 fn country_mmdb(ip: std::net::Ipv4Addr, code: &str) -> Vec<u8> {
-    let mut record = Vec::new();
-    mmdb_size(&mut record, 7, 1);
-    mmdb_string(&mut record, "country");
-    mmdb_size(&mut record, 7, 1);
-    mmdb_string(&mut record, "iso_code");
-    mmdb_string(&mut record, code);
-    mmdb_file(&[(ip, record)], "GeoIP2-Country")
+    country_rows(&[(ip, code)])
+}
+
+fn country_rows(rows: &[(std::net::Ipv4Addr, &str)]) -> Vec<u8> {
+    let built: Vec<_> = rows
+        .iter()
+        .map(|(ip, code)| {
+            let mut record = Vec::new();
+            mmdb_size(&mut record, 7, 1);
+            mmdb_string(&mut record, "country");
+            mmdb_size(&mut record, 7, 1);
+            mmdb_string(&mut record, "iso_code");
+            mmdb_string(&mut record, code);
+            (*ip, record)
+        })
+        .collect();
+    mmdb_file(&built, "GeoIP2-Country")
+}
+
+fn org_mmdb(rows: &[(std::net::Ipv4Addr, &str, &str)]) -> Vec<u8> {
+    let built: Vec<_> = rows
+        .iter()
+        .map(|(ip, field, value)| {
+            let mut record = Vec::new();
+            mmdb_size(&mut record, 7, 1);
+            mmdb_string(&mut record, field);
+            mmdb_string(&mut record, value);
+            (*ip, record)
+        })
+        .collect();
+    mmdb_file(&built, "GeoLite2-ASN")
 }
 
 fn city_mmdb(ip: std::net::Ipv4Addr, name: &str) -> Vec<u8> {
@@ -4329,7 +4469,7 @@ fn extra_trace_spans(capture: &trace::Capture) -> Vec<trace::SpanData> {
 
 #[tokio::test]
 async fn trace_image_filter_spans_survive_spawn_blocking_and_disabled() {
-    let plain = filter_image_blocking(b"plain".to_vec(), ImageFilter::Test, 75)
+    let plain = filter_image_blocking(b"plain".to_vec(), ImageFilter::Test, ImageEncode::default())
         .await
         .unwrap();
     assert!(matches!(plain, Err(ImageFail::NotImage)));
@@ -4346,7 +4486,7 @@ async fn trace_image_filter_spans_survive_spawn_blocking_and_disabled() {
                 width: 8,
                 height: 8,
             },
-            75,
+            ImageEncode::default(),
         )
         .await
     })
@@ -4354,7 +4494,7 @@ async fn trace_image_filter_spans_survive_spawn_blocking_and_disabled() {
     .unwrap()
     .unwrap();
     let ImageOut::Bytes { body, .. } = outcome else {
-        panic!("ожидался JPEG");
+        panic!("ожидался PNG");
     };
     root.finish_with("complete");
     let spans = extra_trace_spans(&capture);
@@ -4376,7 +4516,7 @@ async fn trace_image_filter_spans_survive_spawn_blocking_and_disabled() {
     let huge = png_claim(10_000, 3_000);
     let huge_len = huge.len();
     let (first, second) = trace::in_context(context, async move {
-        let first = filter_image_blocking(bad, ImageFilter::Size, 75)
+        let first = filter_image_blocking(bad, ImageFilter::Size, ImageEncode::default())
             .await
             .unwrap();
         let second = filter_image_blocking(
@@ -4385,7 +4525,7 @@ async fn trace_image_filter_spans_survive_spawn_blocking_and_disabled() {
                 width: 8,
                 height: 8,
             },
-            75,
+            ImageEncode::default(),
         )
         .await
         .unwrap();

@@ -60,7 +60,8 @@ pub(super) async fn connect(
 /// `grpc_bind` (статический локальный адрес) и `grpc_socket_keepalive`
 /// (SO_KEEPALIVE) применяются одинаково для plain и TLS-апстримов.
 pub(super) async fn tcp_connect(grpc: &Grpc, addr: SocketAddr) -> io::Result<TcpStream> {
-    let stream = crate::proxy::connect_upstream(addr, grpc.bind, grpc.socket_keepalive).await?;
+    let stream =
+        crate::proxy::connect_upstream(addr, grpc.bind, grpc.socket_keepalive, false).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }

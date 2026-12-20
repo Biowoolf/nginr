@@ -53,7 +53,7 @@
 - Прокси по HTTP/3: тело дочитывается до апстрима (413/408/400 без соединения), путь после rewrite как у HTTP/1, `proxy_ignore_client_abort on` дочитывает ответ после обрыва QUIC. gRPC, приложения, `CONNECT` и новые QUIC-опции не входят. Ревью приняло контракт после исправления обрыва. Тесты тела, 413, gRPC 501 и дочитывания после отмены прошли.
 - TRACE-UNIFY-01: HTTP/1, HTTP/2 и HTTP/3 на установленном TLS берут `trace_id` рукопожатия. Входящий `traceparent` остаётся своим трейсом. Имена сертификатов в атрибуты не пишутся. Ревью принято, тест `http_request_span_uses_tls_parent_unless_traceparent` прошёл.
 
-Родители P2-02 и P2-04 из-за этого не закрываются целиком: у stream остаётся `transparent` для `proxy_bind`. `image_filter_interlace on` и `image_filter_transparency on` по-прежнему отвергает парсер, поэтому этот срез не идёт параллельно с владельцем `nginx_conf.rs`.
+Срез `image_filter` закрыт: исходный формат сохраняется, `interlace on`, `transparency on` и `image_filter_webp_quality` принимаются. HTTP GeoIP закрыт: `geoip_org`, `$geoip_org`, `geoip_proxy` и `geoip_proxy_recursive`. `proxy_bind transparent` закрыт для HTTP и stream: без права соединение не подменяется обычным bind.
 
 ## Как вести работу
 
@@ -65,10 +65,10 @@
 
 | Срез | Зачем | Файлы | Параллельно с парсером |
 |---|---|---|---|
-| Interlace и transparency `image_filter` | `off` уже принимается. `on` отвергает парсер, пока нет честного энкодера; WebP не входит | `src/nginx_conf.rs`, `src/extra/image_filter.rs` | нет, общий парсер |
+| Interlace и transparency `image_filter` | Закрыт: формат совпадает с исходным, `on` пишет progressive JPEG, Adam7 PNG и interlaced GIF, WebP кодируется с `image_filter_webp_quality` | `src/nginx_conf.rs`, `src/extra/image_filter.rs` | нет, общий парсер |
 | AUTH-04 | Закрыт: константное `secure_link`, хеш длиннее 24 и срок `0`. Legacy `secure_link_secret` не менялся | `src/nginx_conf.rs`, `src/extra/tests.rs`, `src/vars/tests.rs` | нет |
 
-После волны 1 P2-05 по картинкам остаётся только WebP и поля GeoIP. P2-02 остаётся без нескольких стилей XSLT, если этот срез не взят. Stream GeoIP MMDB закрыт в объёме HTTP: `geoip_country`, `geoip_city`, `$geoip_country_code`, `$geoip_city`. P2-04 остаётся без `transparent`.
+После волны 1 P2-05 по картинкам закрыт. Поля GeoIP закрыты: HTTP `geoip_org`, `$geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`. `proxy_bind transparent` закрыт. Тихий JSON и protobuf A/B TRACE-PERF-01 5×30 с выполнен; 30-минутный JSON soak на `proxy_pooled` и `grpc` выполнен. Default `errors`, JSON и очередь 1024 не менялись. Heap и soak protobuf/queue256 остаются открытыми. P2-02 остаётся без нескольких стилей XSLT, если этот срез не взят. Stream GeoIP MMDB закрыт в объёме HTTP: `geoip_country`, `geoip_city`, `$geoip_country_code`, `$geoip_city`. Stream `geoip_org` и proxy-директивы остаются отклонёнными.
 
 ## Волна 2. Очередь парсера
 
@@ -81,18 +81,18 @@
 - **P2-03 кэш приложений.** Закрыты FastCGI path/zone/key/valid/methods, lock, use_stale, bypass, `no_cache`, `min_uses`, revalidate, `*_cache_background_update`, `*_request_buffering`, `*_ignore_headers`, `*_buffer_size`/`*_buffers`/`*_busy_buffers_size`, `*_temp_path`/`*_max_temp_file_size`/`*_temp_file_write_size`, `*_socket_rcvbuf`/`*_socket_sndbuf`/`*_send_lowat`, момент отдачи по `*_busy_buffers_size`, `X-Accel-Buffering`, первый срез кэша SCGI/uWSGI, lock, use_stale, bypass, `no_cache`, `min_uses` и revalidate. Кэш memcached не входит: в открытом nginx директивы `memcached_cache` нет, имя по-прежнему отвергается. Не вместе с правкой `upstream.rs`. TRACE-UNIFY-01 закрыт.
 - **DNS-04 SRV.** Закрыт: `server hostname service=... resolve` в HTTP `upstream`. Stream, `zone` и Plus не входят.
 - **P2-08 TLS-ALPN-01.** Закрыт: challenge на TCP-рукопожатии. DNS-01 не входит.
-- **P2-04 остаток.** Переменные в `proxy_bind` открытого nginx закрыты. `transparent` требует отдельной проверки прав. `proxy_bind_dynamic` — директива Plus и в очередь не входит. Stream GeoIP MMDB закрыт в объёме двух переменных HTTP. PTR для `XCLIENT NAME` и `Client-Host` в `auth_http` закрыты. SMTP без пароля соединяется с backend и отказывает перед `AUTH PLAIN`; POP3 и IMAP отказывают до connect.
+- **P2-04 остаток.** Переменные в `proxy_bind` открытого nginx закрыты. `transparent` закрыт: опция ставится до bind, без права обычный bind не подставляется. `proxy_bind_dynamic` — директива Plus и в очередь не входит. Stream GeoIP MMDB закрыт в объёме двух переменных HTTP. PTR для `XCLIENT NAME` и `Client-Host` в `auth_http` закрыты. SMTP без пароля соединяется с backend и отказывает перед `AUTH PLAIN`; POP3 и IMAP отказывают до connect.
 
 Наблюдаемость без парсера, в любое окно кроме общего каталога:
 
-- TRACE-PERF-01: один тихий Linux-прогон 5×30 с, дефолт `errors` и очередь 1024 не менять.
+- TRACE-PERF-01: тихий JSON и protobuf A/B 5×30 с на `grpc`, `http` и `proxy_pooled` выполнен. 30-минутный JSON soak на `proxy_pooled` и `grpc` выполнен. Default `errors`, JSON и очередь 1024 не менялись. Heap-профиль и soak protobuf/queue256 остаются открытыми.
 - TRACE-EDGE-01: жизненный цикл `stream.udp.worker` закрыт тестом завершения спана.
 
 ## Упаковка
 
 Не блокирует функциональные волны. Публикацию держат лицензия, ключи и registry — это решение владельца, не срез кода.
 
-Локально и параллельно функциональной очереди: политика версии и pin базового образа (PKG-D0), glibc baseline и одна проверка обновления пакета (PKG-D1), smoke TLS/8443 и HTTP/3 уже собранного образа (PKG-D2), чистая установка Windows zip без MSI (PKG-D3). Свои apt/rpm на временных ключах (PKG-D4) — после пакета D1.
+Локально сделано: pin digest базовых образов release (PKG-D0), glibc baseline 2.34 и обновление deb `0.1.0-1` → `0.1.0-2` с сохранением conffile (PKG-D1), smoke TLS/8443 HTTP/2 и HTTP/3 уже собранного образа (PKG-D2), распаковка Windows zip и запуск `--version`/`--test`/HTTP без MSI (PKG-D3), локальные apt/rpm репозитории на временном ключе и локальном HTTP (PKG-D4). Публичный тег, LICENSE, ключи владельца и хостинг остаются решением владельца. D0–D4 не приняты.
 
 ## Не делать
 

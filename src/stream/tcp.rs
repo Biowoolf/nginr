@@ -786,8 +786,11 @@ where
         virt.connect_timeout,
         virt.next_upstream,
         virt.proxy_tls.as_deref(),
-        bind,
-        virt.socket_keepalive,
+        StreamBind {
+            local: bind,
+            keepalive: virt.socket_keepalive,
+            transparent: virt.bind_transparent,
+        },
         &mut attempts,
     )
     .await
@@ -934,17 +937,23 @@ pub(super) fn upstream_label(upstream: &Upstream) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct StreamBind {
+    pub(super) local: Option<crate::proxy::ProxyBind>,
+    pub(super) keepalive: bool,
+    pub(super) transparent: bool,
+}
+
 #[cfg(test)]
 pub(super) async fn open_upstream(
     pass: &Pass,
     limit: Duration,
     next: bool,
     tls: Option<&crate::tls::TlsClientProfile>,
-    bind: Option<crate::proxy::ProxyBind>,
-    keepalive: bool,
+    bind: StreamBind,
 ) -> Result<Upstream, &'static str> {
     let mut attempts = Vec::new();
-    open_upstream_logged(pass, limit, next, tls, bind, keepalive, &mut attempts).await
+    open_upstream_logged(pass, limit, next, tls, bind, &mut attempts).await
 }
 
 /// То же, что `open_upstream`, но с журналом всех попыток для `$upstream_*`.
@@ -953,34 +962,15 @@ pub(super) async fn open_upstream_logged(
     limit: Duration,
     next: bool,
     tls: Option<&crate::tls::TlsClientProfile>,
-    bind: Option<crate::proxy::ProxyBind>,
-    keepalive: bool,
+    bind: StreamBind,
     attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<Upstream, &'static str> {
     match pass {
         Pass::Direct(addr) => {
-            open_peer(
-                std::slice::from_ref(addr),
-                limit,
-                next,
-                tls,
-                bind,
-                keepalive,
-                attempts,
-            )
-            .await
+            open_peer(std::slice::from_ref(addr), limit, next, tls, bind, attempts).await
         }
         Pass::Group(group) => {
-            open_peer(
-                &group.live_addrs(),
-                limit,
-                next,
-                tls,
-                bind,
-                keepalive,
-                attempts,
-            )
-            .await
+            open_peer(&group.live_addrs(), limit, next, tls, bind, attempts).await
         }
         Pass::Unix(path) => open_unix_pass(path, limit, attempts).await,
         // Динамический proxy_pass разрешается в drive_io/forward_udp до
@@ -998,15 +988,14 @@ async fn open_peer(
     limit: Duration,
     next: bool,
     tls: Option<&crate::tls::TlsClientProfile>,
-    bind: Option<crate::proxy::ProxyBind>,
-    keepalive: bool,
+    bind: StreamBind,
     attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<Upstream, &'static str> {
     if addrs.is_empty() {
         return Err("no_upstream");
     }
     let Some(profile) = tls else {
-        return open_tcp(addrs, limit, next, bind, keepalive, attempts)
+        return open_tcp(addrs, limit, next, bind, attempts)
             .await
             .map(Upstream::Tcp);
     };
@@ -1015,7 +1004,9 @@ async fn open_peer(
     for addr in addrs.iter().take(count) {
         let started = Instant::now();
         match limited(limit, async {
-            let stream = crate::proxy::connect_upstream(*addr, bind, keepalive).await?;
+            let stream =
+                crate::proxy::connect_upstream(*addr, bind.local, bind.keepalive, bind.transparent)
+                    .await?;
             crate::http::disable_nagle(&stream);
             let connector = tokio_rustls::TlsConnector::from(Arc::clone(&profile.config));
             connector.connect(profile.name.clone(), stream).await
@@ -1105,8 +1096,7 @@ pub(super) async fn open_tcp(
     addrs: &[SocketAddr],
     limit: Duration,
     next: bool,
-    bind: Option<crate::proxy::ProxyBind>,
-    keepalive: bool,
+    bind: StreamBind,
     attempts: &mut Vec<UpstreamAttempt>,
 ) -> Result<TcpStream, &'static str> {
     if addrs.is_empty() {
@@ -1117,7 +1107,9 @@ pub(super) async fn open_tcp(
     for addr in addrs.iter().take(count) {
         let started = Instant::now();
         match limited(limit, async {
-            let stream = crate::proxy::connect_upstream(*addr, bind, keepalive).await?;
+            let stream =
+                crate::proxy::connect_upstream(*addr, bind.local, bind.keepalive, bind.transparent)
+                    .await?;
             crate::http::disable_nagle(&stream);
             Ok::<_, std::io::Error>(stream)
         })

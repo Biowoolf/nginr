@@ -114,6 +114,7 @@ pub(crate) async fn connect_upstream(
     addr: SocketAddr,
     bind: Option<ProxyBind>,
     socket_keepalive: bool,
+    transparent: bool,
 ) -> io::Result<TcpStream> {
     let stream = match bind {
         None => TcpStream::connect(addr).await?,
@@ -128,6 +129,9 @@ pub(crate) async fn connect_upstream(
                 IpAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
                 IpAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
             };
+            if transparent {
+                set_transparent(&socket, local.ip)?;
+            }
             socket.bind(SocketAddr::new(local.ip, local.port))?;
             socket.connect(addr).await?
         }
@@ -136,6 +140,39 @@ pub(crate) async fn connect_upstream(
         socket2::SockRef::from(&stream).set_keepalive(true)?;
     }
     Ok(stream)
+}
+
+/// `IP_TRANSPARENT` / `IPV6_TRANSPARENT` до bind. Без права или вне Linux
+/// ошибка не глотается: обычный bind с чужого адреса не подставляется.
+#[cfg(unix)]
+pub(crate) fn set_transparent(socket: &impl std::os::fd::AsFd, ip: IpAddr) -> io::Result<()> {
+    set_transparent_sock(socket2::SockRef::from(socket), ip)
+}
+
+#[cfg(windows)]
+pub(crate) fn set_transparent(
+    socket: &impl std::os::windows::io::AsSocket,
+    ip: IpAddr,
+) -> io::Result<()> {
+    set_transparent_sock(socket2::SockRef::from(socket), ip)
+}
+
+fn set_transparent_sock(sock: socket2::SockRef<'_>, ip: IpAddr) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        match ip {
+            IpAddr::V4(_) => sock.set_ip_transparent_v4(true),
+            IpAddr::V6(_) => sock.set_ip_transparent_v6(true),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (sock, ip);
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "proxy_bind transparent requires Linux",
+        ))
+    }
 }
 
 impl Proxy {
@@ -154,6 +191,7 @@ impl Proxy {
                 mtls: tls.mtls,
                 bind,
                 socket_keepalive: self.socket_keepalive,
+                bind_transparent: self.bind_transparent,
             },
             None => PoolKey {
                 addr,
@@ -164,6 +202,7 @@ impl Proxy {
                 mtls: false,
                 bind,
                 socket_keepalive: self.socket_keepalive,
+                bind_transparent: self.bind_transparent,
             },
         }
     }
@@ -250,6 +289,7 @@ pub(super) struct PoolKey {
     pub(super) bind: Option<ProxyBind>,
     /// Whether SO_KEEPALIVE was enabled on this connection.
     pub(super) socket_keepalive: bool,
+    pub(super) bind_transparent: bool,
 }
 
 impl Group {
@@ -538,7 +578,7 @@ pub(super) async fn send_once(
     let deadline = tokio::time::Instant::now() + proxy.connect_timeout;
     let connected = tokio::time::timeout_at(
         deadline,
-        connect_upstream(addr, bind, proxy.socket_keepalive),
+        connect_upstream(addr, bind, proxy.socket_keepalive, proxy.bind_transparent),
     )
     .await;
     let connect_micros = ProxyStats::add_duration(

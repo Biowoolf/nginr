@@ -1927,6 +1927,15 @@ fn parse_http(
             ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
         })?;
     }
+    if let Some(src) = &inherit.extra.geo_org {
+        http_vars.geoip.install_org(&src.path).map_err(|_| {
+            ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
+        })?;
+    }
+    http_vars.geoip.set_proxies(
+        inherit.extra.geo_proxy.clone(),
+        inherit.extra.geo_proxy_recursive.unwrap_or(false),
+    );
     let any_otel_trace = servers.iter().any(|server| {
         server.extra.otel.trace.is_some()
             || server
@@ -4133,8 +4142,7 @@ fn parse_socket(text: &str) -> Result<SocketAddr, ConfigError> {
 /// `proxy_bind address[:port]` (без `off` и без параметров): литеральный
 /// IPv4 либо IPv6 в квадратных скобках и необязательный порт 0..=65535,
 /// либо шаблон с известными переменными. После раскрытия значение снова
-/// разбирается теми же литеральными правилами. `transparent` остаётся
-/// отдельным отвергнутым параметром.
+/// разбирается теми же литеральными правилами.
 fn parse_proxy_bind(
     text: &str,
     placed: &Placed,
@@ -4155,6 +4163,21 @@ fn parse_proxy_bind(
         text,
         placed,
     )?))
+}
+
+fn bind_transparent_flag(
+    name: &str,
+    args: &[String],
+    placed: &Placed,
+) -> Result<bool, ConfigError> {
+    match args {
+        [_] => Ok(false),
+        [_, flag] if flag == "transparent" => Ok(true),
+        [_, flag, ..] => Err(placed.invalid(format!(
+            "{name}: параметр {flag} не поддерживается (notransparent, accept_filter, ipv6only, freebind не реализованы)"
+        ))),
+        _ => Err(placed.invalid(format!("{name}: адрес или off"))),
+    }
 }
 
 /// Literal `address[:port]` shared by the static `*_bind` directives. The
@@ -4413,6 +4436,7 @@ struct ProxyDraft {
     /// соединений с апстримом.
     bind: Option<Option<crate::proxy::ProxyBindSpec>>,
     bind_local: bool,
+    bind_transparent: bool,
     /// `proxy_socket_keepalive` (по умолчанию off).
     socket_keepalive: Option<bool>,
     socket_keepalive_local: bool,
@@ -4585,6 +4609,7 @@ fn fresh_draft() -> ProxyDraft {
         force_ranges_local: false,
         bind: None,
         bind_local: false,
+        bind_transparent: false,
         socket_keepalive: None,
         socket_keepalive_local: false,
         next_upstream_timeout: None,
@@ -5230,14 +5255,11 @@ fn apply_proxy(
                     return Err(placed.invalid("proxy_bind: off без параметров"));
                 }
                 draft.bind = Some(None);
+                draft.bind_transparent = false;
             } else {
-                if args.len() > 1 {
-                    return Err(placed.invalid(format!(
-                        "proxy_bind: параметр {} не поддерживается (transparent, notransparent, accept_filter, ipv6only, freebind не реализованы)",
-                        args[1]
-                    )));
-                }
+                let transparent = bind_transparent_flag("proxy_bind", args, placed)?;
                 draft.bind = Some(Some(parse_proxy_bind(&args[0], placed, known, false)?));
+                draft.bind_transparent = transparent;
             }
             draft.bind_local = true;
         }
@@ -7782,6 +7804,8 @@ fn build_proxy(
         limit_rate: draft.limit_rate.unwrap_or(0),
         force_ranges: draft.force_ranges.unwrap_or(false),
         bind: draft.bind.clone().flatten(),
+        bind_transparent: draft.bind.as_ref().and_then(|item| item.as_ref()).is_some()
+            && draft.bind_transparent,
         socket_keepalive: draft.socket_keepalive.unwrap_or(false),
         host_label,
         cache,
@@ -11935,6 +11959,7 @@ struct StreamDraft {
     /// явный `off`, `Some(Some(bind))` — литерал или шаблон локального адреса.
     bind: Option<Option<crate::proxy::ProxyBindSpec>>,
     bind_here: bool,
+    bind_transparent: bool,
     /// `proxy_socket_keepalive` (по умолчанию off).
     socket_keepalive: Option<bool>,
     socket_keepalive_here: bool,
@@ -12026,6 +12051,7 @@ fn fresh_stream() -> StreamDraft {
         preread_here: false,
         bind: None,
         bind_here: false,
+        bind_transparent: false,
         socket_keepalive: None,
         socket_keepalive_here: false,
         upload_rate: None,
@@ -12140,6 +12166,8 @@ fn stream_unready(name: &str) -> bool {
                 | "resolver"
                 | "resolver_timeout"
                 | "geoip_org"
+                | "geoip_proxy"
+                | "geoip_proxy_recursive"
         )
 }
 
@@ -12224,14 +12252,11 @@ fn apply_stream(
                     return Err(placed.invalid("proxy_bind: off без параметров"));
                 }
                 draft.bind = Some(None);
+                draft.bind_transparent = false;
             } else {
-                if args.len() > 1 {
-                    return Err(placed.invalid(format!(
-                        "proxy_bind: параметр {} не поддерживается (transparent, notransparent, accept_filter, ipv6only, freebind не реализованы)",
-                        args[1]
-                    )));
-                }
+                let transparent = bind_transparent_flag("proxy_bind", args, placed)?;
                 draft.bind = Some(Some(parse_proxy_bind(&args[0], placed, known, true)?));
+                draft.bind_transparent = transparent;
             }
             draft.bind_here = true;
             Ok(())
@@ -12836,6 +12861,8 @@ fn parse_stream_server(
         protocol_timeout: draft.protocol.unwrap_or_else(|| Duration::from_secs(30)),
         next_upstream: draft.next.unwrap_or(true),
         bind: draft.bind.clone().flatten(),
+        bind_transparent: draft.bind.as_ref().and_then(|item| item.as_ref()).is_some()
+            && draft.bind_transparent,
         socket_keepalive: draft.socket_keepalive.unwrap_or(false),
         upload_rate: draft.upload_rate.unwrap_or(0),
         download_rate: draft.download_rate.unwrap_or(0),
@@ -14575,10 +14602,14 @@ struct ExtraDraft {
     image: Option<ImageFilter>,
     image_sharpen: Option<u32>,
     image_sharpen_local: bool,
+    image_interlace: Option<bool>,
     image_interlace_local: bool,
+    image_transparency: Option<bool>,
     image_transparency_local: bool,
     jpeg_quality: Option<u8>,
     jpeg_quality_local: bool,
+    webp_quality: Option<u8>,
+    webp_quality_local: bool,
     xslt: Vec<PathBuf>,
     xslt_local: bool,
     xslt_params: Vec<XsltParam>,
@@ -14589,6 +14620,10 @@ struct ExtraDraft {
     xml_entities_local: bool,
     geo_country: Option<MarkedPath>,
     geo_city: Option<MarkedPath>,
+    geo_org: Option<MarkedPath>,
+    geo_proxy: Vec<crate::access::Net>,
+    geo_proxy_recursive: Option<bool>,
+    geo_proxy_recursive_local: bool,
     /// Эффективные http/server/location OTel-значения (наследуются клоном).
     otel: OtelLevel,
     otel_trace_local: bool,
@@ -14649,10 +14684,14 @@ fn fresh_extra() -> ExtraDraft {
         image: None,
         image_sharpen: None,
         image_sharpen_local: false,
+        image_interlace: None,
         image_interlace_local: false,
+        image_transparency: None,
         image_transparency_local: false,
         jpeg_quality: None,
         jpeg_quality_local: false,
+        webp_quality: None,
+        webp_quality_local: false,
         xslt: Vec::new(),
         xslt_local: false,
         xslt_params: Vec::new(),
@@ -14663,6 +14702,10 @@ fn fresh_extra() -> ExtraDraft {
         xml_entities_local: false,
         geo_country: None,
         geo_city: None,
+        geo_org: None,
+        geo_proxy: Vec::new(),
+        geo_proxy_recursive: None,
+        geo_proxy_recursive_local: false,
         otel: OtelLevel::default(),
         otel_trace_local: false,
         otel_context_local: false,
@@ -14692,6 +14735,8 @@ fn child_extra(parent: &ExtraDraft) -> ExtraDraft {
     child.image_interlace_local = false;
     child.image_transparency_local = false;
     child.jpeg_quality_local = false;
+    child.webp_quality_local = false;
+    child.geo_proxy_recursive_local = false;
     child.xslt_local = false;
     child.xslt_last_modified_local = false;
     child.xml_entities_local = false;
@@ -14754,6 +14799,9 @@ fn finish_extra(draft: &ExtraDraft) -> Extra {
             .with_options(image_options),
         image_sharpen,
         jpeg_quality: draft.jpeg_quality.unwrap_or(75),
+        webp_quality: draft.webp_quality.unwrap_or(80),
+        image_interlace: draft.image_interlace.unwrap_or(false),
+        image_transparency: draft.image_transparency.unwrap_or(true),
         xslt: draft.xslt.clone(),
         xslt_params: draft.xslt_params.clone(),
         xslt_types: draft
@@ -15077,11 +15125,7 @@ fn apply_extra(
             if draft.image_interlace_local {
                 return Err(placed.invalid("image_filter_interlace повторяется"));
             }
-            if on_off(args, placed, name)? {
-                return Err(placed.invalid(
-                    "image_filter_interlace on не поддерживается: итоговый формат — baseline JPEG, progressive-энкодера нет",
-                ));
-            }
+            draft.image_interlace = Some(on_off(args, placed, name)?);
             draft.image_interlace_local = true;
         }
         "image_filter_sharpen" => {
@@ -15104,17 +15148,22 @@ fn apply_extra(
             if draft.image_transparency_local {
                 return Err(placed.invalid("image_filter_transparency повторяется"));
             }
-            if on_off(args, placed, name)? {
-                return Err(placed.invalid(
-                    "image_filter_transparency on не поддерживается: JPEG-выход не хранит альфа-канал; допустимо только off",
-                ));
-            }
+            draft.image_transparency = Some(on_off(args, placed, name)?);
             draft.image_transparency_local = true;
         }
         "image_filter_webp_quality" => {
-            return Err(placed.invalid(
-                "image_filter_webp_quality не поддерживается: WebP-кодека в сборке image нет",
-            ));
+            if draft.webp_quality_local {
+                return Err(placed.invalid("image_filter_webp_quality повторяется"));
+            }
+            let text = one_string(args, placed)?;
+            let quality = parse_u32(&text).map_err(|_| {
+                placed.invalid(format!("image_filter_webp_quality: не число ({text})"))
+            })?;
+            if !(1..=100).contains(&quality) {
+                return Err(placed.invalid("image_filter_webp_quality"));
+            }
+            draft.webp_quality = Some(u8::try_from(quality).map_err(|_| placed.invalid(name))?);
+            draft.webp_quality_local = true;
         }
         "xslt_stylesheet" => {
             let path = stylesheet_file(base, &one_string(args, placed)?, placed)?;
@@ -15182,8 +15231,27 @@ fn apply_extra(
                 draft.geo_city.is_some(),
             )?);
         }
-        "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        "geoip_org" => {
+            draft.geo_org = Some(mmdb_path(
+                base,
+                args,
+                placed,
+                name,
+                draft.geo_org.is_some(),
+            )?);
+        }
+        "geoip_proxy" => {
+            let text = one_string(args, placed)?;
+            let net = crate::access::parse_net(&text)
+                .map_err(|_| placed.invalid("geoip_proxy: адрес"))?;
+            draft.geo_proxy.push(net);
+        }
+        "geoip_proxy_recursive" => {
+            if draft.geo_proxy_recursive_local {
+                return Err(placed.invalid("geoip_proxy_recursive повторяется"));
+            }
+            draft.geo_proxy_recursive = Some(on_off(args, placed, name)?);
+            draft.geo_proxy_recursive_local = true;
         }
         "otel_trace" => {
             if draft.otel_trace_local {
@@ -15294,8 +15362,8 @@ fn http_only_extra(name: &str) -> bool {
     )
 }
 
-fn extra_unready(name: &str) -> bool {
-    matches!(name, "geoip_org" | "geoip_proxy" | "geoip_proxy_recursive")
+fn extra_unready(_name: &str) -> bool {
+    false
 }
 
 fn mmdb_path(
@@ -25067,6 +25135,18 @@ mod tests {
             bind("::ffff:127.0.0.1", 0)
         );
 
+        let transparent = config_with_location(
+            "location / { proxy_bind 127.0.0.1 transparent; proxy_pass http://127.0.0.1:9; }",
+        )
+        .unwrap();
+        assert!(
+            transparent.sites[0].locations[0]
+                .proxy
+                .as_ref()
+                .unwrap()
+                .bind_transparent
+        );
+
         let variable = config_with_location(
             "location / { proxy_bind $remote_addr; proxy_pass http://127.0.0.1:9; }",
         )
@@ -25088,7 +25168,6 @@ mod tests {
             "proxy_bind;",
             "proxy_bind off extra;",
             "proxy_bind transparent;",
-            "proxy_bind 127.0.0.1 transparent;",
             "proxy_bind 127.0.0.1 notransparent;",
             "proxy_bind 127.0.0.1 accept_filter=dataready;",
             "proxy_bind 127.0.0.1 ipv6only=on;",
@@ -25113,7 +25192,6 @@ mod tests {
             "proxy_bind [::1]:;",
             "proxy_bind [::1]:65536;",
             "proxy_bind [127.0.0.1];",
-            "proxy_bind 127.0.0.1:80 transparent;",
             "proxy_bind 127.0.0.1; proxy_bind off;",
             "proxy_bind off; proxy_bind 127.0.0.1;",
             "proxy_socket_keepalive;",

@@ -39,10 +39,15 @@ D3 это не закрывает: `LICENSE` в репозитории по-пр
 | `scripts/build-archives.py` | Детерминированные release-архивы, только stdlib: Linux `tar.gz`, Windows `zip`. Бинарник → `bin/nginr`/`bin/nginr.exe`, рядом README, `docs/user.md`, `docs/man/**`, примеры конфига, `LICENSE` (обязателен), `NOTICE` и `CHANGELOG*` при наличии. `--allow-missing-license` — только для непубликуемого прототипа. |
 | `packaging/tar/README.md` | Короткие примеры команд и раскладка tar.gz/zip; полное описание, доказательство и ограничения — в разделе «tar.gz и zip» ниже. |
 | `scripts/test_release_tools.py` | `unittest` для sbom, checksums и build-archives; внешних зависимостей нет. |
-| `Dockerfile.release` (корень) | Отдельный multi-stage release-образ: `rust:1.100.1-bookworm` → `debian:bookworm-slim`, только runtime-бинарник и CA-сертификаты, UID/GID `10001`, конфиг `/etc/nginr/nginr.conf`, volume `/var/lib/nginr`. |
+| `Dockerfile.release` (корень) | Отдельный multi-stage release-образ: `rust:1.100.1-bookworm` и `debian:bookworm-slim` закреплены digest multi-arch index, только runtime-бинарник и CA-сертификаты, UID/GID `10001`, конфиг `/etc/nginr/nginr.conf`, volume `/var/lib/nginr`. |
 | `packaging/oci/*` | Default-конфиг и стартовая страница контейнера, `compose.yaml`, подробный [README OCI](oci/README.md) с командами и результатами проверки. |
 | `scripts/build-oci.ps1`, `scripts/build-oci.sh` | Обёртки `docker buildx build` для Windows PowerShell и POSIX sh: `--load` по умолчанию, multiarch/push/attest по явным флагам. |
 | `scripts/sign-release.sh`, `scripts/sign-release.ps1` | Подпись **только внешним ключом** оператора: `deb` → detached `.deb.asc` (gpg), `rpm` → встроенная GPG-подпись (`rpmsign --addsign`), `cosign-image`/`cosign-blob`/`verify-image` → cosign. `--dry-run`/`-DryRun`, `--help`/`-Help`. Ключи не генерирует и не хранит; без `GNUPGHOME`/key-id/`--key-ref` и с ключом внутри репозитория отказывается работать (exit 2). |
+| `scripts/build-apt-repo.py` | Локальный flat apt-репозиторий: `Packages`, `Packages.gz`, `Release`. Канал `--suite stable\|rc\|security`. Ключи не создаёт и ничего не публикует. |
+| `scripts/build-rpm-repo.py` | Локальный rpm-репозиторий через `createrepo_c`. Канал `--suite stable\|rc\|security`. |
+| `scripts/sign-repo.py` | Подпись `InRelease`/`Release.gpg` и `repodata/repomd.xml.asc` внешним `GNUPGHOME`. GPG home внутри checkout отвергается. |
+| `packaging/ci/policy-rc.d` | Для CI и контейнера: выход 101, maintainer-скрипты не запускают и не останавливают сервис. |
+| `scripts/test_repo_tools.py` | `unittest` для сборки apt-репозитория и отказа подписи без внешнего ключа. |
 | `packaging/ci/release.gitlab-ci.yml` | **Только шаблон**, не подключён к активному `.gitlab-ci.yml`. Manual-задания только для тегов `vX.Y.Z`: `release:deb`, `release:rpm`, `release:oci`, `release:sbom`, `release:checksums`. Ничего не публикует и не подписывает; ни одно задание не запускалось в GitLab. |
 
 Устанавливаемые пути согласованы с планом: `/usr/sbin/nginr`,
@@ -283,8 +288,8 @@ POSIX-относительному пути и печатает строки `<s
 Ключевой материал не печатается; `COSIGN_PASSWORD` передаётся только
 окружением самому cosign. `deb` — это detached `.asc` рядом с пакетом, а
 **не** подпись apt-репозитория (`InRelease`/`Release.gpg`); `rpm` — встроенная
-GPG-подпись пакета. Подписи репозиториев/`repomd.xml`, attestations cosign и
-публикация не реализованы. Примеры (ключи — только внешние, не из репозитория):
+GPG-подпись пакета. Подпись метаданных репозитория делает `scripts/sign-repo.py`.
+Attestations cosign и публикация не реализованы. Примеры (ключи — только внешние, не из репозитория):
 
 ```sh
 # проверить наличие инструмента/ключа и напечатать команды, ничего не меняя
@@ -473,14 +478,15 @@ x86_64-pc-windows-msvc --out dist` — формат `zip` выбирается �
 `aarch64`/musl/i686/armv7 и Windows `aarch64`/`i686` проверены только
 валидацией/юнит-тестами на синтетике, не реальными бинарниками. Нет подписи
 архивов, SBOM/checksums рядом с ними, публикации, CI-задания, MSI/winget,
-установки/запуска сервиса на чистой Windows-машине и проверки glibc floor.
-**D1 и D3 не приняты.**
+установки/запуска сервиса на чистой Windows-машине. glibc floor 2.34 измерен
+2026-12-20. **D1 и D3 не приняты.**
 
 ## OCI — практическая часть D2 (multi-arch проверен, D2 не принят)
 
 `Dockerfile.release` в корне — отдельный release-образ (не bench):
 multi-stage сборка `rust:1.100.1-bookworm` (точный тег, совпадает с
-`rust-toolchain.toml`) → `debian:bookworm-slim`; в runtime
+`rust-toolchain.toml`, digest index закреплён) → `debian:bookworm-slim`
+(digest index закреплён); в runtime
 `/usr/sbin/nginr`, `/etc/nginr/nginr.conf`, стартовая страница в
 `/var/lib/nginr/www`, non-root UID/GID `10001:10001`, `VOLUME
 ["/var/lib/nginr"]`, `ENTRYPOINT ["/usr/sbin/nginr"]`,
@@ -534,7 +540,7 @@ BuildKit 0.34.0, `linux/amd64`, 2026-12-15; исходники HEAD `1074256...`
 
 **Обновление 2026-12-16 — multi-arch OCI реально собран и проверен:** независимый rust_subagent D2 завершён, без изменений репозитория; временные артефакты удалены. `docker buildx build` собрал `linux/amd64` + `linux/arm64` с `VERSION=0.1.0`, `NGINR_BUILD_COMMIT=1074256974f71138968ac1fe4c82751057350429`; arm64 под QEMU ~12 мин. OCI tarball 84 371 456 байт; manifest list sha256:59ae2dd6916d020bae31b746bb0c6a92e4a2452d669850a26c5e12e094cc78a8; index 4 entries: amd64 manifest sha256:dafb11c4cab31a3e95c8f271a7b3bd9b827b7dc4fc8583f7fed4c0c16703c4e9 (7 layers), arm64 manifest sha256:8a834ceadeb63b22a1419433767a1ecfdea55178ee0dee252adb7b125af9d79f (7 layers), +2 provenance attestations; все blob digest пересчитаны и совпали; OCI layout 1.0.0. Config обоих: User10001:10001, Entrypoint /usr/sbin/nginr, Cmd /etc/nginr/nginr.conf, labels version0.1.0/revision commit. ARM64 под QEMU из OCI layers: --version точный commit, --test OK, GET / →200 (309b), /nonexistent →404; amd64 существующий образ с тем же commit работает, GET / →200 (309b). **Осторожно:** arm64 runtime smoke выполнялся как root (контейнер по умолчанию); UID10001 подтверждён для обоих образов статически по config, non-root runtime smoke подтверждён только для amd64.
 
-**Ещё pending для D2:** multi-arch сборка и QEMU arm64 smoke подтверждены 2026-12-16 (выше); остаются push в настоящий registry, получение/фиксация registry digest в примерах; проверка attestations после публикации; реальная cosign-подпись OCI-образа и её проверка (добавлены только скрипты `scripts/sign-release.*`; проверен `cosign-blob` на одноразовом ключе и dry-run image-команд, подписей и ключей нет); CI-задания (есть шаблон `packaging/ci/release.gitlab-ci.yml`, но он не подключён и не запускался), release notes и автоматизация публикации; TLS/8443/HTTP3, rootless Docker/Podman, Kubernetes/OpenShift; сканирование уязвимостей и фиксация digest базовых образов; LICENSE/legal. **D2 не считать принятым до закрытия этих пунктов.**
+**Ещё pending для D2:** multi-arch сборка и QEMU arm64 smoke подтверждены 2026-12-16 (выше); остаются push в настоящий registry, получение/фиксация registry digest в примерах; проверка attestations после публикации; реальная cosign-подпись OCI-образа и её проверка (добавлены только скрипты `scripts/sign-release.*`; проверен `cosign-blob` на одноразовом ключе и dry-run image-команд, подписей и ключей нет); CI-задания (есть шаблон `packaging/ci/release.gitlab-ci.yml`, но он не подключён и не запускался), release notes и автоматизация публикации; rootless Docker/Podman, Kubernetes/OpenShift; сканирование уязвимостей; LICENSE/legal. Локальный smoke TLS/8443 HTTP/2 и HTTP/3 выполнен 2026-12-20; digest базовых образов release закреплён. **D2 не считать принятым до закрытия этих пунктов.**
 
 ## Проверено 2026-12-15: systemd как PID 1 (Debian 12, Fedora 45)
 
@@ -679,14 +685,18 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 - Реальная подпись релизным ключом: скрипты `scripts/sign-release.*` есть,
   но проверены только на одноразовых тестовых ключах; `cosign-image`/
   `verify-image` — только dry-run. Нет подписи OCI-образа, подписи/аттестации
-  SBOM/checksums релизным ключом, apt/rpm repo metadata (`InRelease`,
-  `Packages`, `repomd.xml`), ключей и их ротации. Ключей в репозитории нет.
+  SBOM/checksums релизным ключом, публичный хостинг apt/rpm, ключей владельца
+  и их ротации. Локальные `InRelease`/`Packages`/`repomd.xml` на временном
+  ключе и локальном HTTP проверены 2026-12-20. Ключей в репозитории нет.
 - `LICENSE`, `NOTICE`, copyright, выбор лицензии и редистрибутивная
   проверка зависимостей; `maintainer`/`license` в `nfpm.yaml` — заглушки.
-- Фикс glibc baseline: сейчас `Depends` только `ca-certificates`; ограничение
-  `libc6 (>= X)`/`glibc >= X` нужно добавить после выбора baseline.
+- glibc baseline: релизный бинарник с bookworm требует символы до `GLIBC_2.34`.
+  Пакет зависит от `libc6 (>= 2.34)` / `glibc >= 2.34`. На Debian 12
+  (glibc 2.36) бинарник и `--version` работают; на Debian 11 (glibc 2.31)
+  загрузчик отвергает `GLIBC_2.32`/`2.33`/`2.34`, а `dpkg -i` не настраивает
+  пакет.
 - `arm64`/`aarch64` сборка и smoke; кросс-хост/герметичная воспроизводимость
-  (фиксация digest базовых образов и rustup/cargo-кэша), diffoscope-разбор
+  (rustup/cargo-кэш; digest базовых образов release закреплён 2026-12-20), diffoscope-разбор
   deb/rpm, `--remap-path-prefix`; побайтная воспроизводимость выше доказана
   только для одного окружения `amd64`.
 - Архивы (D1/D3): нет `LICENSE`/`NOTICE` в репозитории — сборка по умолчанию
@@ -695,8 +705,8 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   публикации и CI-задания. Нет реальных сборок и smoke для
   `aarch64`/`aarch64-musl`/`i686`/`armv7` и Windows `aarch64`/`i686`; Windows
   MSI/winget/service wrapper, установка и запуск на чистой Windows-машине не
-  проверялись. Кросс-хост/кросс-zlib побайтная воспроизводимость и glibc
-  baseline не доказаны.
+  проверялись. Кросс-хост/кросс-zlib побайтная воспроизводимость не доказана.
+  glibc floor 2.34 измерен 2026-12-20.
 - OCI публикация/digest pin/cosign-подпись OCI (multi-arch сборка и arm64 QEMU smoke подтверждены 2026-12-16), реальный запуск шаблона `packaging/ci/release.gitlab-ci.yml` в CI и CI-матрица, публикация, release notes.
 
 До закрытия этих пунктов D1, D2 и D3 не считать принятыми; документация и

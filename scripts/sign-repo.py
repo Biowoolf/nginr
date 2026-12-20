@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Sign local apt/rpm repository metadata with an external GPG home.
+
+The script never generates, prints or stores key material.  GNUPGHOME must
+live outside this checkout.  Nothing is uploaded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class SignRepoError(ValueError):
+    """Raised when signing cannot proceed safely."""
+
+
+def _inside_repo(path: Path) -> bool:
+    try:
+        path.resolve().relative_to(REPO_ROOT.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _gpg(gpg_home: Path, args: list[str]) -> None:
+    env = os.environ.copy()
+    env["GNUPGHOME"] = str(gpg_home)
+    completed = subprocess.run(
+        ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or "gpg failed"
+        raise SignRepoError(detail)
+
+
+def sign_apt_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
+    release = repo / "Release"
+    if not release.is_file():
+        raise SignRepoError(f"missing {release}")
+    inrelease = repo / "InRelease"
+    release_gpg = repo / "Release.gpg"
+    if inrelease.exists():
+        inrelease.unlink()
+    if release_gpg.exists():
+        release_gpg.unlink()
+    _gpg(
+        gpg_home,
+        [
+            "--local-user",
+            key_id,
+            "--clearsign",
+            "--output",
+            str(inrelease),
+            str(release),
+        ],
+    )
+    _gpg(
+        gpg_home,
+        [
+            "--local-user",
+            key_id,
+            "--detach-sign",
+            "--armor",
+            "--output",
+            str(release_gpg),
+            str(release),
+        ],
+    )
+
+
+def sign_rpm_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
+    repomd = repo / "repodata" / "repomd.xml"
+    if not repomd.is_file():
+        raise SignRepoError(f"missing {repomd}")
+    signature = repo / "repodata" / "repomd.xml.asc"
+    if signature.exists():
+        signature.unlink()
+    _gpg(
+        gpg_home,
+        [
+            "--local-user",
+            key_id,
+            "--detach-sign",
+            "--armor",
+            "--output",
+            str(signature),
+            str(repomd),
+        ],
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=("apt", "rpm"))
+    parser.add_argument("repo", type=Path)
+    parser.add_argument("--gpg-home", default=os.environ.get("GNUPGHOME", ""))
+    parser.add_argument("--key-id", default=os.environ.get("NGINR_REPO_KEY_ID", ""))
+    args = parser.parse_args(argv)
+    try:
+        if not args.gpg_home:
+            raise SignRepoError("GNUPGHOME or --gpg-home is required")
+        if not args.key_id:
+            raise SignRepoError("NGINR_REPO_KEY_ID or --key-id is required")
+        gpg_home = Path(args.gpg_home)
+        if not gpg_home.is_dir():
+            raise SignRepoError(f"GPG home does not exist: {gpg_home}")
+        if _inside_repo(gpg_home):
+            raise SignRepoError("GPG home must live outside this repository")
+        if args.kind == "apt":
+            sign_apt_repo(args.repo, gpg_home, args.key_id)
+        else:
+            sign_rpm_repo(args.repo, gpg_home, args.key_id)
+    except SignRepoError as exc:
+        print(f"sign-repo: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

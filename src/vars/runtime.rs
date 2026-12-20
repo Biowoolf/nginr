@@ -46,6 +46,9 @@ impl std::fmt::Debug for HttpVars {
 pub struct GeoIp {
     country: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     city: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    org: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    proxies: Vec<crate::access::Net>,
+    proxy_recursive: bool,
 }
 
 impl std::fmt::Debug for GeoIp {
@@ -54,6 +57,7 @@ impl std::fmt::Debug for GeoIp {
             .debug_struct("GeoIp")
             .field("country", &self.country.is_some())
             .field("city", &self.city.is_some())
+            .field("org", &self.org.is_some())
             .finish()
     }
 }
@@ -73,12 +77,56 @@ impl GeoIp {
         Ok(())
     }
 
+    pub(crate) fn install_org(&mut self, path: &std::path::Path) -> Result<(), ()> {
+        self.org = Some(Arc::new(
+            maxminddb::Reader::open_readfile(path).map_err(|_| ())?,
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn set_proxies(&mut self, proxies: Vec<crate::access::Net>, recursive: bool) {
+        self.proxies = proxies;
+        self.proxy_recursive = recursive;
+    }
+
     pub(crate) fn country_installed(&self) -> bool {
         self.country.is_some()
     }
 
     pub(crate) fn city_installed(&self) -> bool {
         self.city.is_some()
+    }
+
+    pub(crate) fn lookup_addr(&self, remote: &str, headers: &HeaderMap) -> String {
+        let Ok(mut current) = remote.parse::<IpAddr>() else {
+            return remote.to_string();
+        };
+        if self.proxies.is_empty() || !self.trusted(current) {
+            return remote.to_string();
+        }
+        let Some(tokens) = forwarded_tokens(headers) else {
+            return remote.to_string();
+        };
+        if tokens.is_empty() {
+            return remote.to_string();
+        }
+        for token in tokens.iter().rev() {
+            if !self.trusted(current) {
+                break;
+            }
+            let Ok(next) = token.parse::<IpAddr>() else {
+                break;
+            };
+            current = next;
+            if !self.proxy_recursive {
+                break;
+            }
+        }
+        current.to_string()
+    }
+
+    fn trusted(&self, addr: IpAddr) -> bool {
+        self.proxies.iter().any(|net| net.contains(addr))
     }
 
     pub(crate) fn country_code(&self, addr: &str) -> String {
@@ -98,6 +146,23 @@ impl GeoIp {
             row.city
                 .and_then(|item| item.names)
                 .and_then(|names| names.en)
+        })
+    }
+
+    pub(crate) fn org_name(&self, addr: &str) -> String {
+        let Some(reader) = &self.org else {
+            return String::new();
+        };
+        lookup_field(reader, addr, |row: OrgRow| {
+            [
+                row.autonomous_system_organization,
+                row.isp,
+                row.organization,
+                row.domain,
+            ]
+            .into_iter()
+            .flatten()
+            .find(|value| !value.is_empty())
         })
     }
 }
@@ -130,6 +195,42 @@ struct CityBody {
 struct CityNames {
     #[serde(default)]
     en: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OrgRow {
+    #[serde(default)]
+    autonomous_system_organization: Option<String>,
+    #[serde(default)]
+    isp: Option<String>,
+    #[serde(default)]
+    organization: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+fn forwarded_tokens(headers: &HeaderMap) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = false;
+    for value in headers.get_all("x-forwarded-for") {
+        seen = true;
+        let text = value.to_str().ok()?;
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let part = part
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .unwrap_or(part);
+            out.push(part.to_string());
+        }
+    }
+    if !seen {
+        return None;
+    }
+    Some(out)
 }
 
 fn lookup_field<T, F>(reader: &maxminddb::Reader<Vec<u8>>, addr: &str, pick: F) -> String
@@ -937,8 +1038,27 @@ impl<'a> Req<'a> {
                 .as_ref()
                 .map(|access| access.bytes_sent.to_string())
                 .unwrap_or_default(),
-            "geoip_country_code" => self.http.geoip.country_code(&self.remote_addr),
-            "geoip_city" => self.http.geoip.city_name(&self.remote_addr),
+            "geoip_country_code" => {
+                let addr = self
+                    .http
+                    .geoip
+                    .lookup_addr(&self.remote_addr, &self.headers);
+                self.http.geoip.country_code(&addr)
+            }
+            "geoip_city" => {
+                let addr = self
+                    .http
+                    .geoip
+                    .lookup_addr(&self.remote_addr, &self.headers);
+                self.http.geoip.city_name(&addr)
+            }
+            "geoip_org" => {
+                let addr = self
+                    .http
+                    .geoip
+                    .lookup_addr(&self.remote_addr, &self.headers);
+                self.http.geoip.org_name(&addr)
+            }
             "document_root" => self
                 .document_root
                 .as_ref()
