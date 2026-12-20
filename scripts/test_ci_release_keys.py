@@ -22,6 +22,25 @@ LOADER = ROOT / "scripts" / "ci-load-release-keys.sh"
 VERIFY = ROOT / "scripts" / "ci-verify-release-keys.sh"
 SIGN = ROOT / "scripts" / "sign-release.sh"
 
+# GitLab injects the real release variables into every job, including python-tests.
+# Throwaway test keys must not inherit those values.
+_AMBIENT_RELEASE_VARS = (
+    "GNUPGHOME",
+    "NGINR_RELEASE_KEYDIR",
+    "NGINR_GPG_PRIVATE_KEY",
+    "NGINR_GPG_PASSPHRASE",
+    "NGINR_GPG_PASSPHRASE_FILE",
+    "NGINR_COSIGN_KEY",
+    "NGINR_COSIGN_PUB",
+    "NGINR_COSIGN_KEY_REF",
+    "NGINR_COSIGN_PUB_REF",
+    "NGINR_DEB_KEY_ID",
+    "NGINR_RPM_KEY_ID",
+    "COSIGN_PASSWORD",
+    "DOCKERHUB_USER",
+    "DOCKERHUB_TOKEN",
+)
+
 
 def _bash() -> str | None:
     return shutil.which("bash") or shutil.which("sh")
@@ -29,6 +48,8 @@ def _bash() -> str | None:
 
 def _run(args: list[str], env: dict[str, str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     merged = os.environ.copy()
+    for name in _AMBIENT_RELEASE_VARS:
+        merged.pop(name, None)
     merged.update(env)
     return subprocess.run(
         args,
@@ -313,18 +334,31 @@ class CiReleaseKeyTests(unittest.TestCase):
         )
         stub.chmod(0o755)
         encoded = base64.b64encode(self.private_armor.encode("ascii")).decode("ascii")
-        verified = _run(
-            [_bash() or "sh", str(VERIFY)],
-            {
-                "PATH": str(docker) + os.pathsep + os.environ.get("PATH", ""),
-                "NGINR_GPG_PRIVATE_KEY": encoded,
-                "NGINR_GPG_PASSPHRASE": self.passphrase,
-                "NGINR_COSIGN_KEY": self.cosign_key,
-                "NGINR_COSIGN_PUB": self.cosign_pub,
-                "DOCKERHUB_USER": "ci-user",
-                "DOCKERHUB_TOKEN": "ci-token-not-a-secret",
-            },
-        )
+        previous = {
+            name: os.environ.get(name)
+            for name in ("NGINR_DEB_KEY_ID", "NGINR_RPM_KEY_ID")
+        }
+        os.environ["NGINR_DEB_KEY_ID"] = "5992165D01DC7166"
+        os.environ["NGINR_RPM_KEY_ID"] = "5992165D01DC7166"
+        try:
+            verified = _run(
+                [_bash() or "sh", str(VERIFY)],
+                {
+                    "PATH": str(docker) + os.pathsep + os.environ.get("PATH", ""),
+                    "NGINR_GPG_PRIVATE_KEY": encoded,
+                    "NGINR_GPG_PASSPHRASE": self.passphrase,
+                    "NGINR_COSIGN_KEY": self.cosign_key,
+                    "NGINR_COSIGN_PUB": self.cosign_pub,
+                    "DOCKERHUB_USER": "ci-user",
+                    "DOCKERHUB_TOKEN": "ci-token-not-a-secret",
+                },
+            )
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
         self.assertEqual(verified.returncode, 0, verified.stderr)
         self.assertIn("release key check: ok", verified.stdout)
         self.assertNotIn(self.private_armor, verified.stdout)
