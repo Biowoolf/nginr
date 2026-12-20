@@ -1614,6 +1614,10 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 
 - `fastcgi_pass`, `scgi_pass`, `uwsgi_pass` и `memcached_pass` на HTTP/3 принимают уже собранное тело. `*_request_buffering off` на этом соединении не стримит. Тесты FastCGI на маршруте и на QUIC прошли. Windows serial: 1689 lib. Linux: 1696 lib. `CONNECT` и `add_trailer*` остаются открытыми.
 
+## Итерация — 2026-12-20: P2-01 CONNECT по HTTP/3
+
+- `CONNECT` на location с `proxy_pass` по HTTP/3 открывает туннель к настроенному апстриму. Тело до 200 не собирается. После 200 байты идут в обе стороны до закрытия или `proxy_send_timeout` / `proxy_read_timeout`. Успешный 200 не ставит `Content-Length`. Первый живой адрес, без повтора. Ревью приняло контракт после таймаутов QUIC и снятия `Content-Length`. Тест `http3_connect_tunnels_to_the_configured_upstream` прошёл. Windows serial: 1690 lib. Linux `scripts/test-linux.ps1`: 1697 lib. `add_trailer*` остаются открытыми.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.

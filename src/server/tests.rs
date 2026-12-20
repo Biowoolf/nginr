@@ -2304,6 +2304,79 @@ async fn http3_fastcgi_forwards_buffered_body() {
 }
 
 #[tokio::test]
+async fn http3_connect_tunnels_to_the_configured_upstream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = socket.read(&mut buf).await.unwrap();
+        socket.write_all(&buf[..n]).await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; location / {{ proxy_pass http://127.0.0.1:{port}; }} }} }}"
+    ))
+    .await;
+
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(h3_client(issued.der.clone(), None));
+    let connection = timeout(
+        Duration::from_secs(3),
+        endpoint.connect(live.addr, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let request = hyper::Request::builder()
+        .method(hyper::Method::CONNECT)
+        .uri("https://localhost")
+        .body(())
+        .unwrap();
+    let mut stream = timeout(Duration::from_secs(3), send.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    stream
+        .send_data(bytes::Bytes::from_static(b"ping"))
+        .await
+        .unwrap();
+    stream.finish().await.unwrap();
+    let response = timeout(Duration::from_secs(3), stream.recv_response())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(response.headers().get("content-length").is_none());
+    let mut body = Vec::new();
+    loop {
+        let next = timeout(Duration::from_secs(3), stream.recv_data())
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(mut chunk) = next else {
+            break;
+        };
+        use bytes::Buf;
+        while chunk.has_remaining() {
+            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+    }
+    assert_eq!(body, b"ping");
+    live.stop().await;
+}
+
+#[tokio::test]
 async fn http3_serves_file_and_tcp_keeps_working() {
     let dir = tempfile::tempdir().unwrap();
     let issued = issue();

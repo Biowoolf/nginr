@@ -50,6 +50,7 @@ pub(crate) struct Transport {
 
 tokio::task_local! {
     static H2_CHUNK: usize;
+    static H3_TUNNEL: Mutex<Option<crate::apps::H3Connect>>;
 }
 
 const H2_PENDING_RESET_STREAMS: usize = 20;
@@ -411,6 +412,7 @@ pub(crate) async fn serve_h3(
                             let Ok((request, stream)) = resolver.resolve_request().await else {
                                 return;
                             };
+                            let connect = request.method() == Method::CONNECT;
                             let declared = match content_length(request.headers()) {
                                 Err(()) => {
                                     let _ = write_h3(
@@ -426,63 +428,80 @@ pub(crate) async fn serve_h3(
                             // принимает FnMut() -> Fut без привязки Fut к заимствованию потока.
                             let slot = Arc::new(tokio::sync::Mutex::new(Some(stream)));
                             let reading = Arc::clone(&slot);
-                            // HTTP/3 всегда дочитывает тело до прокси; proxy_request_buffering off на HTTP/3 не стримит.
-                            let read = read_h3_request_body(
-                                move || {
-                                    let reading = Arc::clone(&reading);
-                                    async move {
-                                        let mut guard = reading.lock().await;
-                                        let Some(stream) = guard.as_mut() else {
-                                            return Err(());
-                                        };
-                                        match stream.recv_data().await {
-                                            Ok(None) => Ok(None),
-                                            Ok(Some(mut data)) => {
-                                                let len = bytes::Buf::remaining(&data);
-                                                Ok(Some(bytes::Buf::copy_to_bytes(
-                                                    &mut data, len,
-                                                )))
+                            // CONNECT держит поток открытым: тело туннеля приходит после 200.
+                            // Остальные запросы дочитывают тело до прокси; *_request_buffering off на HTTP/3 не стримит.
+                            let body = if connect {
+                                Bytes::new()
+                            } else {
+                                let read = read_h3_request_body(
+                                    move || {
+                                        let reading = Arc::clone(&reading);
+                                        async move {
+                                            let mut guard = reading.lock().await;
+                                            let Some(stream) = guard.as_mut() else {
+                                                return Err(());
+                                            };
+                                            match stream.recv_data().await {
+                                                Ok(None) => Ok(None),
+                                                Ok(Some(mut data)) => {
+                                                    let len = bytes::Buf::remaining(&data);
+                                                    Ok(Some(bytes::Buf::copy_to_bytes(
+                                                        &mut data, len,
+                                                    )))
+                                                }
+                                                Err(_) => Err(()),
                                             }
-                                            Err(_) => Err(()),
                                         }
-                                    }
-                                },
-                                declared,
-                                config.max_body_bytes,
-                                config.read_timeout,
-                            );
-                            let body = match read.await {
-                                Ok(body) => body,
-                                Err(fail) => {
-                                    let status = match fail {
-                                        H3BodyFail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
-                                        H3BodyFail::Timeout => StatusCode::REQUEST_TIMEOUT,
-                                        H3BodyFail::Closed => StatusCode::BAD_REQUEST,
-                                    };
-                                    let Some(stream) = slot.lock().await.take() else {
+                                    },
+                                    declared,
+                                    config.max_body_bytes,
+                                    config.read_timeout,
+                                );
+                                match read.await {
+                                    Ok(body) => body,
+                                    Err(fail) => {
+                                        let status = match fail {
+                                            H3BodyFail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+                                            H3BodyFail::Timeout => StatusCode::REQUEST_TIMEOUT,
+                                            H3BodyFail::Closed => StatusCode::BAD_REQUEST,
+                                        };
+                                        let Some(stream) = slot.lock().await.take() else {
+                                            return;
+                                        };
+                                        if write_h3(stream, h3_error_response(status)).await.is_err()
+                                        {
+                                            return;
+                                        }
                                         return;
-                                    };
-                                    if write_h3(stream, h3_error_response(status)).await.is_err() {
-                                        return;
                                     }
-                                    return;
                                 }
                             };
                             let Some(stream) = slot.lock().await.take() else {
                                 return;
                             };
-                            let response = answer_h3(
-                                request,
-                                body,
-                                peer,
-                                &config,
-                                &sites,
-                                &live,
-                                local,
-                                tls_parent,
-                            )
-                            .await;
-                            let _ = write_h3(stream, response).await;
+                            H3_TUNNEL
+                                .scope(Mutex::new(None), async move {
+                                    let response = answer_h3(
+                                        request,
+                                        body,
+                                        peer,
+                                        &config,
+                                        &sites,
+                                        &live,
+                                        local,
+                                        tls_parent,
+                                    )
+                                    .await;
+                                    let tunnel = H3_TUNNEL.with(|slot| {
+                                        slot.lock().unwrap_or_else(|err| err.into_inner()).take()
+                                    });
+                                    if let Some(tunnel) = tunnel {
+                                        let _ = write_h3_connect(stream, response, tunnel).await;
+                                    } else {
+                                        let _ = write_h3(stream, response).await;
+                                    }
+                                })
+                                .await;
                         });
                     }
                     Ok(None) => break,
@@ -1367,6 +1386,74 @@ where
     stream.finish().await.map_err(|_| ())?;
     // Только успешный FIN превращает H3-ответ в complete; ошибки send_*/finish
     // и отмена задачи приводят к Drop, который пишет aborted с отданными байтами.
+    body.finish(AccessOutcome::Complete);
+    Ok(())
+}
+
+async fn write_h3_connect<S>(
+    stream: h3::server::RequestStream<S, Bytes>,
+    response: Response<AccessBody>,
+    tunnel: crate::apps::H3Connect,
+) -> Result<(), ()>
+where
+    S: h3::quic::BidiStream<Bytes>,
+{
+    let (mut out, mut body) = h3_parts(response);
+    // Успешный CONNECT не обещает пустое тело: байты туннеля идут после 200.
+    if out.status().is_success() {
+        out.headers_mut().remove(header::CONTENT_LENGTH);
+        out.headers_mut().remove(header::TRANSFER_ENCODING);
+    }
+    let (mut send, mut recv) = stream.split();
+    send.send_response(out).await.map_err(|_| ())?;
+    let (mut upstream_read, mut upstream_write) = tunnel.upstream.into_split();
+    let client_to_upstream = async {
+        loop {
+            let next = tokio::time::timeout(tunnel.send_timeout, recv.recv_data())
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            let Some(mut data) = next else {
+                break;
+            };
+            while bytes::Buf::has_remaining(&data) {
+                let len = bytes::Buf::remaining(&data);
+                let chunk = bytes::Buf::copy_to_bytes(&mut data, len);
+                tokio::time::timeout(tunnel.send_timeout, upstream_write.write_all(&chunk))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+            }
+        }
+        let _ = tokio::time::timeout(tunnel.send_timeout, upstream_write.shutdown()).await;
+        Ok::<(), ()>(())
+    };
+    let upstream_to_client = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = tokio::time::timeout(tunnel.read_timeout, upstream_read.read(&mut buf))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            tokio::time::timeout(
+                tunnel.read_timeout,
+                send.send_data(Bytes::copy_from_slice(&buf[..n])),
+            )
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        }
+        send.finish().await.map_err(|_| ())?;
+        Ok::<(), ()>(())
+    };
+    let piped = tokio::try_join!(client_to_upstream, upstream_to_client);
+    if piped.is_err() {
+        body.finish(AccessOutcome::Error);
+        return Err(());
+    }
     body.finish(AccessOutcome::Complete);
     Ok(())
 }
@@ -2768,7 +2855,57 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     // CONNECT на H1 уходит в apps::connect и требует Request<Incoming>
                     // вместе с upgrade. На HTTP/3 апгрейд не создаём.
                     if ask.method == Method::CONNECT {
-                        return finish(method_not_allowed(), reply, true, guard, &req);
+                        match content_length(&ask.headers) {
+                            Err(()) => {
+                                return finish(
+                                    text_response(StatusCode::BAD_REQUEST),
+                                    reply,
+                                    true,
+                                    guard,
+                                    &req,
+                                )
+                            }
+                            Ok(Some(len)) if len > max_body => {
+                                return finish(
+                                    text_response(StatusCode::PAYLOAD_TOO_LARGE),
+                                    reply,
+                                    true,
+                                    guard,
+                                    &req,
+                                )
+                            }
+                            Ok(_) => {}
+                        }
+                        let bind_proxy;
+                        let proxy: &crate::proxy::Proxy =
+                            match proxy.resolve_bind_with_req(&mut req) {
+                                Ok(Some(resolved)) => {
+                                    bind_proxy = resolved;
+                                    bind_proxy.as_ref()
+                                }
+                                Ok(None) => proxy,
+                                Err(()) => {
+                                    return finish(
+                                        text_response(StatusCode::BAD_GATEWAY),
+                                        reply,
+                                        true,
+                                        guard,
+                                        &req,
+                                    )
+                                }
+                            };
+                        return match crate::apps::open_tunnel(proxy).await {
+                            Ok(tunnel) => {
+                                let _ = H3_TUNNEL.try_with(|slot| {
+                                    *slot.lock().unwrap_or_else(|err| err.into_inner()) =
+                                        Some(tunnel);
+                                });
+                                let mut response = Response::new(empty_body());
+                                *response.status_mut() = StatusCode::OK;
+                                finish(response, reply, true, guard, &req)
+                            }
+                            Err(response) => finish(response, reply, true, guard, &req),
+                        };
                     }
                     let bind_proxy;
                     let proxy: &crate::proxy::Proxy = match proxy.resolve_bind_with_req(&mut req) {

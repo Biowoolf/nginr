@@ -15,18 +15,15 @@ use crate::proxy::{connect_upstream, Proxy, Target};
 use super::response::full_body;
 use super::transport::content_length;
 
-pub(crate) async fn connect(
-    mut request: Request<Incoming>,
-    proxy: &Proxy,
-    max_body: u64,
-) -> Response<RespBody> {
-    match content_length(request.headers()) {
-        Err(()) => return text_response(StatusCode::BAD_REQUEST),
-        Ok(Some(len)) if len > max_body => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
-        Ok(_) => {}
-    }
+pub(crate) struct H3Connect {
+    pub upstream: tokio::net::TcpStream,
+    pub read_timeout: Duration,
+    pub send_timeout: Duration,
+}
+
+pub(crate) async fn open_tunnel(proxy: &Proxy) -> Result<H3Connect, Response<RespBody>> {
     let Some(addr) = proxy_addrs(proxy).into_iter().next() else {
-        return text_response(StatusCode::BAD_GATEWAY);
+        return Err(text_response(StatusCode::BAD_GATEWAY));
     };
     // Same timeout and first-address-only contract as before, but the socket
     // now honours `proxy_bind` and `proxy_socket_keepalive` through the shared
@@ -34,7 +31,7 @@ pub(crate) async fn connect(
     // error here (502); the tunnel historically does not retry another address.
     let bind = match proxy.connect_bind() {
         Ok(bind) => bind,
-        Err(()) => return text_response(StatusCode::BAD_GATEWAY),
+        Err(()) => return Err(text_response(StatusCode::BAD_GATEWAY)),
     };
     let upstream = match timeout(
         proxy.connect_timeout,
@@ -46,12 +43,32 @@ pub(crate) async fn connect(
             crate::http::disable_nagle(&stream);
             stream
         }
-        Ok(Err(_)) => return text_response(StatusCode::BAD_GATEWAY),
-        Err(_) => return text_response(StatusCode::GATEWAY_TIMEOUT),
+        Ok(Err(_)) => return Err(text_response(StatusCode::BAD_GATEWAY)),
+        Err(_) => return Err(text_response(StatusCode::GATEWAY_TIMEOUT)),
     };
+    Ok(H3Connect {
+        upstream,
+        read_timeout: proxy.read_timeout,
+        send_timeout: proxy.send_timeout,
+    })
+}
+
+pub(crate) async fn connect(
+    mut request: Request<Incoming>,
+    proxy: &Proxy,
+    max_body: u64,
+) -> Response<RespBody> {
+    match content_length(request.headers()) {
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
+        Ok(Some(len)) if len > max_body => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(_) => {}
+    }
+    let tunnel = match open_tunnel(proxy).await {
+        Ok(tunnel) => tunnel,
+        Err(response) => return response,
+    };
+    let upstream = tunnel.upstream;
     let upgraded = hyper::upgrade::on(&mut request);
-    let read_timeout = proxy.read_timeout;
-    let send_timeout = proxy.send_timeout;
     tokio::spawn(async move {
         let Ok(upgraded) = upgraded.await else {
             return;
@@ -60,8 +77,8 @@ pub(crate) async fn connect(
         let (client_read, client_write) = tokio::io::split(client);
         let (upstream_read, upstream_write) = tokio::io::split(upstream);
         let _ = tokio::join!(
-            pipe(client_read, upstream_write, send_timeout),
-            pipe(upstream_read, client_write, read_timeout),
+            pipe(client_read, upstream_write, tunnel.send_timeout),
+            pipe(upstream_read, client_write, tunnel.read_timeout),
         );
     });
     let mut response = Response::new(full_body(Bytes::new()));
@@ -76,6 +93,7 @@ fn proxy_addrs(proxy: &Proxy) -> Vec<SocketAddr> {
         Target::Host(host) => host.startup_addrs().to_vec(),
     }
 }
+
 async fn pipe<R, W>(mut from: R, mut to: W, limit: Duration) -> io::Result<()>
 where
     R: AsyncRead + Unpin,

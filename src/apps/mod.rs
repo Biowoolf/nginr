@@ -38,7 +38,7 @@ use self::transport::{
     try_one, AttemptError, Fail, RetryBudget, StreamPump,
 };
 
-pub(crate) use self::tunnel::connect;
+pub(crate) use self::tunnel::{connect, open_tunnel, H3Connect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
