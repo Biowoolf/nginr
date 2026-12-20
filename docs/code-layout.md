@@ -13,7 +13,7 @@
 | [lib.rs](../src/lib.rs) | Корень библиотеки: объявления `mod`/`pub mod`, экспорт `load`, `Config`, `Server`; имена `mod trace` и `mod metrics` не меняются. | 22 строки |
 | [main.rs](../src/main.rs) | Точка входа: разбор аргументов, загрузка конфига, runtime/логи, сигналы, код выхода. | ~180 строк |
 | [config/mod.rs](../src/config/mod.rs) | Модель `Config` и директив, значения по умолчанию, проверка/доступ к конфигу; каталог уже разбит на `model`, `logs`, `legacy`, `tests`, подключает парсер nginx; подробности ниже. | ~1,6 тыс. строк в каталоге |
-| [nginx_conf.rs](../src/nginx_conf.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. | ~11,5 тыс. строк, ~419 КБ |
+| [nginx_conf/](../src/nginx_conf/mod.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. Синтаксис в `syntax.rs`, скаляры в `scalars.rs`. | ~25,8 тыс. строк в `mod.rs` |
 | [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация (ROUTE-03 try_files/index internal redirect в app-location), HTTP-CORE-01 (server_tokens/etag/IMS/redirect finalizer/merge_slashes/headers/chunked_disabled/error pages/symlinks), BODY-01 (chunked limit drain/Expect100/response cap decoupling/shared client_body), лимиты, тело ответа, access log/трассировка. | ~8,3 тыс. строк, ~304 КБ |
 | [client_body.rs](../src/client_body.rs) | BODY-01 shared helper: memory→temp ring, client_body_buffer_size/temp defaults, random16/create_new/0600 Unix/canonical base+per-level symlink checks/Drop cleanup/async retry Windows; used proxy request buffering (not response) and all apps. | 327 |
@@ -42,8 +42,8 @@ P2-06 OTel parity (2026-12-17; P2-06 remains open for прочие parts): `mod.
 
 Подмодули приватны; прежние публичные и `pub(crate)` пути `crate::config::*` сохранены
 реэкспортами в [config/mod.rs](../src/config/mod.rs), включая `Config`, `ConfigError`, `load`,
-типы модели и логирования. `nginx_conf.rs` подключается из `config/mod.rs` через
-`#[path = "../nginx_conf.rs"] mod nginx_conf;`, поэтому путь `config::nginx_conf` и тесты
+типы модели и логирования. Каталог `nginx_conf/` подключается из `config/mod.rs` через
+`#[path = "../nginx_conf/mod.rs"] mod nginx_conf;`, поэтому путь `config::nginx_conf` и тесты
 `config::nginx_conf::tests` не меняются. `config::tests` остаётся модулем модульных тестов
 (13 тестов, сценарии перенесены без изменений).
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 mod legacy;
 mod logs;
 mod model;
-#[path = "../nginx_conf.rs"]
+#[path = "../nginx_conf/mod.rs"]
 mod nginx_conf;
 #[cfg(test)]
 mod tests;
