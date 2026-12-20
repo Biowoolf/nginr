@@ -13,8 +13,11 @@ Heap-профиль `grpc` 90 с и `malloc_trim` после drain выполн�
 `VmRSS` каждые 30 с: все 4 прогона valid и clean, dropped traces 0.
 RSS за окно вырос на 1,4–3,9 МиБ и к концу окна не продолжил
 неограниченный рост. `src/**`, defaults трассировки и очередь 1024
-не менялись. TRACE-PERF-01 остаётся открытой: JSON бюджет p95 не
-доказан.
+не менялись. Включение трассировки снижает производительность.
+На JSON `errors1` против `disabled` p95 вырос примерно на 10,98 %
+у `grpc` и на 3,23 % у `proxy_pooled`. JSON бюджет p95 отдельно
+не доказывается: решение владельца — документировать эту потерю.
+TRACE-PERF-01 закрыт этим решением.
 
 Связанные материалы: [scripts/bench_trace.py](../scripts/bench_trace.py),
 [scripts/test_trace_perf.py](../scripts/test_trace_perf.py),

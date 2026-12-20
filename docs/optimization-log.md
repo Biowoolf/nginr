@@ -1626,6 +1626,10 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 
 - `challenge dns-01` и `dns` принимаются. Пока заказ открыт, UDP отвечает TXT `_acme-challenge.<имя>` значением `base64url(sha256(keyAuth))`. Для `*.example.com` имя проверки — `_acme-challenge.example.com`. Несколько TXT на одно имя сохраняются вместе. `acme_dns_port` по умолчанию 53, `acme_dns_ttl` по умолчанию 1. Порт 80 и слушатель без TLS не нужны. API DNS-провайдеров нет. Ревью приняло контракт. Windows serial: 1699 lib. Linux `scripts/test-linux.ps1`: 1706 lib.
 
+## Итерация — 2026-12-20: TRACE-PERF-01 потеря производительности
+
+- Включение трассировки снижает производительность. На тихом JSON A/B 5×30 с p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Defaults `errors`, JSON и очередь 1024 не менялись. JSON бюджет p95 отдельно не доказывается.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.

@@ -152,6 +152,10 @@
 - P2-02 charset transcoding: parser `charset NAME|off`, `source_charset NAME`, `override_charset on|off`, `charset_types` (http/server/location inherit/replace/accumulate/*, duplicate reject; `charset_map` custom tables still reject); поддержка encoding_rs 0.8.35 (UTF-8/windows-1251/KOI8-R/etc, кроме UTF-16/replacement/x-user-defined). Runtime `src/reply/charset.rs` + body wiring: Content-Type charset header filter nginx semantics (existing charset skip unless override on; charset_types default list; source==dst header-only; Content-Encoding/redirects skip; unknown/same CL only header, buffered transcoding for known CL<max_body with CL recompute), order SSI→sub_filter→charset→prefix/suffix. +23 tests_charset.rs; differences documented: no streaming transcode, builtin static text/html charset=utf-8 требует override_charset on для windows-1251, ISO-8859-1 WHATWG→windows-1252, HEAD CL не пересчитывается, charset_map/$var/UTF-16 reject.
 - P2-04 M7 HELO parity: первый backend-приветствие теперь `EHLO server_name` при `xclient || smtp_esmtp`, иначе `HELO server_name` (nginx_ref 599); xclient on всегда EHLO + replay клиентского HELO/EHLO, xclient off + клиентский HELO → HELO backend. +2 tests_m7.rs (19 total). Linux rust:1.100.1-bookworm build/clippy -D warnings exit0, полный serial 1280 lib+16bin+2auth_basic+12cli+9compat passed,0 failed,1 doctest ignored. P2-02/P2-04 остаются `[ ]`.
 
+### Changed
+
+- Включение трассировки снижает производительность. На тихом JSON A/B p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Значения по умолчанию не менялись: трассировка остаётся выключенной.
+
 ### Fixed
 
 - Тесты загрузки релизных ключей больше не берут `NGINR_DEB_KEY_ID` и остальные релизные переменные GitLab. Проверка подписывает учебный ключ, даже если job уже получил боевой идентификатор.

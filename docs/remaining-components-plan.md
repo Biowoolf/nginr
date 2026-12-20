@@ -12,6 +12,7 @@
 - `CONNECT` по HTTP/3 на location с `proxy_pass` открывает туннель к настроенному апстриму. Тело до 200 не собирается. После 200 байты идут в обе стороны до закрытия или таймаута чтения либо отправки. Успешный 200 не ставит `Content-Length`. Первый живой адрес, без повтора. Windows serial 1690 lib и Linux 1697 lib прошли. `add_trailer*` остаются открытыми.
 - `add_trailer`, `add_trailer_inherit` и `proxy_pass_trailers` принимаются. HTTP/1.1 отдаёт трейлер при chunked, без `Content-Length` и при `TE: trailers` у клиента. По умолчанию трейлеры апстрима отбрасываются. Ревью принято после сохранения трейлеров на `slice`, `limit_rate` и дописке тела. Windows serial 1695 lib и Linux 1702 lib прошли.
 - ACME DNS-01: `challenge dns-01` и `dns` отвечают UDP TXT `_acme-challenge.<имя>`. Порт 80 и слушатель без TLS не нужны. `acme_dns_port` и `acme_dns_ttl` принимаются в `http`. Ревью принято. Windows serial 1699 lib и Linux 1706 lib прошли.
+- TRACE-PERF-01: включение трассировки снижает производительность. На тихом JSON A/B p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Defaults не менялись. JSON бюджет p95 отдельно не доказывается.
 
 - Первый срез кэша FastCGI: `fastcgi_cache_path`, `fastcgi_cache`, `fastcgi_cache_key`, `fastcgi_cache_valid`, `fastcgi_cache_methods` на общем `CacheZone`. Кэш только при буферизации, свежий HIT без второго accept, без `fastcgi_cache_valid` запись не сохраняется. Общая зона с `proxy_cache_path` работает в любом порядке директив. Ревью принято после исправления порядка общей зоны.
 - `fastcgi_cache_lock`, timeout и age на общем lock зоны. Холодный промах заполняет один запрос, ожидающий получает HIT или после timeout идёт на апстрим без записи. Ревью принято. Stale, bypass, `min_uses`, revalidate и кэш SCGI/uWSGI остаются вне среза.
@@ -75,7 +76,7 @@
 | Interlace и transparency `image_filter` | Закрыт: формат совпадает с исходным, `on` пишет progressive JPEG, Adam7 PNG и interlaced GIF, WebP кодируется с `image_filter_webp_quality` | `src/nginx_conf.rs`, `src/extra/image_filter.rs` | нет, общий парсер |
 | AUTH-04 | Закрыт: константное `secure_link`, хеш длиннее 24 и срок `0`. Legacy `secure_link_secret` не менялся | `src/nginx_conf.rs`, `src/extra/tests.rs`, `src/vars/tests.rs` | нет |
 
-После волны 1 P2-05 по картинкам закрыт. Поля GeoIP закрыты: HTTP `geoip_org`, `$geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`. `proxy_bind transparent` закрыт. Тихий JSON и protobuf A/B TRACE-PERF-01 5×30 с выполнен; 30-минутные soak JSON, protobuf и protobuf с очередью 256 на `proxy_pooled` и `grpc` выполнены. Heap-профиль `grpc` и `malloc_trim` выполнены. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. JSON бюджет p95 остаётся открытым. Несколько `xslt_stylesheet` закрыты. Stream GeoIP MMDB закрыт в объёме HTTP: `geoip_country`, `geoip_city`, `$geoip_country_code`, `$geoip_city`. Stream `geoip_org` и proxy-директивы остаются отклонёнными.
+После волны 1 P2-05 по картинкам закрыт. Поля GeoIP закрыты: HTTP `geoip_org`, `$geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`. `proxy_bind transparent` закрыт. Тихий JSON и protobuf A/B TRACE-PERF-01 5×30 с выполнен; 30-минутные soak JSON, protobuf и protobuf с очередью 256 на `proxy_pooled` и `grpc` выполнены. Heap-профиль `grpc` и `malloc_trim` выполнены. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. Включение трассировки снижает производительность: JSON p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Несколько `xslt_stylesheet` закрыты. Stream GeoIP MMDB закрыт в объёме HTTP: `geoip_country`, `geoip_city`, `$geoip_country_code`, `$geoip_city`. Stream `geoip_org` и proxy-директивы остаются отклонёнными.
 
 ## Волна 2. Очередь парсера
 
@@ -92,7 +93,7 @@
 
 Наблюдаемость без парсера, в любое окно кроме общего каталога:
 
-- TRACE-PERF-01: тихий JSON и protobuf A/B 5×30 с на `grpc`, `http` и `proxy_pooled` выполнен. 30-минутные soak JSON, protobuf и protobuf с очередью 256 на `proxy_pooled` и `grpc` выполнены. Heap-профиль `grpc` и `malloc_trim` выполнены. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. Default `errors`, JSON и очередь 1024 не менялись. JSON бюджет p95 остаётся открытым.
+- TRACE-PERF-01: закрыт решением владельца. Включение трассировки снижает производительность. На тихом JSON A/B p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Default `errors`, JSON и очередь 1024 не менялись.
 - TRACE-EDGE-01: жизненный цикл `stream.udp.worker` закрыт тестом завершения спана.
 
 ## Упаковка
