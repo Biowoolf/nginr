@@ -1,0 +1,218 @@
+"""Tests for GitLab release-key loading.
+
+Run from the repository root:
+
+    python -m unittest scripts.test_ci_release_keys -v
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LOADER = ROOT / "scripts" / "ci-load-release-keys.sh"
+VERIFY = ROOT / "scripts" / "ci-verify-release-keys.sh"
+SIGN = ROOT / "scripts" / "sign-release.sh"
+
+
+def _bash() -> str | None:
+    return shutil.which("bash") or shutil.which("sh")
+
+
+def _run(args: list[str], env: dict[str, str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    merged = os.environ.copy()
+    merged.update(env)
+    return subprocess.run(
+        args,
+        cwd=cwd or ROOT,
+        env=merged,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+@unittest.skipUnless(_bash() and shutil.which("gpg") and shutil.which("base64"), "needs sh, gpg and base64")
+class CiReleaseKeyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="nginr-ci-keys-"))
+        self.gnupg = self.tmp / "src-gnupg"
+        self.gnupg.mkdir()
+        os.chmod(self.gnupg, 0o700)
+        self.passphrase = "test-passphrase-not-a-secret"
+        batch = self.tmp / "batch"
+        batch.write_text(
+            "\n".join(
+                [
+                    "Key-Type: RSA",
+                    "Key-Length: 2048",
+                    "Key-Usage: sign",
+                    "Name-Real: nginr test",
+                    "Name-Email: test@example.invalid",
+                    "Expire-Date: 0",
+                    f"Passphrase: {self.passphrase}",
+                    "%commit",
+                    "",
+                ]
+            ),
+            encoding="ascii",
+        )
+        generated = _run(
+            [
+                "gpg",
+                "--homedir",
+                str(self.gnupg),
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                self.passphrase,
+                "--generate-key",
+                str(batch),
+            ],
+            {},
+        )
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        exported = _run(
+            [
+                "gpg",
+                "--homedir",
+                str(self.gnupg),
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                self.passphrase,
+                "--armor",
+                "--export-secret-keys",
+            ],
+            {},
+        )
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.private_armor = exported.stdout
+        self.cosign_key = "-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\ndGVzdA==\n-----END ENCRYPTED SIGSTORE PRIVATE KEY-----\n"
+        self.cosign_pub = "-----BEGIN PUBLIC KEY-----\ndGVzdA==\n-----END PUBLIC KEY-----\n"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _load(self, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        keydir = self.tmp / "loaded"
+        env = {
+            "NGINR_RELEASE_KEYDIR": str(keydir),
+            "NGINR_GPG_PASSPHRASE": self.passphrase,
+            "NGINR_COSIGN_KEY": self.cosign_key,
+            "NGINR_COSIGN_PUB": self.cosign_pub,
+        }
+        env.update(extra)
+        return _run([_bash() or "sh", str(LOADER)], env)
+
+    def test_load_accepts_base64_and_does_not_print_secrets(self) -> None:
+        encoded = base64.b64encode(self.private_armor.encode("ascii")).decode("ascii")
+        loaded = self._load({"NGINR_GPG_PRIVATE_KEY": encoded})
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        self.assertNotIn(self.private_armor, loaded.stdout)
+        self.assertNotIn(self.private_armor, loaded.stderr)
+        self.assertNotIn(self.passphrase, loaded.stdout)
+        self.assertNotIn(self.passphrase, loaded.stderr)
+        self.assertNotIn(encoded, loaded.stdout)
+        self.assertIn("export GNUPGHOME=", loaded.stdout)
+        self.assertTrue((self.tmp / "loaded" / "gpg-private.asc").is_file())
+        mode = (self.tmp / "loaded" / "gpg-private.asc").stat().st_mode
+        self.assertEqual(stat.S_IMODE(mode), 0o600)
+
+    def test_load_accepts_gitlab_file_path(self) -> None:
+        key_file = self.tmp / "gitlab-file-var"
+        key_file.write_text(self.private_armor, encoding="ascii")
+        loaded = self._load({"NGINR_GPG_PRIVATE_KEY": str(key_file)})
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        self.assertNotIn("BEGIN PGP PRIVATE KEY BLOCK", loaded.stdout)
+
+    def test_load_refuses_directory_inside_checkout(self) -> None:
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": self.private_armor,
+                "NGINR_RELEASE_KEYDIR": str(ROOT / "tmp-should-not-exist-keys"),
+            }
+        )
+        self.assertEqual(loaded.returncode, 2)
+        self.assertIn("inside the repository", loaded.stderr)
+        self.assertFalse((ROOT / "tmp-should-not-exist-keys").exists())
+
+    def test_sign_deb_uses_passphrase_without_printing_it(self) -> None:
+        loaded = self._load({"NGINR_GPG_PRIVATE_KEY": self.private_armor})
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        exports = dict(
+            line.split("=", 1) for line in loaded.stdout.splitlines() if line.startswith("export ")
+        )
+        gnupg = exports["export GNUPGHOME"]
+        listing = _run(
+            ["gpg", "--homedir", gnupg, "--batch", "--list-secret-keys", "--with-colons"],
+            {},
+        )
+        key_id = ""
+        for line in listing.stdout.splitlines():
+            if line.startswith("fpr:"):
+                key_id = line.split(":")[9]
+                break
+        self.assertTrue(key_id)
+        deb = self.tmp / "pkg.deb"
+        deb.write_bytes(b"not-a-real-deb")
+        signed = _run(
+            [_bash() or "sh", str(SIGN), "deb", str(deb)],
+            {
+                "GNUPGHOME": gnupg,
+                "NGINR_DEB_KEY_ID": key_id,
+                "NGINR_GPG_PASSPHRASE": self.passphrase,
+            },
+        )
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        self.assertTrue(deb.with_suffix(".deb.asc").is_file())
+        self.assertNotIn(self.passphrase, signed.stdout)
+        self.assertNotIn(self.passphrase, signed.stderr)
+
+    def test_verify_signs_probe_without_printing_secrets(self) -> None:
+        docker = self.tmp / "bin"
+        docker.mkdir()
+        stub = docker / "docker"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = login ]; then cat >/dev/null; exit 0; fi\n"
+            "if [ \"$1\" = logout ]; then exit 0; fi\n"
+            "exit 1\n",
+            encoding="ascii",
+        )
+        stub.chmod(0o755)
+        encoded = base64.b64encode(self.private_armor.encode("ascii")).decode("ascii")
+        verified = _run(
+            [_bash() or "sh", str(VERIFY)],
+            {
+                "PATH": str(docker) + os.pathsep + os.environ.get("PATH", ""),
+                "NGINR_GPG_PRIVATE_KEY": encoded,
+                "NGINR_GPG_PASSPHRASE": self.passphrase,
+                "NGINR_COSIGN_KEY": self.cosign_key,
+                "NGINR_COSIGN_PUB": self.cosign_pub,
+                "DOCKERHUB_USER": "ci-user",
+                "DOCKERHUB_TOKEN": "ci-token-not-a-secret",
+            },
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn("release key check: ok", verified.stdout)
+        self.assertNotIn(self.private_armor, verified.stdout)
+        self.assertNotIn(self.private_armor, verified.stderr)
+        self.assertNotIn(self.passphrase, verified.stdout)
+        self.assertNotIn(self.passphrase, verified.stderr)
+        self.assertNotIn("ci-token-not-a-secret", verified.stdout)
+        self.assertNotIn("ci-token-not-a-secret", verified.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

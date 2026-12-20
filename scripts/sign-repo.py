@@ -32,13 +32,26 @@ def _inside_repo(path: Path) -> bool:
 def _gpg(gpg_home: Path, args: list[str]) -> None:
     env = os.environ.copy()
     env["GNUPGHOME"] = str(gpg_home)
+    command = ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback"]
+    passphrase_file = os.environ.get("NGINR_GPG_PASSPHRASE_FILE", "")
+    passphrase = os.environ.get("NGINR_GPG_PASSPHRASE", "")
+    written: Path | None = None
+    if passphrase_file:
+        command.extend(["--passphrase-file", passphrase_file])
+    elif passphrase:
+        written = gpg_home / ".nginr-passphrase"
+        written.write_text(passphrase, encoding="utf-8")
+        written.chmod(0o600)
+        command.extend(["--passphrase-file", str(written)])
     completed = subprocess.run(
-        ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", *args],
+        [*command, *args],
         check=False,
         capture_output=True,
         text=True,
         env=env,
     )
+    if written is not None:
+        written.unlink(missing_ok=True)
     if completed.returncode != 0:
         detail = completed.stderr.strip() or "gpg failed"
         raise SignRepoError(detail)

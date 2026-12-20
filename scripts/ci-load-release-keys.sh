@@ -1,0 +1,143 @@
+#!/bin/sh
+# Materialize GitLab CI release secrets into a directory outside the checkout.
+# Never prints key material, passphrases or tokens.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/ci-load-release-keys.sh [load|docker-login]
+
+load (default)
+  Read GitLab variables and write key files outside this repository.
+  Prints only export lines for GNUPGHOME, NGINR_COSIGN_KEY_REF and
+  NGINR_COSIGN_PUB_REF. Each secret may be a GitLab File path, raw
+  armored text, or a single-line Base64 encoding of that text.
+
+  Required:
+    NGINR_GPG_PRIVATE_KEY
+    NGINR_COSIGN_KEY
+    NGINR_COSIGN_PUB
+  Optional:
+    NGINR_GPG_PASSPHRASE
+    NGINR_RELEASE_KEYDIR   existing or new directory outside the checkout
+
+docker-login
+  docker login to Docker Hub with DOCKERHUB_USER and DOCKERHUB_TOKEN.
+  The token is passed on stdin and is not printed.
+EOF
+}
+
+die() {
+    printf 'ci-load-release-keys: error: %s\n' "$*" >&2
+    exit 2
+}
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
+
+check_outside_repo() {
+    case "$1" in
+        "$repo_root"|"$repo_root"/*)
+            die "$2 resolves inside the repository ($repo_root); use a path outside the checkout"
+            ;;
+    esac
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "$1 is not in PATH"
+}
+
+# Copy a GitLab secret into dest. Accepts a file path, armored text, or Base64.
+materialize_secret() {
+    _name=$1
+    _dest=$2
+    eval "_val=\${$_name:-}"
+    [ -n "$_val" ] || die "$_name is required"
+    _src="$_dest.src"
+    if [ -f "$_val" ]; then
+        cat -- "$_val" > "$_src"
+    else
+        printf '%s\n' "$_val" > "$_src"
+    fi
+    if grep -q 'BEGIN ' "$_src"; then
+        cat -- "$_src" > "$_dest"
+    else
+        tr -d '\r\n\t ' < "$_src" | base64 -d > "$_dest" ||
+            die "$_name is not a key file, armored text, or Base64"
+        grep -q 'BEGIN ' "$_dest" ||
+            die "$_name did not decode to armored key material"
+    fi
+    chmod 600 "$_dest"
+    rm -f "$_src"
+}
+
+load_keys() {
+    need_cmd gpg
+    need_cmd base64
+    if [ -n "${NGINR_RELEASE_KEYDIR:-}" ]; then
+        keydir=$NGINR_RELEASE_KEYDIR
+        case "$keydir" in
+            /*) ;;
+            *) keydir="$(pwd -P)/$keydir" ;;
+        esac
+        check_outside_repo "$keydir" "release key directory"
+        mkdir -p "$keydir"
+    else
+        keydir=$(mktemp -d "${TMPDIR:-/tmp}/nginr-release-keys.XXXXXX")
+    fi
+    keydir=$(CDPATH= cd -- "$keydir" && pwd -P)
+    check_outside_repo "$keydir" "release key directory"
+    chmod 700 "$keydir"
+
+    materialize_secret NGINR_GPG_PRIVATE_KEY "$keydir/gpg-private.asc"
+    materialize_secret NGINR_COSIGN_KEY "$keydir/cosign.key"
+    materialize_secret NGINR_COSIGN_PUB "$keydir/cosign.pub"
+
+    gnupg="$keydir/gnupg"
+    mkdir -p "$gnupg"
+    chmod 700 "$gnupg"
+    printf 'pinentry-mode loopback\n' > "$gnupg/gpg.conf"
+    printf 'allow-loopback-pinentry\n' > "$gnupg/gpg-agent.conf"
+
+    if [ -n "${NGINR_GPG_PASSPHRASE:-}" ]; then
+        printf '%s' "$NGINR_GPG_PASSPHRASE" > "$keydir/gpg-passphrase"
+        chmod 600 "$keydir/gpg-passphrase"
+        gpg --homedir "$gnupg" --batch --yes --pinentry-mode loopback \
+            --passphrase-file "$keydir/gpg-passphrase" \
+            --import "$keydir/gpg-private.asc" >/dev/null
+    else
+        gpg --homedir "$gnupg" --batch --yes --import "$keydir/gpg-private.asc" >/dev/null
+    fi
+
+    printf 'export GNUPGHOME=%s\n' "$gnupg"
+    printf 'export NGINR_COSIGN_KEY_REF=%s\n' "$keydir/cosign.key"
+    printf 'export NGINR_COSIGN_PUB_REF=%s\n' "$keydir/cosign.pub"
+    if [ -f "$keydir/gpg-passphrase" ]; then
+        printf 'export NGINR_GPG_PASSPHRASE_FILE=%s\n' "$keydir/gpg-passphrase"
+    fi
+}
+
+docker_login() {
+    need_cmd docker
+    [ -n "${DOCKERHUB_USER:-}" ] || die "DOCKERHUB_USER is required"
+    [ -n "${DOCKERHUB_TOKEN:-}" ] || die "DOCKERHUB_TOKEN is required"
+    printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USER" --password-stdin
+}
+
+command_name=${1:-load}
+case "$command_name" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    load)
+        load_keys
+        ;;
+    docker-login)
+        docker_login
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

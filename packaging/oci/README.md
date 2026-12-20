@@ -71,7 +71,9 @@
   `packaging/oci/www/index.html`. `.dockerignore` исключает `.git`, `target`,
   конфиги и прочие каталоги. Токены, ключи подписи и registry credentials в
   Dockerfile, конфиг или скрипты не встраиваются; `docker login` выполняется
-  отдельно.
+  отдельно. В GitLab CI учётные данные Docker Hub читаются из переменных
+  `DOCKERHUB_USER` и `DOCKERHUB_TOKEN`. Образ публикации:
+  `docker.io/biowoolf86/nginr`.
 
 ## Сборка
 
@@ -135,8 +137,9 @@ store (Docker Desktop в этой среде смог сохранить их п
 
 ## Multi-arch, публикация, SBOM/provenance
 
-Релизная команда (сначала `docker login REGISTRY`, если нужен приватный
-registry; учётные данные скрипт не читает):
+Релизная команда (сначала `docker login` в Docker Hub; в GitLab CI логин
+берёт `DOCKERHUB_USER` и `DOCKERHUB_TOKEN`, скрипт сборки учётные данные
+сам не читает):
 
 ```powershell
 $registry = "registry.example"

@@ -1,9 +1,7 @@
 # nFPM template for nginr .deb and .rpm packages.
 #
 # Build from the repository root on Linux (see packaging/README.md).  nFPM
-# expands ${NGINR_ARCH}, ${NGINR_VERSION} and ${NGINR_RELEASE}.  The two
-# release-blocking placeholders below must be replaced by the owner before
-# anything is published; nFPM itself does not reject them.
+# expands ${NGINR_ARCH}, ${NGINR_VERSION} and ${NGINR_RELEASE}.
 
 name: "nginr"
 arch: "${NGINR_ARCH}"          # Go arch: amd64 or arm64
@@ -15,12 +13,10 @@ version_schema: "semver"
 section: "httpd"
 priority: "optional"
 
-# PLACEHOLDER: owner has not provided a real maintainer.
-maintainer: "nginr maintainers PLACEHOLDER <maintainer@example.invalid>"
+maintainer: "Andrew Volkomorov <me@biowoolf.ru>"
 description: "nginx-compatible HTTP server and reverse proxy written in Rust"
 vendor: "nginr"
-# PLACEHOLDER: LICENSE has not been selected by the owner.
-license: "OWNER-LICENSE-DECISION-PENDING"
+license: "MIT"
 
 # glibc floor measured on 2026-12-20 from the bookworm release binary:
 # the highest GLIBC_ symbol is 2.34. The runtime image itself ships 2.36.
@@ -125,13 +121,12 @@ contents:
       owner: root
       group: root
 
-  # Pending owner decision: add LICENSE/NOTICE and copyright here once chosen.
-  # - src: LICENSE
-  #   dst: /usr/share/doc/nginr/LICENSE
-  #   file_info:
-  #     mode: 0644
-  #     owner: root
-  #     group: root
+  - src: LICENSE
+    dst: /usr/share/doc/nginr/LICENSE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
 
 overrides:
   deb:
