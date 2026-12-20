@@ -52,6 +52,9 @@ D3 это не закрывает: подписи и публикации арх
 | `scripts/build-oci.ps1`, `scripts/build-oci.sh` | Обёртки `docker buildx build` для Windows PowerShell и POSIX sh: `--load` по умолчанию, multiarch/push/attest по явным флагам. |
 | `scripts/scan-oci.ps1`, `scripts/scan-oci.sh` | Сканируют уже собранный локальный OCI-образ закреплённым Trivy. Не публикуют и не подписывают. |
 | `scripts/sign-release.sh`, `scripts/sign-release.ps1` | Подпись **только внешним ключом** оператора: `deb` → detached `.deb.asc` (gpg), `rpm` → встроенная GPG-подпись (`rpmsign --addsign`), `cosign-image`/`cosign-blob`/`verify-image` → cosign. `--dry-run`/`-DryRun`, `--help`/`-Help`. Ключи не генерирует и не хранит; без `GNUPGHOME`/key-id/`--key-ref` и с ключом внутри репозитория отказывается работать (exit 2). |
+| `scripts/ci-fetch-nfpm.sh` | Качает закреплённый nFPM 2.49.2 с GitHub, проверяет SHA-256 и распаковывает бинарник. Если задана переменная `github_token`, передаёт её как Bearer и не печатает. Если загрузка не удалась, берёт `packaging/vendor` или кэш с тем же хешем. |
+| `scripts/test_ci_fetch_nfpm.py` | `unittest` для nFPM в GitLab CI: загрузка с GitHub первая, `github_token` не попадает в лог, архив в репозитории запасной, отказ при чужом хеше. |
+| `packaging/vendor/nfpm_2.49.2_Linux_x86_64.tar.gz` | Официальный архив nFPM 2.49.2 с закреплённым SHA-256. Запасной источник, если GitHub недоступен. |
 | `scripts/ci-sign-packages.sh` | Загружает ключи GitLab во внешний каталог и подписывает собранные deb/rpm. При `CI_DEBUG_TRACE` отказывается работать. Ничего не публикует. |
 | `scripts/test_ci_sign_packages.py` | `unittest` для подписи пакетов в GitLab CI: исходники заданий и живая подпись учебного deb. |
 | `scripts/build-apt-repo.py` | Локальный flat apt-репозиторий: `Packages`, `Packages.gz`, `Release`. Канал `--suite stable\|rc\|security`. Ключи не создаёт и ничего не публикует. |

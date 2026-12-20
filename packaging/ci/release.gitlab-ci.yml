@@ -24,7 +24,10 @@
 #     1.100.1 (rust-toolchain.toml), Python >= 3.11, curl, gzip, tar and
 #     sha256sum, gpg and, for rpm, rpmsign or Docker - either the project's
 #     shell runner or the rust/python images below on a docker executor.
-#     No apt-get is used;
+#     nFPM is downloaded from GitHub by scripts/ci-fetch-nfpm.sh and checked
+#     by SHA-256. Optional masked variable github_token authenticates that
+#     download and is never printed. packaging/vendor is the alternative if
+#     the download fails. No apt-get is used;
 #   * release:oci uses the host Docker daemon of the shell runner. Docker and
 #     buildx must be installed there; image/services are ignored;
 #   * signing loads GitLab variables with scripts/ci-load-release-keys.sh
@@ -72,6 +75,10 @@ variables:
   image: rust:1.100.1-bookworm
   variables:
     NGINR_ARCH: "amd64"
+  cache:
+    key: nfpm-2.49.2-linux-amd64
+    paths:
+      - .cache/nfpm/
   script:
     - |
       set -eu
@@ -89,10 +96,7 @@ variables:
       mkdir -p dist/man /tmp/nginr-nfpm
       gzip -9n -c docs/man/nginr.8 > dist/man/nginr.8.gz
       gzip -9n -c docs/man/nginr.5 > dist/man/nginr.5.gz
-      curl -fsSL -o /tmp/nginr-nfpm/nfpm.tar.gz \
-        "https://github.com/goreleaser/nfpm/releases/download/v${NGINR_NFPM_VERSION}/nfpm_${NGINR_NFPM_VERSION}_Linux_x86_64.tar.gz"
-      echo "${NGINR_NFPM_SHA256}  /tmp/nginr-nfpm/nfpm.tar.gz" | sha256sum -c -
-      tar -xzf /tmp/nginr-nfpm/nfpm.tar.gz -C /tmp/nginr-nfpm nfpm
+      sh scripts/ci-fetch-nfpm.sh /tmp/nginr-nfpm
       NGINR_BUILD_COMMIT="$CI_COMMIT_SHA" SOURCE_DATE_EPOCH="$epoch" \
         cargo build --locked --release --bin nginr
       NGINR_VERSION="$version" SOURCE_DATE_EPOCH="$epoch" \

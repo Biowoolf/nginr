@@ -74,6 +74,7 @@ class CiSignPackagesSourceTests(unittest.TestCase):
     def test_release_jobs_sign_and_do_not_publish(self) -> None:
         text = CI.read_text(encoding="utf-8")
         self.assertIn('sh scripts/ci-sign-packages.sh "$NGINR_PACKAGE"', text)
+        self.assertIn("sh scripts/ci-fetch-nfpm.sh /tmp/nginr-nfpm", text)
         self.assertIn('NGINR_PACKAGE: "deb"', text)
         self.assertIn('NGINR_PACKAGE: "rpm"', text)
         self.assertIn("CI_COMMIT_BRANCH", text)
