@@ -136,6 +136,42 @@ class CiReleaseKeyTests(unittest.TestCase):
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
         self.assertNotIn("BEGIN PGP PRIVATE KEY BLOCK", loaded.stdout)
 
+    def test_load_accepts_passphrase_file_path(self) -> None:
+        pass_file = self.tmp / "gitlab-passphrase-var"
+        pass_file.write_text(self.passphrase + "\n", encoding="ascii")
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": self.private_armor,
+                "NGINR_GPG_PASSPHRASE": str(pass_file),
+            }
+        )
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        self.assertNotIn(self.passphrase, loaded.stdout)
+        self.assertNotIn(self.passphrase, loaded.stderr)
+
+    def test_load_rejects_missing_passphrase(self) -> None:
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": self.private_armor,
+                "NGINR_GPG_PASSPHRASE": "",
+            }
+        )
+        self.assertEqual(loaded.returncode, 2)
+        self.assertIn("NGINR_GPG_PASSPHRASE is required", loaded.stderr)
+        self.assertNotIn(self.private_armor, loaded.stderr)
+
+    def test_load_rejects_wrong_passphrase(self) -> None:
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": self.private_armor,
+                "NGINR_GPG_PASSPHRASE": "wrong-passphrase-value",
+            }
+        )
+        self.assertEqual(loaded.returncode, 2)
+        self.assertIn("does not unlock the imported GPG key", loaded.stderr)
+        self.assertNotIn("wrong-passphrase-value", loaded.stdout)
+        self.assertNotIn("wrong-passphrase-value", loaded.stderr)
+
     def test_load_refuses_directory_inside_checkout(self) -> None:
         loaded = self._load(
             {

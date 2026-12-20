@@ -193,7 +193,11 @@ function Get-GpgPassphraseFile {
     }
     if (-not [string]::IsNullOrWhiteSpace($env:NGINR_GPG_PASSPHRASE)) {
         $passFile = Join-Path $HomeDir ".nginr-passphrase"
-        [IO.File]::WriteAllText($passFile, $env:NGINR_GPG_PASSPHRASE)
+        $raw = $env:NGINR_GPG_PASSPHRASE
+        if (Test-Path -LiteralPath $raw -PathType Leaf) {
+            $raw = (Get-Content -LiteralPath $raw -TotalCount 1)
+        }
+        [IO.File]::WriteAllText($passFile, $raw.TrimEnd("`r", "`n"))
         return $passFile
     }
     return ""

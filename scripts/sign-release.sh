@@ -191,7 +191,11 @@ gpg_passphrase_file() {
     fi
     if [ -n "${NGINR_GPG_PASSPHRASE:-}" ]; then
         _pass_file="$gpg_home/.nginr-passphrase"
-        printf '%s' "$NGINR_GPG_PASSPHRASE" > "$_pass_file"
+        if [ -f "$NGINR_GPG_PASSPHRASE" ]; then
+            tr -d '\r' < "$NGINR_GPG_PASSPHRASE" | awk 'NR==1 { printf "%s", $0 }' > "$_pass_file"
+        else
+            printf '%s' "$NGINR_GPG_PASSPHRASE" | tr -d '\r\n' > "$_pass_file"
+        fi
         chmod 600 "$_pass_file"
         printf '%s\n' "$_pass_file"
     fi

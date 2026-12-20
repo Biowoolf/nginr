@@ -17,8 +17,9 @@ load (default)
     NGINR_GPG_PRIVATE_KEY
     NGINR_COSIGN_KEY
     NGINR_COSIGN_PUB
+  Required for the release key:
+    NGINR_GPG_PASSPHRASE   value, or a GitLab File path to that value
   Optional:
-    NGINR_GPG_PASSPHRASE
     NGINR_RELEASE_KEYDIR   existing or new directory outside the checkout
 
 docker-login
@@ -71,6 +72,17 @@ materialize_secret() {
     rm -f "$_src"
 }
 
+# GitLab may store the passphrase as a Variable or as a File path.
+resolve_passphrase() {
+    _val=${NGINR_GPG_PASSPHRASE:-}
+    [ -n "$_val" ] || die "NGINR_GPG_PASSPHRASE is required to unlock the release key"
+    if [ -f "$_val" ]; then
+        tr -d '\r' < "$_val" | awk 'NR==1 { sub(/\n$/, ""); printf "%s", $0 }'
+    else
+        printf '%s' "$_val" | tr -d '\r\n'
+    fi
+}
+
 load_keys() {
     need_cmd gpg
     need_cmd base64
@@ -99,15 +111,22 @@ load_keys() {
     printf 'pinentry-mode loopback\n' > "$gnupg/gpg.conf"
     printf 'allow-loopback-pinentry\n' > "$gnupg/gpg-agent.conf"
 
-    if [ -n "${NGINR_GPG_PASSPHRASE:-}" ]; then
-        printf '%s' "$NGINR_GPG_PASSPHRASE" > "$keydir/gpg-passphrase"
-        chmod 600 "$keydir/gpg-passphrase"
-        gpg --homedir "$gnupg" --batch --yes --pinentry-mode loopback \
-            --passphrase-file "$keydir/gpg-passphrase" \
-            --import "$keydir/gpg-private.asc" >/dev/null
-    else
-        gpg --homedir "$gnupg" --batch --yes --import "$keydir/gpg-private.asc" >/dev/null
+    resolve_passphrase > "$keydir/gpg-passphrase"
+    chmod 600 "$keydir/gpg-passphrase"
+    [ -s "$keydir/gpg-passphrase" ] || die "NGINR_GPG_PASSPHRASE is empty"
+    gpg --homedir "$gnupg" --batch --yes --pinentry-mode loopback \
+        --passphrase-file "$keydir/gpg-passphrase" \
+        --import "$keydir/gpg-private.asc" >/dev/null
+    printf 'nginr-passphrase-probe\n' > "$keydir/passphrase-probe"
+    if ! gpg --homedir "$gnupg" --batch --yes --pinentry-mode loopback \
+        --passphrase-file "$keydir/gpg-passphrase" --detach-sign \
+        --output "$keydir/passphrase-probe.sig" "$keydir/passphrase-probe" \
+        >/dev/null 2>"$keydir/passphrase-probe.err"
+    then
+        die "NGINR_GPG_PASSPHRASE does not unlock the imported GPG key"
     fi
+    rm -f "$keydir/passphrase-probe" "$keydir/passphrase-probe.sig" \
+        "$keydir/passphrase-probe.err"
 
     printf 'export GNUPGHOME=%s\n' "$gnupg"
     printf 'export NGINR_COSIGN_KEY_REF=%s\n' "$keydir/cosign.key"
