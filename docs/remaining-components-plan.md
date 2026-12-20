@@ -68,7 +68,7 @@
 | Interlace и transparency `image_filter` | Закрыт: формат совпадает с исходным, `on` пишет progressive JPEG, Adam7 PNG и interlaced GIF, WebP кодируется с `image_filter_webp_quality` | `src/nginx_conf.rs`, `src/extra/image_filter.rs` | нет, общий парсер |
 | AUTH-04 | Закрыт: константное `secure_link`, хеш длиннее 24 и срок `0`. Legacy `secure_link_secret` не менялся | `src/nginx_conf.rs`, `src/extra/tests.rs`, `src/vars/tests.rs` | нет |
 
-После волны 1 P2-05 по картинкам закрыт. Поля GeoIP закрыты: HTTP `geoip_org`, `$geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`. `proxy_bind transparent` закрыт. Тихий JSON и protobuf A/B TRACE-PERF-01 5×30 с выполнен; 30-минутный JSON soak на `proxy_pooled` и `grpc` выполнен. Default `errors`, JSON и очередь 1024 не менялись. Heap и soak protobuf/queue256 остаются открытыми. P2-02 остаётся без нескольких стилей XSLT, если этот срез не взят. Stream GeoIP MMDB закрыт в объёме HTTP: `geoip_country`, `geoip_city`, `$geoip_country_code`, `$geoip_city`. Stream `geoip_org` и proxy-директивы остаются отклонёнными.
+После волны 1 P2-05 по картинкам закрыт. Поля GeoIP закрыты: HTTP `geoip_org`, `$geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`. `proxy_bind transparent` закрыт. Тихий JSON и protobuf A/B TRACE-PERF-01 5×30 с выполнен; 30-минутные soak JSON, protobuf и protobuf с очередью 256 на `proxy_pooled` и `grpc` выполнены. Heap-профиль `grpc` и `malloc_trim` выполнены. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. JSON бюджет p95 остаётся открытым. Несколько `xslt_stylesheet` закрыты. Stream GeoIP MMDB закрыт в объёме HTTP: `geoip_country`, `geoip_city`, `$geoip_country_code`, `$geoip_city`. Stream `geoip_org` и proxy-директивы остаются отклонёнными.
 
 ## Волна 2. Очередь парсера
 
@@ -85,14 +85,14 @@
 
 Наблюдаемость без парсера, в любое окно кроме общего каталога:
 
-- TRACE-PERF-01: тихий JSON и protobuf A/B 5×30 с на `grpc`, `http` и `proxy_pooled` выполнен. 30-минутный JSON soak на `proxy_pooled` и `grpc` выполнен. Default `errors`, JSON и очередь 1024 не менялись. Heap-профиль и soak protobuf/queue256 остаются открытыми.
+- TRACE-PERF-01: тихий JSON и protobuf A/B 5×30 с на `grpc`, `http` и `proxy_pooled` выполнен. 30-минутные soak JSON, protobuf и protobuf с очередью 256 на `proxy_pooled` и `grpc` выполнены. Heap-профиль `grpc` и `malloc_trim` выполнены. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. Default `errors`, JSON и очередь 1024 не менялись. JSON бюджет p95 остаётся открытым.
 - TRACE-EDGE-01: жизненный цикл `stream.udp.worker` закрыт тестом завершения спана.
 
 ## Упаковка
 
 Не блокирует функциональные волны. Публикацию держат лицензия, ключи и registry — это решение владельца, не срез кода.
 
-Локально сделано: pin digest базовых образов release (PKG-D0), glibc baseline 2.34 и обновление deb `0.1.0-1` → `0.1.0-2` с сохранением conffile (PKG-D1), smoke TLS/8443 HTTP/2 и HTTP/3 уже собранного образа (PKG-D2), распаковка Windows zip и запуск `--version`/`--test`/HTTP без MSI (PKG-D3), локальные apt/rpm репозитории на временном ключе и локальном HTTP (PKG-D4). Публичный тег, LICENSE, ключи владельца и хостинг остаются решением владельца. D0–D4 не приняты.
+Локально сделано: pin digest базовых образов release (PKG-D0), glibc baseline 2.34 и обновление deb `0.1.0-1` → `0.1.0-2` с сохранением conffile (PKG-D1), smoke TLS/8443 HTTP/2 и HTTP/3 уже собранного образа (PKG-D2), распаковка Windows zip и запуск `--version`/`--test`/HTTP без MSI (PKG-D3), локальные apt/rpm репозитории на временном ключе и локальном HTTP (PKG-D4). Корневой `LICENSE` — MIT. `NOTICE` перечисляет crate из `Cargo.lock`. Ключи лежат в GitLab, `release-keys-check` проходит. Публичный тег, подписи выпущенных артефактов и хостинг остаются решением владельца. D0–D4 не приняты.
 
 ## Не делать
 

@@ -4,8 +4,9 @@
 релиз, D1/D2/D3 не приняты**. Это практический шаг по D0/D1 из
 [docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие D1.
 Публичный релиз по-прежнему заблокирован отсутствием реальной подписи
-релизным ключом в CI, `NOTICE` зависимостей и неполной матрицей
-дистрибутивов. Корневой `LICENSE` — MIT, copyright Andrew Volkomorov.
+выпущенных артефактов и неполной матрицей дистрибутивов. Корневой
+`LICENSE` — MIT, copyright Andrew Volkomorov. Корневой `NOTICE`
+перечисляет сторонние crate из `Cargo.lock`.
 В проверках 2026-12-15 получены: реальный
 systemd как PID 1 в privileged Docker (Debian 12 и Fedora 45), побайтное
 совпадение двух чистых `cargo build --locked --release`, а также двух сборок
@@ -58,8 +59,8 @@ D3 это не закрывает: подписи и публикации арх
 
 Пакет кладёт корневой `LICENSE` в `/usr/share/doc/nginr/LICENSE`.
 `maintainer` — `Andrew Volkomorov <me@biowoolf.ru>`, `license` — `MIT`.
-`NOTICE` сторонних crate ещё не составлен. Публикация по-прежнему ждёт
-реальной подписи релизным ключом.
+Пакет кладёт корневой `NOTICE` в `/usr/share/doc/nginr/NOTICE`.
+Публикация по-прежнему ждёт реальной подписи выпущенных артефактов.
 
 ## Предпосылки
 
@@ -234,8 +235,8 @@ SHA-256 пакетов (deb `2078418272…`, rpm `59fdd27f…`), с ним дв�
 `scripts/sbom.py` читает `Cargo.lock` версий 3/4 и `Cargo.toml` (никаких
 `cargo metadata`, сети или внешних библиотек). Корневой компонент `nginr`
 лежит в `metadata.component` (версия из `Cargo.toml`, переопределяется
-`--version`), все остальные пакеты lock — в `components` (сейчас 195 + корень =
-196 записей lock). У каждого компонента есть `name`, `version`, `purl`
+`--version`), все остальные пакеты lock — в `components` (сейчас 200 + корень =
+201 запись lock). У каждого компонента есть `name`, `version`, `purl`
 `pkg:cargo/<name>@<version>` (name/version percent-encoded по правилам PURL,
 например `+` в версии → `%2B`) и детерминированный `bom-ref` (обычно совпадает
 с purl; при совпадении имени/версии из разных source добавляется стабильный
@@ -243,10 +244,11 @@ SHA-256 пакетов (deb `2078418272…`, rpm `59fdd27f…`), с ним дв�
 `source` сохранён в свойстве `nginr:cargo:source`. Граф `dependencies`
 содержит прямые рёбра из массивов `dependencies` Cargo.lock, включая корень.
 В `metadata.properties` записаны SHA-256 `Cargo.lock`, имя файла и
-`nginr:license-status=pending-owner-decision`.
+`nginr:license-status=mit`.
 
-Поля `licenses`/`license` намеренно отсутствуют: лицензии зависимостей ещё не
-проверены владельцем. В выводе нет timestamp, hostname, абсолютных путей и
+Поля `licenses`/`license` в SBOM по-прежнему отсутствуют: генератор читает
+только `Cargo.lock` и `Cargo.toml`. Инвентарь лицензий crate — корневой
+`NOTICE`. В выводе нет timestamp, hostname, абсолютных путей и
 переменных окружения; JSON сортируется по ключам (`indent=2`, UTF-8, LF,
 завершающий перевод строки), `serialNumber` — детерминированный UUID.
 Например:
@@ -688,9 +690,9 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   SBOM/checksums релизным ключом, публичный хостинг apt/rpm, ключей владельца
   и их ротации. Локальные `InRelease`/`Packages`/`repomd.xml` на временном
   ключе и локальном HTTP проверены 2026-12-20. Ключей в репозитории нет.
-- `NOTICE` и редистрибутивная проверка зависимостей. Корневой `LICENSE`
-  — MIT, copyright Andrew Volkomorov; `nfpm.yaml` указывает того же
-  maintainer и лицензию MIT.
+- Корневой `NOTICE` перечисляет crate из `Cargo.lock`. `LICENSE` — MIT,
+  copyright Andrew Volkomorov; `nfpm.yaml` указывает того же maintainer
+  и лицензию MIT.
 - glibc baseline: релизный бинарник с bookworm требует символы до `GLIBC_2.34`.
   Пакет зависит от `libc6 (>= 2.34)` / `glibc >= 2.34`. На Debian 12
   (glibc 2.36) бинарник и `--version` работают; на Debian 11 (glibc 2.31)
@@ -700,7 +702,7 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   (rustup/cargo-кэш; digest базовых образов release закреплён 2026-12-20), diffoscope-разбор
   deb/rpm, `--remap-path-prefix`; побайтная воспроизводимость выше доказана
   только для одного окружения `amd64`.
-- Архивы (D1/D3): корневой `LICENSE` есть; `NOTICE` ещё нет. Ранее
+- Архивы (D1/D3): корневой `LICENSE` и `NOTICE` есть. Ранее
   реальные архивы собирались только с `--allow-missing-license`.
   Нет подписи архивов (GPG/minisign/cosign), SBOM/checksums рядом с ними,
   публикации и CI-задания. Нет реальных сборок и smoke для
@@ -723,4 +725,4 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 - `dist/nginr_0.1.0-1_amd64.deb` — 11 815 574 байт;
 - `dist/nginr-0.1.0-1.x86_64.rpm` — 12 152 226 байт.
 
-Пакеты содержат `/usr/sbin/nginr`, `/etc/nginr/nginr.conf` (conffile/`%config(noreplace)`), `/etc/nginr/conf.d`, systemd unit, sysusers/tmpfiles, man8/man5, README/user/examples. `dist/` — генерируемый каталог, добавлен в `.gitignore` и не коммитится. Пакеты **не подписаны и не публиковались**. В `nfpm.yaml` сознательно остались `maintainer: ... PLACEHOLDER` и `license: OWNER-LICENSE-DECISION-PENDING`; до выбора владельцем лицензии и реального maintainer эти артефакты — только локальные прототипы, публиковать их нельзя. Проверка установки в чистые Debian/Fedora VM с systemd и реальный RPM DB smoke не выполнялись; `rpm -qip` на файле подтверждает метаданные, но не установку.
+Пакеты содержат `/usr/sbin/nginr`, `/etc/nginr/nginr.conf` (conffile/`%config(noreplace)`), `/etc/nginr/conf.d`, systemd unit, sysusers/tmpfiles, man8/man5, README/user/examples. `dist/` — генерируемый каталог, добавлен в `.gitignore` и не коммитится. Пакеты **не подписаны и не публиковались**. Этот прогон 2026-12-17 ещё собирал прототип с заглушками maintainer и license. Сейчас `nfpm.yaml` указывает `Andrew Volkomorov <me@biowoolf.ru>` и `MIT`. Публиковать пакеты без реальной подписи выпущенных артефактов по-прежнему нельзя. Проверка установки в чистые Debian/Fedora VM с systemd и реальный RPM DB smoke не выполнялись; `rpm -qip` на файле подтверждает метаданные, но не установку.

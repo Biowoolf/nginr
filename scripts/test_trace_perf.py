@@ -16,6 +16,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -226,6 +227,25 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(status["vm_hwm_bytes"], 30000 * 1024)
         self.assertEqual(status["threads"], 33)
         self.assertEqual(bt.parse_vmrss_status(None)["vm_rss_bytes"], None)
+
+    def test_rss_monitor_records_series_and_summary(self) -> None:
+        readings = [10, 14, 13]
+        state = {"n": 0}
+
+        def reader(_name: str) -> dict:
+            index = min(state["n"], len(readings) - 1)
+            state["n"] += 1
+            return {"vm_rss_bytes": readings[index], "vm_hwm_bytes": 16}
+
+        monitor = bt.RssMonitor("nginr", 0.05, reader=reader)
+        monitor.start()
+        time.sleep(0.12)
+        series = monitor.stop()
+        self.assertGreaterEqual(len(series), 3)
+        summary = bt.summarize_rss_series(series)
+        self.assertEqual(summary["min_bytes"], 10)
+        self.assertEqual(summary["max_bytes"], 14)
+        self.assertEqual(summary["last_bytes"], series[-1]["vm_rss_bytes"])
 
 
 class ProtoAndCollectorTests(unittest.TestCase):

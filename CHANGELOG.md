@@ -33,6 +33,7 @@
 
 ### Added
 
+- Корневой `NOTICE` перечисляет сторонние crate из `Cargo.lock` и их SPDX-лицензии. Пакеты deb/rpm кладут его рядом с `LICENSE`.
 - GitLab CI на ветке проверяет релизные ключи и вход в Docker Hub: `release-keys-check` загружает секреты во внешний каталог, подписывает пробный файл и не печатает ключи. Шаблон release-заданий подключён к pipeline и по-прежнему ничего не публикует.
 - Корневой `LICENSE` — MIT, copyright Andrew Volkomorov. Пакеты deb/rpm указывают maintainer `Andrew Volkomorov <me@biowoolf.ru>` и лицензию MIT.
 - Локальные apt и rpm репозитории собираются из пакетов для каналов `stable`, `rc` и `security`. Метаданные `InRelease`, `Release.gpg` и `repomd.xml.asc` подписываются только внешним GPG home. Ключи скрипты не создают и в репозиторий не кладут.
@@ -167,9 +168,14 @@
 - P2-02 XSLT `xml_entities path`: parser ExtraDraft fields/local, http/server/location default None inherit/override/duplicate reject; path jail like xslt_stylesheet (config dir absolute inside allowed, traversal/remote/$/missing/outside/dir/symlink escape reject, cap1MiB UTF-8 DTD config-time validation). Runtime Extra.xml_entities + `transform_xml_blocking_with_entities`; bounded DTD validator only optional text declaration/comments/internal general `<!ENTITY name "value">` incl nested refs/markup, rejects SYSTEM/PUBLIC/parameter/ELEMENT/ATTLIST/NOTATION/empty; ConfiguredDtd oxixml resolver only external subset, no external general entity file/network, source internal declarations first-wins, synthetic SYSTEM for internal-only DOCTYPE, no DOCTYPE not attached; applies source doc not stylesheet. +2 extra tests (tests.rs 57, extra76). Limits full nginx xmlParseDTD/stylesheet entities not supported. P2-02 remains `[ ]`.
 - TRACE-EDGE-01 bounded background.task: src/proxy/cache.rs/run_loader and cache_manager.rs/run_manager root TRACE-001 spans name `background.task`, attrs background=true, operation cache.loader/cache.manager, reason complete|capacity|shutdown, bytes imported, outcome complete|aborted, duration finish_with, body under trace::in_context (child inheritance); trace disabled no-op/no alloc; behavior/logs/errors/limits/shutdown unchanged. Tests cached SpanData for attrs/outcome. Limits: only TRACE-001 not OTel background HTTP spans, one span per task lifetime not per iteration, no external error outcome, manager span only exported at shutdown. TRACE-EDGE-01 remains `[ ]`. Linux rust:1.100.1-bookworm build/clippy -D warnings exit0, полный serial 1306 lib+16bin+2auth_basic+12cli+9compat passed,0 failed,1 doctest ignored.
 
+### Tests
+
+- Стенд TRACE-PERF-01 пишет ряд `VmRSS` каждые 30 с во время окна нагрузки.
+
 ### Docs
 
-- Зафиксированы тихий A/B TRACE-PERF-01 JSON и protobuf 5×30 с на `grpc`, `http` и `proxy_pooled`, а также 30-минутный JSON soak на `proxy_pooled` и `grpc`. Default `errors`, JSON и очередь 1024 не менялись. Heap-профиль и soak protobuf/queue256 остаются открытыми.
+- Зафиксированы тихий A/B TRACE-PERF-01 JSON и protobuf 5×30 с на `grpc`, `http` и `proxy_pooled`, 30-минутные soak JSON, protobuf и protobuf с очередью 256, heap-профиль `grpc` и `malloc_trim`. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. JSON бюджет p95 остаётся открытым.
+- Операционная доска приведена к срезу 2026-12-20: уже принятые пакеты отмечены закрытыми, открытыми оставлены `zone`, HTTP/3 gRPC и трейлеры, ACME DNS-01, TRACE-PERF-01, остаток TRACE-EDGE-01, PKG-D0…D4, REF и CI-FINAL.
 - Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите. (0e3112f)
 - Удалены хвостовые пробелы в записях журнала оптимизации об upstream keepalive.
 - Правило agentmemory в `.cursor/rules/agentmemory.mdc` и раздел «Память агента» в CONTRIBUTING.md: канонический слаг проекта `nginr` для всех агентов и устройств, поиск памяти перед началом работы, сохранение итогов после каждой успешной итерации, закрытие сессии в конце; секреты и данные в память не пишутся.
@@ -180,6 +186,7 @@
 
 ### Changed
 
+- SBOM пишет `nginr:license-status=mit`. Поля лицензий в CycloneDX по-прежнему не заполняются: инвентарь crate остаётся в корневом `NOTICE`.
 - `rotate`, `resize` и `crop` больше не переводят PNG, GIF и WebP в JPEG. JPEG по-прежнему кодируется с `image_filter_jpeg_quality`.
 - Почтовый SMTP при `proxy_smtp_auth on` и отсутствии пароля сначала соединяется с backend, проходит greeting и EHLO/XCLIENT и только затем отвечает внутренней ошибкой, не отправляя `AUTH PLAIN` и digest. POP3 и IMAP по-прежнему отказывают до соединения с backend.
 - UPSTREAM-01a: upstream `keepalive_time` (по умолчанию 1h, 0 допустим), `keepalive_requests` (1000) и `keepalive_timeout` теперь реально ограничивают HTTP-пул и FastCGI; пул учитывает created-at/requests/idle, закрывает соединения по lifetime/request limit и сохраняет reject-new при заполнении. Пассивный health-check стал half-open с единственной пробой, учитывает fail_timeout/max_fails (включая 0 и single-primary исключение), считает только настроенные `next_status`; stale pooled retry не штрафует peer. Это только срез UPSTREAM-01: zone/resolver/sticky и passive health для SCGI/uWSGI/memcached остаются открытыми.

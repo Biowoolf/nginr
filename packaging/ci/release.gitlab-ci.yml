@@ -34,8 +34,8 @@
 #   * Docker Hub login, when publication is enabled, uses GitLab variables
 #     DOCKERHUB_USER and DOCKERHUB_TOKEN. The image name is
 #     docker.io/biowoolf86/nginr. This template still does not push.
-#   * NOTICE of third-party crates is still missing; do not publish from this
-#     template until signing keys are wired and NOTICE is written.
+#   * NOTICE of third-party crates is in the repository root. Do not publish
+#     from this template until released artifacts are signed.
 #
 variables:
   NGINR_NFPM_VERSION: "2.49.2"

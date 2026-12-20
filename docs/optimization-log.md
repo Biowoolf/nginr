@@ -1598,6 +1598,10 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 
 - На `proxy_pooled` и `grpc` выполнены окна 1800 с для `disabled` и `errors1`, протокол JSON. Все 4 прогона valid и clean, dropped traces 0. RSS после drain у `errors1` выше, чем у `disabled`, на несколько мегабайт. Ряда RSS каждые 30 с нет. Heap-профиль и soak protobuf/queue256 не выполнялись. Defaults не менялись.
 
+## Итерация — 2026-12-20: TRACE-PERF-01 soak protobuf/queue256 и heap
+
+- На `proxy_pooled` и `grpc` выполнены 30-минутные soak protobuf и protobuf с `NGINR_TRACE_QUEUE_CAPACITY=256`. Все 8 прогонов valid и clean, dropped traces 0, `queue_high_water` равен 3. Очередь 256 не сняла разницу RSS. Heaptrack на `grpc` 90 с: peak heap 10,10 МиБ у `disabled` и 11,27 МиБ у `errors1-protobuf`. `malloc_trim` после drain вернул около 6–7 МиБ. Defaults не менялись. JSON бюджет p95 и ряд RSS каждые 30 с остаются открытыми.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.

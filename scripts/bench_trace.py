@@ -329,6 +329,57 @@ class CpuMonitor:
         return list(self.samples)
 
 
+class RssMonitor:
+    """Фоновые samples VmRSS контейнера на время окна нагрузки."""
+
+    def __init__(self, container: str, interval: float, reader=None) -> None:
+        self.container = container
+        self.interval = max(0.05, interval)
+        self.reader = reader or read_process_status
+        self.samples: list[dict] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started = 0.0
+
+    def _sample(self) -> None:
+        status = self.reader(self.container)
+        rss = status.get("vm_rss_bytes") if isinstance(status, dict) else None
+        self.samples.append({
+            "elapsed_seconds": round(time.monotonic() - self._started, 3),
+            "vm_rss_bytes": rss,
+            "vm_hwm_bytes": status.get("vm_hwm_bytes") if isinstance(status, dict) else None,
+        })
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._sample()
+
+    def start(self) -> None:
+        self._started = time.monotonic()
+        self._sample()
+        self._thread = threading.Thread(target=self._run, name="rss-series", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> list[dict]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        self._sample()
+        return list(self.samples)
+
+
+def summarize_rss_series(samples: list[dict]) -> dict:
+    values = [item.get("vm_rss_bytes") for item in samples if item.get("vm_rss_bytes") is not None]
+    if not values:
+        return {"samples": len(samples), "min_bytes": None, "max_bytes": None, "last_bytes": None}
+    return {
+        "samples": len(samples),
+        "min_bytes": min(values),
+        "max_bytes": max(values),
+        "last_bytes": values[-1],
+    }
+
+
 def sample_host_cpu_for(seconds: float, interval: float) -> list[float]:
     sampler = HostCpuSampler()
     samples: list[float] = []
@@ -1956,8 +2007,10 @@ def benchmark_main(args: argparse.Namespace) -> int:
 
                     measured_prefix = out / "locust" / f"{run_id}-measured"
                     monitor = CpuMonitor(args.cpu_sample_interval)
+                    rss_monitor = RssMonitor(server_name, args.rss_sample_interval)
                     load_started = time.monotonic()
                     monitor.start()
+                    rss_monitor.start()
                     try:
                         measured = run_locust(
                             args.scenario, f"http://127.0.0.1:{app_port}", args.users,
@@ -1968,6 +2021,9 @@ def benchmark_main(args: argparse.Namespace) -> int:
                         )
                     finally:
                         host_samples = monitor.stop()
+                        rss_series = rss_monitor.stop()
+                    record["rss_series"] = rss_series
+                    record["rss_series_summary"] = summarize_rss_series(rss_series)
                     record["status_codes"] = measured.get("status_codes")
                     for key in ("requests", "failures", "error_rate", "rps", "p50_ms",
                                 "p95_ms", "p99_ms", "average_ms"):
@@ -2147,6 +2203,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quiet-max-wait", type=float, default=DEFAULT_QUIET_MAX_WAIT, help="максимум ожидания, с")
     parser.add_argument("--quiet-poll", type=float, default=0.5)
     parser.add_argument("--cpu-sample-interval", type=float, default=0.5)
+    parser.add_argument("--rss-sample-interval", type=float, default=30.0,
+                        help="интервал ряда VmRSS во время окна, с")
     parser.add_argument("--out", default="tmp/trace-perf")
     parser.add_argument("--overwrite", action="store_true", help="разрешить непустой --out")
     return parser

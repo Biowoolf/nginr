@@ -5,12 +5,16 @@
 `disabled`/`errors1`/`off1`, протоколы JSON и protobuf. Все 90 прогонов
 `valid=true` и `clean_exports=true`. Бюджет p95 для JSON `errors1` против
 `disabled` не подтверждён на всех сценариях. Protobuf `errors1-protobuf`
-уложился в бюджет rps и p95 на трёх сценариях. Выполнен 30-минутный soak
-JSON `disabled`/`errors1` на `proxy_pooled` и `grpc`: все 4 прогона valid и
-clean, dropped traces 0. RSS снимался после drain, ряда каждые 30 с нет.
-Soak protobuf/queue256 и heap-профиль **не выполнялись**. `src/**`,
-defaults трассировки и очередь 1024 не менялись. TRACE-PERF-01 остаётся
-открытой.
+уложился в бюджет rps и p95 на трёх сценариях. Выполнены 30-минутные soak
+JSON, protobuf и protobuf с `NGINR_TRACE_QUEUE_CAPACITY=256` на
+`proxy_pooled` и `grpc`: все прогоны valid и clean, dropped traces 0.
+Heap-профиль `grpc` 90 с и `malloc_trim` после drain выполнены.
+30-минутный JSON soak на `proxy_pooled` и `grpc` повторён с рядом
+`VmRSS` каждые 30 с: все 4 прогона valid и clean, dropped traces 0.
+RSS за окно вырос на 1,4–3,9 МиБ и к концу окна не продолжил
+неограниченный рост. `src/**`, defaults трассировки и очередь 1024
+не менялись. TRACE-PERF-01 остаётся открытой: JSON бюджет p95 не
+доказан.
 
 Связанные материалы: [scripts/bench_trace.py](../scripts/bench_trace.py),
 [scripts/test_trace_perf.py](../scripts/test_trace_perf.py),
@@ -632,5 +636,92 @@ Dropped traces 0.
 | grpc | errors1 | 1811,8 | 45 | 28 180 480 | 30 142 464 |
 
 Харнесс пишет RSS после drain и не снимает ряд каждые 30 с, поэтому плато
-за окно не доказано. Soak protobuf и `NGINR_TRACE_QUEUE_CAPACITY=256`, а
-также heap-профиль остаются открытыми. Defaults не менялись.
+за окно не доказано. Defaults не менялись.
+
+## 11. Soak 30 минут protobuf (2026-12-20)
+
+Тот же образ `nginr-bench:trace-perf-remainder` и cpuset. Окно 1800 с,
+warmup 10 с, drain 3 с, 100 пользователей, `--wait-quiet-cpu`. Режимы
+`disabled` и `errors1`, протокол protobuf, один повтор. Артефакты:
+`tmp/trace-perf/soak-protobuf-proxy-pooled`,
+`tmp/trace-perf/soak-protobuf-grpc`. Все 4 прогона `valid=true` и
+`clean=true`. Dropped traces 0. `queue_high_water` у `errors1-protobuf`
+равен 3.
+
+| Сценарий | Режим | rps | p95, мс | RSS после drain | VmHWM |
+|---|---|---:|---:|---:|---:|
+| proxy_pooled | disabled | 1965,9 | 42 | 25 214 976 | 25 534 464 |
+| proxy_pooled | errors1-protobuf | 1957,7 | 43 | 26 779 648 | 27 578 368 |
+| grpc | disabled | 1812,2 | 46 | 26 828 800 | 27 353 088 |
+| grpc | errors1-protobuf | 1818,5 | 46 | 29 028 352 | 29 155 328 |
+
+## 12. Soak 30 минут protobuf, очередь 256 (2026-12-20)
+
+Те же условия, плюс `--trace-env NGINR_TRACE_QUEUE_CAPACITY=256`.
+Артефакты: `tmp/trace-perf/soak-queue256-protobuf-proxy-pooled`,
+`tmp/trace-perf/soak-queue256-protobuf-grpc`. Все 4 прогона valid и clean.
+Dropped traces 0. `queue_high_water` у `errors1-protobuf` снова равен 3,
+как и при очереди 1024.
+
+| Сценарий | Режим | rps | p95, мс | RSS после drain | VmHWM |
+|---|---|---:|---:|---:|---:|
+| proxy_pooled | disabled | 1934,9 | 41 | 24 940 544 | 25 534 464 |
+| proxy_pooled | errors1-protobuf | 1942,2 | 42 | 26 951 680 | 27 443 200 |
+| grpc | disabled | 1811,9 | 45 | 26 693 632 | 26 992 640 |
+| grpc | errors1-protobuf | 1753,9 | 47 | 27 942 912 | 28 762 112 |
+
+Очередь 256 не сняла разницу RSS между `errors1-protobuf` и `disabled`.
+На `grpc` rps `errors1-protobuf` в этом одном повторе ниже `disabled` на
+3,2 %. Default очереди 1024 не менялся.
+
+## 13. Heap-профиль и malloc_trim (2026-12-20)
+
+Образ `nginr-bench:trace-perf-heap` — производный от bench-образа, в него
+поставлены `heaptrack` и `gdb`. `src/**` не менялся. Сценарий `grpc`, 100
+пользователей, окно 90 с. Числа heaptrack не используются для бюджета
+rps/p95.
+
+| Режим | peak heap | peak RSS с heaptrack | leaked | вызовы alloc |
+|---|---:|---:|---:|---:|
+| disabled | 10,10 МиБ | 30,46 МиБ | 6,59 МиБ | 31 968 549 |
+| errors1-protobuf | 11,27 МиБ | 34,01 МиБ | 7,76 МиБ | 48 264 557 |
+
+Крупнейший постоянный потребитель — задачи tokio `Server::serve`, около
+2,07 МиБ в обоих режимах. `SpanData` в пике `errors1-protobuf` занимает
+около 58 КиБ. Разница peak heap около 1,2 МиБ.
+
+Отдельный прогон без heaptrack, окно 30 с, затем `malloc_trim(0)` через
+gdb:
+
+| Режим | RSS после drain | RSS после trim |
+|---|---:|---:|
+| disabled | 21 676 КиБ | 15 696 КиБ |
+| errors1-protobuf | 25 068 КиБ | 17 768 КиБ |
+
+`malloc_trim` вернул около 6–7 МиБ. После trim `errors1-protobuf`
+остаётся примерно на 2 МиБ выше `disabled`. Часть RSS после drain —
+удержание арен glibc, не живой heap трассировки.
+
+Ряд RSS каждые 30 с снят в разделе 14. JSON бюджет p95 на трёх сценариях
+не доказан. Defaults не менялись. TRACE-PERF-01 остаётся открытой.
+
+## 14. Ряд RSS каждые 30 с (2026-12-20)
+
+Тот же образ `nginr-bench:trace-perf-remainder` и cpuset. Окно 1800 с,
+warmup 10 с, drain 3 с, 100 пользователей, `--wait-quiet-cpu`,
+`--rss-sample-interval 30`. Режимы `disabled` и `errors1`, протокол JSON,
+один повтор. Артефакты: `tmp/trace-perf/soak-rss-proxy-pooled`,
+`tmp/trace-perf/soak-rss-grpc`. Все 4 прогона `valid=true` и `clean=true`.
+Dropped traces 0. В каждом прогоне 61 снимок `VmRSS`.
+
+| Сценарий | Режим | rps | p95, мс | RSS первый, МиБ | RSS последний, МиБ | max, МиБ |
+|---|---|---:|---:|---:|---:|---:|
+| proxy_pooled | disabled | 1887,0 | 42 | 21,70 | 23,11 | 24,71 |
+| proxy_pooled | errors1 | 1845,6 | 44 | 23,55 | 25,41 | 25,95 |
+| grpc | disabled | 1746,4 | 47 | 21,01 | 24,92 | 26,56 |
+| grpc | errors1 | 1766,5 | 46 | 23,52 | 26,38 | 27,41 |
+
+На `proxy_pooled` средние четверти после первого отрезка держатся около
+23,1 МиБ у `disabled` и 25,1–25,4 МиБ у `errors1`. На `grpc` RSS рос
+дольше: четвёртая четверть `errors1` около 27,0 МиБ, последняя около
+26,4 МиБ. Неограниченного роста за 30 минут нет. Defaults не менялись.

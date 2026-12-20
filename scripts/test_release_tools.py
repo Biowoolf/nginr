@@ -240,7 +240,7 @@ class SbomTests(unittest.TestCase):
             hashlib.sha256(lock_bytes).hexdigest(),
         )
         self.assertEqual(properties["nginr:cargo-lock:file"], "Cargo.lock")
-        self.assertEqual(properties["nginr:license-status"], "pending-owner-decision")
+        self.assertEqual(properties["nginr:license-status"], "mit")
 
         all_refs = [root["bom-ref"]] + [c["bom-ref"] for c in document["components"]]
         self.assertEqual(len(all_refs), len(set(all_refs)))
@@ -265,7 +265,7 @@ class SbomTests(unittest.TestCase):
             )
             self.assertTrue(component["purl"].startswith("pkg:cargo/"))
 
-    def test_license_fields_are_absent_and_status_is_pending(self) -> None:
+    def test_license_fields_are_absent_and_status_is_mit(self) -> None:
         document = sbom.build_sbom(_lock_bytes(), _manifest_text().encode("utf-8"))
         keys = _walk_keys(document)
         self.assertNotIn("licenses", keys)
@@ -274,7 +274,7 @@ class SbomTests(unittest.TestCase):
         properties = {
             item["name"]: item["value"] for item in document["metadata"]["properties"]
         }
-        self.assertEqual(properties["nginr:license-status"], "pending-owner-decision")
+        self.assertEqual(properties["nginr:license-status"], "mit")
 
     def test_version_override_only_renames_the_root_component(self) -> None:
         base = sbom.build_sbom(_lock_bytes(), _manifest_text().encode("utf-8"))

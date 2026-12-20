@@ -128,6 +128,13 @@ contents:
       owner: root
       group: root
 
+  - src: NOTICE
+    dst: /usr/share/doc/nginr/NOTICE
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
 overrides:
   deb:
     recommends:

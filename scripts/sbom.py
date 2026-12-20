@@ -295,7 +295,7 @@ def build_sbom(
             "properties": [
                 {"name": "nginr:cargo-lock:sha256", "value": lock_sha256},
                 {"name": "nginr:cargo-lock:file", "value": "Cargo.lock"},
-                {"name": "nginr:license-status", "value": "pending-owner-decision"},
+                {"name": "nginr:license-status", "value": "mit"},
             ],
         },
         "components": components,

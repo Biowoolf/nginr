@@ -23,7 +23,7 @@
 13. [NGINX gap plan](nginx-gap-plan.md) — что ещё не реализовано из открытого nginx, приоритеты и следующий спринт
 14. [TLS compatibility ADR: P0-05/P0-06](nginx-tls-compat-plan.md) — P0-05 и P0-06 реализованы для поддержанных директив
 15. [Карта кода src](code-layout.md) — фактическая раскладка модулей и каталогов, правила и кандидаты на декомпозицию
-16. [Операционная доска backlog](completion-board.md) — 22 открытых пакета, 66 закрытых, 10 `[!]`; актуальная доска после аудита, волны, владельцы и DoD
+16. [Операционная доска backlog](completion-board.md) — 13 открытых пакетов, 76 закрытых, 9 `[!]`; срез 2026-12-20, волны, владельцы и DoD
 17. [План распространения и упаковки](distribution-plan.md) — deb/rpm, архивы, OCI, Windows/macOS, подписи и релизный CI
 18. [Справочные man-страницы](man/nginr.8) — `nginr(8)` CLI и `nginr(5)` формат конфигурации
 19. [Сборка пакетов nginr (deb/rpm/tar.gz/zip)](../packaging/README.md) — шаблоны, tooling, SBOM/checksums, release verification, sign-скрипты, tar/zip tooling и границы D1/D3 (частично)
@@ -32,9 +32,9 @@
 22. [Детерминированные архивы tar.gz/zip](../packaging/tar/README.md) — `scripts/build-archives.py`, раскладка, проверки и границы D1/D3
 22a. [Локальные apt/rpm репозитории](../packaging/repo/README.md) — сборка, подпись внешним ключом и локальная проверка PKG-D4; D4 не принят
 23. [PHP-FPM: фактическая проверка совместимости](php-fpm-status.md) — реальный PHP 8.3.37, **ROUTE-03 исправлен; P1-блокеры (stock `fastcgi_params`, include, Unix, direct hostname) исправлены — SMOKE OK 71 PASS**; типовой PHP работает TCP+Unix, остаются только P2/особые ограничения; [harness tests/php_fpm/README.md](../tests/php_fpm/README.md)
-24. [TRACE-PERF-01: методология и отчёт](trace-perf-report.md) — тихий JSON и protobuf A/B 5×30 с и 30-минутный JSON soak выполнены 2026-12-20; defaults не менялись; JSON бюджет p95 не доказан; heap и soak protobuf/queue256 остаются; задача open
+24. [TRACE-PERF-01: методология и отчёт](trace-perf-report.md) — тихий JSON и protobuf A/B 5×30 с, soak JSON/protobuf/queue256, heap-профиль, `malloc_trim` и ряд RSS каждые 30 с выполнены 2026-12-20; defaults не менялись; JSON бюджет p95 не доказан; задача open
 25. [P2-04: оставшиеся mail-контракты — M1–M8](p2-04-remaining-contracts.md) — декомпозиция realip/XCLIENT/auth methods/backend-диалога; mail resolver P2-04i уже реализован отдельно, документ — планирование оставшегося объёма
-26. [P2-06: остаточный контракт OTel (`ngx_otel_module`)](p2-06-otel-contract.md) — план OT-1…OT-4: семь директив, `$otel_*`, head sampling, OTLP/gRPC; `P2-06` остаётся `[ ]`
+26. [P2-06: остаточный контракт OTel (`ngx_otel_module`)](p2-06-otel-contract.md) — семь директив, `$otel_trace_id`/`$otel_span_id`/`$otel_parent_id`/`$otel_parent_sampled`, head sampling, OTLP/gRPC; `P2-06` закрыт
 27. [P2/CACHE-04: контракт cache manager и loader](p2-cache04-manager-contract.md) — 7 параметров `proxy_cache_path`, фоновые loader/manager и `min_free` реализованы; CACHE-04 `[x]`, план и known non-goals сохранены
 28. [Очередь оставшихся компонентов](remaining-components-plan.md) — волны после `split_clients` и SSI `&&`/`||`: что довести, что внедрять следом, что не брать
 
