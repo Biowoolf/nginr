@@ -33,6 +33,8 @@
 
 ### Added
 
+- GitLab CI на ветке проверяет релизные ключи и вход в Docker Hub: `release-keys-check` загружает секреты во внешний каталог, подписывает пробный файл и не печатает ключи. Шаблон release-заданий подключён к pipeline и по-прежнему ничего не публикует.
+- Корневой `LICENSE` — MIT, copyright Andrew Volkomorov. Пакеты deb/rpm указывают maintainer `Andrew Volkomorov <me@biowoolf.ru>` и лицензию MIT.
 - Локальные apt и rpm репозитории собираются из пакетов для каналов `stable`, `rc` и `security`. Метаданные `InRelease`, `Release.gpg` и `repomd.xml.asc` подписываются только внешним GPG home. Ключи скрипты не создают и в репозиторий не кладут.
 - Release-образ закрепляет базовые `rust:1.100.1-bookworm` и `debian:bookworm-slim` по digest multi-arch index. Пакеты deb/rpm объявляют glibc не ниже 2.34.
 - HTTP и stream `proxy_bind` принимают параметр `transparent`. Перед bind на Linux выставляется `IP_TRANSPARENT` или `IPV6_TRANSPARENT`. Если права нет или система не Linux, попытка соединения завершается ошибкой и обычный bind не подставляется. Ключ keepalive-пула включает этот флаг. `grpc_bind` и bind приложений параметр по-прежнему отвергают. Маршрутизация TPROXY в ядре в этот срез не входит.

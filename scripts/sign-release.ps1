@@ -27,6 +27,8 @@ External key references (never defaulted, never stored in the repo):
 
 COSIGN_PASSWORD, if needed for an encrypted key, is read directly by cosign
 from the environment; this script never displays or stores it.
+NGINR_GPG_PASSPHRASE or NGINR_GPG_PASSPHRASE_FILE unlocks a protected GPG key
+and is never printed.
 
 .EXAMPLE
 ./scripts/sign-release.ps1 -Command deb -DryRun -KeyId $env:NGINR_DEB_KEY_ID `
@@ -181,6 +183,22 @@ function Invoke-Native {
     }
 }
 
+function Get-GpgPassphraseFile {
+    param([string]$HomeDir)
+    if (-not [string]::IsNullOrWhiteSpace($env:NGINR_GPG_PASSPHRASE_FILE)) {
+        if (-not (Test-Path -LiteralPath $env:NGINR_GPG_PASSPHRASE_FILE -PathType Leaf)) {
+            Fail "NGINR_GPG_PASSPHRASE_FILE is not a readable file"
+        }
+        return (Assert-OutsideRepo ((Resolve-Path -LiteralPath $env:NGINR_GPG_PASSPHRASE_FILE).Path) "GPG passphrase file")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:NGINR_GPG_PASSPHRASE)) {
+        $passFile = Join-Path $HomeDir ".nginr-passphrase"
+        [IO.File]::WriteAllText($passFile, $env:NGINR_GPG_PASSPHRASE)
+        return $passFile
+    }
+    return ""
+}
+
 function Resolve-GpgPrereqs {
     param([string]$Format, [string]$Tool, [string]$KeyEnvName, [string]$ToolHint)
 
@@ -232,9 +250,16 @@ switch ($Command) {
         foreach ($target in $Targets) { $files += Assert-TargetFile $target ".deb" }
         $gpg = Resolve-GpgPrereqs "deb" "gpg" "NGINR_DEB_KEY_ID" "GnuPG provides gpg"
         $env:GNUPGHOME = $gpg.Home
+        $passFile = Get-GpgPassphraseFile $gpg.Home
         foreach ($file in $files) {
-            Invoke-Native "gpg" @("--homedir", $gpg.Home, "--batch", "--yes", "--armor", "--detach-sign",
+            $signArgs = @("--homedir", $gpg.Home, "--batch", "--yes", "--armor", "--detach-sign",
                 "--local-user", $gpg.Id, "--output", "$file.asc", $file)
+            if ($passFile -ne "") {
+                $signArgs = @("--homedir", $gpg.Home, "--batch", "--yes", "--pinentry-mode", "loopback",
+                    "--passphrase-file", $passFile, "--armor", "--detach-sign",
+                    "--local-user", $gpg.Id, "--output", "$file.asc", $file)
+            }
+            Invoke-Native "gpg" $signArgs
             Invoke-Native "gpg" @("--homedir", $gpg.Home, "--batch", "--verify", "$file.asc", $file)
         }
     }
@@ -243,9 +268,17 @@ switch ($Command) {
         foreach ($target in $Targets) { $files += Assert-TargetFile $target ".rpm" }
         $gpg = Resolve-GpgPrereqs "rpm" "rpmsign" "NGINR_RPM_KEY_ID" "Fedora: dnf install rpm-sign; Debian/Ubuntu: rpm + rpmsign"
         $env:GNUPGHOME = $gpg.Home
+        $passFile = Get-GpgPassphraseFile $gpg.Home
         foreach ($file in $files) {
-            Invoke-Native "rpmsign" @("--addsign", "--define", "_gpg_name $($gpg.Id)",
+            $rpmArgs = @("--addsign", "--define", "_gpg_name $($gpg.Id)",
                 "--define", "_gpg_path $($gpg.Home)", $file)
+            if ($passFile -ne "") {
+                $rpmArgs = @("--addsign", "--define", "_gpg_name $($gpg.Id)",
+                    "--define", "_gpg_path $($gpg.Home)",
+                    "--define", "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $passFile --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}",
+                    $file)
+            }
+            Invoke-Native "rpmsign" $rpmArgs
         }
     }
     "cosign-image" {

@@ -13,6 +13,12 @@ stages:
   - test
   - audit
   - nightly
+  - release:packages
+  - release:image
+  - release:meta
+
+include:
+  - local: packaging/ci/release.gitlab-ci.yml
 
 variables:
   RUST_IMAGE: "rust:1.100.1-bookworm"
@@ -77,7 +83,7 @@ python-tests:
   script:
     - rm -rf .ci-python
     - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
-    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m unittest scripts.test_compare_backends scripts.test_locust_common -v
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys -v
     - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m compileall -q locust scripts
 
 cargo-audit:
@@ -145,3 +151,18 @@ bench-nightly:
     # В остальных пайплайнах (push/MR) — только необязательная ручная кнопка Play.
     - when: manual
       allow_failure: true
+
+# Проверка релизных секретов: ключи загружаются во внешний каталог,
+# подписывается пробный файл, выполняется docker login. Ничего не публикует
+# и не печатает секреты. Не запускается в pipeline merge request.
+release-keys-check:
+  stage: test
+  interruptible: true
+  script:
+    - sh scripts/ci-verify-release-keys.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+  after_script:
+    - rm -rf /tmp/nginr-release-keys.* /tmp/nginr-sign-probe.*

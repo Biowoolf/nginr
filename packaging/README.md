@@ -3,9 +3,10 @@
 Статус: **шаблоны, инструменты и проверенные локальные прототипы; не готовый
 релиз, D1/D2/D3 не приняты**. Это практический шаг по D0/D1 из
 [docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие D1.
-Публичный релиз по-прежнему заблокирован выбором лицензии владельцем
-(`LICENSE`/`NOTICE`/copyright), отсутствием реальной подписи релизным ключом и
-неполной матрицей дистрибутивов. В проверках 2026-12-15 получены: реальный
+Публичный релиз по-прежнему заблокирован отсутствием реальной подписи
+релизным ключом в CI, `NOTICE` зависимостей и неполной матрицей
+дистрибутивов. Корневой `LICENSE` — MIT, copyright Andrew Volkomorov.
+В проверках 2026-12-15 получены: реальный
 systemd как PID 1 в privileged Docker (Debian 12 и Fedora 45), побайтное
 совпадение двух чистых `cargo build --locked --release`, а также двух сборок
 deb/rpm, SBOM и SHA256SUMS. Подписей релизных артефактов нет: добавлены
@@ -18,8 +19,7 @@ deb/rpm, SBOM и SHA256SUMS. Подписей релизных артефакт�
 
 Добавлен `scripts/build-archives.py` (только stdlib): детерминированные
 `tar.gz` для Linux и `zip` для Windows (см. раздел «tar.gz и zip» ниже). D1 и
-D3 это не закрывает: `LICENSE` в репозитории по-прежнему отсутствует (сборка
-без `--allow-missing-license` отказывает), подписи и публикации архивов нет,
+D3 это не закрывает: подписи и публикации архивов нет,
 реальные `aarch64`/musl-бинарники не собирались, Windows MSI/winget и
 установка zip на чистой Windows-машине не проверялись.
 
@@ -48,7 +48,7 @@ D3 это не закрывает: `LICENSE` в репозитории по-пр
 | `scripts/sign-repo.py` | Подпись `InRelease`/`Release.gpg` и `repodata/repomd.xml.asc` внешним `GNUPGHOME`. GPG home внутри checkout отвергается. |
 | `packaging/ci/policy-rc.d` | Для CI и контейнера: выход 101, maintainer-скрипты не запускают и не останавливают сервис. |
 | `scripts/test_repo_tools.py` | `unittest` для сборки apt-репозитория и отказа подписи без внешнего ключа. |
-| `packaging/ci/release.gitlab-ci.yml` | **Только шаблон**, не подключён к активному `.gitlab-ci.yml`. Manual-задания только для тегов `vX.Y.Z`: `release:deb`, `release:rpm`, `release:oci`, `release:sbom`, `release:checksums`. Ничего не публикует и не подписывает; ни одно задание не запускалось в GitLab. |
+| `packaging/ci/release.gitlab-ci.yml` | Подключён к `.gitlab-ci.yml`. Manual-задания только для тегов `vX.Y.Z`: `release:deb`, `release:rpm`, `release:oci`, `release:sbom`, `release:checksums`. Ничего не публикует и не подписывает. На ветке секреты проверяет job `release-keys-check`. |
 
 Устанавливаемые пути согласованы с планом: `/usr/sbin/nginr`,
 `/etc/nginr/nginr.conf`, `/etc/nginr/conf.d/`,
@@ -56,13 +56,10 @@ D3 это не закрывает: `LICENSE` в репозитории по-пр
 `/usr/share/man/man8/nginr.8.gz`, `/usr/share/man/man5/nginr.5.gz`,
 `/var/lib/nginr/`, `/var/log/nginr/`.
 
-`LICENSE`/`NOTICE`/copyright в пакет пока не входят: сначала владелец должен
-выбрать лицензию и юридическую политику для зависимостей. В `nfpm.yaml` для
-них оставлено место (закомментированный `LICENSE`), а поля `maintainer` и
-`license` содержат явные заглушки `PLACEHOLDER` /
-`OWNER-LICENSE-DECISION-PENDING`. **Сборку с этими заглушками нельзя
-публиковать.** nFPM не проверяет их сам, поэтому перед RC нужно заменить
-обе строки и добавить файлы лицензии в `contents`.
+Пакет кладёт корневой `LICENSE` в `/usr/share/doc/nginr/LICENSE`.
+`maintainer` — `Andrew Volkomorov <me@biowoolf.ru>`, `license` — `MIT`.
+`NOTICE` сторонних crate ещё не составлен. Публикация по-прежнему ждёт
+реальной подписи релизным ключом.
 
 ## Предпосылки
 
@@ -289,7 +286,11 @@ POSIX-относительному пути и печатает строки `<s
 окружением самому cosign. `deb` — это detached `.asc` рядом с пакетом, а
 **не** подпись apt-репозитория (`InRelease`/`Release.gpg`); `rpm` — встроенная
 GPG-подпись пакета. Подпись метаданных репозитория делает `scripts/sign-repo.py`.
-Attestations cosign и публикация не реализованы. Примеры (ключи — только внешние, не из репозитория):
+Attestations cosign и публикация не реализованы. GitLab CI кладёт ключи в
+переменные `NGINR_GPG_PRIVATE_KEY`, `NGINR_COSIGN_KEY` и `NGINR_COSIGN_PUB`
+(File, armored text или Base64) и пароль в `NGINR_GPG_PASSPHRASE`.
+`scripts/ci-load-release-keys.sh` пишет их во внешний каталог и печатает
+только пути. Примеры (ключи — только внешние, не из репозитория):
 
 ```sh
 # проверить наличие инструмента/ключа и напечатать команды, ничего не меняя
@@ -391,8 +392,7 @@ allowlist целей:
 создавая. `--allow-missing-license` — только явный флаг для **непубликуемого
 прототипа/репетиции**: он разрешает архив без `LICENSE` и печатает
 предупреждение в stderr, но не создаёт и не подменяет лицензию; `NOTICE`, если
-он есть, всё равно включается. В текущем репозитории `LICENSE` нет, поэтому
-архивы ниже — прототипы, а не релиз.
+он есть, всё равно включается. Корневой `LICENSE` теперь есть.
 
 Детерминизм:
 
@@ -417,8 +417,7 @@ SHA-256 архива, `--quiet` — ничего; по умолчанию печ
 `--repo-root DIR` позволяет читать документацию/`LICENSE` из другого снимка
 репозитория.
 
-Пример для Linux (подставить epoch коммита; `LICENSE` пока нет, поэтому только
-прототип):
+Пример для Linux (подставить epoch коммита):
 
 ```sh
 python3 scripts/build-archives.py \
@@ -426,7 +425,6 @@ python3 scripts/build-archives.py \
     --target x86_64-unknown-linux-gnu --out dist \
     --commit "$(git rev-parse HEAD)" \
     --commit-epoch "$(git show -s --format=%ct HEAD)"
-# пока LICENSE отсутствует, добавить --allow-missing-license
 tar -tzf dist/nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
@@ -688,8 +686,9 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   SBOM/checksums релизным ключом, публичный хостинг apt/rpm, ключей владельца
   и их ротации. Локальные `InRelease`/`Packages`/`repomd.xml` на временном
   ключе и локальном HTTP проверены 2026-12-20. Ключей в репозитории нет.
-- `LICENSE`, `NOTICE`, copyright, выбор лицензии и редистрибутивная
-  проверка зависимостей; `maintainer`/`license` в `nfpm.yaml` — заглушки.
+- `NOTICE` и редистрибутивная проверка зависимостей. Корневой `LICENSE`
+  — MIT, copyright Andrew Volkomorov; `nfpm.yaml` указывает того же
+  maintainer и лицензию MIT.
 - glibc baseline: релизный бинарник с bookworm требует символы до `GLIBC_2.34`.
   Пакет зависит от `libc6 (>= 2.34)` / `glibc >= 2.34`. На Debian 12
   (glibc 2.36) бинарник и `--version` работают; на Debian 11 (glibc 2.31)
@@ -699,8 +698,8 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   (rustup/cargo-кэш; digest базовых образов release закреплён 2026-12-20), diffoscope-разбор
   deb/rpm, `--remap-path-prefix`; побайтная воспроизводимость выше доказана
   только для одного окружения `amd64`.
-- Архивы (D1/D3): нет `LICENSE`/`NOTICE` в репозитории — сборка по умолчанию
-  отказывает, реальные архивы собраны только с `--allow-missing-license`.
+- Архивы (D1/D3): корневой `LICENSE` есть; `NOTICE` ещё нет. Ранее
+  реальные архивы собирались только с `--allow-missing-license`.
   Нет подписи архивов (GPG/minisign/cosign), SBOM/checksums рядом с ними,
   публикации и CI-задания. Нет реальных сборок и smoke для
   `aarch64`/`aarch64-musl`/`i686`/`armv7` и Windows `aarch64`/`i686`; Windows

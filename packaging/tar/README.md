@@ -5,8 +5,8 @@ stdlib (Python ≥ 3.11). Полное описание, ограничения 
 [packaging/README.md](../README.md), раздел «tar.gz и zip».
 
 Статус: **инструмент реализован, архивы проверены локально; D1/D3 не приняты.**
-В репозитории пока нет `LICENSE`, поэтому по умолчанию сборка отказывает
-(exit 2). `--allow-missing-license` разрешает только непубликуемый
+Корневой `LICENSE` есть (MIT, copyright Andrew Volkomorov).
+`--allow-missing-license` разрешает только непубликуемый
 прототип/репетицию и не создаёт файл лицензии. Подписи, SBOM/checksums рядом
 с архивами, публикации и CI-задания для них нет.
 
@@ -20,7 +20,6 @@ python3 scripts/build-archives.py \
     --out dist \
     --commit "$(git rev-parse HEAD)" \
     --commit-epoch "$(git show -s --format=%ct HEAD)"
-# пока LICENSE отсутствует, добавить: --allow-missing-license
 tar -tzf dist/nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
@@ -30,7 +29,6 @@ tar -tzf dist/nginr-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 python scripts/build-archives.py --binary target\release\nginr.exe `
     --version 0.1.0 --target x86_64-pc-windows-msvc --out dist `
     --commit-epoch (git show -s --format=%ct HEAD)
-# пока LICENSE отсутствует, добавить: --allow-missing-license
 Expand-Archive dist\nginr-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath dist\unpacked
 ```
 

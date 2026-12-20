@@ -40,6 +40,9 @@ Options:
 
 Environment (never printed by this script):
   COSIGN_PASSWORD   optional; read directly by cosign for encrypted keys.
+  NGINR_GPG_PASSPHRASE
+                    optional; unlocks a passphrase-protected GPG key.
+                    The value is never printed.
 
 A release key is never committed to this repository. The artifacts produced
 here are only as trustworthy as the operator-provided key; this script does
@@ -175,6 +178,39 @@ require_gpg_prereqs() {
     export GNUPGHOME
 }
 
+gpg_passphrase_file() {
+    if [ -n "${NGINR_GPG_PASSPHRASE_FILE:-}" ]; then
+        [ -f "$NGINR_GPG_PASSPHRASE_FILE" ] ||
+            die "NGINR_GPG_PASSPHRASE_FILE is not a readable file"
+        _pass_dir=$(CDPATH= cd -- "$(dirname -- "$NGINR_GPG_PASSPHRASE_FILE")" && pwd -P) ||
+            die "cannot resolve NGINR_GPG_PASSPHRASE_FILE"
+        check_outside_repo "$_pass_dir/$(basename -- "$NGINR_GPG_PASSPHRASE_FILE")" \
+            "GPG passphrase file"
+        printf '%s\n' "$NGINR_GPG_PASSPHRASE_FILE"
+        return 0
+    fi
+    if [ -n "${NGINR_GPG_PASSPHRASE:-}" ]; then
+        _pass_file="$gpg_home/.nginr-passphrase"
+        printf '%s' "$NGINR_GPG_PASSPHRASE" > "$_pass_file"
+        chmod 600 "$_pass_file"
+        printf '%s\n' "$_pass_file"
+    fi
+}
+
+gpg_detach_sign() {
+    _out=$1
+    _src=$2
+    _pass=$(gpg_passphrase_file)
+    if [ -n "$_pass" ]; then
+        run gpg --homedir "$gpg_home" --batch --yes --pinentry-mode loopback \
+            --passphrase-file "$_pass" --armor --detach-sign \
+            --local-user "$key_id" --output "$_out" "$_src"
+    else
+        run gpg --homedir "$gpg_home" --batch --yes --armor --detach-sign \
+            --local-user "$key_id" --output "$_out" "$_src"
+    fi
+}
+
 check_target_file() {
     _file=$1
     _suffix=$2
@@ -221,8 +257,7 @@ case "$command_name" in
         done
         require_gpg_prereqs deb gpg "gpg is part of GnuPG"
         for _target in "$@"; do
-            run gpg --homedir "$gpg_home" --batch --yes --armor --detach-sign \
-                --local-user "$key_id" --output "$_target.asc" "$_target"
+            gpg_detach_sign "$_target.asc" "$_target"
             run gpg --homedir "$gpg_home" --batch --verify "$_target.asc" "$_target"
         done
         ;;
@@ -232,9 +267,17 @@ case "$command_name" in
             check_target_file "$_target" .rpm
         done
         require_gpg_prereqs rpm rpmsign "Fedora: dnf install rpm-sign; Debian/Ubuntu: rpm + rpmsign"
+        _pass=$(gpg_passphrase_file)
         for _target in "$@"; do
-            run rpmsign --addsign --define "_gpg_name $key_id" \
-                --define "_gpg_path $gpg_home" "$_target"
+            if [ -n "$_pass" ]; then
+                run rpmsign --addsign --define "_gpg_name $key_id" \
+                    --define "_gpg_path $gpg_home" \
+                    --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $_pass --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
+                    "$_target"
+            else
+                run rpmsign --addsign --define "_gpg_name $key_id" \
+                    --define "_gpg_path $gpg_home" "$_target"
+            fi
         done
         ;;
     cosign-image)

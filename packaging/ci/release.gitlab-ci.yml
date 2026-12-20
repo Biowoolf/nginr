@@ -1,8 +1,7 @@
 # =============================================================================
-# TEMPLATE ONLY. This file is NOT included by the active .gitlab-ci.yml and
-# none of these jobs has been run. It is a reviewed starting point for a
-# future, separate CI change. It never publishes, pushes, creates a GitLab
-# Release or signs anything.
+# Included by .gitlab-ci.yml. Jobs are manual and only run for vX.Y.Z tags.
+# They never publish, push, create a GitLab Release or sign artifacts.
+# The active runner is a Linux shell executor: image/services are ignored.
 # =============================================================================
 #
 # What it would do (all jobs are manual, only in pipelines for vX.Y.Z tags):
@@ -24,26 +23,20 @@
 #     1.100.1 (rust-toolchain.toml), Python >= 3.11, curl, gzip, tar and
 #     sha256sum - either the project's shell runner or the rust/python images
 #     below on a docker executor. No apt-get is used;
-#   * release:oci assumes a docker executor with a privileged docker:29-dind
-#     service and the image tags below. On a shell runner with Docker and
-#     buildx installed, remove the service and DOCKER_* variables, or route
-#     the job to a dedicated docker-capable runner;
-#   * signing is deliberately NOT part of this template. Once the owner has
-#     supplied external release keys, sign artifacts with
+#   * release:oci uses the host Docker daemon of the shell runner. Docker and
+#     buildx must be installed there; image/services are ignored;
+#   * signing is deliberately NOT part of this template. Once a tag job is
+#     allowed to sign, load GitLab variables with
+#     scripts/ci-load-release-keys.sh, then sign with
 #     scripts/sign-release.sh / scripts/sign-release.ps1 and regenerate
-#     dist/SHA256SUMS afterwards.
-#   * license/maintainer placeholders in packaging/nfpm.yaml and the missing
-#     LICENSE/NOTICE are still release blockers; do not publish from this.
+#     dist/SHA256SUMS afterwards. The loader accepts File, armored text or
+#     Base64 and never prints key material.
+#   * Docker Hub login, when publication is enabled, uses GitLab variables
+#     DOCKERHUB_USER and DOCKERHUB_TOKEN. The image name is
+#     docker.io/biowoolf86/nginr. This template still does not push.
+#   * NOTICE of third-party crates is still missing; do not publish from this
+#     template until signing keys are wired and NOTICE is written.
 #
-# After review, the opt-in include would be:
-#   include:
-#     - local: packaging/ci/release.gitlab-ci.yml
-
-stages:
-  - release:packages
-  - release:image
-  - release:meta
-
 variables:
   NGINR_NFPM_VERSION: "2.49.2"
   # sha256 of nfpm_2.49.2_Linux_x86_64.tar.gz from the v2.49.2 release
@@ -112,14 +105,6 @@ release:rpm:
 release:oci:
   extends: .release_manual_tag_job
   stage: release:image
-  image: docker:29-cli
-  services:
-    - docker:29-dind
-  variables:
-    DOCKER_TLS_CERTDIR: "/certs"
-    DOCKER_HOST: "tcp://docker:2376"
-    DOCKER_TLS_VERIFY: "1"
-    DOCKER_CERT_PATH: "/certs/client"
   script:
     - |
       set -eu
