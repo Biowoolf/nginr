@@ -1,7 +1,8 @@
 #!/bin/sh
 # Sign nginr release artifacts with operator-supplied, external key material.
 #
-# This helper is not called by any CI pipeline. It never generates, prints,
+# GitLab package jobs call this helper through scripts/ci-sign-packages.sh.
+# It never generates, prints,
 # stores or embeds key material, and it never uploads or publishes artifacts.
 # The release key must live outside this checkout.
 set -eu

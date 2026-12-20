@@ -17,7 +17,7 @@
 | `scripts/build-oci.ps1` | Сборка через `docker buildx build` из Windows PowerShell 5.1+/PowerShell 7: `-ImageTag`, `-Version`, `-Commit`, `-Arch`, `-MultiArch`, `-Push`, `-Attest`, `-Builder`. |
 | `scripts/build-oci.sh` | То же для POSIX sh/Linux (`--tag`, `--version`, `--commit`, `--arch`, `--multiarch`, `--push`, `--attest`, `--builder`). |
 | `scripts/sign-release.sh`, `scripts/sign-release.ps1` | Подпись только внешними ключами: deb/rpm (GPG), `cosign-image`/`verify-image` (digest-pinned OCI), `cosign-blob`. `cosign-image`/`verify-image` проверены только `--dry-run`/`-DryRun`; реальной подписи образа нет. |
-| `packaging/ci/release.gitlab-ci.yml` | **Шаблон, не подключён к `.gitlab-ci.yml`.** Manual-only задания для тегов `vX.Y.Z`: `release:deb/rpm/oci/sbom/checksums`; OCI-задание собирает `linux/amd64` через `scripts/build-oci.sh --load` и сохраняет `docker save` tar. Публикации, подписи и attest нет; задания не запускались. |
+| `packaging/ci/release.gitlab-ci.yml` | Подключён к `.gitlab-ci.yml`. Manual-задания для тегов `vX.Y.Z` и `vX.Y.Z-rc.N`: `release:deb/rpm/oci/sbom/checksums`; OCI-задание собирает `linux/amd64` через `scripts/build-oci.sh --load` и сохраняет `docker save` tar. Публикации, подписи и attest нет. |
 
 ## Что внутри образа
 
@@ -442,11 +442,10 @@ registry digest.
   порча блоба отклоняется. Это тестовая подпись блоба, не релизная подпись;
   для key-based `sign-blob` v3 обращался к TUF (без сети — ошибка), так что
   подпись не офлайн.
-- `packaging/ci/release.gitlab-ci.yml` — отдельный **шаблон**: manual
-  tag-задания `release:deb`, `release:rpm`, `release:oci`, `release:sbom`,
-  `release:checksums`. Активный `.gitlab-ci.yml` не менялся, шаблон не
-  подключён и ни разу не запускался (в т.ч. в GitLab); OCI-задание
-  собирает только `linux/amd64` с `--load`, без push и подписи.
+- `packaging/ci/release.gitlab-ci.yml` подключён к `.gitlab-ci.yml`.
+  `release:deb` и `release:rpm` вручную собирают и подписывают пакеты на
+  ветке и на теге. `release:oci` остаётся manual только для тега,
+  собирает `linux/amd64` с `--load` и не делает push и cosign-подпись.
 - D2 по-прежнему не принят: multi-arch сборка и arm64 QEMU smoke подтверждены 2026-12-16 (выше), но registry digest, реальная cosign-подпись OCI, проверка attestations после публикации и запуск CI отсутствуют; LICENSE/legal также открыт.
 
 ## Что остаётся для полного D2
@@ -458,14 +457,35 @@ registry digest.
   identity/issuer, ротация ключей; скрипты `scripts/sign-release.*` и тест
   `cosign-blob` на одноразовом ключе добавлены, но ни подписи OCI-образа, ни
   ключей в репозитории сейчас нет.
-- CI-задания сборки/публикации/attestation/smoke, защищённые секреты
-  registry, release notes; шаблон `packaging/ci/release.gitlab-ci.yml` есть,
-  но не подключён и не запускался, `.gitlab-ci.yml` не менялся.
+- CI-задания сборки уже подключены к `.gitlab-ci.yml` и ничего не публикуют.
+  Защищённые секреты registry, публикация и release notes остаются внешними.
 - Выбор лицензии и `LICENSE`/`NOTICE` (блокер D1/public release), проверка
   лицензий зависимостей.
-- Сканирование уязвимостей образа, проверка обновлений базовых образов,
-  rootless Docker/Podman, Kubernetes/OpenShift smoke и нагрузочные проверки.
+- Проверка обновлений базовых образов, rootless Docker/Podman,
+  Kubernetes/OpenShift smoke и нагрузочные проверки.
   Digest базовых образов release закреплён 2026-12-20; локальный TLS/HTTP3
   smoke того же дня прошёл.
+
+## Сканирование уязвимостей 2026-12-20
+
+Локальный образ `nginr:release-scan` собран из коммита `9880107`
+(`linux/amd64`, Debian 12.15) и просканирован
+`scripts/scan-oci.ps1` закреплённым
+`aquasec/trivy@sha256:ab70a02200597efa04748f210f793936eb647cbcdb0ea69cc30b226d6f5a22c7`.
+Сканер смотрел только уязвимости пакетов ОС: в runtime нет `Cargo.lock`,
+поэтому языковых файлов 0. Зависимости Rust по-прежнему проверяет `cargo audit`.
+
+Итог Trivy: 227 находок (UNKNOWN 10, LOW 97, MEDIUM 110, HIGH 9, CRITICAL 1).
+CRITICAL — `zlib1g` `CVE-2023-45853`, статус Debian `will_not_fix`. HIGH:
+`dpkg` `CVE-2026-91094`, `gzip` `CVE-2026-41992`, `libacl1` `CVE-2026-54369`,
+`libsystemd0`/`libudev1` `CVE-2026-16742`, `libtinfo6`/`ncurses-base`/`ncurses-bin`
+`CVE-2025-69720`, `perl-base` `CVE-2026-9538`. Это пакеты базового
+`debian:bookworm-slim`, не код `nginr`. Образ не объявляется свободным от
+уязвимостей. Повтор:
+
+```powershell
+./scripts/build-oci.ps1 -ImageTag nginr:release-scan
+./scripts/scan-oci.ps1 -Image nginr:release-scan
+```
 
 До этого D2 считать **частично реализованным, не принятым**: multi-arch сборка/arm64 QEMU smoke подтверждены 2026-12-16, но подпись, публикация/digest pin и CI не подтверждены.

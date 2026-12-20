@@ -1630,6 +1630,22 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 
 - Включение трассировки снижает производительность. На тихом JSON A/B 5×30 с p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Defaults `errors`, JSON и очередь 1024 не менялись. JSON бюджет p95 отдельно не доказывается.
 
+## Итерация — 2026-12-20: PKG-D0 политика выпуска
+
+- Стабильный тег — `vX.Y.Z`, кандидат — `vX.Y.Z-rc.N`. `scripts/release_policy.py` сверяет тег с `Cargo.toml`, требует канал toolchain `1.100.1` и печатает план security rebuild той же версии с `NGINR_RELEASE` не ниже 2. Скрипт не создаёт тег, не подписывает и не публикует. CI требует `rustc 1.100.1`. Ревью приняло контракт. `python -m unittest scripts.test_release_policy`: 7 тестов. Публичный тег остаётся решением владельца.
+
+## Итерация — 2026-12-20: PKG-D2 сканирование OCI
+
+- Образ `nginr:release-scan` собран из `9880107` и просканирован закреплённым Trivy. 227 находок пакетов Debian 12.15: HIGH 9, CRITICAL 1 (`zlib1g` `CVE-2023-45853`, `will_not_fix`). Языковых файлов 0. Ревью приняло скрипты сканирования. Образ не объявляется свободным от уязвимостей.
+
+## Итерация — 2026-12-20: PKG-D1 матрица дистрибутивов
+
+- Пакеты коммита `9880107` установлены и обновлены `0.1.0-1` → `0.1.0-2` на Ubuntu 22.04/24.04, Debian 12, Fedora 41, Rocky Linux 9, AlmaLinux 9 и openSUSE Leap 15.6. Правка conffile сохранилась. На чистом deb-образе `dpkg -i` оставляет пакет ненастроенным без `ca-certificates`; `apt-get install -f` завершает установку. arm64-бинарник собран под QEMU за 37 мин, nFPM 2.49.2 собрал arm64 deb и aarch64 rpm; smoke прошёл на Debian, Ubuntu и Rocky. systemd PID 1 проверен на Ubuntu 24.04 и Rocky 9: сервис не стартует сам, после ручного enable процесс идёт от `nginr` с `CAP_NET_BIND_SERVICE`, HTTP 200, upgrade сохраняет conffile. SELinux в Docker Desktop выключен. Кросс-хост воспроизводимость и systemd в VM остаются открытыми. D1 не принят.
+
+## Итерация — 2026-12-20: подпись пакетов в GitLab CI
+
+- Задания `release:deb` и `release:rpm` вручную собирают пакеты на ветке и на теге, затем подписывают их ключами GitLab через `scripts/ci-sign-packages.sh`. Deb получает `.asc`, rpm — встроенную подпись. Если на runner нет `rpmsign`, rpm подписывается в `fedora:41`. Проверка rpm требует `signatures OK` после импорта открытого ключа. Задания ничего не публикуют. Ревью приняло контракт после исправления Docker-подписи rpm. `python -m unittest scripts.test_ci_sign_packages` в Debian: 4 теста. Публичный тег и публикация остаются решением владельца.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.

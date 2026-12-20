@@ -43,6 +43,8 @@ default:
   before_script:
     - rustc --version
     - cargo --version
+    - grep -E '^channel = "1\.100\.1"' rust-toolchain.toml
+    - rustc --version | grep -E '^rustc 1\.100\.1 '
     - rustup component add rustfmt clippy
 
 rustfmt:
@@ -83,7 +85,7 @@ python-tests:
   script:
     - rm -rf .ci-python
     - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
-    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys -v
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys scripts.test_ci_sign_packages scripts.test_release_policy scripts.test_scan_oci -v
     - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m compileall -q locust scripts
 
 cargo-audit:
@@ -101,6 +103,8 @@ cargo-audit:
   before_script:
     - rustc --version
     - cargo --version
+    - grep -E '^channel = "1\.100\.1"' rust-toolchain.toml
+    - rustc --version | grep -E '^rustc 1\.100\.1 '
   script:
     - export PATH="$CARGO_HOME/bin:$PATH"
     - command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit --locked
@@ -125,6 +129,8 @@ bench-nightly:
       - .cargo/git/
       - target/release/
   before_script:
+    - grep -E '^channel = "1\.100\.1"' rust-toolchain.toml
+    - rustc --version | grep -E '^rustc 1\.100\.1 '
     - rm -rf .ci-python
     - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
   script:

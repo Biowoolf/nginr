@@ -4,20 +4,24 @@
 релиз, D1/D2 не приняты**. Сборки Windows и macOS (D3) отложены, пока нет
 отдельного решения и возможности подписи. Это практический шаг по D0/D1 из
 [docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие D1.
-Публичный релиз по-прежнему заблокирован отсутствием реальной подписи
-выпущенных артефактов и неполной матрицей дистрибутивов. Корневой
+Публичный релиз по-прежнему ждёт публикации и хостинга. Локальная матрица
+дистрибутивов 2026-12-20 описана ниже; кросс-хост воспроизводимость,
+systemd в VM и SELinux enforcing ещё открыты. Корневой
 `LICENSE` — MIT, copyright Andrew Volkomorov. Корневой `NOTICE`
 перечисляет сторонние crate из `Cargo.lock`.
 В проверках 2026-12-15 получены: реальный
 systemd как PID 1 в privileged Docker (Debian 12 и Fedora 45), побайтное
 совпадение двух чистых `cargo build --locked --release`, а также двух сборок
-deb/rpm, SBOM и SHA256SUMS. Подписей релизных артефактов нет: добавлены
-только скрипты `scripts/sign-release.sh`/`.ps1`, требующие внешний ключ и
-проверенные лишь на одноразовых тестовых ключах; шаблон
-`packaging/ci/release.gitlab-ci.yml` не подключён к `.gitlab-ci.yml`.
-Отдельная OCI-часть D2 реализована: `linux/amd64` и `linux/arm64` реально собраны multi-arch buildx (arm64 через QEMU, ~12 мин) и проверены smoke-тестами 2026-12-16 (см. [packaging/oci/README.md](oci/README.md)); но D2 не принят: публикация с digest pin, cosign-подпись образа, CI и LICENSE/legal пока не подтверждены.
-`.gitlab-ci.yml` в этом изменении не менялся; CI-задания для упаковки и OCI
-ещё не подключены.
+deb/rpm, SBOM и SHA256SUMS. Скрипты `scripts/sign-release.sh`/`.ps1`
+подписывают только внешним ключом. GitLab-задания `release:deb` и
+`release:rpm` после сборки вызывают `scripts/ci-sign-packages.sh` и
+подписывают пакеты ключами из переменных GitLab. Шаблон
+`packaging/ci/release.gitlab-ci.yml` подключён к `.gitlab-ci.yml` и ничего
+не публикует. Политика версий и security rebuild — в
+[docs/release-policy.md](../docs/release-policy.md).
+Отдельная OCI-часть D2 реализована: `linux/amd64` и `linux/arm64` реально собраны multi-arch buildx (arm64 через QEMU, ~12 мин) и проверены smoke-тестами 2026-12-16 (см. [packaging/oci/README.md](oci/README.md)); но D2 не принят: публикация с digest pin и cosign-подпись образа ещё не сделаны.
+Пакетные задания в `.gitlab-ci.yml` ручные на ветке и на теге, подписывают
+deb/rpm и ничего не публикуют. `release:oci` остаётся только для тега.
 
 Добавлен `scripts/build-archives.py` (только stdlib): детерминированные
 `tar.gz` для Linux и `zip` для Windows (см. раздел «tar.gz и zip» ниже). D1 и
@@ -44,13 +48,18 @@ D3 это не закрывает: подписи и публикации арх
 | `Dockerfile.release` (корень) | Отдельный multi-stage release-образ: `rust:1.100.1-bookworm` и `debian:bookworm-slim` закреплены digest multi-arch index, только runtime-бинарник и CA-сертификаты, UID/GID `10001`, конфиг `/etc/nginr/nginr.conf`, volume `/var/lib/nginr`. |
 | `packaging/oci/*` | Default-конфиг и стартовая страница контейнера, `compose.yaml`, подробный [README OCI](oci/README.md) с командами и результатами проверки. |
 | `scripts/build-oci.ps1`, `scripts/build-oci.sh` | Обёртки `docker buildx build` для Windows PowerShell и POSIX sh: `--load` по умолчанию, multiarch/push/attest по явным флагам. |
+| `scripts/scan-oci.ps1`, `scripts/scan-oci.sh` | Сканируют уже собранный локальный OCI-образ закреплённым Trivy. Не публикуют и не подписывают. |
 | `scripts/sign-release.sh`, `scripts/sign-release.ps1` | Подпись **только внешним ключом** оператора: `deb` → detached `.deb.asc` (gpg), `rpm` → встроенная GPG-подпись (`rpmsign --addsign`), `cosign-image`/`cosign-blob`/`verify-image` → cosign. `--dry-run`/`-DryRun`, `--help`/`-Help`. Ключи не генерирует и не хранит; без `GNUPGHOME`/key-id/`--key-ref` и с ключом внутри репозитория отказывается работать (exit 2). |
+| `scripts/ci-sign-packages.sh` | Загружает ключи GitLab во внешний каталог и подписывает собранные deb/rpm. При `CI_DEBUG_TRACE` отказывается работать. Ничего не публикует. |
+| `scripts/test_ci_sign_packages.py` | `unittest` для подписи пакетов в GitLab CI: исходники заданий и живая подпись учебного deb. |
 | `scripts/build-apt-repo.py` | Локальный flat apt-репозиторий: `Packages`, `Packages.gz`, `Release`. Канал `--suite stable\|rc\|security`. Ключи не создаёт и ничего не публикует. |
 | `scripts/build-rpm-repo.py` | Локальный rpm-репозиторий через `createrepo_c`. Канал `--suite stable\|rc\|security`. |
 | `scripts/sign-repo.py` | Подпись `InRelease`/`Release.gpg` и `repodata/repomd.xml.asc` внешним `GNUPGHOME`. GPG home внутри checkout отвергается. |
 | `packaging/ci/policy-rc.d` | Для CI и контейнера: выход 101, maintainer-скрипты не запускают и не останавливают сервис. |
 | `scripts/test_repo_tools.py` | `unittest` для сборки apt-репозитория и отказа подписи без внешнего ключа. |
-| `packaging/ci/release.gitlab-ci.yml` | Подключён к `.gitlab-ci.yml`. Manual-задания только для тегов `vX.Y.Z`: `release:deb`, `release:rpm`, `release:oci`, `release:sbom`, `release:checksums`. Ничего не публикует и не подписывает. На ветке секреты проверяет job `release-keys-check`. |
+| `scripts/release_policy.py` | Проверяет SemVer, тег `vX.Y.Z` или `vX.Y.Z-rc.N`, канал toolchain `1.100.1` и план security rebuild. Тег не создаёт, не подписывает и не публикует. |
+| `scripts/test_release_policy.py` | `unittest` для политики выпуска. |
+| `packaging/ci/release.gitlab-ci.yml` | Подключён к `.gitlab-ci.yml`. Manual-задания `release:deb`, `release:rpm`, `release:sbom` и `release:checksums` идут на ветке и на тегах `vX.Y.Z` / `vX.Y.Z-rc.N`. После сборки deb/rpm подписываются. `release:oci` остаётся только для тега. Ничего не публикует. На ветке секреты проверяет job `release-keys-check`. |
 
 Устанавливаемые пути согласованы с планом: `/usr/sbin/nginr`,
 `/etc/nginr/nginr.conf`, `/etc/nginr/conf.d/`,
@@ -269,7 +278,7 @@ POSIX-относительному пути и печатает строки `<s
 Пустой каталог даёт пустой файл. Без `--output` (или с `--output -`) вывод
 идёт в stdout.
 
-## Подпись релиза: только скрипты, ключей и подписей нет
+## Подпись релиза: скрипты и задания GitLab, публикация отдельно
 
 Добавлены `scripts/sign-release.sh` и `scripts/sign-release.ps1` (одинаковый
 набор команд). Они ничего не публикуют и не генерируют ключи:
@@ -295,7 +304,12 @@ Attestations cosign и публикация не реализованы. GitLab 
 `scripts/ci-load-release-keys.sh` пишет их во внешний каталог и печатает
 только пути. Если видимый пароль не открывает ключ, загрузчик повторяет
 проверку с завершающим CR: так открывается ключ, созданный из Windows-файла
-с CRLF, когда GitLab Masked хранит строку без этого символа. Примеры (ключи — только внешние, не из репозитория):
+с CRLF, когда GitLab Masked хранит строку без этого символа.
+`scripts/ci-sign-packages.sh` вызывает этот загрузчик и подписывает пакеты
+задания. Если на runner нет `rpmsign`, rpm подписывается в контейнере
+`fedora:41` с копией GPG home в записываемый каталог. Проверка rpm
+импортирует открытый ключ во временную базу и требует `signatures OK`.
+Примеры (ключи — только внешние, не из репозитория):
 
 ```sh
 # проверить наличие инструмента/ключа и напечатать команды, ничего не меняя
@@ -341,8 +355,8 @@ NGINR_COSIGN_KEY_REF=/secure/cosign.key \
   cosign-image/verify-image; mutable-тег отклоняется (exit 2).
 - Реальных релизных GPG/cosign-ключей, подписанных артефактов, registry push
   и проверки подписи из registry **нет**. `packaging/ci/release.gitlab-ci.yml`
-  подписей не содержит и не подключён; его YAML разобран локально, но ни
-  одно задание не запускалось (ни в GitLab, ни локально).
+  подписей не содержит. Позже шаблон подключён к `.gitlab-ci.yml`; на
+  2026-12-15 ни одно задание ещё не запускалось.
 
 ## Проверки инструментов
 
@@ -359,13 +373,13 @@ for f in packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm packagi
 done
 sh -n scripts/sign-release.sh
 
-# Только шаблон CI (не подключён к активному .gitlab-ci.yml):
+# Шаблон release-CI, уже подключённый к .gitlab-ci.yml:
 python3 -c 'import yaml; yaml.safe_load(open("packaging/ci/release.gitlab-ci.yml", encoding="utf-8")); print("release.gitlab-ci.yml: YAML OK")'
 ```
 
-Активный `.gitlab-ci.yml` эти команды пока не запускает, а
-`packaging/ci/release.gitlab-ci.yml` — отдельный шаблон, не подключённый к
-нему; подключение остаётся задачей отдельного изменения.
+`packaging/ci/release.gitlab-ci.yml` подключён к `.gitlab-ci.yml`.
+Пакетные задания ручные на ветке и на теге, подписывают deb/rpm и ничего
+не публикуют. `release:oci` остаётся только для тега.
 
 ## tar.gz и zip — детерминированные архивы (реализовано; D1/D3 не приняты)
 
@@ -543,7 +557,7 @@ BuildKit 0.34.0, `linux/amd64`, 2026-12-15; исходники HEAD `1074256...`
 
 **Обновление 2026-12-16 — multi-arch OCI реально собран и проверен:** независимый rust_subagent D2 завершён, без изменений репозитория; временные артефакты удалены. `docker buildx build` собрал `linux/amd64` + `linux/arm64` с `VERSION=0.1.0`, `NGINR_BUILD_COMMIT=1074256974f71138968ac1fe4c82751057350429`; arm64 под QEMU ~12 мин. OCI tarball 84 371 456 байт; manifest list sha256:59ae2dd6916d020bae31b746bb0c6a92e4a2452d669850a26c5e12e094cc78a8; index 4 entries: amd64 manifest sha256:dafb11c4cab31a3e95c8f271a7b3bd9b827b7dc4fc8583f7fed4c0c16703c4e9 (7 layers), arm64 manifest sha256:8a834ceadeb63b22a1419433767a1ecfdea55178ee0dee252adb7b125af9d79f (7 layers), +2 provenance attestations; все blob digest пересчитаны и совпали; OCI layout 1.0.0. Config обоих: User10001:10001, Entrypoint /usr/sbin/nginr, Cmd /etc/nginr/nginr.conf, labels version0.1.0/revision commit. ARM64 под QEMU из OCI layers: --version точный commit, --test OK, GET / →200 (309b), /nonexistent →404; amd64 существующий образ с тем же commit работает, GET / →200 (309b). **Осторожно:** arm64 runtime smoke выполнялся как root (контейнер по умолчанию); UID10001 подтверждён для обоих образов статически по config, non-root runtime smoke подтверждён только для amd64.
 
-**Ещё pending для D2:** multi-arch сборка и QEMU arm64 smoke подтверждены 2026-12-16 (выше); остаются push в настоящий registry, получение/фиксация registry digest в примерах; проверка attestations после публикации; реальная cosign-подпись OCI-образа и её проверка (добавлены только скрипты `scripts/sign-release.*`; проверен `cosign-blob` на одноразовом ключе и dry-run image-команд, подписей и ключей нет); CI-задания (есть шаблон `packaging/ci/release.gitlab-ci.yml`, но он не подключён и не запускался), release notes и автоматизация публикации; rootless Docker/Podman, Kubernetes/OpenShift; сканирование уязвимостей; LICENSE/legal. Локальный smoke TLS/8443 HTTP/2 и HTTP/3 выполнен 2026-12-20; digest базовых образов release закреплён. **D2 не считать принятым до закрытия этих пунктов.**
+**Ещё pending для D2:** multi-arch сборка и QEMU arm64 smoke подтверждены 2026-12-16 (выше); остаются push в настоящий registry, получение/фиксация registry digest в примерах; проверка attestations после публикации; реальная cosign-подпись OCI-образа и её проверка (добавлены только скрипты `scripts/sign-release.*`; проверен `cosign-blob` на одноразовом ключе и dry-run image-команд, подписей и ключей нет); release notes и автоматизация публикации; rootless Docker/Podman, Kubernetes/OpenShift. Шаблон `packaging/ci/release.gitlab-ci.yml` подключён и ничего не публикует. Локальное сканирование Trivy, smoke TLS/8443 HTTP/2 и HTTP/3 и pin digest базовых образов выполнены 2026-12-20. **D2 не считать принятым до закрытия оставшихся пунктов.**
 
 ## Проверено 2026-12-15: systemd как PID 1 (Debian 12, Fedora 45)
 
@@ -613,10 +627,60 @@ util-linux curl iproute2 procps-ng gnupg2` (systemd 262.2-1.fc45). Оба
 `--privileged` и cgroup v2, ядро WSL2; Debian 12 и Fedora 45 (`amd64`)
 запускались как контейнер с systemd PID 1, а не полноценная VM/железо.
 `systemctl daemon-reload` после установки запускался вручную (скрипты
-пакета в контейнере его намеренно пропускают). Не проверялись Ubuntu
-22.04/24.04, Rocky/Alma/RHEL, openSUSE, SELinux, upgrade vN→vN+1 через
-systemd, firewall и реальная сеть. Все тестовые контейнеры удалены после
+пакета в контейнере его намеренно пропускают). Прогон 2026-12-15 не
+включал Ubuntu, Rocky/Alma, openSUSE, SELinux и upgrade через systemd.
+Эти пункты частично закрыты матрицей 2026-12-20 ниже. Firewall и реальная
+сеть по-прежнему не проверялись. Все тестовые контейнеры удалены после
 прогона.
+
+## Матрица дистрибутивов 2026-12-20
+
+Снимок: пакеты коммита `988010780858140e261838779ded1e80dbbf0d5f`,
+`NGINR_VERSION=0.1.0`, `SOURCE_DATE_EPOCH=1797793262`. Хост — Windows,
+Docker Engine 29.9.2. amd64-пакеты собраны в `rust:1.100.1-bookworm`.
+arm64-бинарник собран там же под QEMU (`uname -m` = `aarch64`, ELF
+`e_machine` 183), nFPM 2.49.2 `Linux_arm64` сверен с SHA-256
+`c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde`.
+Пакеты не подписаны и не публиковались. `dist/` в коммит не входит.
+
+На чистых amd64-образах `dpkg -i` без `ca-certificates` оставляет пакет
+ненастроенным. `apt-get install -f` ставит зависимость и завершает
+настройку. После этого `--version` показывает commit, `--test` проходит,
+upgrade `0.1.0-1` → `0.1.0-2` сохраняет правку `# matrix-edit`,
+пользователь `nginr` создаётся, сервис сам не включается.
+
+| Образ | Пакет | Результат |
+|---|---|---|
+| `ubuntu:22.04` | deb amd64 | install через `dpkg -i` + `apt-get install -f`, upgrade, conffile сохранён |
+| `ubuntu:24.04` | deb amd64 | то же |
+| `debian:bookworm-slim` | deb amd64 | то же |
+| `fedora:41` | rpm x86_64 | `rpm -Uvh --nosignature`, upgrade, conffile сохранён |
+| `rockylinux:9` | rpm x86_64 | то же |
+| `almalinux:9` | rpm x86_64 | то же; после правки conffile `rpm -V` → `S.5....T.  c /etc/nginr/nginr.conf` |
+| `opensuse/leap:15.6` | rpm x86_64 | `rpm -Uvh --nosignature`, upgrade, conffile сохранён |
+| `debian:bookworm-slim` arm64/QEMU | deb arm64 | install + `apt-get install -f`, upgrade, `Architecture: arm64` |
+| `ubuntu:24.04` arm64/QEMU | deb arm64 | то же |
+| `rockylinux:9` arm64/QEMU | rpm aarch64 | install/upgrade, `rpm -q` → `nginr-0.1.0-2.aarch64` |
+
+Размеры локальных артефактов этого прогона: `nginr_0.1.0-1_amd64.deb`
+13 002 936 байт, `nginr-0.1.0-1.x86_64.rpm` 13 382 437 байт,
+`nginr_0.1.0-1_arm64.deb` 13 171 940 байт, `nginr-0.1.0-1.aarch64.rpm`
+13 471 832 байт. Ревизии `-1` и `-2` одного формата совпали по размеру.
+
+systemd как PID 1 дополнительно проверен 2026-12-20 в privileged Docker
+на Ubuntu 24.04 и Rocky Linux 9 (`amd64`). После `dpkg -i` / `rpm -Uvh`
+сервис `disabled` и `inactive`. После ручного `daemon-reload`, `enable` и
+`start`: процесс `nginr`, `CapAmb`/`CapBnd` только `CAP_NET_BIND_SERVICE`,
+`NoNewPrivs=1`, `GET /` → 200. `systemctl reload` на Ubuntu завершился
+кодом 3. Upgrade до `0.1.0-2` сохранил правку conffile, после `restart`
+HTTP снова 200. Это контейнер с systemd PID 1, не VM и не железо.
+
+SELinux: в Docker Desktop на Rocky Linux 9 и Fedora 41 `getenforce` →
+`Disabled`. Установленные файлы показывают контекст `?`. Enforcing-политику,
+порты и метки на живой системе с SELinux этот прогон не проверял.
+
+Ещё не закрыто для D1: кросс-хост воспроизводимость, systemd в VM,
+SELinux enforcing, подпись выпущенных артефактов и публикация.
 
 ## Что проверено, а что ещё нет
 
@@ -677,14 +741,14 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 
 **Ещё не проверено / не сделано:**
 
-- systemd PID 1 проверен только в privileged Docker на Debian 12 и Fedora 45
-  (`amd64`), см. раздел выше. Остаются Ubuntu 22.04/24.04,
-  Rocky/Alma/RHEL, openSUSE, systemd в VM/железе, SELinux-контексты/порты,
-  bind на 443/TLS, firewall, `ReadWritePaths` с пользовательскими файлами и
-  upgrade vN→vN+1 через systemd.
-- Upgrade `vN → vN+1` в чистых дистрибутивах, `apt-get install -f`, purge
-  с пользовательскими файлами в `/etc/nginr`, полный `rpm -V` после
-  изменения conffile, SELinux-контексты/порты, OpenSUSE.
+- systemd PID 1 проверен в privileged Docker на Debian 12, Fedora 45,
+  Ubuntu 24.04 и Rocky Linux 9 (`amd64`). Остаются systemd в VM/железе,
+  openSUSE с живым systemd, SELinux enforcing, bind на 443/TLS, firewall
+  и `ReadWritePaths` с пользовательскими файлами.
+- Матрица install/upgrade 2026-12-20 закрыла Ubuntu 22.04/24.04, Debian 12,
+  Fedora 41, Rocky 9, AlmaLinux 9, openSUSE Leap 15.6 и arm64 smoke на
+  Debian, Ubuntu и Rocky под QEMU. Остаются purge с пользовательскими
+  файлами в `/etc/nginr` и SELinux enforcing.
 - Реальная подпись релизным ключом: скрипты `scripts/sign-release.*` есть,
   но проверены только на одноразовых тестовых ключах; `cosign-image`/
   `verify-image` — только dry-run. Нет подписи OCI-образа, подписи/аттестации
@@ -699,7 +763,8 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   (glibc 2.36) бинарник и `--version` работают; на Debian 11 (glibc 2.31)
   загрузчик отвергает `GLIBC_2.32`/`2.33`/`2.34`, а `dpkg -i` не настраивает
   пакет.
-- `arm64`/`aarch64` сборка и smoke; кросс-хост/герметичная воспроизводимость
+- arm64/aarch64 deb/rpm собраны и проверены smoke 2026-12-20 под QEMU.
+  Остаются кросс-хост/герметичная воспроизводимость
   (rustup/cargo-кэш; digest базовых образов release закреплён 2026-12-20), diffoscope-разбор
   deb/rpm, `--remap-path-prefix`; побайтная воспроизводимость выше доказана
   только для одного окружения `amd64`.

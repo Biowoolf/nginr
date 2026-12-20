@@ -1,13 +1,14 @@
 # =============================================================================
-# Included by .gitlab-ci.yml. Jobs are manual and only run for vX.Y.Z tags.
-# They never publish, push, create a GitLab Release or sign artifacts.
+# Included by .gitlab-ci.yml. Jobs are manual. Package jobs run on a branch
+# and on vX.Y.Z / vX.Y.Z-rc.N tags. They never publish, push or create a
+# GitLab Release. After the build they sign deb/rpm with GitLab release keys.
 # The active runner is a Linux shell executor: image/services are ignored.
 # =============================================================================
 #
-# What it would do (all jobs are manual, only in pipelines for vX.Y.Z tags):
+# What it does:
 #   release:deb, release:rpm  build the HEAD commit on linux/amd64 with
 #                             `cargo build --locked --release` and nFPM 2.49.2,
-#                             then keep the artifacts in dist/
+#                             then sign the packages and keep them in dist/
 #   release:oci               build the linux/amd64 release image with
 #                             scripts/build-oci.sh --load and save it as a tar
 #   release:sbom              generate scripts/sbom.py twice and require
@@ -21,53 +22,69 @@
 #     stages into the existing list (or adapt the job stage names) first;
 #   * the package/SBOM jobs assume a Linux job environment with git, Rust
 #     1.100.1 (rust-toolchain.toml), Python >= 3.11, curl, gzip, tar and
-#     sha256sum - either the project's shell runner or the rust/python images
-#     below on a docker executor. No apt-get is used;
+#     sha256sum, gpg and, for rpm, rpmsign or Docker - either the project's
+#     shell runner or the rust/python images below on a docker executor.
+#     No apt-get is used;
 #   * release:oci uses the host Docker daemon of the shell runner. Docker and
 #     buildx must be installed there; image/services are ignored;
-#   * signing is deliberately NOT part of this template. Once a tag job is
-#     allowed to sign, load GitLab variables with
-#     scripts/ci-load-release-keys.sh, then sign with
-#     scripts/sign-release.sh / scripts/sign-release.ps1 and regenerate
-#     dist/SHA256SUMS afterwards. The loader accepts File, armored text or
-#     Base64 and never prints key material.
+#   * signing loads GitLab variables with scripts/ci-load-release-keys.sh
+#     and signs with scripts/ci-sign-packages.sh. The loader accepts File,
+#     armored text or Base64 and never prints key material. Keys stay
+#     outside the checkout and are removed after the job.
 #   * Docker Hub login, when publication is enabled, uses GitLab variables
 #     DOCKERHUB_USER and DOCKERHUB_TOKEN. The image name is
 #     docker.io/biowoolf86/nginr. This template still does not push.
-#   * NOTICE of third-party crates is in the repository root. Do not publish
-#     from this template until released artifacts are signed.
+#   * NOTICE of third-party crates is in the repository root. This template
+#     still does not publish.
 #
 variables:
   NGINR_NFPM_VERSION: "2.49.2"
   # sha256 of nfpm_2.49.2_Linux_x86_64.tar.gz from the v2.49.2 release
   # checksums.txt.
   NGINR_NFPM_SHA256: "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
+  # Package revision. A security rebuild of the same upstream version sets 2, 3, ...
+  NGINR_RELEASE: "1"
 
-# Common rule: a manual button, only in pipelines for a SemVer-looking tag.
+# Manual jobs for SemVer tags. Package jobs also run manually on a branch,
+# so GitLab can build and sign packages before a public tag exists.
 .release_manual_tag_job:
   rules:
-    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$/'
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$/'
+      when: manual
+      allow_failure: false
+    - when: never
+  interruptible: false
+
+.release_manual_package_job:
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$/'
+      when: manual
+      allow_failure: false
+    - if: '$CI_COMMIT_BRANCH'
       when: manual
       allow_failure: false
     - when: never
   interruptible: false
 
 .release_package_job:
-  extends: .release_manual_tag_job
+  extends: .release_manual_package_job
   stage: release:packages
   image: rust:1.100.1-bookworm
   variables:
-    NGINR_RELEASE: "1"
     NGINR_ARCH: "amd64"
   script:
     - |
       set -eu
-      version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+      version=$(python3 scripts/release_policy.py check-version)
       test -n "$version"
-      test "$CI_COMMIT_TAG" = "v$version" || {
-        echo "tag $CI_COMMIT_TAG does not match Cargo.toml version $version" >&2
-        exit 1
-      }
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        python3 scripts/release_policy.py check-tag --tag "$CI_COMMIT_TAG"
+      fi
+      python3 scripts/release_policy.py check-toolchain
+      rustc --version | grep -E '^rustc 1\.100\.1 '
+      if [ "$NGINR_RELEASE" != "1" ]; then
+        python3 scripts/release_policy.py rebuild-plan --release "$NGINR_RELEASE" --security
+      fi
       epoch=$(git log -1 --format=%ct)
       mkdir -p dist/man /tmp/nginr-nfpm
       gzip -9n -c docs/man/nginr.8 > dist/man/nginr.8.gz
@@ -81,8 +98,16 @@ variables:
       NGINR_VERSION="$version" SOURCE_DATE_EPOCH="$epoch" \
         /tmp/nginr-nfpm/nfpm package --config packaging/nfpm.yaml \
           --packager "$NGINR_PACKAGE" --target dist/
+      sh scripts/ci-sign-packages.sh "$NGINR_PACKAGE" dist/*."$NGINR_PACKAGE"
       ls -l dist
-      sha256sum dist/*."$NGINR_PACKAGE"
+      if [ "$NGINR_PACKAGE" = deb ]; then
+        test -n "$(ls dist/*.deb.asc)"
+        sha256sum dist/*.deb dist/*.deb.asc
+      else
+        sha256sum dist/*.rpm
+      fi
+  after_script:
+    - rm -rf /tmp/nginr-release-keys.*
   artifacts:
     paths:
       - dist/
@@ -92,14 +117,12 @@ release:deb:
   extends: .release_package_job
   variables:
     NGINR_PACKAGE: "deb"
-    NGINR_RELEASE: "1"
     NGINR_ARCH: "amd64"
 
 release:rpm:
   extends: .release_package_job
   variables:
     NGINR_PACKAGE: "rpm"
-    NGINR_RELEASE: "1"
     NGINR_ARCH: "amd64"
 
 release:oci:
@@ -108,8 +131,10 @@ release:oci:
   script:
     - |
       set -eu
-      version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+      version=$(python3 scripts/release_policy.py check-version)
       test -n "$version"
+      python3 scripts/release_policy.py check-tag --tag "$CI_COMMIT_TAG"
+      python3 scripts/release_policy.py check-toolchain
       image="nginr:ci-${CI_COMMIT_TAG}"
       sh scripts/build-oci.sh --tag "$image" --version "$version" \
         --commit "$CI_COMMIT_SHA" --arch amd64
@@ -121,15 +146,18 @@ release:oci:
     expire_in: 1 week
 
 release:sbom:
-  extends: .release_manual_tag_job
+  extends: .release_manual_package_job
   stage: release:meta
   image: python:3.12-slim
   needs: []
   script:
     - |
       set -eu
-      version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+      version=$(python3 scripts/release_policy.py check-version)
       test -n "$version"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        python3 scripts/release_policy.py check-tag --tag "$CI_COMMIT_TAG"
+      fi
       mkdir -p dist
       python3 scripts/sbom.py --version "$version" --output dist/sbom.cdx.json
       python3 scripts/sbom.py --version "$version" --output dist/sbom.cdx.repeat.json
@@ -144,7 +172,7 @@ release:sbom:
     expire_in: 1 week
 
 release:checksums:
-  extends: .release_manual_tag_job
+  extends: .release_manual_package_job
   stage: release:meta
   image: python:3.12-slim
   needs:
@@ -154,6 +182,7 @@ release:checksums:
       artifacts: true
     - job: release:oci
       artifacts: true
+      optional: true
     - job: release:sbom
       artifacts: true
   script:
@@ -162,6 +191,10 @@ release:checksums:
       test -f dist/sbom.cdx.json
       test -n "$(ls dist/*.deb)"
       test -n "$(ls dist/*.rpm)"
+      test -n "$(ls dist/*.deb.asc)"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        test -n "$(ls dist/nginr-*-oci-linux-amd64.tar.gz)"
+      fi
       python3 scripts/release_checksums.py dist --output dist/SHA256SUMS
       (cd dist && sha256sum -c SHA256SUMS)
       cat dist/SHA256SUMS
