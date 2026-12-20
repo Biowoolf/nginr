@@ -1,12 +1,14 @@
 # Сборка пакетов, архивов и OCI-образа nginr (deb/rpm/OCI/tar.gz/zip)
 
 Статус: **шаблоны, инструменты и проверенные локальные прототипы; не готовый
-релиз, D1/D2 не приняты**. Сборки Windows и macOS (D3) отложены, пока нет
-отдельного решения и возможности подписи. Это практический шаг по D0/D1 из
-[docs/distribution-plan.md](../docs/distribution-plan.md), а не закрытие D1.
-Публичный релиз по-прежнему ждёт публикации и хостинга. Локальная матрица
-дистрибутивов 2026-12-20 описана ниже; кросс-хост воспроизводимость,
-systemd в VM и SELinux enforcing ещё открыты. Корневой
+релиз, D2 не принят**. Сборки Windows и macOS (D3) отложены, пока нет
+отдельного решения и возможности подписи. Локальный остаток D1 закрыт
+проверками 2026-12-20. Публичный релиз по-прежнему ждёт публикации и
+хостинга. Локальная матрица дистрибутивов 2026-12-20 описана ниже.
+Прогон того же дня закрыл systemd в VM Fedora 41, SELinux Enforcing
+на этой VM и сравнение повторной сборки: одно окружение
+`rust:1.100.1-bookworm` совпало, WSL Ubuntu 26.04 с тем же
+`rustc 1.100.1` дал другие байты. Корневой
 `LICENSE` — MIT, copyright Andrew Volkomorov. Корневой `NOTICE`
 перечисляет сторонние crate из `Cargo.lock`.
 В проверках 2026-12-15 получены: реальный
@@ -677,10 +679,57 @@ HTTP снова 200. Это контейнер с systemd PID 1, не VM и не
 
 SELinux: в Docker Desktop на Rocky Linux 9 и Fedora 41 `getenforce` →
 `Disabled`. Установленные файлы показывают контекст `?`. Enforcing-политику,
-порты и метки на живой системе с SELinux этот прогон не проверял.
+порты и метки на живой системе с SELinux этот контейнерный прогон не проверял.
 
-Ещё не закрыто для D1: кросс-хост воспроизводимость, systemd в VM,
-SELinux enforcing, подпись выпущенных артефактов и публикация.
+## Проверено 2026-12-20: VM, SELinux Enforcing и повторная сборка
+
+Пакеты собраны из коммита `adccc85cab9c10e26e904d45ea2b31e418002f9d`
+в `rust:1.100.1-bookworm`, `SOURCE_DATE_EPOCH=1797798880`, nFPM 2.49.2.
+Бинарник Docker: SHA-256 `804b8c3a054916a1a52840c71aa4f85474846c5a373d3a670961003913c42461`,
+36 733 760 байт, `--version` показывает этот коммит.
+`dist/nginr_0.1.0-1_amd64.deb` — `6c96595cfda501dc11945c9ab56c9b18d5ad0ce72837c843250f73d6d66e0e14`.
+`dist/nginr-0.1.0-1.x86_64.rpm` — `35035a69205ee0eacffdcfa15910e668e0e2034a5e67a1b2fa4a8df1b9ee2225`.
+Пакеты не подписаны и не публиковались.
+
+Повторная сборка в том же контейнере `rust:1.100.1-bookworm` дала те же
+SHA-256 бинарника, deb и rpm (`cmp` совпал). Это воспроизводимость одного
+окружения, не двух физических хостов.
+
+Вторая сборка того же коммита выполнена в WSL Ubuntu 26.04.1 LTS:
+`rustc 1.100.1`, `gcc 15.2.0`, glibc 2.43, nFPM 2.49.2, тот же epoch.
+Бинарник WSL: SHA-256 `14eff65550da05f1bc8c0e67a05d36d3ba2e7806f18bf666291594d18bd06817`,
+36 737 136 байт, `--version` показывает тот же коммит. В динамических
+символах есть `__stack_chk_fail`; у бинарника bookworm этого символа нет.
+deb WSL — `a8e9badf82f0ea8d8805e2378aec779e1a6c4989fa461029409743c7e20e3846`,
+rpm WSL — `07e8110892340b846282cb890673945a2b814bf0b5286be3aef5832c3850a24e`.
+Хеши с Docker не совпали. Побайтовая воспроизводимость держится на
+закреплённом образе bookworm. Два разных физических хоста в этом прогоне
+не использовались.
+
+WSL Ubuntu 26.04.1: PID 1 — `systemd`. Это WSL2, не облачная VM и не
+железо. Пакет `0.1.0-1` установился, сервис сам не включился. После
+ручного `enable` и `start` процесс шёл от `nginr` с
+`CAP_NET_BIND_SERVICE` и `NoNewPrivileges`. Пустой `/var/lib/nginr/www`
+дал 403, отсутствующий файл — 404, после `index.html` — 200. Upgrade до
+`0.1.0-2` сохранил `# wsl-vm-edit`, после рестарта HTTP снова 200.
+
+Fedora Cloud 41 в QEMU/WHPX: PID 1 — `systemd`, `getenforce` →
+`Enforcing`. RPM `0.1.0-1` установился, сервис сам не включился. После
+ручного `enable` и `start` процесс шёл от пользователя `nginr`, HTTP 200.
+Повторный прогон: downgrade до `0.1.0-1`, правка `# fedora-vm-edit`,
+upgrade до `0.1.0-2` сохранил эту строку, после `restart` HTTP 200.
+Пакет своей политики SELinux
+не ставит. Метки по умолчанию: `/usr/sbin/nginr` — `bin_t`,
+`/etc/nginr/nginr.conf` — `etc_t`, unit — `systemd_unit_file_t`,
+`/var/lib/nginr/www/index.html` — `var_lib_t`, журналы — `var_log_t`.
+Процесс: `system_u:system_r:unconfined_service_t:s0`. В
+`/var/log/audit/audit.log` одна запись AVC, к `nginr` она не относится.
+Отдельный порт 443, firewall и пользовательские файлы вне этих путей
+этот прогон не проверял.
+
+Локальные проверки D1 этим прогоном закрыты. Подпись выпущенных
+артефактов и публикация остаются решением владельца. Побайтовое
+совпадение на двух физических хостах не доказано.
 
 ## Что проверено, а что ещё нет
 
@@ -742,13 +791,14 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 **Ещё не проверено / не сделано:**
 
 - systemd PID 1 проверен в privileged Docker на Debian 12, Fedora 45,
-  Ubuntu 24.04 и Rocky Linux 9 (`amd64`). Остаются systemd в VM/железе,
-  openSUSE с живым systemd, SELinux enforcing, bind на 443/TLS, firewall
+  Ubuntu 24.04 и Rocky Linux 9 (`amd64`), в WSL Ubuntu 26.04 и в VM
+  Fedora 41. Остаются openSUSE с живым systemd, bind на 443/TLS, firewall
   и `ReadWritePaths` с пользовательскими файлами.
 - Матрица install/upgrade 2026-12-20 закрыла Ubuntu 22.04/24.04, Debian 12,
   Fedora 41, Rocky 9, AlmaLinux 9, openSUSE Leap 15.6 и arm64 smoke на
-  Debian, Ubuntu и Rocky под QEMU. Остаются purge с пользовательскими
-  файлами в `/etc/nginr` и SELinux enforcing.
+  Debian, Ubuntu и Rocky под QEMU. SELinux Enforcing проверен на VM
+  Fedora 41 с метками по умолчанию. Остаётся purge с пользовательскими
+  файлами в `/etc/nginr`.
 - Реальная подпись релизным ключом: скрипты `scripts/sign-release.*` есть,
   но проверены только на одноразовых тестовых ключах; `cosign-image`/
   `verify-image` — только dry-run. Нет подписи OCI-образа, подписи/аттестации
@@ -764,10 +814,11 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   загрузчик отвергает `GLIBC_2.32`/`2.33`/`2.34`, а `dpkg -i` не настраивает
   пакет.
 - arm64/aarch64 deb/rpm собраны и проверены smoke 2026-12-20 под QEMU.
-  Остаются кросс-хост/герметичная воспроизводимость
-  (rustup/cargo-кэш; digest базовых образов release закреплён 2026-12-20), diffoscope-разбор
-  deb/rpm, `--remap-path-prefix`; побайтная воспроизводимость выше доказана
-  только для одного окружения `amd64`.
+  Повторная сборка того же дня в `rust:1.100.1-bookworm` совпала побайтно.
+  Сборка коммита `adccc85` в WSL Ubuntu 26.04 с `gcc 15` дала другие SHA-256.
+  Остаются герметичная воспроизводимость rustup/cargo-кэша,
+  diffoscope-разбор deb/rpm, `--remap-path-prefix` и совпадение на двух
+  физических хостах.
 - Архивы (D1/D3): корневой `LICENSE` и `NOTICE` есть. Ранее
   реальные архивы собирались только с `--allow-missing-license`.
   Нет подписи архивов (GPG/minisign/cosign), SBOM/checksums рядом с ними,
@@ -778,9 +829,10 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
   glibc floor 2.34 измерен 2026-12-20.
 - OCI публикация/digest pin/cosign-подпись OCI (multi-arch сборка и arm64 QEMU smoke подтверждены 2026-12-16), реальный запуск шаблона `packaging/ci/release.gitlab-ci.yml` в CI и CI-матрица, публикация, release notes.
 
-До закрытия этих пунктов D1, D2 и D3 не считать принятыми; документация и
+До закрытия этих пунктов D2 и D3 не считать принятыми; документация и
 шаблоны выше дают воспроизводимую отправную точку, но не заменяют приёмку
-на подписанном Linux-релизе.
+на подписанном Linux-релизе. Локальный остаток D1 закрыт проверками
+2026-12-20.
 
 ## Локальная сборка deb/rpm 2026-12-17 (прототип, не для публикации)
 
@@ -791,4 +843,4 @@ Docker daemon `linux/amd64`; локально на Windows нет `nfpm`, `cargo
 - `dist/nginr_0.1.0-1_amd64.deb` — 11 815 574 байт;
 - `dist/nginr-0.1.0-1.x86_64.rpm` — 12 152 226 байт.
 
-Пакеты содержат `/usr/sbin/nginr`, `/etc/nginr/nginr.conf` (conffile/`%config(noreplace)`), `/etc/nginr/conf.d`, systemd unit, sysusers/tmpfiles, man8/man5, README/user/examples. `dist/` — генерируемый каталог, добавлен в `.gitignore` и не коммитится. Пакеты **не подписаны и не публиковались**. Этот прогон 2026-12-17 ещё собирал прототип с заглушками maintainer и license. Сейчас `nfpm.yaml` указывает `Andrew Volkomorov <me@biowoolf.ru>` и `MIT`. Публиковать пакеты без реальной подписи выпущенных артефактов по-прежнему нельзя. Проверка установки в чистые Debian/Fedora VM с systemd и реальный RPM DB smoke не выполнялись; `rpm -qip` на файле подтверждает метаданные, но не установку.
+Пакеты содержат `/usr/sbin/nginr`, `/etc/nginr/nginr.conf` (conffile/`%config(noreplace)`), `/etc/nginr/conf.d`, systemd unit, sysusers/tmpfiles, man8/man5, README/user/examples. `dist/` — генерируемый каталог, добавлен в `.gitignore` и не коммитится. Пакеты **не подписаны и не публиковались**. Этот прогон 2026-12-17 ещё собирал прототип с заглушками maintainer и license. Сейчас `nfpm.yaml` указывает `Andrew Volkomorov <me@biowoolf.ru>` и `MIT`. Публиковать пакеты без реальной подписи выпущенных артефактов по-прежнему нельзя. Прогон 2026-12-17 не ставил пакет в чистые Debian/Fedora VM с systemd; `rpm -qip` на файле подтверждает метаданные, но не установку. VM Fedora 41 с systemd и SELinux Enforcing проверена 2026-12-20, см. раздел выше.
