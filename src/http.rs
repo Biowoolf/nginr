@@ -685,6 +685,7 @@ async fn answer_h3_inner(
     )
     .await;
     finalize_core_response(&mut response, &reply, &headers, true, local, sites);
+    response = prepare_h1_trailers(response, &reply, &method, Version::HTTP_3).await;
     let status = response.status().as_u16();
     let static_stream = take_static_stream(&mut response);
     live.response(status);
@@ -1761,6 +1762,7 @@ async fn handle_inner(
             .headers_mut()
             .insert(header::HeaderName::from_static("alt-svc"), value);
     }
+    response = prepare_h1_trailers(response, &reply, &method, version).await;
     if !reply.core.chunked_transfer_encoding && version == Version::HTTP_11 {
         response = disable_chunked_framing(response, &method).await;
     }
@@ -2221,6 +2223,49 @@ fn finalize_core_response(
         }
         headers.append(header::LOCATION, value);
     }
+}
+
+/// HTTP/1.1 отдаёт трейлеры только без `Content-Length`: иначе hyper
+/// закончит ответ по длине и кадр трейлеров не уйдёт.
+async fn prepare_h1_trailers(
+    mut response: Response<RespBody>,
+    reply: &Reply,
+    method: &Method,
+    version: Version,
+) -> Response<RespBody> {
+    if version != Version::HTTP_11
+        || !reply.core.chunked_transfer_encoding
+        || *method == Method::HEAD
+        || matches!(
+            response.status(),
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        return response;
+    }
+    let configured = !reply.trailers.is_empty();
+    let upstream = response
+        .extensions()
+        .get::<crate::proxy::PassUpstreamTrailers>()
+        .is_some();
+    if !configured && !upstream {
+        return response;
+    }
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    if !upstream {
+        return response;
+    }
+    // hyper пишет H1-трейлер только если его имя уже стоит в `Trailer`.
+    // Имена апстрима известны после тела, поэтому ответ собирается целиком.
+    let (parts, body) = response.into_parts();
+    let collected = match body.collect().await {
+        Ok(collected) => collected,
+        Err(_) => return text_response(StatusCode::BAD_GATEWAY),
+    };
+    let trailers = collected.trailers().cloned().unwrap_or_default();
+    let bytes = collected.to_bytes();
+    let rebuilt = Response::from_parts(parts, empty_full(bytes));
+    reply::attach_trailer_map(rebuilt, trailers)
 }
 
 /// `chunked_transfer_encoding off` для HTTP/1.1: hyper не умеет отдавать
@@ -4743,6 +4788,13 @@ fn bake_reply_with(
             &mut deferred,
         );
     }
+    let mut trailers = Vec::new();
+    for item in &reply.trailers {
+        if let Some(trailer) = bake_header(&item.name, &item.value, item.always, req) {
+            trailers.push(trailer);
+        }
+    }
+    out.trailers = trailers;
     for item in &extra {
         bake_or_defer(
             &item.name,

@@ -84,6 +84,12 @@ pub(super) async fn dispatch(
         }
     };
     *outgoing.headers_mut() = outgoing_headers(headers, proxy, ctx, content_length);
+    if proxy.pass_trailers && proxy.http_11 {
+        outgoing.headers_mut().insert(
+            header::TE,
+            hyper::header::HeaderValue::from_static("trailers"),
+        );
+    }
     if let Some(trace_ctx) = attempt.propagation_context() {
         let outgoing_headers = outgoing.headers_mut();
         for (name, value) in [
@@ -285,7 +291,15 @@ pub(super) async fn finish_response(
         }
         _ => buffer_response(body, &proxy.buffers),
     };
+    let body = if proxy.pass_trailers {
+        body
+    } else {
+        DropTrailers { inner: body }.boxed()
+    };
     let mut out = Response::new(body);
+    if proxy.pass_trailers {
+        out.extensions_mut().insert(PassUpstreamTrailers);
+    }
     *out.status_mut() = status;
     *out.headers_mut() = headers;
     if let Some(cookie) = sticky {
@@ -1044,7 +1058,18 @@ pub(super) async fn finish_slice(
         }
         .boxed()
     };
+    let response_body = if proxy.pass_trailers {
+        response_body
+    } else {
+        DropTrailers {
+            inner: response_body,
+        }
+        .boxed()
+    };
     let mut out = Response::new(response_body);
+    if proxy.pass_trailers {
+        out.extensions_mut().insert(PassUpstreamTrailers);
+    }
     *out.status_mut() = StatusCode::OK;
     *out.headers_mut() = headers;
     out
@@ -1172,6 +1197,16 @@ impl Body for SliceBody {
             }
             match Pin::new(&mut this.current).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => {
+                    let last = this
+                        .cont
+                        .as_ref()
+                        .is_none_or(|cont| cont.next >= cont.total || cont.slice == 0);
+                    if last {
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                    continue;
+                }
                 Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
                 Poll::Ready(None) => {
                     let Some(cont) = this.cont.clone() else {
@@ -1481,5 +1516,38 @@ impl Drop for IgnoreAbortBody {
                 }
             })),
         );
+    }
+}
+
+/// Маркер: `proxy_pass_trailers on`, клиенту можно отдать трейлеры апстрима.
+#[derive(Clone, Copy)]
+pub(crate) struct PassUpstreamTrailers;
+
+struct DropTrailers {
+    inner: RespBody,
+}
+
+impl Body for DropTrailers {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        loop {
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
     }
 }

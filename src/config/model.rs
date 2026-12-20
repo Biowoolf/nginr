@@ -272,6 +272,8 @@ pub struct Reply {
     pub limit_rate: u64,
     pub limit_rate_after: u64,
     pub headers: Vec<AddHeader>,
+    /// `add_trailer`: поля в конце тела, не в заголовках ответа.
+    pub trailers: Vec<AddHeader>,
     pub keepalive_timeout: Duration,
     pub keepalive_requests: u32,
     /// 0 — нарезка выключена. Иначе размер куска для `slice`.
@@ -299,6 +301,7 @@ impl Default for Reply {
             limit_rate: 0,
             limit_rate_after: 0,
             headers: Vec::new(),
+            trailers: Vec::new(),
             keepalive_timeout: Duration::from_secs(75),
             keepalive_requests: 1000,
             slice: 0,

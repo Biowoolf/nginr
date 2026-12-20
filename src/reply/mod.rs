@@ -10,6 +10,7 @@ mod headers;
 mod ranges;
 mod rate;
 mod ssi;
+mod trailers;
 mod util;
 
 #[cfg(test)]
@@ -32,10 +33,12 @@ use self::body::edit_body;
 use self::gzip::{maybe_gunzip, maybe_gzip};
 use self::headers::{apply_add_headers, apply_expires};
 use self::rate::Rated;
+use self::trailers::apply_add_trailers;
 
 pub(crate) use self::gzip::{accepts_gzip, add_vary};
 pub(crate) use self::headers::{http_date, parse_http_date};
 pub(crate) use self::ranges::{classify_range, Ranges};
+pub(crate) use self::trailers::attach_trailer_map;
 
 pub(crate) struct OutMeta<'a> {
     pub method: &'a Method,
@@ -60,5 +63,5 @@ pub(crate) async fn polish(
         let body = Rated::new(body, reply.limit_rate, reply.limit_rate_after).boxed();
         response = Response::from_parts(parts, body);
     }
-    response
+    apply_add_trailers(response, meta.method, &reply.trailers)
 }

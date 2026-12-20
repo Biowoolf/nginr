@@ -16,6 +16,7 @@ pub(crate) use cache::{
     CacheLockWait, CacheStats, CacheStatus, CachedHit,
 };
 pub use cache::{CacheTime, CacheZone};
+pub(crate) use protocol::PassUpstreamTrailers;
 pub use rewrite::{
     CookieFlagsRule, CookieName, ProxyRedirect, RewriteRule, COOKIE_HTTPONLY_OFF,
     COOKIE_HTTPONLY_ON, COOKIE_SAMESITE_LAX, COOKIE_SAMESITE_NONE, COOKIE_SAMESITE_OFF,
@@ -93,6 +94,8 @@ pub struct Proxy {
     pub pass_request_headers: bool,
     /// `proxy_pass_request_body` (по умолчанию on).
     pub pass_request_body: bool,
+    /// `proxy_pass_trailers` (по умолчанию off): трейлеры апстрима уходят клиенту.
+    pub pass_trailers: bool,
     /// Битовая маска `proxy_ignore_headers` (`IGNORE_*`).
     pub ignore_headers: u32,
     /// `proxy_redirect`: пусто — не переписывать (явный `off`).

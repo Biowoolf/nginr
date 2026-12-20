@@ -913,6 +913,201 @@ async fn add_header_replaces_inherits_and_respects_always() {
     live.stop().await;
 }
 
+async fn raw_until_close(addr: SocketAddr, request: &[u8]) -> Vec<u8> {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(request).await.unwrap();
+    let mut raw = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut raw))
+        .await
+        .unwrap()
+        .unwrap();
+    raw
+}
+
+#[tokio::test]
+async fn add_trailer_is_sent_after_the_chunked_body() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "HOME").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; location / {{ add_trailer X-End from-loc; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let ok = raw_until_close(
+        live.addr,
+        b"GET / HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let ok_text = String::from_utf8_lossy(&ok).to_ascii_lowercase();
+    assert!(ok_text.contains("200"), "{ok_text}");
+    assert!(ok_text.contains("transfer-encoding: chunked"), "{ok_text}");
+    assert!(!ok_text.contains("content-length:"), "{ok_text}");
+    assert!(ok_text.contains("x-end: from-loc"), "{ok_text}");
+    let missing = raw_until_close(
+        live.addr,
+        b"GET /missing HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let missing_text = String::from_utf8_lossy(&missing).to_ascii_lowercase();
+    assert!(missing_text.contains("404"), "{missing_text}");
+    assert!(!missing_text.contains("x-end:"), "{missing_text}");
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_pass_trailers_off_drops_upstream_trailers_and_on_keeps_them() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Up\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\nX-Up: from-up\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+    let off = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; location / {{ proxy_pass http://127.0.0.1:{port}; proxy_http_version 1.1; }} }} }}"
+    ))
+    .await;
+    let dropped = raw_until_close(
+        off.addr,
+        b"GET / HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let dropped_text = String::from_utf8_lossy(&dropped).to_ascii_lowercase();
+    assert!(dropped_text.contains("200"), "{dropped_text}");
+    assert!(dropped_text.contains("body"), "{dropped_text}");
+    assert!(!dropped_text.contains("x-up:"), "{dropped_text}");
+    off.stop().await;
+
+    let on = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; location / {{ proxy_pass http://127.0.0.1:{port}; proxy_http_version 1.1; proxy_pass_trailers on; }} }} }}"
+    ))
+    .await;
+    let kept = raw_until_close(
+        on.addr,
+        b"GET / HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let kept_text = String::from_utf8_lossy(&kept).to_ascii_lowercase();
+    assert!(kept_text.contains("200"), "{kept_text}");
+    assert!(kept_text.contains("x-up: from-up"), "{kept_text}");
+    on.stop().await;
+}
+
+#[tokio::test]
+async fn add_trailer_survives_limit_rate_and_add_after_body() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("tail.html"), "TAIL").unwrap();
+    std::fs::create_dir(root.path().join("rate")).unwrap();
+    std::fs::write(root.path().join("rate").join("index.html"), "HOME").unwrap();
+    std::fs::create_dir(root.path().join("add")).unwrap();
+    std::fs::write(root.path().join("add").join("index.html"), "HOME").unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; location /rate/ {{ add_trailer X-End from-loc; limit_rate 1m; }} location /add/ {{ add_trailer X-End from-loc; add_after_body /tail.html; }} }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let rate = raw_until_close(
+        live.addr,
+        b"GET /rate/ HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let rate_text = String::from_utf8_lossy(&rate).to_ascii_lowercase();
+    assert!(rate_text.contains("x-end: from-loc"), "{rate_text}");
+    let added = raw_until_close(
+        live.addr,
+        b"GET /add/ HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let added_text = String::from_utf8_lossy(&added).to_ascii_lowercase();
+    assert!(
+        added_text.contains("hometail") || added_text.contains("home"),
+        "{added_text}"
+    );
+    assert!(added_text.contains("x-end: from-loc"), "{added_text}");
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn proxy_slice_and_limit_rate_follow_proxy_pass_trailers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("range:") {
+                    let start = req
+                        .split("range: bytes=")
+                        .nth(1)
+                        .and_then(|rest| rest.split('-').next())
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let body = b"body";
+                    let end = (start + 2).min(body.len());
+                    let slice = &body[start..end];
+                    let last = end.saturating_sub(1);
+                    let mut response = format!(
+                        "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nTrailer: X-Up\r\nContent-Range: bytes {start}-{last}/4\r\nConnection: close\r\n\r\n{:x}\r\n",
+                        slice.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(slice);
+                    response.extend_from_slice(b"\r\n0\r\nX-Up: from-up\r\n\r\n");
+                    let _ = socket.write_all(&response).await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Up\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\nX-Up: from-up\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+    let off = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; location / {{ slice 16; proxy_pass http://127.0.0.1:{port}; proxy_http_version 1.1; }} }} }}"
+    ))
+    .await;
+    let dropped = raw_until_close(
+        off.addr,
+        b"GET / HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let dropped_text = String::from_utf8_lossy(&dropped).to_ascii_lowercase();
+    assert!(dropped_text.contains("body"), "{dropped_text}");
+    assert!(!dropped_text.contains("x-up:"), "{dropped_text}");
+    off.stop().await;
+
+    let on = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; location / {{ slice 2; limit_rate 1m; proxy_pass http://127.0.0.1:{port}; proxy_http_version 1.1; proxy_pass_trailers on; }} }} }}"
+    ))
+    .await;
+    let kept = raw_until_close(
+        on.addr,
+        b"GET / HTTP/1.1\r\nHost: t\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let kept_text = String::from_utf8_lossy(&kept).to_ascii_lowercase();
+    assert!(kept_text.contains("x-up: from-up"), "{kept_text}");
+    on.stop().await;
+}
+
 #[tokio::test]
 async fn add_header_inherit_merge_order_and_duplicates_on_h1_and_h2() {
     let root = tempfile::tempdir().unwrap();

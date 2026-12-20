@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::body::{Body, Frame};
+use hyper::HeaderMap;
 use tokio::time::{sleep, Sleep};
 
 use crate::http::RespBody;
@@ -19,6 +20,7 @@ pub(super) struct Rated {
     held: Option<Bytes>,
     sleep: Option<Pin<Box<Sleep>>>,
     done: bool,
+    trailers: Option<HeaderMap>,
 }
 
 impl Rated {
@@ -31,6 +33,7 @@ impl Rated {
             held: None,
             sleep: None,
             done: false,
+            trailers: None,
         }
     }
 
@@ -79,11 +82,19 @@ impl Body for Rated {
                 Poll::Ready(None) => this.done = true,
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
                     Ok(data) => this.pending = data,
-                    Err(_) => this.done = true,
+                    Err(frame) => {
+                        this.done = true;
+                        if let Ok(map) = frame.into_trailers() {
+                            this.trailers = Some(map);
+                        }
+                    }
                 },
             }
         }
         if this.pending.is_empty() {
+            if let Some(map) = this.trailers.take() {
+                return Poll::Ready(Some(Ok(Frame::trailers(map))));
+            }
             return Poll::Ready(None);
         }
         let size = RATE_CHUNK.min(this.pending.len());

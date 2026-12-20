@@ -17,7 +17,8 @@
 - `gzip` по умолчанию выключен. Короче `gzip_min_length` ответ не сжимается.
 - Диапазон вне файла — 416. Один подходящий — 206 и только эти байты. Несколько диапазонов сверх `max_ranges` дают весь файл, без `multipart/byteranges`.
 - `add_header` без always на успехе/редиректе; CR/LF после подстановки не ставят заголовок. P2-02a `add_header_inherit on|off|merge` default on, scalar inherited/overridden; merge OWN-level headers first then parent effective (nginx source); off drops parent even child none; explicit on child none inherits; local replace no longer accepted; duplicate/invalid/context errors; add_trailer_inherit not added.
-- `limit_rate` делает паузу между кусками. Медленный клиент обрывается по `send_timeout`.
+- `limit_rate` делает паузу между кусками. Медленный клиент обрывается по `send_timeout`. Кадр трейлеров после тела сохраняется.
+- `add_trailer имя значение [always]` дописывает поле после тела. `add_trailer_inherit on|off|merge` по умолчанию `on`, свой уровень раньше унаследованного. Без `always` действуют те же статусы, что у `add_header`. HEAD, 204 и 304 поле не получают. `add_before_body` и `add_after_body` кадр трейлеров не отбрасывают.
 
 HTTP-CORE-01: new `HttpCore` in `Reply` inherits http→server→location with defaults/validation/duplicate-errors. `server_tokens on|off|build` default on on every response incl errors/HEAD/304/proxy/H1-H3 (off nginr; build compile-time commit else (build)); `etag` static nginx `<mtime hex>-<size hex>`+Last-Modified, INM strong/weak/list/* →304 without body/CT/CL/encoding, etag off ignores INM even * (IMS still works), static incl gzip_static not proxy/app not_modified; `if_modified_since off|exact|before` default exact; absolute_redirect/port_in_redirect/server_name_in_redirect finalizer; etag/IMS order with HEAD/Range/gzip weak/H1-H2.
 

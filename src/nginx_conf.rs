@@ -4399,6 +4399,8 @@ struct ProxyDraft {
     pass_request_headers_local: bool,
     pass_request_body: Option<bool>,
     pass_request_body_local: bool,
+    pass_trailers: Option<bool>,
+    pass_trailers_local: bool,
     /// `proxy_ignore_headers`: битовая маска; на уровне накапливается, первый
     /// `proxy_ignore_headers` уровня заменяет унаследованную маску.
     ignore_headers: u32,
@@ -4587,6 +4589,8 @@ fn fresh_draft() -> ProxyDraft {
         pass_request_headers_local: false,
         pass_request_body: None,
         pass_request_body_local: false,
+        pass_trailers: None,
+        pass_trailers_local: false,
         ignore_headers: 0,
         ignore_headers_local: false,
         redirects: None,
@@ -4702,6 +4706,7 @@ fn child_draft(parent: &ProxyDraft) -> ProxyDraft {
     draft.set_body_local = false;
     draft.pass_request_headers_local = false;
     draft.pass_request_body_local = false;
+    draft.pass_trailers_local = false;
     draft.ignore_headers_local = false;
     draft.intercept_errors_local = false;
     draft.ignore_client_abort_local = false;
@@ -4768,6 +4773,7 @@ fn is_proxy_directive(name: &str) -> bool {
             | "proxy_set_body"
             | "proxy_pass_request_headers"
             | "proxy_pass_request_body"
+            | "proxy_pass_trailers"
             | "proxy_redirect"
             | "proxy_cookie_domain"
             | "proxy_cookie_path"
@@ -5115,6 +5121,13 @@ fn apply_proxy(
         }
         "proxy_send_timeout" => {
             draft.send = Some(proxy_time("proxy_send_timeout", args, placed)?);
+        }
+        "proxy_pass_trailers" => {
+            if draft.pass_trailers_local {
+                return Err(placed.invalid("proxy_pass_trailers: директива уже задана"));
+            }
+            draft.pass_trailers = Some(on_off(args, placed, name)?);
+            draft.pass_trailers_local = true;
         }
         "proxy_http_version" => {
             let value = one_string(args, placed)?;
@@ -7860,6 +7873,7 @@ fn build_proxy(
         set_body: draft.set_body.clone(),
         pass_request_headers: draft.pass_request_headers.unwrap_or(true),
         pass_request_body: draft.pass_request_body.unwrap_or(true),
+        pass_trailers: draft.pass_trailers.unwrap_or(false),
         ignore_headers: draft.ignore_headers,
         redirects,
         cookie_domains: draft.cookie_domains.clone().unwrap_or_default(),
@@ -10379,6 +10393,10 @@ struct ReplyDraft {
     own_headers: Vec<AddHeader>,
     headers_inherit: HeaderInherit,
     headers_inherit_local: bool,
+    trailers: Vec<AddHeader>,
+    own_trailers: Vec<AddHeader>,
+    trailers_inherit: HeaderInherit,
+    trailers_inherit_local: bool,
     keepalive_timeout: Option<Duration>,
     keepalive_requests: Option<u32>,
     slice: Option<u64>,
@@ -10433,6 +10451,10 @@ fn fresh_reply() -> ReplyDraft {
         own_headers: Vec::new(),
         headers_inherit: HeaderInherit::On,
         headers_inherit_local: false,
+        trailers: Vec::new(),
+        own_trailers: Vec::new(),
+        trailers_inherit: HeaderInherit::On,
+        trailers_inherit_local: false,
         keepalive_timeout: None,
         keepalive_requests: None,
         slice: None,
@@ -10463,11 +10485,31 @@ fn effective_headers(draft: &ReplyDraft) -> Vec<AddHeader> {
     }
 }
 
+fn effective_trailers(draft: &ReplyDraft) -> Vec<AddHeader> {
+    if draft.own_trailers.is_empty() {
+        if draft.trailers_inherit == HeaderInherit::Off {
+            return Vec::new();
+        }
+        return draft.trailers.clone();
+    }
+    match draft.trailers_inherit {
+        HeaderInherit::Merge => {
+            let mut all = draft.own_trailers.clone();
+            all.extend(draft.trailers.iter().cloned());
+            all
+        }
+        HeaderInherit::On | HeaderInherit::Off => draft.own_trailers.clone(),
+    }
+}
+
 fn child_reply(parent: &ReplyDraft) -> ReplyDraft {
     let mut child = parent.clone();
     child.headers = effective_headers(parent);
     child.own_headers.clear();
     child.headers_inherit_local = false;
+    child.trailers = effective_trailers(parent);
+    child.own_trailers.clear();
+    child.trailers_inherit_local = false;
     child.access_log_own = false;
     child.error_log_own = false;
     child.gunzip_local = false;
@@ -10542,6 +10584,7 @@ fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
         limit_rate: draft.limit_rate.unwrap_or(0),
         limit_rate_after: draft.limit_rate_after.unwrap_or(0),
         headers: effective_headers(draft),
+        trailers: effective_trailers(draft),
         keepalive_timeout: draft
             .keepalive_timeout
             .unwrap_or_else(|| Duration::from_secs(75)),
@@ -10583,6 +10626,8 @@ fn is_reply_directive(name: &str) -> bool {
             | "limit_rate_after"
             | "add_header"
             | "add_header_inherit"
+            | "add_trailer"
+            | "add_trailer_inherit"
             | "keepalive_timeout"
             | "keepalive_requests"
             | "slice"
@@ -10887,6 +10932,22 @@ fn apply_reply(
             };
             draft.headers_inherit_local = true;
         }
+        "add_trailer" => draft
+            .own_trailers
+            .push(parse_add_trailer(args, placed, known)?),
+        "add_trailer_inherit" => {
+            if draft.trailers_inherit_local {
+                return Err(placed.invalid("add_trailer_inherit повторяется"));
+            }
+            let value = one_string(args, placed)?;
+            draft.trailers_inherit = match value.as_str() {
+                "on" => HeaderInherit::On,
+                "off" => HeaderInherit::Off,
+                "merge" => HeaderInherit::Merge,
+                _ => return Err(placed.invalid("add_trailer_inherit: on, off или merge")),
+            };
+            draft.trailers_inherit_local = true;
+        }
         "keepalive_timeout" => {
             if args.len() != 1 {
                 return Err(placed.invalid("keepalive_timeout: одно значение"));
@@ -11157,24 +11218,41 @@ fn parse_add_header(
     placed: &Placed,
     known: &HashSet<String>,
 ) -> Result<AddHeader, ConfigError> {
+    parse_add_field("add_header", args, placed, known)
+}
+
+fn parse_add_trailer(
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<AddHeader, ConfigError> {
+    parse_add_field("add_trailer", args, placed, known)
+}
+
+fn parse_add_field(
+    kind: &str,
+    args: &[String],
+    placed: &Placed,
+    known: &HashSet<String>,
+) -> Result<AddHeader, ConfigError> {
     let always = match args {
         [_, _] => false,
         [_, _, flag] if flag == "always" => true,
-        _ => return Err(placed.invalid("add_header: имя и значение")),
+        _ => return Err(placed.invalid(format!("{kind}: имя и значение"))),
     };
     let name = &args[0];
     let value = &args[1];
     if name.contains('$') {
-        return Err(placed.invalid("add_header: ещё не принимается"));
+        return Err(placed.invalid(format!("{kind}: ещё не принимается")));
     }
     if name.bytes().any(bad_header_byte) || value.bytes().any(bad_header_byte) {
-        return Err(placed.invalid("add_header: перевод строки"));
+        return Err(placed.invalid(format!("{kind}: перевод строки")));
     }
     if !header_token(name) {
-        return Err(placed.invalid("add_header: имя"));
+        return Err(placed.invalid(format!("{kind}: имя")));
     }
     let value = vars::parse_template(value, false, known)
-        .map_err(|err| placed.invalid(format!("add_header: {err}")))?;
+        .map_err(|err| placed.invalid(format!("{kind}: {err}")))?;
     Ok(AddHeader {
         name: name.clone(),
         value,
@@ -14589,6 +14667,7 @@ fn known_directive(name: &str) -> bool {
             | "proxy_read_timeout"
             | "proxy_send_timeout"
             | "proxy_http_version"
+            | "proxy_pass_trailers"
             | "proxy_next_upstream"
             | "proxy_cache_path"
             | "hash"
@@ -17583,6 +17662,57 @@ mod tests {
         assert_eq!(named("/off-own/"), vec![pair("X-Loc", "loc")]);
         assert_eq!(named("/on/"), vec![pair("X-Loc", "loc")]);
         assert_eq!(named("/on-none/"), vec![pair("X-Srv", "srv")]);
+    }
+
+    #[test]
+    fn add_trailer_and_proxy_pass_trailers_are_accepted() {
+        let config = text_config(
+            r#"
+            events {}
+            http {
+                add_trailer X-Http http;
+                server {
+                    listen 127.0.0.1:9;
+                    root t;
+                    add_trailer X-Srv srv;
+                    location /own/ { add_trailer X-Loc loc always; }
+                    location /merge/ {
+                        add_trailer_inherit merge;
+                        add_trailer X-Loc loc;
+                    }
+                    location /proxy/ {
+                        proxy_pass http://127.0.0.1:9;
+                        proxy_pass_trailers on;
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let site = &config.sites[0];
+        let named = |path: &str| {
+            site.locations
+                .iter()
+                .find(|location| {
+                    matches!(&location.kind, super::super::LocationKind::Prefix { path: item, .. } if item == path)
+                })
+                .unwrap()
+        };
+        assert_eq!(named("/own/").reply.trailers[0].name, "X-Loc");
+        assert!(named("/own/").reply.trailers[0].always);
+        let merged: Vec<_> = named("/merge/")
+            .reply
+            .trailers
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(merged, ["X-Loc", "X-Srv"]);
+        assert!(named("/proxy/").proxy.as_ref().unwrap().pass_trailers);
+        let err = text_config(
+            "events {} http { server { listen 127.0.0.1:9; root t; add_trailer \"Bad Name\" x; } }",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("add_trailer"), "{err}");
     }
 
     #[test]

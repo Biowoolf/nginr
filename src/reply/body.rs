@@ -316,6 +316,7 @@ fn glue(response: Response<RespBody>, prefix: Vec<u8>, suffix: Vec<u8>) -> Respo
         suffix: Bytes::from(suffix),
         inner,
         phase: GluePhase::Prefix,
+        trailers: None,
     }
     .boxed();
     Response::from_parts(parts, body)
@@ -409,6 +410,7 @@ struct Glue {
     suffix: Bytes,
     inner: RespBody,
     phase: GluePhase,
+    trailers: Option<HeaderMap>,
 }
 
 impl Body for Glue {
@@ -438,16 +440,23 @@ impl Body for Glue {
                     Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
                         Ok(data) if data.is_empty() => continue,
                         Ok(data) => return Poll::Ready(Some(Ok(Frame::data(data)))),
-                        Err(_) => continue,
+                        Err(frame) => {
+                            if let Ok(map) = frame.into_trailers() {
+                                this.trailers = Some(map);
+                            }
+                            this.phase = GluePhase::Suffix;
+                        }
                     },
                 },
                 GluePhase::Suffix => {
                     if this.suffix.is_empty() {
                         this.phase = GluePhase::Done;
+                        if let Some(map) = this.trailers.take() {
+                            return Poll::Ready(Some(Ok(Frame::trailers(map))));
+                        }
                         return Poll::Ready(None);
                     }
                     let data = std::mem::take(&mut this.suffix);
-                    this.phase = GluePhase::Done;
                     return Poll::Ready(Some(Ok(Frame::data(data))));
                 }
                 GluePhase::Done => return Poll::Ready(None),

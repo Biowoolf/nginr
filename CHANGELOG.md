@@ -33,6 +33,8 @@
 
 ### Added
 
+- `add_trailer имя значение [always]` и `add_trailer_inherit on|off|merge` принимаются в `http`, `server` и `location`. По умолчанию наследование `on`, порядок merge как у `add_header_inherit`: сначала свой уровень, затем унаследованные. Без `always` трейлер ставится на тех же статусах, что и `add_header`. HEAD, 204 и 304 трейлер не получают. HTTP/1.1 отдаёт трейлер только при chunked и без `Content-Length`, и только если клиент прислал `TE: trailers`. `chunked_transfer_encoding off` трейлеры HTTP/1.1 не отправляет.
+- `proxy_pass_trailers on|off` по умолчанию `off`. При `off` трейлеры апстрима клиенту не уходят. При `on` они сохраняются, на HTTP/1.1 к апстриму уходит `TE: trailers`, а ответ HTTP/1.1 собирается, чтобы объявить имена в `Trailer`.
 - `CONNECT` по HTTP/3 на location с `proxy_pass` открывает туннель к настроенному апстриму. Тело до ответа 200 не собирается. После 200 байты идут в обе стороны, пока сторона не закроется или не истечёт `proxy_send_timeout` либо `proxy_read_timeout`. Успешный ответ 200 не ставит `Content-Length`. Берётся первый живой адрес, повтора нет, хост из строки запроса адрес не выбирает. Нет адреса, ошибка bind или соединения — 502, таймаут соединения — 504. `CONNECT` на `grpc_pass` и pass приложений остаётся 405.
 - `grpc_pass` по HTTP/3 передаёт уже собранное тело на апстрим HTTP/2. Трейлер `grpc-status` уходит клиенту HTTP/3.
 - `fastcgi_pass`, `scgi_pass`, `uwsgi_pass` и `memcached_pass` по HTTP/3 передают уже собранное тело. `*_request_buffering off` на HTTP/3 не стримит.

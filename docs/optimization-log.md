@@ -1618,6 +1618,10 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 
 - `CONNECT` на location с `proxy_pass` по HTTP/3 открывает туннель к настроенному апстриму. Тело до 200 не собирается. После 200 байты идут в обе стороны до закрытия или `proxy_send_timeout` / `proxy_read_timeout`. Успешный 200 не ставит `Content-Length`. Первый живой адрес, без повтора. Ревью приняло контракт после таймаутов QUIC и снятия `Content-Length`. Тест `http3_connect_tunnels_to_the_configured_upstream` прошёл. Windows serial: 1690 lib. Linux `scripts/test-linux.ps1`: 1697 lib. `add_trailer*` остаются открытыми.
 
+## Итерация — 2026-12-20: P2-01 add_trailer и proxy_pass_trailers
+
+- `add_trailer`, `add_trailer_inherit` и `proxy_pass_trailers` принимаются. HTTP/1.1 пишет трейлер после chunked-тела, если клиент прислал `TE: trailers` и имя стоит в `Trailer`. Первое ревью отклонило срез: `slice` не применял политику трейлеров, `limit_rate` и дописка тела кадр трейлеров отбрасывали. Второе ревью отклонило сборку ответа в 502 сверх `max_response_body_bytes` и трейлер промежуточного среза. После исправлений ревью приняло контракт. Windows serial: 1695 lib. Linux `scripts/test-linux.ps1`: 1702 lib.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.
