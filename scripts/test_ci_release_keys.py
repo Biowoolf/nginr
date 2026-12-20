@@ -160,6 +160,91 @@ class CiReleaseKeyTests(unittest.TestCase):
         self.assertIn("NGINR_GPG_PASSPHRASE is required", loaded.stderr)
         self.assertNotIn(self.private_armor, loaded.stderr)
 
+    def test_load_accepts_visible_passphrase_when_key_was_created_with_cr(self) -> None:
+        gnupg = self.tmp / "cr-gnupg"
+        gnupg.mkdir()
+        os.chmod(gnupg, 0o700)
+        batch = self.tmp / "cr-batch"
+        batch.write_text(
+            "\n".join(
+                [
+                    "Key-Type: RSA",
+                    "Key-Length: 2048",
+                    "Key-Usage: sign",
+                    "Name-Real: nginr cr test",
+                    "Name-Email: cr@example.invalid",
+                    "Expire-Date: 0",
+                    "%commit",
+                    "",
+                ]
+            ),
+            encoding="ascii",
+        )
+        pass_file = self.tmp / "cr-passphrase.txt"
+        pass_file.write_bytes(self.passphrase.encode("ascii") + b"\r\n")
+        generated = _run(
+            [
+                "gpg",
+                "--homedir",
+                str(gnupg),
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase-file",
+                str(pass_file),
+                "--generate-key",
+                str(batch),
+            ],
+            {},
+        )
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        exported = _run(
+            [
+                "gpg",
+                "--homedir",
+                str(gnupg),
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase-file",
+                str(pass_file),
+                "--armor",
+                "--export-secret-keys",
+            ],
+            {},
+        )
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        probe = self.tmp / "cr-probe"
+        probe.write_text("probe\n", encoding="ascii")
+        clean_unlock = _run(
+            [
+                "gpg",
+                "--homedir",
+                str(gnupg),
+                "--batch",
+                "--yes",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                self.passphrase,
+                "--detach-sign",
+                "--output",
+                str(self.tmp / "cr-probe.clean.sig"),
+                str(probe),
+            ],
+            {},
+        )
+        self.assertNotEqual(clean_unlock.returncode, 0)
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": exported.stdout,
+                "NGINR_GPG_PASSPHRASE": self.passphrase,
+            }
+        )
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        self.assertNotIn(self.passphrase, loaded.stdout)
+        self.assertNotIn(self.passphrase, loaded.stderr)
+
     def test_load_rejects_wrong_passphrase(self) -> None:
         loaded = self._load(
             {

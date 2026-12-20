@@ -72,6 +72,21 @@ materialize_secret() {
     rm -f "$_src"
 }
 
+unlock_imported_key_with() {
+    _dir=$1
+    _home=$2
+    _pass=$3
+    gpgconf --homedir "$_home" --kill gpg-agent >/dev/null 2>&1 || true
+    gpg --homedir "$_home" --batch --yes --pinentry-mode loopback \
+        --passphrase-file "$_pass" --detach-sign \
+        --output "$_dir/passphrase-probe.sig" "$_dir/passphrase-probe" \
+        >/dev/null 2>"$_dir/passphrase-probe.err"
+}
+
+unlock_imported_key() {
+    unlock_imported_key_with "$1" "$2" "$1/gpg-passphrase"
+}
+
 # GitLab may store the passphrase as a Variable or as a File path.
 resolve_passphrase() {
     _val=${NGINR_GPG_PASSPHRASE:-}
@@ -118,15 +133,21 @@ load_keys() {
         --passphrase-file "$keydir/gpg-passphrase" \
         --import "$keydir/gpg-private.asc" >/dev/null
     printf 'nginr-passphrase-probe\n' > "$keydir/passphrase-probe"
-    if ! gpg --homedir "$gnupg" --batch --yes --pinentry-mode loopback \
-        --passphrase-file "$keydir/gpg-passphrase" --detach-sign \
-        --output "$keydir/passphrase-probe.sig" "$keydir/passphrase-probe" \
-        >/dev/null 2>"$keydir/passphrase-probe.err"
-    then
-        die "NGINR_GPG_PASSPHRASE does not unlock the imported GPG key"
+    if ! unlock_imported_key "$keydir" "$gnupg"; then
+        # A Windows CRLF passphrase file can make GnuPG keep the CR as part
+        # of the secret. GitLab Masked variables cannot store that CR.
+        cat "$keydir/gpg-passphrase" > "$keydir/gpg-passphrase.cr"
+        printf '\r' >> "$keydir/gpg-passphrase.cr"
+        chmod 600 "$keydir/gpg-passphrase.cr"
+        if unlock_imported_key_with "$keydir" "$gnupg" "$keydir/gpg-passphrase.cr"; then
+            mv "$keydir/gpg-passphrase.cr" "$keydir/gpg-passphrase"
+        else
+            rm -f "$keydir/gpg-passphrase.cr"
+            die "NGINR_GPG_PASSPHRASE does not unlock the imported GPG key"
+        fi
     fi
     rm -f "$keydir/passphrase-probe" "$keydir/passphrase-probe.sig" \
-        "$keydir/passphrase-probe.err"
+        "$keydir/passphrase-probe.err" "$keydir/gpg-passphrase.cr"
 
     printf 'export GNUPGHOME=%s\n' "$gnupg"
     printf 'export NGINR_COSIGN_KEY_REF=%s\n' "$keydir/cosign.key"
