@@ -1352,10 +1352,17 @@ where
     stream.send_response(out).await.map_err(|_| ())?;
     while let Some(next) = body.frame().await {
         let frame = next.map_err(|_| ())?;
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        stream.send_data(data).await.map_err(|_| ())?;
+        if frame.is_data() {
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            stream.send_data(data).await.map_err(|_| ())?;
+        } else if frame.is_trailers() {
+            let Ok(trailers) = frame.into_trailers() else {
+                continue;
+            };
+            stream.send_trailers(trailers).await.map_err(|_| ())?;
+        }
     }
     stream.finish().await.map_err(|_| ())?;
     // Только успешный FIN превращает H3-ответ в complete; ошибки send_*/finish
@@ -3166,7 +3173,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             return finish(response, reply, true, guard, &req);
         }
         if let Some(grpc) = &location.grpc {
-            if files_only {
+            if files_only && version != Version::HTTP_3 {
                 return finish(
                     text_response(StatusCode::NOT_IMPLEMENTED),
                     reply,
@@ -3175,23 +3182,9 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     &req,
                 );
             }
-            let Some(request) = carried.take() else {
-                return finish(
-                    text_response(StatusCode::NOT_IMPLEMENTED),
-                    reply,
-                    false,
-                    guard,
-                    &req,
-                );
-            };
-            if request.method() == Method::CONNECT {
+            if ask.method == Method::CONNECT {
                 return finish(method_not_allowed(), reply, true, guard, &req);
             }
-            let http2 = request.version() == Version::HTTP_2;
-            let request = match retarget(request, &target_uri, &req.args) {
-                Ok(request) => request,
-                Err(response) => return finish(response, reply, true, guard, &req),
-            };
             // `grpc_set_header`/`grpc_ssl_name` с переменными раскрываются
             // после access-фазы, как и proxy_set_header у HTTP-прокси.
             let resolved_grpc;
@@ -3211,16 +3204,51 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     )
                 }
             };
-            let response = crate::grpc::forward(
-                request,
-                grpc,
-                crate::grpc::Ctx {
-                    peer: SocketAddr::new(client, client_port),
-                    max_body,
-                    http2,
-                },
-            )
-            .await;
+            let response = if version == Version::HTTP_3 {
+                let path_and_query = if req.args.is_empty() {
+                    target_uri.clone()
+                } else {
+                    format!("{target_uri}?{}", req.args)
+                };
+                crate::grpc::forward_buffered(
+                    ask.method.clone(),
+                    &path_and_query,
+                    ask.headers.clone(),
+                    h3_body.clone(),
+                    grpc,
+                    crate::grpc::Ctx {
+                        peer: SocketAddr::new(client, client_port),
+                        max_body,
+                        http2: true,
+                    },
+                )
+                .await
+            } else {
+                let Some(request) = carried.take() else {
+                    return finish(
+                        text_response(StatusCode::NOT_IMPLEMENTED),
+                        reply,
+                        false,
+                        guard,
+                        &req,
+                    );
+                };
+                let http2 = request.version() == Version::HTTP_2;
+                let request = match retarget(request, &target_uri, &req.args) {
+                    Ok(request) => request,
+                    Err(response) => return finish(response, reply, true, guard, &req),
+                };
+                crate::grpc::forward(
+                    request,
+                    grpc,
+                    crate::grpc::Ctx {
+                        peer: SocketAddr::new(client, client_port),
+                        max_body,
+                        http2,
+                    },
+                )
+                .await
+            };
             // GRPC-01: как proxy_intercept_errors/fastcgi_intercept_errors —
             // только при enable+совпадении error_page для HTTP-статуса >=300;
             // исходный gRPC-ответ (заголовки/тело/трейлеры) отбрасывается.
@@ -3248,7 +3276,7 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
             return finish(response, reply, true, guard, &req);
         }
         if let Some(app) = &location.app {
-            if files_only {
+            if files_only && version != Version::HTTP_3 {
                 return finish(
                     text_response(StatusCode::NOT_IMPLEMENTED),
                     reply,
@@ -3257,20 +3285,31 @@ async fn route(ask: &Ask, carried: &mut Option<Request<Incoming>>, scope: Scope<
                     &req,
                 );
             }
-            let Some(request) = carried.take() else {
-                return finish(
-                    text_response(StatusCode::NOT_IMPLEMENTED),
-                    reply,
-                    false,
-                    guard,
-                    &req,
-                );
-            };
-            if request.method() == Method::CONNECT {
+            if ask.method == Method::CONNECT {
                 return finish(method_not_allowed(), reply, false, guard, &req);
             }
-            let response =
-                crate::apps::forward(request, app, &mut req, max_body, &reply.client_body).await;
+            let response = if version == Version::HTTP_3 {
+                crate::apps::forward_buffered(
+                    ask.method.clone(),
+                    ask.headers.clone(),
+                    h3_body.clone(),
+                    app,
+                    &mut req,
+                    max_body,
+                )
+                .await
+            } else {
+                let Some(request) = carried.take() else {
+                    return finish(
+                        text_response(StatusCode::NOT_IMPLEMENTED),
+                        reply,
+                        false,
+                        guard,
+                        &req,
+                    );
+                };
+                crate::apps::forward(request, app, &mut req, max_body, &reply.client_body).await
+            };
             // FCGI-02: nginx only intercepts a FastCGI response when
             // `fastcgi_intercept_errors on` and the effective error_page map has
             // an entry for the upstream status. Without a matching entry the
@@ -15796,7 +15835,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http3_buffered_proxy_forwards_body_and_keeps_grpc_unimplemented() {
+    async fn http3_buffered_proxy_forwards_body() {
         use http_body_util::BodyExt as _;
         use std::sync::atomic::AtomicBool;
 
@@ -15861,7 +15900,6 @@ mod tests {
                     server {{
                         listen 127.0.0.1:0;
                         location / {{ proxy_pass http://127.0.0.1:{port}; }}
-                        location /grpc {{ grpc_pass grpc://127.0.0.1:{port}; }}
                     }}
                 }}
                 "#
@@ -15970,15 +16008,74 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         accept.await.unwrap();
         assert!(!accepted.load(Ordering::Relaxed));
+    }
 
-        let grpc = Request::builder()
-            .method(Method::GET)
-            .uri("/grpc")
+    #[tokio::test]
+    async fn http3_grpc_forwards_body_and_keeps_trailers() {
+        use http_body_util::BodyExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let Some(Ok((request, mut respond))) = connection.accept().await else {
+                return;
+            };
+            let (_parts, mut body) = request.into_parts();
+            let mut payload = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let Ok(chunk) = chunk else { break };
+                let _ = body.flow_control().release_capacity(chunk.len());
+                payload.extend_from_slice(&chunk);
+            }
+            *recorded.lock().unwrap() = payload;
+            let response = Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            send.send_data(Bytes::from_static(b"pong"), false).unwrap();
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", "0".parse().unwrap());
+            send.send_trailers(trailers).unwrap();
+            while connection.accept().await.is_some() {}
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        location / {{ grpc_pass grpc://127.0.0.1:{port}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let live = extra::Live::new();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/demo.Svc/Call")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header(header::CONTENT_LENGTH, "4")
             .body(())
             .unwrap();
         let (response, _) = answer_h3_inner(
-            grpc,
-            Bytes::new(),
+            request,
+            Bytes::from_static(b"ping"),
             7,
             peer,
             local,
@@ -15987,7 +16084,114 @@ mod tests {
             &live,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut data = Vec::new();
+        let mut status = None;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.unwrap();
+            if let Some(chunk) = frame.data_ref() {
+                data.extend_from_slice(chunk);
+            } else if let Some(trailers) = frame.trailers_ref() {
+                status = trailers
+                    .get("grpc-status")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+            }
+        }
+        assert_eq!(data, b"pong");
+        assert_eq!(status.as_deref(), Some("0"));
+        assert_eq!(seen.lock().unwrap().as_slice(), b"ping");
+    }
+
+    #[tokio::test]
+    async fn http3_fastcgi_forwards_buffered_body() {
+        use http_body_util::BodyExt as _;
+
+        fn fcgi_record(kind: u8, content: &[u8]) -> Vec<u8> {
+            let pad = (8 - (content.len() % 8)) % 8;
+            let mut out = vec![1, kind, 0, 1];
+            out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+            out.push(pad as u8);
+            out.push(0);
+            out.extend_from_slice(content);
+            out.resize(out.len() + pad, 0);
+            out
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if raw
+                    .windows(8)
+                    .any(|window| window == [1, 5, 0, 1, 0, 0, 0, 0])
+                {
+                    break;
+                }
+            }
+            *recorded.lock().unwrap() = raw;
+            let page =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nfast-body";
+            let mut reply = fcgi_record(6, page.as_bytes());
+            reply.extend(fcgi_record(3, &[0, 0, 0, 0, 0, 0, 0, 0]));
+            socket.write_all(&reply).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        location / {{ fastcgi_pass 127.0.0.1:{port}; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let live = extra::Live::new();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/app")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(())
+            .unwrap();
+        let (response, _) = answer_h3_inner(
+            request,
+            Bytes::from_static(b"ping"),
+            7,
+            peer,
+            local,
+            &config,
+            &config.sites,
+            &live,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"fast-body");
+        let recorded = seen.lock().unwrap().clone();
+        let dump = String::from_utf8_lossy(&recorded);
+        assert!(dump.contains("ping"), "{dump}");
     }
 
     #[tokio::test]

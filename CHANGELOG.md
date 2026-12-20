@@ -33,6 +33,9 @@
 
 ### Added
 
+- `grpc_pass` по HTTP/3 передаёт уже собранное тело на апстрим HTTP/2. Трейлер `grpc-status` уходит клиенту HTTP/3.
+- `fastcgi_pass`, `scgi_pass`, `uwsgi_pass` и `memcached_pass` по HTTP/3 передают уже собранное тело. `*_request_buffering off` на HTTP/3 не стримит. `CONNECT` по HTTP/3 пока не проксируется.
+- `zone name [size]` принимается в `upstream` блоков `http` и `stream`. Размер нужен хотя бы в одном объявлении имени. Одно имя с разным размером, повтор в одной группе, нулевой размер и `zone` вне `upstream` — ошибка. Процесс один, общей памяти воркеров нет: состояние пиров остаётся у своей группы. `resolve` по-прежнему принимается без `zone`.
 - Корневой `NOTICE` перечисляет сторонние crate из `Cargo.lock` и их SPDX-лицензии. Пакеты deb/rpm кладут его рядом с `LICENSE`.
 - GitLab CI на ветке проверяет релизные ключи и вход в Docker Hub: `release-keys-check` загружает секреты во внешний каталог, подписывает пробный файл и не печатает ключи. Шаблон release-заданий подключён к pipeline и по-прежнему ничего не публикует.
 - Корневой `LICENSE` — MIT, copyright Andrew Volkomorov. Пакеты deb/rpm указывают maintainer `Andrew Volkomorov <me@biowoolf.ru>` и лицензию MIT.
@@ -175,7 +178,7 @@
 ### Docs
 
 - Зафиксированы тихий A/B TRACE-PERF-01 JSON и protobuf 5×30 с на `grpc`, `http` и `proxy_pooled`, 30-минутные soak JSON, protobuf и protobuf с очередью 256, heap-профиль `grpc` и `malloc_trim`. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. JSON бюджет p95 остаётся открытым.
-- Операционная доска приведена к срезу 2026-12-20: уже принятые пакеты отмечены закрытыми, открытыми оставлены `zone`, HTTP/3 gRPC и трейлеры, ACME DNS-01, TRACE-PERF-01, остаток TRACE-EDGE-01, PKG-D0…D4, REF и CI-FINAL.
+- Операционная доска приведена к срезу 2026-12-20: UPSTREAM-01 закрыт приёмом `zone`, открытыми оставлены HTTP/3 `CONNECT` и трейлеры, ACME DNS-01, TRACE-PERF-01, остаток TRACE-EDGE-01, PKG-D0, PKG-D1, PKG-D2, PKG-D4, REF и CI-FINAL. Сборки Windows и macOS отложены до отдельного решения и возможности подписи.
 - Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите. (0e3112f)
 - Удалены хвостовые пробелы в записях журнала оптимизации об upstream keepalive.
 - Правило agentmemory в `.cursor/rules/agentmemory.mdc` и раздел «Память агента» в CONTRIBUTING.md: канонический слаг проекта `nginr` для всех агентов и устройств, поиск памяти перед началом работы, сохранение итогов после каждой успешной итерации, закрытие сессии в конце; секреты и данные в память не пишутся.

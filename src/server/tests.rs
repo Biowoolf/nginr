@@ -2153,6 +2153,157 @@ async fn tls_text_with_identity(
 }
 
 #[tokio::test]
+async fn http3_grpc_forwards_body_and_trailers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let Some(Ok((request, mut respond))) = connection.accept().await else {
+            return;
+        };
+        let (_parts, mut body) = request.into_parts();
+        while let Some(chunk) = body.data().await {
+            let Ok(chunk) = chunk else { break };
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        let response = hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let mut send = respond.send_response(response, false).unwrap();
+        send.send_data(bytes::Bytes::from_static(b"pong"), false)
+            .unwrap();
+        let mut trailers = hyper::HeaderMap::new();
+        trailers.insert("grpc-status", "0".parse().unwrap());
+        send.send_trailers(trailers).unwrap();
+        while connection.accept().await.is_some() {}
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; location / {{ grpc_pass grpc://127.0.0.1:{port}; }} }} }}"
+    ))
+    .await;
+
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(h3_client(issued.der.clone(), None));
+    let connection = timeout(
+        Duration::from_secs(3),
+        endpoint.connect(live.addr, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let request = hyper::Request::post("https://localhost/demo.Svc/Call")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let mut stream = timeout(Duration::from_secs(3), send.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    stream
+        .send_data(bytes::Bytes::from_static(b"ping"))
+        .await
+        .unwrap();
+    stream.finish().await.unwrap();
+    let response = timeout(Duration::from_secs(3), stream.recv_response())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body = Vec::new();
+    loop {
+        let next = timeout(Duration::from_secs(3), stream.recv_data())
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(mut chunk) = next else {
+            break;
+        };
+        use bytes::Buf;
+        while chunk.has_remaining() {
+            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+    }
+    let trailers = timeout(Duration::from_secs(3), stream.recv_trailers())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("grpc-status trailer");
+    assert_eq!(body, b"pong");
+    assert_eq!(
+        trailers
+            .get("grpc-status")
+            .and_then(|value| value.to_str().ok()),
+        Some("0")
+    );
+    live.stop().await;
+}
+
+#[tokio::test]
+async fn http3_fastcgi_forwards_buffered_body() {
+    fn fcgi_record(kind: u8, content: &[u8]) -> Vec<u8> {
+        let pad = (8 - (content.len() % 8)) % 8;
+        let mut out = vec![1, kind, 0, 1];
+        out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        out.push(pad as u8);
+        out.push(0);
+        out.extend_from_slice(content);
+        out.resize(out.len() + pad, 0);
+        out
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if raw
+                .windows(8)
+                .any(|window| window == [1, 5, 0, 1, 0, 0, 0, 0])
+            {
+                break;
+            }
+        }
+        let page =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nfast-body";
+        let mut reply = fcgi_record(6, page.as_bytes());
+        reply.extend(fcgi_record(3, &[0, 0, 0, 0, 0, 0, 0, 0]));
+        socket.write_all(&reply).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; location / {{ fastcgi_pass 127.0.0.1:{port}; }} }} }}"
+    ))
+    .await;
+    let (status, body) = h3_get(live.addr, issued.der.clone(), "/app").await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"fast-body");
+    live.stop().await;
+}
+
+#[tokio::test]
 async fn http3_serves_file_and_tcp_keeps_working() {
     let dir = tempfile::tempdir().unwrap();
     let issued = issue();

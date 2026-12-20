@@ -657,6 +657,38 @@ pub(crate) async fn forward(
     .await
 }
 
+/// HTTP/3 уже собрал тело. `*_request_buffering off` здесь не стримит.
+pub(crate) async fn forward_buffered(
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    app: &App,
+    req: &mut vars::Req<'_>,
+    max_body: u64,
+) -> Response<RespBody> {
+    if body.len() as u64 > max_body {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    match content_length(&headers) {
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
+        Ok(Some(len)) if len > max_body => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(_) => {}
+    }
+    if app.kind == Kind::Memcached && method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    let head_only = method == Method::HEAD;
+    let body = if app.kind != Kind::Memcached && !app.pass_request_body {
+        Bytes::new()
+    } else {
+        body
+    };
+    forward_ready(
+        app, req, method, head_only, headers, body, false, None, None,
+    )
+    .await
+}
+
 struct StreamBody {
     incoming: Incoming,
     declared: Option<u64>,

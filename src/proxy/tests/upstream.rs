@@ -1020,3 +1020,25 @@ async fn http_stale_pooled_connection_retry_is_not_a_peer_failure() {
     a.stop().await;
     b.stop().await;
 }
+
+#[tokio::test]
+async fn upstream_zone_still_proxies() {
+    let mock = Mock::serve(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nzone", false).await;
+    let running = Running::boot(&conf(
+        &format!(
+            "upstream u {{ zone backend 64k; server {}; }}",
+            mock.addr
+        ),
+        "proxy_pass http://u;",
+    ))
+    .await;
+    let response = ask(
+        running.addr,
+        "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("200"), "{response}");
+    assert!(response.contains("zone"), "{response}");
+    running.stop().await;
+    mock.stop().await;
+}

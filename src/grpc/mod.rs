@@ -244,18 +244,77 @@ pub(crate) async fn forward(
         }
         Ok(_) => {}
     }
-    if grpc.addrs.is_empty() {
-        return text_response(StatusCode::BAD_GATEWAY);
-    }
     let method = request.method().clone();
     let target = request_target(request.uri());
     let (parts, incoming) = request.into_parts();
     let mut carried = Some(incoming);
     let mut replay = None;
+    drive(
+        method,
+        target,
+        parts.headers,
+        grpc,
+        ctx,
+        &mut carried,
+        &mut replay,
+    )
+    .await
+}
+
+/// HTTP/3 уже собрал тело. Повтор возможен, пока копия тела на месте.
+pub(crate) async fn forward_buffered(
+    method: Method,
+    path_and_query: &str,
+    headers: HeaderMap,
+    body: Bytes,
+    grpc: &Grpc,
+    ctx: Ctx,
+) -> Response<RespBody> {
+    if body.len() as u64 > ctx.max_body {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    match content_length(&headers) {
+        Err(()) => return text_response(StatusCode::BAD_REQUEST),
+        Ok(Some(len)) if len > ctx.max_body => {
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Ok(_) => {}
+    }
+    let target = if path_and_query.starts_with('/') {
+        path_and_query.to_string()
+    } else {
+        "/".to_string()
+    };
+    let mut carried = None;
+    let mut replay = if body.is_empty() { None } else { Some(body) };
+    drive(
+        method,
+        target,
+        headers,
+        grpc,
+        ctx,
+        &mut carried,
+        &mut replay,
+    )
+    .await
+}
+
+async fn drive(
+    method: Method,
+    target: String,
+    headers: HeaderMap,
+    grpc: &Grpc,
+    ctx: Ctx,
+    carried: &mut Option<Incoming>,
+    replay: &mut Option<Bytes>,
+) -> Response<RespBody> {
+    if grpc.addrs.is_empty() {
+        return text_response(StatusCode::BAD_GATEWAY);
+    }
     let mut last = Fail::Error;
     let ask = Ask {
         method: &method,
-        headers: &parts.headers,
+        headers: &headers,
         target: &target,
     };
     for (index, addr) in grpc.addrs.iter().copied().enumerate() {
@@ -266,8 +325,8 @@ pub(crate) async fn forward(
             grpc.addrs.len(),
             &ctx,
             &ask,
-            &mut carried,
-            &mut replay,
+            carried,
+            replay,
         )
         .await
         {
@@ -276,7 +335,7 @@ pub(crate) async fn forward(
         };
         last = missed.fail;
         let more = index + 1 < grpc.addrs.len();
-        if !more || !may_retry(&missed, &replay, grpc) {
+        if !more || !may_retry(&missed, replay, grpc) {
             return text_response(status_of(missed.fail));
         }
         GrpcPool::add(&grpc.pool.retries_total, 1);

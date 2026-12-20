@@ -1602,6 +1602,18 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 
 - На `proxy_pooled` и `grpc` выполнены 30-минутные soak protobuf и protobuf с `NGINR_TRACE_QUEUE_CAPACITY=256`. Все 8 прогонов valid и clean, dropped traces 0, `queue_high_water` равен 3. Очередь 256 не сняла разницу RSS. Heaptrack на `grpc` 90 с: peak heap 10,10 МиБ у `disabled` и 11,27 МиБ у `errors1-protobuf`. `malloc_trim` после drain вернул около 6–7 МиБ. Defaults не менялись. JSON бюджет p95 и ряд RSS каждые 30 с остаются открытыми.
 
+## Итерация — 2026-12-20: UPSTREAM-01 zone
+
+- `zone name [size]` принимается в `upstream` блоков `http` и `stream`. Имя — буквы, цифры, `_`, `-`, `.`. Размер нужен хотя бы в одном объявлении имени. Одно имя с разным размером, повтор в группе, нулевой размер и `zone` вне `upstream` — ошибка. Процесс один, общей памяти воркеров нет. `resolve` без `zone` по-прежнему принимается. Windows serial: 1685 lib. Linux `scripts/test-linux.ps1`: 1692 lib. Строка доски ждёт коммит.
+
+## Итерация — 2026-12-20: P2-01 gRPC по HTTP/3
+
+- `grpc_pass` на HTTP/3 принимает уже собранное тело и ходит на апстрим HTTP/2. `write_h3` отдаёт трейлеры ответа. Тесты `http3_grpc_forwards_body_and_keeps_trailers` на маршруте и на QUIC прошли. Windows serial: 1687 lib. Linux: 1694 lib. Приложения, `CONNECT` и `add_trailer*` остаются открытыми.
+
+## Итерация — 2026-12-20: P2-01 приложения по HTTP/3
+
+- `fastcgi_pass`, `scgi_pass`, `uwsgi_pass` и `memcached_pass` на HTTP/3 принимают уже собранное тело. `*_request_buffering off` на этом соединении не стримит. Тесты FastCGI на маршруте и на QUIC прошли. Windows serial: 1689 lib. Linux: 1696 lib. `CONNECT` и `add_trailer*` остаются открытыми.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.

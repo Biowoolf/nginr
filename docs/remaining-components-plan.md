@@ -6,6 +6,10 @@
 
 ## Закрыто в этом проходе
 
+- `zone name [size]` в `upstream` блоков `http` и `stream`. Размер нужен хотя бы раз на имя. Одно имя с разным размером, повтор в группе и нулевой размер — ошибка. Общей памяти воркеров нет. `resolve` без `zone` по-прежнему принимается. Windows serial и Linux `scripts/test-linux.ps1` прошли. UPSTREAM-01 закрыт.
+- `grpc_pass` по HTTP/3: собранное тело уходит на апстрим HTTP/2, трейлер `grpc-status` возвращается клиенту. Windows serial 1687 lib и Linux 1694 lib прошли.
+- Pass приложений по HTTP/3: FastCGI, SCGI, uWSGI и memcached получают уже собранное тело. `*_request_buffering off` на HTTP/3 не стримит. `CONNECT` и `add_trailer*` остаются открытыми. Windows serial 1689 lib и Linux 1696 lib прошли.
+
 - Первый срез кэша FastCGI: `fastcgi_cache_path`, `fastcgi_cache`, `fastcgi_cache_key`, `fastcgi_cache_valid`, `fastcgi_cache_methods` на общем `CacheZone`. Кэш только при буферизации, свежий HIT без второго accept, без `fastcgi_cache_valid` запись не сохраняется. Общая зона с `proxy_cache_path` работает в любом порядке директив. Ревью принято после исправления порядка общей зоны.
 - `fastcgi_cache_lock`, timeout и age на общем lock зоны. Холодный промах заполняет один запрос, ожидающий получает HIT или после timeout идёт на апстрим без записи. Ревью принято. Stale, bypass, `min_uses`, revalidate и кэш SCGI/uWSGI остаются вне среза.
 - `fastcgi_cache_use_stale` с теми же термами, что у proxy. Просроченная запись держится до ответа апстрима и не берёт lock. Совпавший `error`, `timeout`, `invalid_header` или `http_*` отдаёт сохранённое тело. `updating` без фонового обновления сразу stale не отдаёт. Ревью принято. Bypass, `min_uses`, revalidate и кэш SCGI/uWSGI остаются вне среза.
@@ -92,8 +96,8 @@
 
 Не блокирует функциональные волны. Публикацию держат лицензия, ключи и registry — это решение владельца, не срез кода.
 
-Локально сделано: pin digest базовых образов release (PKG-D0), glibc baseline 2.34 и обновление deb `0.1.0-1` → `0.1.0-2` с сохранением conffile (PKG-D1), smoke TLS/8443 HTTP/2 и HTTP/3 уже собранного образа (PKG-D2), распаковка Windows zip и запуск `--version`/`--test`/HTTP без MSI (PKG-D3), локальные apt/rpm репозитории на временном ключе и локальном HTTP (PKG-D4). Корневой `LICENSE` — MIT. `NOTICE` перечисляет crate из `Cargo.lock`. Ключи лежат в GitLab, `release-keys-check` проходит. Публичный тег, подписи выпущенных артефактов и хостинг остаются решением владельца. D0–D4 не приняты.
+Локально сделано: pin digest базовых образов release (PKG-D0), glibc baseline 2.34 и обновление deb `0.1.0-1` → `0.1.0-2` с сохранением conffile (PKG-D1), smoke TLS/8443 HTTP/2 и HTTP/3 уже собранного образа (PKG-D2), локальные apt/rpm репозитории на временном ключе и локальном HTTP (PKG-D4). Корневой `LICENSE` — MIT. `NOTICE` перечисляет crate из `Cargo.lock`. Ключи лежат в GitLab, `release-keys-check` проходит. Публичный тег, подписи выпущенных артефактов и хостинг остаются решением владельца. D0, D1, D2 и D4 не приняты. Сборки Windows и macOS (PKG-D3) отложены: их вернут, если понадобятся и когда появится возможность подписи.
 
 ## Не делать
 
-NGINX Plus (API, JWT, health-check, queue, cache_purge), njs/Perl/Lua и `load_module`, Brotli/zstd, настоящие sendfile/aio/directio, HTTP/2 server push, полный профиль шифров OpenSSL, реальная подпись и публикация без решения владельца. Рефакторинг `nginx_conf.rs` и `http.rs` — только в окно, когда эти файлы никто не меняет по функции.
+NGINX Plus (API, JWT, health-check, queue, cache_purge), njs/Perl/Lua и `load_module`, Brotli/zstd, настоящие sendfile/aio/directio, HTTP/2 server push, полный профиль шифров OpenSSL, сборки Windows и macOS до отдельного решения и возможности подписи, реальная подпись и публикация без решения владельца. Рефакторинг `nginx_conf.rs` и `http.rs` — только в окно, когда эти файлы никто не меняет по функции.

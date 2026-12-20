@@ -23,8 +23,8 @@
 13. [NGINX gap plan](nginx-gap-plan.md) — что ещё не реализовано из открытого nginx, приоритеты и следующий спринт
 14. [TLS compatibility ADR: P0-05/P0-06](nginx-tls-compat-plan.md) — P0-05 и P0-06 реализованы для поддержанных директив
 15. [Карта кода src](code-layout.md) — фактическая раскладка модулей и каталогов, правила и кандидаты на декомпозицию
-16. [Операционная доска backlog](completion-board.md) — 13 открытых пакетов, 76 закрытых, 9 `[!]`; срез 2026-12-20, волны, владельцы и DoD
-17. [План распространения и упаковки](distribution-plan.md) — deb/rpm, архивы, OCI, Windows/macOS, подписи и релизный CI
+16. [Операционная доска backlog](completion-board.md) — 11 открытых пакетов, 77 закрытых, 10 `[!]`; срез 2026-12-20, волны, владельцы и DoD
+17. [План распространения и упаковки](distribution-plan.md) — deb/rpm, архивы Linux, OCI, подписи и релизный CI; Windows и macOS отложены
 18. [Справочные man-страницы](man/nginr.8) — `nginr(8)` CLI и `nginr(5)` формат конфигурации
 19. [Сборка пакетов nginr (deb/rpm/tar.gz/zip)](../packaging/README.md) — шаблоны, tooling, SBOM/checksums, release verification, sign-скрипты, tar/zip tooling и границы D1/D3 (частично)
 20. [OCI-образ nginr](../packaging/oci/README.md) — Dockerfile.release, compose, build-скрипты и границы D2 (частично)

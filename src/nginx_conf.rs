@@ -1563,6 +1563,7 @@ fn parse_http(
     let mut zones = Zones::default();
     let mut servers = Vec::new();
     let mut upstreams = BTreeMap::new();
+    let mut upstream_zones = Vec::new();
     let mut issuers = BTreeMap::new();
     let mut known = HashSet::new();
     collect_var_names(body, &mut known);
@@ -1860,7 +1861,7 @@ fn parse_http(
         } = stmt
         {
             if name == "upstream" {
-                let (group_name, group) = parse_upstream(
+                let (group_name, group, zone) = parse_upstream(
                     args,
                     body,
                     &placed,
@@ -1871,9 +1872,13 @@ fn parse_http(
                 if upstreams.insert(group_name.clone(), group).is_some() {
                     return Err(placed.invalid(format!("upstream {group_name} повторяется")));
                 }
+                if let Some(zone) = zone {
+                    upstream_zones.push(zone);
+                }
             }
         }
     }
+    finish_upstream_zones(&upstream_zones)?;
     for stmt in body {
         let placed = place_of(stmt);
         if let Stmt::Block {
@@ -6589,7 +6594,7 @@ fn parse_upstream(
     inherited_resolver: Option<&Arc<crate::dns::Resolver>>,
     inherited_resolver_timeout: Duration,
     http_context: bool,
-) -> Result<(String, Arc<Group>), ConfigError> {
+) -> Result<(String, Arc<Group>, Option<UpstreamZoneDecl>), ConfigError> {
     let name = one_string(args, placed)?;
     if !name
         .bytes()
@@ -6609,6 +6614,7 @@ fn parse_upstream(
     let mut keepalive_requests = None;
     let mut balance = None;
     let mut sticky = None;
+    let mut zone = None;
     for stmt in body {
         let placed = place_of(stmt);
         match stmt {
@@ -6695,6 +6701,12 @@ fn parse_upstream(
                     return Err(placed.invalid("sticky повторяется"));
                 }
                 sticky = Some(parse_sticky(args, &placed)?);
+            }
+            Stmt::Dir { name, args, .. } if name == "zone" => {
+                if zone.is_some() {
+                    return Err(placed.invalid("zone повторяется"));
+                }
+                zone = Some(parse_upstream_zone(args, &placed)?);
             }
             other => return Err(reject(other)),
         }
@@ -6899,7 +6911,72 @@ fn parse_upstream(
             balance.unwrap_or(Balance::RoundRobin),
             sticky,
         ),
+        zone,
     ))
+}
+
+struct UpstreamZoneDecl {
+    name: String,
+    size: Option<u64>,
+    placed: Placed,
+}
+
+fn parse_upstream_zone(args: &[String], placed: &Placed) -> Result<UpstreamZoneDecl, ConfigError> {
+    let Some(name) = args.first() else {
+        return Err(placed.invalid("zone без имени"));
+    };
+    if args.len() > 2 {
+        return Err(placed.invalid("zone: имя и необязательный размер"));
+    }
+    if name.is_empty()
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.'
+        })
+        || name.contains('$')
+    {
+        return Err(placed.invalid("zone: имя"));
+    }
+    let size = if let Some(text) = args.get(1) {
+        let size =
+            parse_size(text).map_err(|_| placed.invalid(format!("zone: не размер ({text})")))?;
+        if size == 0 {
+            return Err(placed.invalid("zone: размер"));
+        }
+        Some(size)
+    } else {
+        None
+    };
+    Ok(UpstreamZoneDecl {
+        name: name.clone(),
+        size,
+        placed: placed.clone(),
+    })
+}
+
+fn finish_upstream_zones(decls: &[UpstreamZoneDecl]) -> Result<(), ConfigError> {
+    let mut sizes = BTreeMap::new();
+    for decl in decls {
+        let Some(size) = decl.size else {
+            continue;
+        };
+        if let Some(prev) = sizes.get(&decl.name) {
+            if *prev != size {
+                return Err(decl
+                    .placed
+                    .invalid(format!("zone {}: размер не совпадает", decl.name)));
+            }
+        } else {
+            sizes.insert(decl.name.clone(), size);
+        }
+    }
+    for decl in decls {
+        if !sizes.contains_key(&decl.name) {
+            return Err(decl
+                .placed
+                .invalid(format!("zone {}: нужен размер", decl.name)));
+        }
+    }
+    Ok(())
 }
 
 fn set_balance(
@@ -12568,6 +12645,7 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
     let mut draft = fresh_stream();
     let mut zones = Zones::default();
     let mut upstreams = BTreeMap::new();
+    let mut upstream_zones = Vec::new();
     // Как и в HTTP: имена всех map/geo/split_clients/set известны заранее
     // (ленивое вычисление допускает ссылки на объявления ниже), а владение
     // именем проверяется при разборе каждого объявления.
@@ -12634,10 +12712,13 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
             Stmt::Block {
                 name, args, body, ..
             } if name == "upstream" => {
-                let (group_name, group) =
+                let (group_name, group, zone) =
                     parse_upstream(args, body, &placed, None, Duration::from_secs(30), false)?;
                 if upstreams.insert(group_name.clone(), group).is_some() {
                     return Err(placed.invalid(format!("upstream {group_name} повторяется")));
+                }
+                if let Some(zone) = zone {
+                    upstream_zones.push(zone);
                 }
             }
             Stmt::Block {
@@ -12683,6 +12764,7 @@ fn parse_stream(body: &[Stmt], base: &Path, limits: &mut Limits) -> Result<Runti
             other => return Err(reject(other)),
         }
     }
+    finish_upstream_zones(&upstream_zones)?;
     let catalog = Arc::new(catalog);
     let mut specs = Vec::new();
     let mut tls_drafts: Vec<Vec<StreamTlsServer>> = Vec::new();
@@ -14515,6 +14597,7 @@ fn known_directive(name: &str) -> bool {
             | "least_time"
             | "random"
             | "sticky"
+            | "zone"
             | "ssl_certificate"
             | "ssl_certificate_key"
             | "ssl_protocols"
@@ -23421,6 +23504,48 @@ mod tests {
             group.live_addrs(),
             vec!["127.0.0.1:9".parse::<SocketAddr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn upstream_zone_accepts_size_and_shared_name() {
+        text_config(
+            "events {} http { \
+             upstream a { zone shared 64k; server 127.0.0.1:9; } \
+             upstream b { zone shared; server 127.0.0.1:9; } \
+             server { listen 127.0.0.1:0; location / { proxy_pass http://a; } } }",
+        )
+        .expect("shared upstream zone");
+
+        text_config(
+            "events {} stream { upstream u { zone stream_peers 32k; server 127.0.0.1:9; } \
+             server { listen 127.0.0.1:0; proxy_pass u; } }",
+        )
+        .expect("stream upstream zone");
+    }
+
+    #[test]
+    fn upstream_zone_rejects_missing_size_conflict_and_repeat() {
+        let bad = [
+            "upstream u { zone backend; server 127.0.0.1:9; }",
+            "upstream u { zone backend 0; server 127.0.0.1:9; }",
+            "upstream u { zone backend 64k 32k; server 127.0.0.1:9; }",
+            "upstream u { zone; server 127.0.0.1:9; }",
+            "upstream u { zone backend 64k; zone other 64k; server 127.0.0.1:9; }",
+            "upstream a { zone shared 64k; server 127.0.0.1:9; } \
+             upstream b { zone shared 32k; server 127.0.0.1:9; }",
+        ];
+        for extra in bad {
+            let text = format!(
+                "events {{}} http {{ {extra} server {{ listen 127.0.0.1:0; location / {{ proxy_pass http://u; }} }} }}"
+            );
+            let err = text_config(&text).unwrap_err();
+            assert!(err.to_string().contains("zone"), "{extra} -> {err}");
+        }
+        let outside = text_config(
+            "events {} http { zone backend 64k; server { listen 127.0.0.1:0; location / { root t; } } }",
+        )
+        .unwrap_err();
+        assert!(outside.to_string().contains("не в этом блоке"), "{outside}");
     }
 
     #[test]
