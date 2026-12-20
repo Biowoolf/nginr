@@ -185,10 +185,12 @@
 
 ### Tests
 
+- Тесты `access_check_multi_zone_conn_limit_writes_only_zone_count` и `access_check_multi_zone_req_limit_writes_only_zone_count` закрепляют, что при двух зонах спаны `access.limit_conn` и `access.limit_req` пишут только `limit.zones`. Ключ, IP и имя зоны в атрибуты не попадают.
 - Стенд TRACE-PERF-01 пишет ряд `VmRSS` каждые 30 с во время окна нагрузки.
 
 ### Docs
 
+- TRACE-EDGE-01 закрыт: `app.response_headers` и `app.response_body` остаются приближёнными границами протокола, а не socket-level таймингами. При нескольких зонах лимитов трейс пишет только `limit.zones`. Поведение лимитов не менялось.
 - Зафиксированы тихий A/B TRACE-PERF-01 JSON и protobuf 5×30 с на `grpc`, `http` и `proxy_pooled`, 30-минутные soak JSON, protobuf и protobuf с очередью 256, heap-профиль `grpc` и `malloc_trim`. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. JSON бюджет p95 остаётся открытым.
 - Операционная доска приведена к срезу 2026-12-20: UPSTREAM-01 закрыт приёмом `zone`, открытыми оставлены HTTP/3 `CONNECT` и трейлеры, ACME DNS-01, TRACE-PERF-01, остаток TRACE-EDGE-01, PKG-D0, PKG-D1, PKG-D2, PKG-D4, REF и CI-FINAL. Сборки Windows и macOS отложены до отдельного решения и возможности подписи.
 - Добавлен единый человекочитаемый changelog по всей git-истории с правилом обновлять этот раздел в каждом последующем коммите. (0e3112f)

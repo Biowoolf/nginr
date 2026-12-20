@@ -13,6 +13,7 @@
 - `add_trailer`, `add_trailer_inherit` и `proxy_pass_trailers` принимаются. HTTP/1.1 отдаёт трейлер при chunked, без `Content-Length` и при `TE: trailers` у клиента. По умолчанию трейлеры апстрима отбрасываются. Ревью принято после сохранения трейлеров на `slice`, `limit_rate` и дописке тела. Windows serial 1695 lib и Linux 1702 lib прошли.
 - ACME DNS-01: `challenge dns-01` и `dns` отвечают UDP TXT `_acme-challenge.<имя>`. Порт 80 и слушатель без TLS не нужны. `acme_dns_port` и `acme_dns_ttl` принимаются в `http`. Ревью принято. Windows serial 1699 lib и Linux 1706 lib прошли.
 - TRACE-PERF-01: включение трассировки снижает производительность. На тихом JSON A/B p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Defaults не менялись. JSON бюджет p95 отдельно не доказывается.
+- TRACE-EDGE-01: закрыт. `app.response_headers` и `app.response_body` остаются приближёнными границами протокола. При нескольких зонах лимитов трейс пишет только `limit.zones`. Тесты на две зоны прошли. Поведение лимитов не менялось. Windows serial 1701 lib и Linux 1708 lib прошли.
 
 - Первый срез кэша FastCGI: `fastcgi_cache_path`, `fastcgi_cache`, `fastcgi_cache_key`, `fastcgi_cache_valid`, `fastcgi_cache_methods` на общем `CacheZone`. Кэш только при буферизации, свежий HIT без второго accept, без `fastcgi_cache_valid` запись не сохраняется. Общая зона с `proxy_cache_path` работает в любом порядке директив. Ревью принято после исправления порядка общей зоны.
 - `fastcgi_cache_lock`, timeout и age на общем lock зоны. Холодный промах заполняет один запрос, ожидающий получает HIT или после timeout идёт на апстрим без записи. Ревью принято. Stale, bypass, `min_uses`, revalidate и кэш SCGI/uWSGI остаются вне среза.
@@ -94,7 +95,7 @@
 Наблюдаемость без парсера, в любое окно кроме общего каталога:
 
 - TRACE-PERF-01: закрыт решением владельца. Включение трассировки снижает производительность. На тихом JSON A/B p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Default `errors`, JSON и очередь 1024 не менялись.
-- TRACE-EDGE-01: жизненный цикл `stream.udp.worker` закрыт тестом завершения спана. Остаток дробится до правки поведения. TRACE-EDGE-01b: `app.response_headers` и `app.response_body` остаются приближёнными границами протокола, не socket-level таймингами; текущие спаны не меняются. TRACE-EDGE-01c: при нескольких зонах `access.limit_conn` и `access.limit_req` пишут только `limit.zones`; `limit.active`, `limit.rate` и `limit.key_kind` остаются только у одной зоны, ключ в атрибуты не попадает. Тест на две зоны ещё не написан. Поведение лимитов не меняется.
+- TRACE-EDGE-01: закрыт. Жизненный цикл `stream.udp.worker` закрыт тестом завершения спана. `app.response_headers` и `app.response_body` остаются приближёнными границами протокола, не socket-level таймингами. При нескольких зонах `access.limit_conn` и `access.limit_req` пишут только `limit.zones`; `limit.active`, `limit.rate` и `limit.key_kind` остаются только у одной зоны, ключ в атрибуты не попадает. Тесты на две зоны прошли. Поведение лимитов не менялось.
 
 ## Упаковка
 

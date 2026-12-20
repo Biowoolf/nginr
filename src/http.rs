@@ -10008,6 +10008,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn access_check_multi_zone_conn_limit_writes_only_zone_count() {
+        let peer: SocketAddr = "192.0.2.12:1234".parse().unwrap();
+        let headers = HeaderMap::new();
+        let mut zones = crate::access::Zones::default();
+        let key =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        zones.insert_conn("conn_a".to_string(), key.clone(), 1024);
+        zones.insert_conn("conn_b".to_string(), key, 1024);
+        let access = crate::access::Access {
+            conn: vec![
+                crate::access::ConnLimit {
+                    zone: zones.conn("conn_a").unwrap(),
+                    limit: 8,
+                },
+                crate::access::ConnLimit {
+                    zone: zones.conn("conn_b").unwrap(),
+                    limit: 8,
+                },
+            ],
+            ..crate::access::Access::default()
+        };
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_none());
+        let limit = span_by_name(&spans, "access.limit_conn").expect("access.limit_conn");
+        assert_eq!(trace_flag(limit, "acquired"), Some(true));
+        assert_eq!(trace_i64(limit, "limit.zones"), Some(2));
+        assert_eq!(trace_i64(limit, "limit.max"), None);
+        assert_eq!(trace_i64(limit, "limit.declared"), None);
+        assert_eq!(trace_i64(limit, "limit.active"), None);
+        assert_eq!(trace_text(limit, "limit.key_kind"), None);
+        assert!(!span_text_contains(&spans, "192.0.2.12"));
+        assert!(!span_text_contains(&spans, "conn_a"));
+        assert!(!span_text_contains(&spans, "conn_b"));
+    }
+
+    #[tokio::test]
+    async fn access_check_multi_zone_req_limit_writes_only_zone_count() {
+        let peer: SocketAddr = "192.0.2.21:1234".parse().unwrap();
+        let headers = HeaderMap::new();
+        let mut zones = crate::access::Zones::default();
+        let key =
+            crate::vars::parse_template("$remote_addr", false, &std::collections::HashSet::new())
+                .unwrap();
+        zones.insert_req("req_a".to_string(), key.clone(), 1024, 10_000);
+        zones.insert_req("req_b".to_string(), key, 1024, 10_000);
+        let access = crate::access::Access {
+            req: vec![
+                crate::access::ReqLimit {
+                    zone: zones.req("req_a").unwrap(),
+                    burst: 1,
+                    nodelay: false,
+                    delay: 0,
+                },
+                crate::access::ReqLimit {
+                    zone: zones.req("req_b").unwrap(),
+                    burst: 1,
+                    nodelay: false,
+                    delay: 0,
+                },
+            ],
+            ..crate::access::Access::default()
+        };
+        let (stop, spans) = trace_screen(&access, &[], peer, &headers).await;
+        assert!(stop.is_none());
+        let limit = span_by_name(&spans, "access.limit_req").expect("access.limit_req");
+        assert_eq!(trace_flag(limit, "allowed"), Some(true));
+        assert_eq!(trace_i64(limit, "limit.zones"), Some(2));
+        assert_eq!(trace_i64(limit, "limit.burst"), None);
+        assert_eq!(trace_flag(limit, "limit.nodelay"), None);
+        assert_eq!(trace_i64(limit, "limit.declared"), None);
+        assert_eq!(trace_i64(limit, "limit.rate"), None);
+        assert_eq!(trace_text(limit, "limit.key_kind"), None);
+        assert!(!span_text_contains(&spans, "192.0.2.21"));
+        assert!(!span_text_contains(&spans, "req_a"));
+        assert!(!span_text_contains(&spans, "req_b"));
+    }
+
+    #[tokio::test]
     async fn access_check_and_req_limit_are_aborted_when_wait_is_cancelled() {
         let peer: SocketAddr = "192.0.2.40:1234".parse().unwrap();
         let headers = HeaderMap::new();

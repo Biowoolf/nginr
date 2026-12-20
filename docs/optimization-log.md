@@ -1652,6 +1652,11 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 - WSL Ubuntu 26.04.1: PID 1 `systemd`. Установка `0.1.0-1`, сервис сам не стартует, после ручного enable процесс `nginr` с `CAP_NET_BIND_SERVICE` и `NoNewPrivileges`. Пустой www дал 403, отсутствующий файл — 404, после `index.html` — 200. Upgrade до `0.1.0-2` сохраняет `# wsl-vm-edit`. Это WSL2, не облачная VM.
 - Fedora 41 QEMU/WHPX: PID 1 `systemd`, SELinux Enforcing. RPM `0.1.0-1` ставится, сервис сам не включается, после ручного enable процесс идёт от пользователя `nginr`, HTTP 200. Повторный upgrade `0.1.0-1` → `0.1.0-2` сохранил `# fedora-vm-edit`, после restart HTTP 200. Метки `bin_t`/`etc_t`/`systemd_unit_file_t`/`var_lib_t`/`var_log_t`, процесс `system_u:system_r:unconfined_service_t:s0`. Своей политики SELinux пакет не ставит. В audit.log одна AVC, к `nginr` не относится. Локальный остаток D1 закрыт. Публикация остаётся решением владельца.
 
+## Итерация — 2026-12-20: TRACE-EDGE-01 остаточные границы
+
+- `app.response_headers` и `app.response_body` остаются приближёнными границами протокола, не socket-level таймингами. Спаны не менялись.
+- При нескольких зонах `access.limit_conn` и `access.limit_req` пишут только `limit.zones`. `limit.active`, `limit.rate` и `limit.key_kind` остаются у одной зоны. Ключ, IP и имя зоны в атрибуты не попадают. Тесты `access_check_multi_zone_conn_limit_writes_only_zone_count` и `access_check_multi_zone_req_limit_writes_only_zone_count`. Ревью приняло контракт. Windows serial 1701 lib и Linux 1708 lib прошли. Поведение лимитов не менялось. TRACE-EDGE-01 закрыт.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.
