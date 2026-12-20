@@ -129,6 +129,21 @@ pub(super) async fn place_order_inner(
                     name: name.to_ascii_lowercase(),
                 }));
             }
+            ChallengeKind::Dns01 => {
+                let name = auth
+                    .get("identifier")
+                    .and_then(|item| item.get("value"))
+                    .and_then(Value::as_str)
+                    .ok_or("authorization")?;
+                let dns_name = challenge_name(name);
+                let txt = txt_value(&key_auth);
+                board.dns_insert(&dns_name, txt.clone());
+                posted.push(PostedChallenge::Dns(DnsPosted {
+                    board: board.clone(),
+                    name: dns_name,
+                    txt,
+                }));
+            }
         }
         let _ = signed_json(
             material,
@@ -186,6 +201,7 @@ pub(super) async fn place_order_inner(
         match item {
             PostedChallenge::Http(posted) => drop(posted),
             PostedChallenge::Alpn(posted) => drop(posted),
+            PostedChallenge::Dns(posted) => drop(posted),
         }
     }
     Ok(Issued { cert, key: key_pem })

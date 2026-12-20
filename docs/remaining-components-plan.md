@@ -11,6 +11,7 @@
 - Pass приложений по HTTP/3: FastCGI, SCGI, uWSGI и memcached получают уже собранное тело. `*_request_buffering off` на HTTP/3 не стримит. `CONNECT` и `add_trailer*` остаются открытыми. Windows serial 1689 lib и Linux 1696 lib прошли.
 - `CONNECT` по HTTP/3 на location с `proxy_pass` открывает туннель к настроенному апстриму. Тело до 200 не собирается. После 200 байты идут в обе стороны до закрытия или таймаута чтения либо отправки. Успешный 200 не ставит `Content-Length`. Первый живой адрес, без повтора. Windows serial 1690 lib и Linux 1697 lib прошли. `add_trailer*` остаются открытыми.
 - `add_trailer`, `add_trailer_inherit` и `proxy_pass_trailers` принимаются. HTTP/1.1 отдаёт трейлер при chunked, без `Content-Length` и при `TE: trailers` у клиента. По умолчанию трейлеры апстрима отбрасываются. Ревью принято после сохранения трейлеров на `slice`, `limit_rate` и дописке тела. Windows serial 1695 lib и Linux 1702 lib прошли.
+- ACME DNS-01: `challenge dns-01` и `dns` отвечают UDP TXT `_acme-challenge.<имя>`. Порт 80 и слушатель без TLS не нужны. `acme_dns_port` и `acme_dns_ttl` принимаются в `http`. Ревью принято. Windows serial 1699 lib и Linux 1706 lib прошли.
 
 - Первый срез кэша FastCGI: `fastcgi_cache_path`, `fastcgi_cache`, `fastcgi_cache_key`, `fastcgi_cache_valid`, `fastcgi_cache_methods` на общем `CacheZone`. Кэш только при буферизации, свежий HIT без второго accept, без `fastcgi_cache_valid` запись не сохраняется. Общая зона с `proxy_cache_path` работает в любом порядке директив. Ревью принято после исправления порядка общей зоны.
 - `fastcgi_cache_lock`, timeout и age на общем lock зоны. Холодный промах заполняет один запрос, ожидающий получает HIT или после timeout идёт на апстрим без записи. Ревью принято. Stale, bypass, `min_uses`, revalidate и кэш SCGI/uWSGI остаются вне среза.
@@ -86,7 +87,7 @@
 
 - **P2-03 кэш приложений.** Закрыты FastCGI path/zone/key/valid/methods, lock, use_stale, bypass, `no_cache`, `min_uses`, revalidate, `*_cache_background_update`, `*_request_buffering`, `*_ignore_headers`, `*_buffer_size`/`*_buffers`/`*_busy_buffers_size`, `*_temp_path`/`*_max_temp_file_size`/`*_temp_file_write_size`, `*_socket_rcvbuf`/`*_socket_sndbuf`/`*_send_lowat`, момент отдачи по `*_busy_buffers_size`, `X-Accel-Buffering`, первый срез кэша SCGI/uWSGI, lock, use_stale, bypass, `no_cache`, `min_uses` и revalidate. Кэш memcached не входит: в открытом nginx директивы `memcached_cache` нет, имя по-прежнему отвергается. Не вместе с правкой `upstream.rs`. TRACE-UNIFY-01 закрыт.
 - **DNS-04 SRV.** Закрыт: `server hostname service=... resolve` в HTTP `upstream`. Stream, `zone` и Plus не входят.
-- **P2-08 TLS-ALPN-01.** Закрыт: challenge на TCP-рукопожатии. DNS-01 не входит.
+- **P2-08 ACME.** Закрыт: HTTP-01, TLS-ALPN-01 и DNS-01.
 - **P2-04 остаток.** Переменные в `proxy_bind` открытого nginx закрыты. `transparent` закрыт: опция ставится до bind, без права обычный bind не подставляется. `proxy_bind_dynamic` — директива Plus и в очередь не входит. Stream GeoIP MMDB закрыт в объёме двух переменных HTTP. PTR для `XCLIENT NAME` и `Client-Host` в `auth_http` закрыты. SMTP без пароля соединяется с backend и отказывает перед `AUTH PLAIN`; POP3 и IMAP отказывают до connect.
 
 Наблюдаемость без парсера, в любое окно кроме общего каталога:

@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +28,7 @@ use crate::trace::{self, SpanKind};
 mod account;
 mod alpn;
 mod cert;
+mod dns;
 mod http;
 mod order;
 #[cfg(test)]
@@ -34,8 +37,11 @@ mod tests;
 use self::account::*;
 use self::alpn::*;
 use self::cert::*;
+use self::dns::*;
 use self::http::*;
 use self::order::*;
+
+pub(crate) use self::dns::{parse_listen, serve as serve_dns};
 
 const RENEW_WITHIN: i64 = 30 * 24 * 60 * 60;
 
@@ -101,6 +107,9 @@ fn finish_acme_result<T>(mut span: trace::Span, result: &Result<T, String>) {
 #[derive(Clone)]
 pub struct ChallengeBoard {
     inner: Arc<Mutex<HashMap<String, String>>>,
+    dns: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    dns_listen: Arc<Mutex<Option<SocketAddr>>>,
+    dns_ttl: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for ChallengeBoard {
@@ -113,6 +122,9 @@ impl ChallengeBoard {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
+            dns: Arc::new(Mutex::new(HashMap::new())),
+            dns_listen: Arc::new(Mutex::new(None)),
+            dns_ttl: Arc::new(AtomicU32::new(1)),
         }
     }
 
@@ -173,6 +185,19 @@ impl Drop for AlpnPosted {
 enum PostedChallenge {
     Http(Posted),
     Alpn(AlpnPosted),
+    Dns(DnsPosted),
+}
+
+struct DnsPosted {
+    board: ChallengeBoard,
+    name: String,
+    txt: String,
+}
+
+impl Drop for DnsPosted {
+    fn drop(&mut self) {
+        self.board.dns_remove(&self.name, &self.txt);
+    }
 }
 
 /// Тип ACME-проверки у `acme_issuer`. По умолчанию HTTP-01.
@@ -180,6 +205,7 @@ enum PostedChallenge {
 pub enum ChallengeKind {
     Http01,
     TlsAlpn01,
+    Dns01,
 }
 
 impl ChallengeKind {
@@ -187,6 +213,7 @@ impl ChallengeKind {
         match self {
             Self::Http01 => "http-01",
             Self::TlsAlpn01 => "tls-alpn-01",
+            Self::Dns01 => "dns-01",
         }
     }
 
@@ -194,6 +221,7 @@ impl ChallengeKind {
         match self {
             Self::Http01 => "нет http-01",
             Self::TlsAlpn01 => "нет tls-alpn-01",
+            Self::Dns01 => "нет dns-01",
         }
     }
 }
@@ -350,11 +378,11 @@ async fn ensure_inner(
     board: &ChallengeBoard,
     stop: &CancellationToken,
 ) -> Result<i64, String> {
-    if job
-        .names
-        .iter()
-        .any(|name| name.contains('*') || name.is_empty())
-    {
+    if job.names.iter().any(|name| {
+        name.is_empty()
+            || (name.contains('*')
+                && (job.challenge != ChallengeKind::Dns01 || !name.starts_with("*.")))
+    }) {
         return Err("acme_certificate: имя".into());
     }
     let material = account_material(job)?;

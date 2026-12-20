@@ -498,6 +498,8 @@ struct Limits {
     log_formats: HashMap<String, Arc<LogFormat>>,
     /// Один append-обработчик на путь для всех access_log/error_log.
     log_files: HashMap<PathBuf, Arc<LogFile>>,
+    dns_listen: SocketAddr,
+    dns_ttl: u32,
 }
 
 impl Limits {
@@ -802,6 +804,8 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         warnings: BTreeSet::new(),
         log_formats: fresh_log_formats(),
         log_files: HashMap::new(),
+        dns_listen: SocketAddr::from(([0, 0, 0, 0], 53)),
+        dns_ttl: 1,
     };
     let mut http = None;
     let mut stream_body = None;
@@ -990,7 +994,16 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         sites,
         tls,
         others,
-        challenges: crate::acme::ChallengeBoard::new(),
+        challenges: {
+            let board = crate::acme::ChallengeBoard::new();
+            if jobs
+                .iter()
+                .any(|job| job.challenge == crate::acme::ChallengeKind::Dns01)
+            {
+                board.set_dns(limits.dns_listen, limits.dns_ttl);
+            }
+            board
+        },
         acme: jobs,
         zones,
         http_vars,
@@ -1599,6 +1612,10 @@ fn parse_http(
     let mut rewrite_log = false;
     let mut caches = BTreeMap::new();
     let mut cache_path_claims = BTreeMap::new();
+    let mut dns_listen = limits.dns_listen;
+    let mut dns_ttl = limits.dns_ttl;
+    let mut dns_port_set = false;
+    let mut dns_ttl_set = false;
     for stmt in body {
         if let Stmt::Block { name, .. } = stmt {
             if name == "server" || name == "upstream" || name == "acme_issuer" {
@@ -1836,9 +1853,32 @@ fn parse_http(
                     return Err(placed.invalid("acme_shared_zone"));
                 }
             }
+            Stmt::Dir { name, args, .. } if name == "acme_dns_port" => {
+                if dns_port_set {
+                    return Err(placed.invalid("acme_dns_port повторяется"));
+                }
+                let value = one_string(args, &placed)?;
+                dns_listen = crate::acme::parse_listen(&value)
+                    .ok_or_else(|| placed.invalid("acme_dns_port"))?;
+                dns_port_set = true;
+            }
+            Stmt::Dir { name, args, .. } if name == "acme_dns_ttl" => {
+                if dns_ttl_set {
+                    return Err(placed.invalid("acme_dns_ttl повторяется"));
+                }
+                let value = one_string(args, &placed)?;
+                dns_ttl = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|ttl| *ttl <= 2_147_483_647)
+                    .ok_or_else(|| placed.invalid("acme_dns_ttl"))?;
+                dns_ttl_set = true;
+            }
             other => return Err(reject(other)),
         }
     }
+    limits.dns_listen = dns_listen;
+    limits.dns_ttl = dns_ttl;
     inherit.proxy.commit_resolver();
     for stmt in body {
         let placed = place_of(stmt);
@@ -2048,6 +2088,7 @@ fn parse_issuer(
                 challenge = match value.as_str() {
                     "http-01" | "http" => crate::acme::ChallengeKind::Http01,
                     "tls-alpn-01" | "tls-alpn" => crate::acme::ChallengeKind::TlsAlpn01,
+                    "dns-01" | "dns" => crate::acme::ChallengeKind::Dns01,
                     _ => {
                         return Err(placed.invalid("challenge: эта проверка ещё не принимается"));
                     }
@@ -2138,13 +2179,18 @@ fn parse_acme_certificate(
             }
             continue;
         }
-        if !dns_name(arg) {
+        if !dns_name(arg) && !wildcard_dns_name(arg) {
             return Err(placed.invalid("acme_certificate: имя"));
         }
         names.push(arg.to_ascii_lowercase());
     }
     let names = if names.is_empty() { None } else { Some(names) };
     Ok((issuer.clone(), names))
+}
+
+fn wildcard_dns_name(name: &str) -> bool {
+    name.strip_prefix("*.")
+        .is_some_and(|rest| dns_name(rest) && !rest.is_empty())
 }
 
 fn dns_name(name: &str) -> bool {
@@ -2378,6 +2424,11 @@ fn finish_group(
                 .unwrap_or_else(|| server.names.clone());
             if names.is_empty() {
                 return Err(ConfigError::Invalid("acme_certificate без имени".into()));
+            }
+            if issuer.challenge != crate::acme::ChallengeKind::Dns01
+                && names.iter().any(|name| name.contains('*'))
+            {
+                return Err(ConfigError::Invalid("acme_certificate: имя".into()));
             }
             pending.push((
                 issuer,
@@ -14694,6 +14745,8 @@ fn known_directive(name: &str) -> bool {
             | "acme_issuer"
             | "acme_certificate"
             | "acme_shared_zone"
+            | "acme_dns_port"
+            | "acme_dns_ttl"
             | "accept_terms_of_service"
             | "account_key"
             | "challenge"

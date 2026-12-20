@@ -12,7 +12,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 use super::*;
 
@@ -52,8 +52,9 @@ async fn missing_terms_and_dns_challenge_do_not_start() {
     let err = load_text(&terms).unwrap_err().to_string();
     assert!(err.contains("accept_terms_of_service"), "{err}");
     let dns = sample_config("http://127.0.0.1:9/directory", "state", true, "dns");
-    let err = load_text(&dns).unwrap_err().to_string();
-    assert!(err.contains("ещё не принимается"), "{err}");
+    load_text(&dns).unwrap();
+    let dns01 = sample_config("http://127.0.0.1:9/directory", "state", true, "dns-01");
+    load_text(&dns01).unwrap();
     let tls_alpn = sample_config("http://127.0.0.1:9/directory", "state", true, "tls-alpn-01");
     load_text(&tls_alpn).unwrap();
     let tls_alpn_short = sample_config("http://127.0.0.1:9/directory", "state", true, "tls-alpn");
@@ -70,8 +71,7 @@ fn tls_alpn_challenge_is_accepted() {
     let tls_alpn_short = sample_config("http://127.0.0.1:9/directory", "state", true, "tls-alpn");
     load_text(&tls_alpn_short).unwrap();
     let dns = sample_config("http://127.0.0.1:9/directory", "state", true, "dns");
-    let err = load_text(&dns).unwrap_err().to_string();
-    assert!(err.contains("ещё не принимается"), "{err}");
+    load_text(&dns).unwrap();
     let only_ssl = "events { worker_connections 64; }
 http {
 acme_issuer test {
@@ -146,6 +146,95 @@ async fn issues_with_tls_alpn_without_plain_listen() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn issues_with_dns_01_without_plain_listen() {
+    let ca = FakeCa::start_dns_01().await;
+    let dir = tempfile::tempdir().unwrap();
+    let dns_port = free_udp_port().await;
+    ca.set_dns(dns_port);
+    let running = boot_dns_server(&ca, dir.path(), dns_port).await;
+    let (body, _) = wait_https(&ca, running.addrs[0]).await;
+    assert_eq!(body, "файл\n");
+    assert_eq!(ca.accounts(), 1);
+    running.stop().await;
+}
+
+#[test]
+fn dns_01_accepts_wildcard_and_http_01_rejects_it() {
+    let dns = "events { worker_connections 64; }
+http {
+acme_issuer test {
+    uri http://127.0.0.1:9/directory;
+    state_path state;
+    accept_terms_of_service;
+    challenge dns-01;
+}
+acme_dns_port 127.0.0.1:5353;
+acme_dns_ttl 1;
+server {
+    listen 127.0.0.1:9 ssl;
+    server_name localhost;
+    acme_certificate test *.example.com;
+    root public;
+    index index.html;
+}
+}
+";
+    load_text(dns).unwrap();
+    let http = dns.replace("challenge dns-01;", "challenge http-01;");
+    let err = load_text(&http).unwrap_err().to_string();
+    assert!(err.contains("имя"), "{err}");
+}
+
+#[test]
+fn dns_txt_matches_acme_key_authorization() {
+    let key_auth = "token.thumbprint";
+    let digest = ring::digest::digest(&ring::digest::SHA256, key_auth.as_bytes());
+    assert_eq!(
+        txt_value(key_auth),
+        crate::extra::base64url(digest.as_ref())
+    );
+    assert_eq!(
+        challenge_name("*.Example.COM"),
+        "_acme-challenge.example.com"
+    );
+    let board = ChallengeBoard::new();
+    board.dns_insert("_acme-challenge.example.com", "one".into());
+    board.dns_insert("_acme-challenge.example.com", "two".into());
+    board.dns_remove("_acme-challenge.example.com", "one");
+    assert_eq!(
+        board.dns_get("_acme-challenge.example.com"),
+        vec!["two".to_string()]
+    );
+}
+
+#[test]
+fn acme_dns_port_and_ttl_reject_bad_values() {
+    let text = "events { worker_connections 64; }
+http {
+acme_dns_port 0;
+acme_issuer test {
+    uri http://127.0.0.1:9/directory;
+    state_path state;
+    accept_terms_of_service;
+    challenge dns-01;
+}
+server {
+    listen 127.0.0.1:9 ssl;
+    server_name localhost;
+    acme_certificate test;
+    root public;
+    index index.html;
+}
+}
+";
+    let err = load_text(text).unwrap_err().to_string();
+    assert!(err.contains("acme_dns_port"), "{err}");
+    let ttl = text.replace("acme_dns_port 0;", "acme_dns_ttl 2147483648;");
+    let err = load_text(&ttl).unwrap_err().to_string();
+    assert!(err.contains("acme_dns_ttl"), "{err}");
+}
+
 #[test]
 fn tls_alpn_certificate_carries_critical_identifier() {
     let key_auth = "token.thumbprint";
@@ -205,6 +294,58 @@ impl Running {
     async fn stop(self) {
         self.shutdown.cancel();
         self.task.await.unwrap();
+    }
+}
+
+async fn free_udp_port() -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.local_addr().unwrap().port()
+}
+
+async fn boot_dns_server(ca: &FakeCa, dir: &Path, dns_port: u16) -> Running {
+    let public = dir.join("public");
+    std::fs::create_dir_all(&public).unwrap();
+    std::fs::write(public.join("index.html"), "файл\n").unwrap();
+    let state = dir.join("state");
+    let text = format!(
+        "events {{ worker_connections 64; }}
+http {{
+acme_issuer test {{
+    uri {};
+    state_path \"{}\";
+    accept_terms_of_service;
+    challenge dns-01;
+}}
+acme_dns_port 127.0.0.1:{dns_port};
+server {{
+    listen 127.0.0.1:0 ssl;
+    server_name localhost;
+    acme_certificate test;
+    root \"{}\";
+    index index.html;
+}}
+}}
+",
+        ca.directory,
+        conf_path(&state),
+        conf_path(&public),
+    );
+    let path = dir.join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let slots = Arc::clone(&config.tls.as_ref().unwrap().slots);
+    let server = crate::server::Server::bind(config).await.unwrap();
+    let addrs = server.local_addrs();
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        server.serve(token).await.unwrap();
+    });
+    Running {
+        addrs,
+        slots,
+        shutdown,
+        task,
     }
 }
 
@@ -436,6 +577,7 @@ struct FakeCa {
     ca_der: Vec<u8>,
     plain: Arc<AtomicU16>,
     tls: Arc<Mutex<Option<SocketAddr>>>,
+    dns: Arc<AtomicU16>,
     accounts: Arc<AtomicU32>,
     orders: Arc<AtomicU32>,
     task: tokio::task::JoinHandle<()>,
@@ -443,18 +585,27 @@ struct FakeCa {
 
 impl FakeCa {
     async fn start(short_first: bool) -> Self {
-        Self::start_with(short_first, false, None).await
+        Self::start_with(short_first, false, false, None).await
     }
 
     async fn start_tls_alpn() -> Self {
-        Self::start_with(false, true, None).await
+        Self::start_with(false, true, false, None).await
+    }
+
+    async fn start_dns_01() -> Self {
+        Self::start_with(false, false, true, None).await
     }
 
     async fn start_with_ocsp(ocsp_url: String) -> Self {
-        Self::start_with(false, false, Some(ocsp_url)).await
+        Self::start_with(false, false, false, Some(ocsp_url)).await
     }
 
-    async fn start_with(short_first: bool, tls_alpn: bool, ocsp_url: Option<String>) -> Self {
+    async fn start_with(
+        short_first: bool,
+        tls_alpn: bool,
+        dns01: bool,
+        ocsp_url: Option<String>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let directory = format!("http://127.0.0.1:{port}/directory");
@@ -473,12 +624,14 @@ impl FakeCa {
         let ca_der = ca_cert.der().as_ref().to_vec();
         let plain = Arc::new(AtomicU16::new(0));
         let tls = Arc::new(Mutex::new(None));
+        let dns = Arc::new(AtomicU16::new(0));
         let accounts = Arc::new(AtomicU32::new(0));
         let orders = Arc::new(AtomicU32::new(0));
         let state = Arc::new(CaState {
             base: format!("http://127.0.0.1:{port}"),
             short_first,
             tls_alpn,
+            dns01,
             ocsp_url,
             ca_params,
             ca_key,
@@ -490,6 +643,7 @@ impl FakeCa {
             order_count: Arc::clone(&orders),
             plain: Arc::clone(&plain),
             tls: Arc::clone(&tls),
+            dns: Arc::clone(&dns),
         });
         let task = tokio::spawn(async move {
             loop {
@@ -514,6 +668,7 @@ impl FakeCa {
             ca_der,
             plain,
             tls,
+            dns,
             accounts,
             orders,
             task,
@@ -526,6 +681,10 @@ impl FakeCa {
 
     fn set_tls(&self, addr: SocketAddr) {
         *self.tls.lock().unwrap_or_else(|err| err.into_inner()) = Some(addr);
+    }
+
+    fn set_dns(&self, port: u16) {
+        self.dns.store(port, Ordering::Relaxed);
     }
 
     fn accounts(&self) -> u32 {
@@ -547,6 +706,7 @@ struct CaState {
     base: String,
     short_first: bool,
     tls_alpn: bool,
+    dns01: bool,
     ocsp_url: Option<String>,
     ca_params: rcgen::CertificateParams,
     ca_key: rcgen::KeyPair,
@@ -558,6 +718,7 @@ struct CaState {
     order_count: Arc<AtomicU32>,
     plain: Arc<AtomicU16>,
     tls: Arc<Mutex<Option<SocketAddr>>>,
+    dns: Arc<AtomicU16>,
 }
 
 struct CaAccount {
@@ -777,7 +938,9 @@ fn authz_json(state: &CaState, id: &str) -> Response<Full<Bytes>> {
     } else {
         "valid"
     };
-    let challenge_type = if state.tls_alpn {
+    let challenge_type = if state.dns01 {
+        "dns-01"
+    } else if state.tls_alpn {
         "tls-alpn-01"
     } else {
         "http-01"
@@ -814,7 +977,13 @@ async fn accept_challenge(state: &Arc<CaState>, id: &str) -> Response<Full<Bytes
     let expected = format!("{token}.{thumb}");
     let mut seen = false;
     for _ in 0..30 {
-        if state.tls_alpn {
+        if state.dns01 {
+            let port = state.dns.load(Ordering::Relaxed);
+            if port != 0 && fetch_dns_txt(port, &name, &expected).await.is_ok() {
+                seen = true;
+                break;
+            }
+        } else if state.tls_alpn {
             let addr = *state.tls.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(addr) = addr {
                 if fetch_tls_alpn(addr, &name, &expected).await.is_ok() {
@@ -847,6 +1016,47 @@ async fn accept_challenge(state: &Arc<CaState>, id: &str) -> Response<Full<Bytes
         order.status = "ready".into();
     }
     authz_json(state, id)
+}
+
+async fn fetch_dns_txt(port: u16, name: &str, key_auth: &str) -> Result<(), ()> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.map_err(|_| ())?;
+    let qname = challenge_name(name);
+    let mut query = vec![
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    for label in qname.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&16u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    socket
+        .send_to(&query, SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .map_err(|_| ())?;
+    let mut buf = [0u8; 512];
+    let (len, _) = tokio::time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let reply = &buf[..len];
+    if reply.len() < 12 || reply[0] != 0x12 || reply[1] != 0x34 {
+        return Err(());
+    }
+    let ancount = u16::from_be_bytes([reply[6], reply[7]]);
+    if ancount == 0 {
+        return Err(());
+    }
+    let expected = txt_value(key_auth);
+    if reply
+        .windows(expected.len())
+        .any(|window| window == expected.as_bytes())
+    {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 async fn fetch_tls_alpn(addr: SocketAddr, name: &str, key_auth: &str) -> Result<(), ()> {

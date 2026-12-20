@@ -71,6 +71,17 @@ pub(super) async fn spawn(
             );
         }
     }
+    if config
+        .acme
+        .iter()
+        .any(|job| job.challenge == crate::acme::ChallengeKind::Dns01)
+    {
+        let board = config.challenges.clone();
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            crate::acme::serve_dns(board, stop).await;
+        });
+    }
     for job in &config.acme {
         let refresh = crate::acme::job_refreshes_staple(job);
         let maintain_job = job.clone();
