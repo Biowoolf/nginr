@@ -1566,6 +1566,38 @@ Release iter13, sampling100%, нормальный коллектор. GET `/hel
 - **background.task:** loader/manager wrapped root TRACE-001 span name background.task attrs background=true operation cache.loader|manager reason complete|capacity|shutdown bytes outcome complete|aborted duration; trace::in_context children inherit; disabled no-op no alloc; behavior unchanged. + tests cached SpanData (cache.rs 4, cache_manager.rs 1). Limits only TRACE-001 not OTel background HTTP spans; one span per task lifetime not iteration; no external error outcome; manager span exported only shutdown. TRACE-EDGE remains `[ ]`.
 - **Проверки:** Windows cargo check all-targets clean. Linux first full build/clippy -D warnings OK, tests **1306 lib+16bin+2auth_basic+12cli+9compat passed,0 failed**,1 doctest ignored. Docs-sync low 10 md; CHANGELOG/journal lead.
 
+## Итерация — 2026-12-20: image_filter format, interlace, transparency, WebP
+
+- После rotate/resize/crop формат совпадает с исходным JPEG, PNG, GIF или WebP. `image_filter_interlace on` пишет progressive JPEG, Adam7 PNG и interlaced GIF. `image_filter_transparency` по умолчанию on. `image_filter_webp_quality` default 80. Windows fmt/clippy/полный serial и Linux Docker прошли. High review ACCEPT. Следующий срез: поля GeoIP.
+
+## Итерация — 2026-12-20: HTTP GeoIP org и proxy
+
+- HTTP `geoip_org` читает MMDB, `$geoip_org` берёт ASN/ISP/organization/domain. `geoip_proxy` и `geoip_proxy_recursive` выбирают адрес из `X-Forwarded-For` у доверенного клиента. Поиск начинается с адреса после `real_ip`. Stream org/proxy остаются отклонёнными. Windows fmt/clippy/полный serial и Linux Docker прошли. High review ACCEPT. Следующий срез: `proxy_bind transparent`.
+
+## Итерация — 2026-12-20: proxy_bind transparent
+
+- HTTP и stream `proxy_bind address transparent` принимаются. На Linux до bind ставится `IP_TRANSPARENT`/`IPV6_TRANSPARENT`. Без права или вне Linux попытка падает, обычный bind не подставляется. Windows fmt/clippy/полный serial и Linux Docker прошли. High review ACCEPT. Следующий пункт: TRACE-PERF-01.
+
+## Итерация — 2026-12-20: TRACE-PERF-01 тихий JSON A/B
+
+- Образ `nginr-bench:trace-perf-remainder` собран из текущего дерева. На `grpc`, `http` и `proxy_pooled` выполнены 5×30 с для `disabled`, `errors1` и `off1`, протокол JSON. Все 45 прогонов valid и clean. Default `errors` и очередь 1024 не менялись. Бюджет p95 на трёх сценариях не доказан. Soak, heap и protobuf остаются открытыми. Следующий пункт: упаковка PKG-D0..D3.
+
+## Итерация — 2026-12-20: локальная упаковка D0–D3
+
+- `Dockerfile.release` закрепляет builder и runtime по digest. Бинарник требует glibc 2.34; deb объявляет `libc6 (>= 2.34)`. Обновление `0.1.0-1` → `0.1.0-2` сохранило правку conffile. Образ `nginr:release-pin` ответил HTTPS 8443 HTTP/2 200 и HTTP/3 200. Windows zip распакован в чистый каталог: `--version`, `--test` и GET `/` прошли. Публичный тег, LICENSE и подписи не делались.
+
+## Итерация — 2026-12-20: локальные apt/rpm репозитории PKG-D4
+
+- `scripts/build-apt-repo.py`, `scripts/build-rpm-repo.py` и `scripts/sign-repo.py` собирают и подписывают локальные репозитории каналов `stable`/`rc`/`security`. Ключ временный и лежит вне checkout. Debian поставил пакет с локального HTTP и обновил `0.1.0-1` → `0.1.0-2` с сохранением conffile. Fedora 41 поставила подписанный rpm при `gpgcheck=1` и `repo_gpgcheck=1`. Без открытого ключа apt отверг репозиторий. High review ACCEPT. D4 не принят: нет хостинга, ключей владельца и публикации.
+
+## Итерация — 2026-12-20: TRACE-PERF-01 тихий protobuf A/B
+
+- На том же образе `nginr-bench:trace-perf-remainder` выполнены 5×30 с для `disabled`, `errors1-protobuf` и `off1-protobuf` на `grpc`, `http` и `proxy_pooled`. Все 45 прогонов valid и clean. `errors1-protobuf` против `disabled` уложился в бюджет rps и p95 на трёх сценариях. Default JSON, tail `errors` и очередь 1024 не менялись. Soak и heap остаются открытыми.
+
+## Итерация — 2026-12-20: TRACE-PERF-01 soak 30 минут JSON
+
+- На `proxy_pooled` и `grpc` выполнены окна 1800 с для `disabled` и `errors1`, протокол JSON. Все 4 прогона valid и clean, dropped traces 0. RSS после drain у `errors1` выше, чем у `disabled`, на несколько мегабайт. Ряда RSS каждые 30 с нет. Heap-профиль и soak protobuf/queue256 не выполнялись. Defaults не менялись.
+
 ## Следующие действия
 
 1. Остатки: CACHE-04 min_free/manager/loader, UPSTREAM-01 zone/sticky route/learn, PHP P2 fastcgi_buffering, mail M1–M8 реализованы (M7 с оговорками EHLO/NAME/CL pre-M7), P2-02 full SSI/charset/source_charset/XSLT остаётся (addition header parity сделан), P2-05 other WebDAV/image/MMDB/MP4/FLV, P2-06 OTel/$otel_*; parser/cache/H3/app-cache. `rustworker` local low; other parallel agents deepseek-flash reasoning low. Пока rustworker работает — Docker не запускать. Каждый коммит обновляет CHANGELOG `[Unreleased]` и **перед коммитом проходит Linux container build+clippy**; CI serial.

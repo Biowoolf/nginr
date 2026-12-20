@@ -22,12 +22,12 @@ vendor: "nginr"
 # PLACEHOLDER: LICENSE has not been selected by the owner.
 license: "OWNER-LICENSE-DECISION-PENDING"
 
-# glibc floor is intentionally not pinned here: the supported baseline has
-# not been chosen yet (see docs/distribution-plan.md, section 8).  Add the
-# proper libc6 (>= X) / glibc >= X entries to the overrides once it is known.
+# glibc floor measured on 2026-12-20 from the bookworm release binary:
+# the highest GLIBC_ symbol is 2.34. The runtime image itself ships 2.36.
 # libssl is not needed: TLS uses rustls.
 depends:
   - ca-certificates
+  - libc6 (>= 2.34)
 
 # Debian maintainer scripts.  They never enable or start the service.
 scripts:
@@ -138,7 +138,9 @@ overrides:
     recommends:
       - systemd
   rpm:
-    # glibc floor: see the note above.
+    depends:
+      - ca-certificates
+      - glibc >= 2.34
     scripts:
       preinstall: packaging/rpm/preinstall.sh
       postinstall: packaging/rpm/postinstall.sh

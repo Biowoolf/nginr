@@ -84,6 +84,8 @@ pub struct Virt {
     /// session variables on each new upstream attempt, then parsed as a
     /// literal address.
     pub bind: Option<ProxyBindSpec>,
+    /// `proxy_bind ... transparent` for new upstream sockets. Default off.
+    pub bind_transparent: bool,
     /// `proxy_socket_keepalive on` (default off): SO_KEEPALIVE on new TCP
     /// upstream sockets.
     pub socket_keepalive: bool,

@@ -373,6 +373,7 @@ pub(super) async fn forward_udp(
                 virt.next_upstream,
                 payload,
                 bind,
+                virt.bind_transparent,
                 virt.connect_timeout,
                 &mut attempts,
             )
@@ -509,6 +510,7 @@ pub(super) async fn send_udp(
     next_upstream: bool,
     payload: &[u8],
     bind: Option<crate::proxy::ProxyBind>,
+    transparent: bool,
     limit: Duration,
     attempts: &mut Vec<UpstreamAttempt>,
 ) -> Option<UdpSocket> {
@@ -533,7 +535,7 @@ pub(super) async fn send_udp(
         );
         let started = Instant::now();
         let attempt = async {
-            let socket = UdpSocket::bind(local).await?;
+            let socket = bind_udp(local, transparent)?;
             socket.connect(*addr).await?;
             socket.send(payload).await?;
             Ok::<UdpSocket, std::io::Error>(socket)
@@ -564,6 +566,21 @@ pub(super) async fn send_udp(
         }
     }
     None
+}
+
+fn bind_udp(local: SocketAddr, transparent: bool) -> std::io::Result<UdpSocket> {
+    let domain = if local.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let raw = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if transparent {
+        crate::proxy::set_transparent(&raw, local.ip())?;
+    }
+    raw.bind(&local.into())?;
+    raw.set_nonblocking(true)?;
+    UdpSocket::from_std(raw.into())
 }
 
 fn udp_delay(bytes: u64, rate: u64) -> Duration {

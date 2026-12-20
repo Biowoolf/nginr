@@ -38,7 +38,7 @@ pub(crate) async fn connect(
     };
     let upstream = match timeout(
         proxy.connect_timeout,
-        connect_upstream(addr, bind, proxy.socket_keepalive),
+        connect_upstream(addr, bind, proxy.socket_keepalive, proxy.bind_transparent),
     )
     .await
     {

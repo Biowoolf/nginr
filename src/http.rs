@@ -6116,8 +6116,13 @@ async fn filtered_file(
         Err(status) => return text_response(status),
     };
     let mode = spec.image;
-    let quality = spec.jpeg_quality;
-    let outcome = extra::filter_image_blocking(bytes, mode, quality).await;
+    let encode = extra::ImageEncode {
+        jpeg_quality: spec.jpeg_quality,
+        webp_quality: spec.webp_quality,
+        interlace: spec.image_interlace,
+        transparency: spec.image_transparency,
+    };
+    let outcome = extra::filter_image_blocking(bytes, mode, encode).await;
     match outcome {
         Ok(Ok(extra::ImageOut::Empty)) => empty_status(StatusCode::NO_CONTENT),
         Ok(Ok(extra::ImageOut::Bytes { content_type, body })) => {

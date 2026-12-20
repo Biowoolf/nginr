@@ -1,10 +1,16 @@
 # TRACE-PERF-01: overhead трассировки nginr — фаза 1
 
-**Статус фазы 1 (2026-12-16):** стенд и unit-тесты готовы, выполнен короткий
-smoke на существующем образе. Полный pinned A/B (5×30с на режим/сценарий),
-cgroup/heap-профилирование и длинный soak **не выполнялись**. `src/**`,
-defaults трассировки и очередь не менялись. TRACE-PERF-01 остаётся открытой:
-ниже описаны acceptance-критерии и план, а не доказанный результат.
+**Статус (2026-12-20):** стенд и unit-тесты готовы. Выполнен тихий A/B
+5×30 с на сценариях `grpc`, `http` и `proxy_pooled`, режимы
+`disabled`/`errors1`/`off1`, протоколы JSON и protobuf. Все 90 прогонов
+`valid=true` и `clean_exports=true`. Бюджет p95 для JSON `errors1` против
+`disabled` не подтверждён на всех сценариях. Protobuf `errors1-protobuf`
+уложился в бюджет rps и p95 на трёх сценариях. Выполнен 30-минутный soak
+JSON `disabled`/`errors1` на `proxy_pooled` и `grpc`: все 4 прогона valid и
+clean, dropped traces 0. RSS снимался после drain, ряда каждые 30 с нет.
+Soak protobuf/queue256 и heap-профиль **не выполнялись**. `src/**`,
+defaults трассировки и очередь 1024 не менялись. TRACE-PERF-01 остаётся
+открытой.
 
 Связанные материалы: [scripts/bench_trace.py](../scripts/bench_trace.py),
 [scripts/test_trace_perf.py](../scripts/test_trace_perf.py),
@@ -518,3 +524,113 @@ HEAD и не проверка OTLP/gRPC/TLS. Полный A/B и heap/soak ос�
   `cgroup_cpu_seconds`, а также явно заданное окно.
 - Defaults `NGINR_TRACE_TAIL=errors`, sampling=0, protocol=json, queue 1024 и
   `src/trace/**` не изменялись; TRACE-PERF-01 не закрыта.
+
+## 8. Тихий A/B JSON 5×30 с (2026-12-20)
+
+Условия: Windows Docker Desktop 29.9.2, Linux VM 8 CPU / ≈7,7 ГиБ, образ
+`nginr-bench:trace-perf-remainder` (`sha256:64f95c6693ca4726e3589fda24dbccf14bf7ec3cb52c0744bd43b18d9f37d8df`),
+собран из текущего дерева. HEAD `e88250f`, рабочее дерево dirty. Locust
+2.48.0. 100 пользователей, `--seconds 30 --warmup 10 --drain 3`,
+`--wait-quiet-cpu --quiet-threshold 10`, cpuset nginr `4-5`,
+backend/collector `0-1`. Протокол только JSON. Очередь и defaults не
+менялись. Артефакты в `tmp/trace-perf/full-grpc`, `full-http` и
+`full-proxy-pooled` (gitignored).
+
+Команды:
+
+```powershell
+python scripts/bench_trace.py --image nginr-bench:trace-perf-remainder --scenario grpc --modes disabled,errors1,off1 --protocols json --repeats 5 --seconds 30 --warmup 10 --drain 3 --users 100 --wait-quiet-cpu --quiet-threshold 10 --quiet-window 5 --quiet-max-wait 300 --cpuset 4-5 --backend-cpuset 0-1 --out tmp/trace-perf/full-grpc
+python scripts/bench_trace.py --image nginr-bench:trace-perf-remainder --scenario http --modes disabled,errors1,off1 --protocols json --repeats 5 --seconds 30 --warmup 10 --drain 3 --users 100 --wait-quiet-cpu --quiet-threshold 10 --quiet-window 5 --quiet-max-wait 300 --cpuset 4-5 --backend-cpuset 0-1 --out tmp/trace-perf/full-http
+python scripts/bench_trace.py --image nginr-bench:trace-perf-remainder --scenario proxy_pooled --modes disabled,errors1,off1 --protocols json --repeats 5 --seconds 30 --warmup 10 --drain 3 --users 100 --wait-quiet-cpu --quiet-threshold 10 --quiet-window 5 --quiet-max-wait 300 --cpuset 4-5 --backend-cpuset 0-1 --out tmp/trace-perf/full-proxy-pooled
+```
+
+Во всех 45 прогонах: 0 ошибок запросов, `n_valid=5` у каждого режима,
+`invalid_reasons` пуст, host CPU до окна ниже 10 %, `cpuset_matches=true`,
+у enabled `collector_spans == trace_exported_spans`, dropped/failed 0,
+у disabled receipt 0.
+
+Средние по 5 valid-прогонам:
+
+| Сценарий | Режим | rps | p95, мс | CPU, мкс/запрос | RSS, МиБ |
+|---|---|---:|---:|---:|---:|
+| grpc | disabled | 1755,3 | 45,8 | 258 | 21,6 |
+| grpc | errors1 | 1712,9 | 50,6 | 306 | 24,5 |
+| grpc | off1 | 1776,5 | 44,8 | 262 | 23,0 |
+| http | disabled | 1744,4 | 79,4 | 381 | 26,6 |
+| http | errors1 | 1730,9 | 75,6 | 435 | 27,8 |
+| http | off1 | 1749,7 | 79,2 | 388 | 27,7 |
+| proxy_pooled | disabled | 1919,9 | 41,6 | 217 | 21,9 |
+| proxy_pooled | errors1 | 1921,2 | 42,8 | 263 | 25,4 |
+| proxy_pooled | off1 | 1917,5 | 43,0 | 223 | 24,2 |
+
+Парное сравнение `errors1` против `disabled`:
+
+| Сценарий | Δ rps | Δ p95 | Бюджет rps ≤3 % и p95 ≤3 % |
+|---|---:|---:|---|
+| grpc | −2,39 % | +4,8 мс / +10,98 % | rps в бюджете, p95 нет |
+| http | −0,77 % | −3,8 мс / −4,76 % | оба в бюджете |
+| proxy_pooled | +0,07 % | +1,2 мс / +3,23 % | rps в бюджете, p95 чуть выше 3 % |
+
+На `grpc` среднее p95 тянет первый повтор `errors1`: p95 77 мс и
+−14,7 % rps. Повторы 2–5 дали Δ p95 0 / 0 / −1 / −7 мс. Доверительный
+интервал по пяти парам не считался.
+
+`off1` на `grpc` не хуже `errors1` по p95 и CPU, на `http` p95 `off1`
+чуть выше `errors1`, на `proxy_pooled` почти совпадает. `off1` не
+сохраняет хвост ошибок, поэтому default `errors` остаётся. Очередь 1024
+не менялась: dropped traces во всех прогонах 0.
+
+Итог: тихий JSON A/B выполнен, бюджет overhead на трёх сценариях не
+доказан. Soak и heap-профиль остаются следующими шагами TRACE-PERF-01.
+
+## 9. Тихий protobuf A/B 5×30 с (2026-12-20)
+
+Тот же образ `nginr-bench:trace-perf-remainder`, те же cpuset, 100
+пользователей, warmup 10 с, окно 30 с, drain 3 с, `--wait-quiet-cpu`.
+Режимы: `disabled`, `errors1-protobuf`, `off1-protobuf`. Артефакты
+gitignored: `tmp/trace-perf/protobuf-grpc`, `protobuf-http`,
+`protobuf-proxy-pooled`. Все 45 прогонов `valid=true` и `clean=true`.
+Dropped traces 0.
+
+| Сценарий | Режим | mean rps | mean p95, мс |
+|---|---|---:|---:|
+| grpc | disabled | 1757,1 | 44,6 |
+| grpc | errors1-protobuf | 1736,1 | 45,2 |
+| grpc | off1-protobuf | 1722,9 | 45,6 |
+| http | disabled | 1711,9 | 82,0 |
+| http | errors1-protobuf | 1694,2 | 77,4 |
+| http | off1-protobuf | 1704,6 | 81,8 |
+| proxy_pooled | disabled | 1914,1 | 42,0 |
+| proxy_pooled | errors1-protobuf | 1892,8 | 42,6 |
+| proxy_pooled | off1-protobuf | 1923,9 | 41,4 |
+
+Парное сравнение `errors1-protobuf` против `disabled`:
+
+| Сценарий | Δ rps | Δ p95 | Бюджет rps ≤3 % и p95 ≤3 % |
+|---|---:|---:|---|
+| grpc | −1,18 % | +0,6 мс / +1,45 % | оба в бюджете |
+| http | −0,99 % | −4,6 мс / −5,55 % | оба в бюджете |
+| proxy_pooled | −1,10 % | +0,6 мс / +1,99 % | оба в бюджете |
+
+Protobuf на этих трёх сценариях не показал выигрыша, достаточного для
+смены default протокола. Default JSON, tail `errors` и очередь 1024
+остаются. Решение по default ждёт полный soak и heap-профиль.
+
+## 10. Soak 30 минут JSON (2026-12-20)
+
+Тот же образ и cpuset. Окно 1800 с, warmup 10 с, drain 3 с, 100
+пользователей, `--wait-quiet-cpu`. Режимы `disabled` и `errors1`, протокол
+JSON, один повтор. Артефакты: `tmp/trace-perf/soak-proxy-pooled`,
+`tmp/trace-perf/soak-grpc`. Все 4 прогона `valid=true` и `clean=true`.
+Dropped traces 0.
+
+| Сценарий | Режим | rps | p95, мс | RSS после drain | VmHWM |
+|---|---|---:|---:|---:|---:|
+| proxy_pooled | disabled | 1893,6 | 40 | 25 198 592 | 25 362 432 |
+| proxy_pooled | errors1 | 1957,3 | 40 | 27 713 536 | 27 959 296 |
+| grpc | disabled | 1744,7 | 46 | 25 767 936 | 26 873 856 |
+| grpc | errors1 | 1811,8 | 45 | 28 180 480 | 30 142 464 |
+
+Харнесс пишет RSS после drain и не снимает ряд каждые 30 с, поэтому плато
+за окно не доказано. Soak protobuf и `NGINR_TRACE_QUEUE_CAPACITY=256`, а
+также heap-профиль остаются открытыми. Defaults не менялись.

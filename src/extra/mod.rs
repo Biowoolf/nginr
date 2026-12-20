@@ -228,6 +228,26 @@ pub struct ImageOptions {
     pub sharpen: u32,
 }
 
+/// Параметры кодирования итогового файла `image_filter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageEncode {
+    pub jpeg_quality: u8,
+    pub webp_quality: u8,
+    pub interlace: bool,
+    pub transparency: bool,
+}
+
+impl Default for ImageEncode {
+    fn default() -> Self {
+        Self {
+            jpeg_quality: 75,
+            webp_quality: 80,
+            interlace: false,
+            transparency: true,
+        }
+    }
+}
+
 /// Геометрическая операция `image_filter`, к которой применимы [`ImageOptions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageProcess {
@@ -315,6 +335,9 @@ pub struct Extra {
     pub image: ImageFilter,
     pub image_sharpen: u32,
     pub jpeg_quality: u8,
+    pub webp_quality: u8,
+    pub image_interlace: bool,
+    pub image_transparency: bool,
     pub xslt: Vec<PathBuf>,
     pub xslt_params: Vec<XsltParam>,
     pub xslt_types: Vec<String>,
@@ -348,6 +371,9 @@ impl Default for Extra {
             image: ImageFilter::Off,
             image_sharpen: 0,
             jpeg_quality: 75,
+            webp_quality: 80,
+            image_interlace: false,
+            image_transparency: true,
             xslt: Vec::new(),
             xslt_params: Vec::new(),
             xslt_types: vec!["text/xml".to_string()],
@@ -386,6 +412,9 @@ impl std::fmt::Debug for Extra {
             .field("image", &self.image)
             .field("image_sharpen", &self.image_sharpen)
             .field("jpeg_quality", &self.jpeg_quality)
+            .field("webp_quality", &self.webp_quality)
+            .field("image_interlace", &self.image_interlace)
+            .field("image_transparency", &self.image_transparency)
             .field("xslt", &self.xslt.len())
             .field("xslt_params", &self.xslt_params.len())
             .field("xslt_types", &self.xslt_types)
