@@ -14,6 +14,7 @@
 - ACME DNS-01: `challenge dns-01` и `dns` отвечают UDP TXT `_acme-challenge.<имя>`. Порт 80 и слушатель без TLS не нужны. `acme_dns_port` и `acme_dns_ttl` принимаются в `http`. Ревью принято. Windows serial 1699 lib и Linux 1706 lib прошли.
 - TRACE-PERF-01: включение трассировки снижает производительность. На тихом JSON A/B p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Defaults не менялись. JSON бюджет p95 отдельно не доказывается.
 - TRACE-EDGE-01: закрыт. `app.response_headers` и `app.response_body` остаются приближёнными границами протокола. При нескольких зонах лимитов трейс пишет только `limit.zones`. Тесты на две зоны прошли. Поведение лимитов не менялось. Windows serial 1701 lib и Linux 1708 lib прошли.
+- REF-01: парсер разложен по `src/nginx_conf/`. Поведение `load` и отказ неизвестных директив не менялись. Высокое ревью принято. Windows serial 1701 lib и Linux 1708 lib прошли.
 
 - Первый срез кэша FastCGI: `fastcgi_cache_path`, `fastcgi_cache`, `fastcgi_cache_key`, `fastcgi_cache_valid`, `fastcgi_cache_methods` на общем `CacheZone`. Кэш только при буферизации, свежий HIT без второго accept, без `fastcgi_cache_valid` запись не сохраняется. Общая зона с `proxy_cache_path` работает в любом порядке директив. Ревью принято после исправления порядка общей зоны.
 - `fastcgi_cache_lock`, timeout и age на общем lock зоны. Холодный промах заполняет один запрос, ожидающий получает HIT или после timeout идёт на апстрим без записи. Ревью принято. Stale, bypass, `min_uses`, revalidate и кэш SCGI/uWSGI остаются вне среза.

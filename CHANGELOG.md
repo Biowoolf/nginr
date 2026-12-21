@@ -31,6 +31,10 @@
 
 ## [Unreleased]
 
+### Refactor
+
+- Парсер nginx-конфига разложен по `src/nginx_conf/`: синтаксис, скаляры и группы директив TLS, proxy, gRPC, приложений, ответа, доступа, HTTP, stream, mail, extra и переменных. `load`, неизвестные директивы и тесты `config::nginx_conf::tests` остались на прежних путях.
+
 ### Added
 
 - ACME принимает `challenge dns-01` и краткое `dns`. Пока заказ открыт, UDP отвечает TXT `_acme-challenge.<имя>` значением `base64url(sha256(keyAuth))`. Для `*.example.com` имя проверки — `_acme-challenge.example.com`. `acme_dns_port` по умолчанию 53, синтаксис `port | ip[:port] | [ip6][:port]`. `acme_dns_ttl` по умолчанию 1. Слушатель без TLS и порт 80 для этой проверки не нужны. API DNS-провайдеров нет: предполагается делегирование CNAME или NS.
@@ -192,6 +196,7 @@
 
 ### Docs
 
+- Карта `docs/code-layout.md` описывает каталог `src/nginx_conf/`.
 - TRACE-EDGE-01 закрыт: `app.response_headers` и `app.response_body` остаются приближёнными границами протокола, а не socket-level таймингами. При нескольких зонах лимитов трейс пишет только `limit.zones`. Поведение лимитов не менялось.
 - Зафиксированы тихий A/B TRACE-PERF-01 JSON и protobuf 5×30 с на `grpc`, `http` и `proxy_pooled`, 30-минутные soak JSON, protobuf и protobuf с очередью 256, heap-профиль `grpc` и `malloc_trim`. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. JSON бюджет p95 остаётся открытым.
 - Операционная доска приведена к срезу 2026-12-20: UPSTREAM-01 закрыт приёмом `zone`, открытыми оставлены HTTP/3 `CONNECT` и трейлеры, ACME DNS-01, TRACE-PERF-01, остаток TRACE-EDGE-01, PKG-D0, PKG-D1, PKG-D2, PKG-D4, REF и CI-FINAL. Сборки Windows и macOS отложены до отдельного решения и возможности подписи.

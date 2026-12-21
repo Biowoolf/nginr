@@ -13,7 +13,7 @@
 | [lib.rs](../src/lib.rs) | Корень библиотеки: объявления `mod`/`pub mod`, экспорт `load`, `Config`, `Server`; имена `mod trace` и `mod metrics` не меняются. | 22 строки |
 | [main.rs](../src/main.rs) | Точка входа: разбор аргументов, загрузка конфига, runtime/логи, сигналы, код выхода. | ~180 строк |
 | [config/mod.rs](../src/config/mod.rs) | Модель `Config` и директив, значения по умолчанию, проверка/доступ к конфигу; каталог уже разбит на `model`, `logs`, `legacy`, `tests`, подключает парсер nginx; подробности ниже. | ~1,6 тыс. строк в каталоге |
-| [nginx_conf/](../src/nginx_conf/mod.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. Синтаксис в `syntax.rs`, скаляры в `scalars.rs`. | ~25,8 тыс. строк в `mod.rs` |
+| [nginx_conf/](../src/nginx_conf/mod.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. Синтаксис в `syntax.rs`, скаляры в `scalars.rs`. Группы директив: `tls.rs`, `proxy.rs`, `grpc.rs`, `apps.rs`, `reply.rs`, `access.rs`, `http_proto.rs`, `stream.rs`, `mail.rs`, `extra.rs`, `vars.rs`. В `mod.rs` остаются `load`, `build`, http/server/location, ACME и тесты. | 12550 строк в `mod.rs` |
 | [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
 | [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация (ROUTE-03 try_files/index internal redirect в app-location), HTTP-CORE-01 (server_tokens/etag/IMS/redirect finalizer/merge_slashes/headers/chunked_disabled/error pages/symlinks), BODY-01 (chunked limit drain/Expect100/response cap decoupling/shared client_body), лимиты, тело ответа, access log/трассировка. | ~8,3 тыс. строк, ~304 КБ |
 | [client_body.rs](../src/client_body.rs) | BODY-01 shared helper: memory→temp ring, client_body_buffer_size/temp defaults, random16/create_new/0600 Unix/canonical base+per-level symlink checks/Drop cleanup/async retry Windows; used proxy request buffering (not response) and all apps. | 327 |
@@ -545,19 +545,19 @@ P2-04 M8 smtp_greeting_delay: `mail_setting`/`apply_mail` и `MailDraft.smtp_gre
 
 | Файл | Сейчас | Роль и вероятные границы |
 |---|---|---|
-| [nginx_conf.rs](../src/nginx_conf.rs) | ~11,5 тыс. строк, ~419 КБ | Самый крупный файл: парсер и сборка конфига. Естественны `nginx_conf/` с тонким диспетчером `build` и группами по контекстам/семействам директив (http/upstream, mail, stream, reply/static, access/tls/acme/extra). |
+| [nginx_conf/](../src/nginx_conf/mod.rs) | 12550 строк в `mod.rs` | Парсер и сборка конфига. Синтаксис в `syntax.rs`, скаляры в `scalars.rs`. Группы директив вынесены по семействам. В `mod.rs` остаются `load`, `build`, разбор http/server/location, ACME и тесты. |
 | [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
 
 `server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/`, `stream/`, `vars/` и
 `config/`, а также тесты `proxy/tests/` уже разбиты на каталоги (см. выше), поэтому в списке
 оставшихся крупных файлов их больше нет. В таблице выше по-прежнему остаются крупные
-`nginx_conf.rs` и `http.rs` — это следующие кандидаты.
+`nginx_conf/` и `http.rs` — это следующие кандидаты.
 
 ## Рекомендации по следующим шагам
 
-1. Начать с `nginx_conf.rs` как самого крупного и уже описанного в
-   [code-health-plan.md](code-health-plan.md); выносить по одной группе директив, оставляя
-   `build` диспетчером и сохраняя характеризующие тесты.
+1. `nginx_conf/` уже разложен по группам директив: синтаксис, скаляры, TLS, proxy, gRPC,
+   приложения, ответ, доступ, HTTP, stream, mail, extra и переменные. В `mod.rs` остаются
+   `load`, `build`, разбор http/server/location, ACME и тесты.
 2. Для `http.rs` сначала зафиксировать границы по ответственностям
    (запрос/транспорт/формат/побочные эффекты), затем переносить небольшими партиями;
    `extra/` уже разбит по этому принципу (см. `extra/`).

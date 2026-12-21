@@ -319,7 +319,7 @@ RPC; финальный flush и bounded shutdown; нет retry; счётчик�
 - Текущая семантика и ограничения TRACE-001: [tracing-task.md](tracing-task.md),
   [src/trace/mod.rs](../src/trace/mod.rs), [src/trace/config.rs](../src/trace/config.rs).
 - Текущая неполная реализация OTel: [src/extra/span.rs](../src/extra/span.rs),
-  [src/nginx_conf.rs](../src/nginx_conf.rs#L13292-L13483),
+  [src/nginx_conf/extra.rs](../src/nginx_conf/extra.rs),
   [docs/context.md](context.md), [docs/completion-board.md](completion-board.md).
 - `error_log` в актуальной документации: <https://nginx.org/en/docs/ngx_core_module.html#error_log>.
 
