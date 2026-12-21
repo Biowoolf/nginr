@@ -6,6 +6,9 @@ use super::variables::{
 use super::*;
 
 pub(super) const MAX_DATAGRAM: usize = 64 * 1024;
+const MAX_UDP_BINDINGS: usize = 1024;
+const MAX_UDP_DATAGRAMS_PER_BINDING: u32 = 1024;
+const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(super) struct UdpReport {
     end: End,
@@ -190,14 +193,21 @@ pub(super) async fn run_udp_worker(
             };
         };
         let _busy = Busy::enter(&active);
-        if !meta.seats.is_empty() {
-            let idle = select_seat(&meta.seats, None).virt.session_timeout;
-            if !idle.is_zero() {
-                let now = tokio::time::Instant::now();
-                bindings.retain(|_, binding| {
-                    now.saturating_duration_since(binding.last_activity) <= idle
-                });
-            }
+        let idle = if meta.seats.is_empty() {
+            DEFAULT_UDP_IDLE_TIMEOUT
+        } else {
+            select_seat(&meta.seats, None).virt.session_timeout
+        };
+        let idle = if idle.is_zero() {
+            DEFAULT_UDP_IDLE_TIMEOUT
+        } else {
+            idle
+        };
+        if !bindings.is_empty() {
+            let now = tokio::time::Instant::now();
+            bindings.retain(|_, binding| {
+                now.saturating_duration_since(binding.last_activity) <= idle
+            });
         }
         let started = Instant::now();
         let mut outcome =
@@ -478,9 +488,23 @@ pub(super) async fn forward_udp(
             outcome.vars = Some(variables);
             outcome.logs = Some(virt.access_logs.clone());
             outcome.attempts = attempts;
-            let keep = virt.proxy_requests == 0 || binding.client_datagrams < virt.proxy_requests;
+            let request_limit = if virt.proxy_requests == 0 {
+                MAX_UDP_DATAGRAMS_PER_BINDING
+            } else {
+                virt.proxy_requests
+            };
+            let keep = binding.client_datagrams < request_limit;
             if keep {
                 binding.last_activity = tokio::time::Instant::now();
+                if bindings.len() >= MAX_UDP_BINDINGS {
+                    if let Some(oldest) = bindings
+                        .iter()
+                        .min_by_key(|(_, bound)| bound.last_activity)
+                        .map(|(addr, _)| *addr)
+                    {
+                        bindings.remove(&oldest);
+                    }
+                }
                 bindings.insert(peer, binding);
             }
             return outcome;
