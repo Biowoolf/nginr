@@ -15,7 +15,7 @@
 | [config/mod.rs](../src/config/mod.rs) | Модель `Config` и директив, значения по умолчанию, проверка/доступ к конфигу; каталог уже разбит на `model`, `logs`, `legacy`, `tests`, подключает парсер nginx; подробности ниже. | ~1,6 тыс. строк в каталоге |
 | [nginx_conf/](../src/nginx_conf/mod.rs) | Лексер/парсер и сборка nginx-конфига: `Parser`, `Stmt`, include, контексты, все `parse_*`/`apply_*`. Синтаксис в `syntax.rs`, скаляры в `scalars.rs`. Группы директив: `tls.rs`, `proxy.rs`, `grpc.rs`, `apps.rs`, `reply.rs`, `access.rs`, `http_proto.rs`, `stream.rs`, `mail.rs`, `extra.rs`, `vars.rs`. В `mod.rs` остаются `load`, `build`, http/server/location, ACME и тесты. | 12550 строк в `mod.rs` |
 | [server/mod.rs](../src/server/mod.rs) | Приём соединений TCP/UDP/QUIC, привязка дверей, классификация протокола, TLS/ALPN, запуск HTTP/1/2/3, почта/поток, фоновые задачи и остановка; каталог уже разбит на подмодули, подробности ниже. | ~3,2 тыс. строк в каталоге (из них ~2,2 тыс. — тесты) |
-| [http.rs](../src/http.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация (ROUTE-03 try_files/index internal redirect в app-location), HTTP-CORE-01 (server_tokens/etag/IMS/redirect finalizer/merge_slashes/headers/chunked_disabled/error pages/symlinks), BODY-01 (chunked limit drain/Expect100/response cap decoupling/shared client_body), лимиты, тело ответа, access log/трассировка. | ~8,3 тыс. строк, ~304 КБ |
+| [http/](../src/http/mod.rs) | HTTP/1, HTTP/2 и HTTP/3: обслуживание соединения, разбор запроса, маршрутизация (ROUTE-03 try_files/index internal redirect в app-location), HTTP-CORE-01 (server_tokens/etag/IMS/redirect finalizer/merge_slashes/headers/chunked_disabled/error pages/symlinks), BODY-01 (chunked limit drain/Expect100/response cap decoupling/shared client_body), лимиты, тело ответа, access log/трассировка. HTTP/1 — `h1.rs`, HTTP/2 — `h2.rs`, HTTP/3 — `h3.rs`, один запрос — `handle.rs`, маршрут — `route.rs`, доступ — `screen.rs`, подготовка — `prepare.rs`, статика — `static_files.rs`, access-log/трассировка — `access_log.rs`, таймеры соединения — `limited_io.rs`, WebDAV — `dav.rs`, FLV/MP4 — `media.rs`. Тесты остаются в `mod.rs`. | 9068 строк в `mod.rs` |
 | [client_body.rs](../src/client_body.rs) | BODY-01 shared helper: memory→temp ring, client_body_buffer_size/temp defaults, random16/create_new/0600 Unix/canonical base+per-level symlink checks/Drop cleanup/async retry Windows; used proxy request buffering (not response) and all apps. | 327 |
 | [reply/mod.rs](../src/reply/mod.rs) | Постобработка ответа: заголовки/expires, диапазоны, правки тела (sub_filter, SSI, charset, add_before/after_body), gzip/gunzip и ограничение скорости отдачи; каталог уже разбит на подмодули, подробности ниже. | ~3,3 тыс. строк в каталоге |
 | [proxy/mod.rs](../src/proxy/mod.rs) | Оркестрация обратного прокси и буферизация запроса/ответа (`buffer.rs`, PROXY-04); каталог уже разбит на `cache`, `protocol`, `transport`, `upstream`, `rewrite`, `tests` (тесты — фасад `tests.rs` и тематические файлы `tests/`, см. ниже). | ~10,9 тыс. строк в каталоге |
@@ -54,6 +54,31 @@ P2-06 OTel parity (2026-12-17; P2-06 remains open for прочие parts): `mod.
 | [logs.rs](../src/config/logs.rs) | Конфигурация журналирования: LogLevel, LogFile, ErrorLog/ErrorLogTarget, LogFormat, AccessLogSink, COMBINED_LOG_FORMAT, with_request_error_log, ErrorLogLayer, Config::error_log_layer; P2-06a LogFile per-path shared buffer/gzip/flush/if sink/flush_access_logs; P2-06b syslog access_log parser/params/tag/nohostname/server DNS once/lazy UDP+UNIX DGRAM sender; P2-06c error_log syslog shared SyslogSink/parse_syslog_sink/ErrorLogTarget::Syslog; P2-04h stream top-level log_format separate namespace/no built-in combined/access_log params reuse/flush includes stream seats. | 1084 |
 | [legacy.rs](../src/config/legacy.rs) | Устаревший TOML-формат: `RawConfig`/`RawServer`/`RawLocation`, `parse`, `TryFrom<RawConfig>`, проверки лимитов/путей/регэкспов и сборка `Site`/`Files`. | 576 |
 | [tests.rs](../src/config/tests.rs) | Модульные тесты `config::tests` (13 тестов, сценарии перенесены без изменений). | 236 |
+
+## Каталог `http/`
+
+Подмодули приватны. Публичные и `pub(crate)` пути сохранены реэкспортами в
+[http/mod.rs](../src/http/mod.rs): `serve_connection`, `serve_h2`, `serve_h3`,
+`RespBody`, `text_response`, `disable_nagle`, `file_mtime`, `static_etag`,
+`select_location`. Модули HTTP/2 и HTTP/3 названы `http2_conn` и `http3_conn`
+через `#[path]`, чтобы не перекрывать crate `h2` и `h3`. Тесты остаются
+`http::tests` в `mod.rs`.
+
+| Файл | Ответственность | Строк |
+|---|---|---:|
+| [mod.rs](../src/http/mod.rs) | Общие ответы, percent-decode, task-local H2/H3, тестовые помощники и `mod tests`. | 9068 |
+| [h1.rs](../src/http/h1.rs) | HTTP/1 соединение: `serve_connection`, лимиты заголовка и idle. | 116 |
+| [h2.rs](../src/http/h2.rs) | HTTP/2 соединение и цикл запросов. | 146 |
+| [h3.rs](../src/http/h3.rs) | HTTP/3: `serve_h3`, тело запроса, CONNECT-туннель. | 610 |
+| [handle.rs](../src/http/handle.rs) | Один запрос: лимиты, ACME, вызов маршрута, финализация. | 351 |
+| [route.rs](../src/http/route.rs) | Выбор сайта и location, rewrite, диспетчеризация бэкенда. | 1732 |
+| [prepare.rs](../src/http/prepare.rs) | Состояние запроса, bake заголовков, `select_location`. | 568 |
+| [screen.rs](../src/http/screen.rs) | Доступ сайта и location, `auth_request`, отказ метода. | 1012 |
+| [static_files.rs](../src/http/static_files.rs) | Путь файла, try_files/index, отдача, ETag/IMS, gzip_static. | 1682 |
+| [access_log.rs](../src/http/access_log.rs) | Access-log и обвязка трассировки ответа. | 616 |
+| [limited_io.rs](../src/http/limited_io.rs) | Таймауты чтения/записи и idle соединения. | 286 |
+| [dav.rs](../src/http/dav.rs) | WebDAV-методы location. | 426 |
+| [media.rs](../src/http/media.rs) | FLV/MP4-выдача. | 146 |
 
 ## Каталог `vars/`
 
@@ -455,7 +480,7 @@ P2-04 M8 smtp_greeting_delay: `mail_setting`/`apply_mail` и `MailDraft.smtp_gre
 - **Конфигурация:** публичный API (`Config`, `ConfigError`, `load`) и реэкспорты — в
   `config/mod.rs`; общие типы и значения по умолчанию — в `config/model.rs`; error/access-логи —
   в `config/logs.rs`; устаревший TOML-разбор и проверки — в `config/legacy.rs`. Парсер nginx
-  по-прежнему в `nginx_conf.rs` (подключён из `config/mod.rs`).
+  в `nginx_conf/` (подключён из `config/mod.rs` через `#[path = "../nginx_conf/mod.rs"]`).
 - **Переменные запроса:** модель шаблонов и `Piece` — в `vars/template.rs`; разбор шаблонов,
   имён и regex — в `vars/parser.rs`; `HttpVars`/`Req`/builtins/`secure_link`/`$document_root` —
   в `vars/runtime.rs`; `map`/`geo`/`split_clients` — в `vars/eval.rs`; модель и исполнение
@@ -546,22 +571,21 @@ P2-04 M8 smtp_greeting_delay: `mail_setting`/`apply_mail` и `MailDraft.smtp_gre
 | Файл | Сейчас | Роль и вероятные границы |
 |---|---|---|
 | [nginx_conf/](../src/nginx_conf/mod.rs) | 12550 строк в `mod.rs` | Парсер и сборка конфига. Синтаксис в `syntax.rs`, скаляры в `scalars.rs`. Группы директив вынесены по семействам. В `mod.rs` остаются `load`, `build`, разбор http/server/location, ACME и тесты. |
-| [http.rs](../src/http.rs) | ~8,3 тыс. строк, ~304 КБ | Обслуживание HTTP/1/2/3 и путь запроса. Кандидаты на выделение: диспетчер версий/соединений, конвейер запроса и location, тело/потоковая отдача, access-log/трейсинг-обвязка. |
+| [http/](../src/http/mod.rs) | 9068 строк в `mod.rs` | Обслуживание HTTP/1/2/3 и путь запроса. Вынесены HTTP/1/2/3, handle, route, screen, prepare, static_files, access_log и limited_io. В `mod.rs` остаются общие ответы, percent-decode, тестовые помощники и `mod tests`. |
 
 `server/`, `extra/`, `reply/`, `apps/`, `grpc/`, `tls/`, `acme/`, `mail/`, `stream/`, `vars/` и
 `config/`, а также тесты `proxy/tests/` уже разбиты на каталоги (см. выше), поэтому в списке
 оставшихся крупных файлов их больше нет. В таблице выше по-прежнему остаются крупные
-`nginx_conf/` и `http.rs` — это следующие кандидаты.
+`nginx_conf/` и `http/` — это следующие кандидаты.
 
 ## Рекомендации по следующим шагам
 
 1. `nginx_conf/` уже разложен по группам директив: синтаксис, скаляры, TLS, proxy, gRPC,
    приложения, ответ, доступ, HTTP, stream, mail, extra и переменные. В `mod.rs` остаются
    `load`, `build`, разбор http/server/location, ACME и тесты.
-2. Для `http.rs` сначала зафиксировать границы по ответственностям
-   (запрос/транспорт/формат/побочные эффекты), затем переносить небольшими партиями;
-   `extra/` уже разбит по этому принципу (см. `extra/`).
-3. После каждого переноса: точечные тесты модуля, полный офлайн-прогон, clippy с `-D warnings`,
+2. `http/` уже разложен по ответственностям: HTTP/1/2/3, один запрос, маршрут, доступ,
+   подготовка, статика, access-log и таймеры соединения. Тесты остаются в `mod.rs`.
+3. После каждого следующего переноса: точечные тесты модуля, полный офлайн-прогон, clippy с `-D warnings`,
    проверка `fmt` и `git diff --check`; обновлять эту карту. Ссылки на старые пути
    `src/trace.rs`, `src/metrics.rs`, `src/proxy.rs` в [architecture.md](architecture.md),
    [tracing-task.md](tracing-task.md) и страницах `components/` исправлены на каталоги.
