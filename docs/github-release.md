@@ -10,7 +10,7 @@
 - Каналы репозиториев: стабильный тег → `stable`, кандидат → `rc`, ревизия пакета 2 и выше → `security`.
 - Образ: `docker.io/biowoolf86/nginr`. Сборки Windows и macOS в этот контур не входят.
 
-GitHub Releases хранят файлы пакетов. Установка через `apt` и `dnf` идёт с GitHub Pages: `https://biowoolf.github.io/nginr/`. Перед первой выкладкой в настройках репозитория Pages нужно выбрать источник GitHub Actions.
+GitHub Releases хранят файлы пакетов. Установка через `apt` и `dnf` идёт с GitHub Pages: `https://biowoolf.github.io/nginr/`. Источник Pages — GitHub Actions. Сайт выкладывает release workflow: отдельная публикация README через Jekyll затирает каталоги apt и rpm.
 
 ## Что сделать владельцу перед первой публикацией
 
