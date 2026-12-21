@@ -1102,18 +1102,26 @@ async fn write_spool(
             saw_response: false,
         })
     };
-    let mut file = tokio::fs::File::open(spool.file.path()).await.map_err(|_| fail(Fail::Error))?;
+    let mut file = tokio::fs::File::open(spool.file.path())
+        .await
+        .map_err(|_| fail(Fail::Error))?;
     let mut left = spool.len;
     let mut buf = vec![0u8; 32 * 1024];
     while left > 0 {
         let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
-        file.read_exact(&mut buf[..want]).await.map_err(|error| fail(io_fail(error)))?;
+        file.read_exact(&mut buf[..want])
+            .await
+            .map_err(|error| fail(io_fail(error)))?;
         let deadline = Instant::now() + app.send_timeout;
         if app.kind == Kind::Fastcgi {
             let payload = encode_stdin(&buf[..want]).map_err(|_| fail(Fail::Error))?;
-            write_deadline(stream, &payload, deadline).await.map_err(fail)?;
+            write_deadline(stream, &payload, deadline)
+                .await
+                .map_err(fail)?;
         } else {
-            write_deadline(stream, &buf[..want], deadline).await.map_err(fail)?;
+            write_deadline(stream, &buf[..want], deadline)
+                .await
+                .map_err(fail)?;
         }
         left -= want as u64;
     }
