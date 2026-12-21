@@ -329,6 +329,39 @@ async fn udp_proxy_requests_zero_reuses_upstream_port() {
 }
 
 #[tokio::test]
+async fn udp_proxy_requests_zero_uses_finite_default() {
+    let upstream = udp_upstream().await;
+    let up = upstream.local_addr().unwrap();
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_requests 0; proxy_timeout 5s; proxy_pass {up}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let total = super::udp::DEFAULT_UDP_PROXY_REQUESTS + 1;
+    let mut first_port = None;
+    for i in 0..total {
+        let payload = format!("packet-{i}");
+        client
+            .send_to(payload.as_bytes(), running.addr)
+            .await
+            .unwrap();
+        let (got, peer) = recv_one(&upstream).await;
+        assert_eq!(got, payload.as_bytes());
+        let port = peer.port();
+        let first = *first_port.get_or_insert(port);
+        if i + 1 < total {
+            assert_eq!(port, first);
+        } else {
+            assert_ne!(port, first);
+        }
+        upstream.send_to(&got, peer).await.unwrap();
+        let (echo, _) = recv_one(&client).await;
+        assert_eq!(echo, payload.as_bytes());
+    }
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn udp_proxy_requests_one_opens_a_new_port() {
     let upstream = udp_upstream().await;
     let up = upstream.local_addr().unwrap();

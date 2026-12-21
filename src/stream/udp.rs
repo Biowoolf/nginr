@@ -6,6 +6,9 @@ use super::variables::{
 use super::*;
 
 pub(super) const MAX_DATAGRAM: usize = 64 * 1024;
+pub(super) const MAX_UDP_BINDINGS: usize = 256;
+pub(super) const DEFAULT_UDP_PROXY_REQUESTS: u32 = 256;
+const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) struct UdpReport {
     end: End,
@@ -192,12 +195,7 @@ pub(super) async fn run_udp_worker(
         let _busy = Busy::enter(&active);
         if !meta.seats.is_empty() {
             let idle = select_seat(&meta.seats, None).virt.session_timeout;
-            if !idle.is_zero() {
-                let now = tokio::time::Instant::now();
-                bindings.retain(|_, binding| {
-                    now.saturating_duration_since(binding.last_activity) <= idle
-                });
-            }
+            prune_idle_bindings(&mut bindings, idle);
         }
         let started = Instant::now();
         let mut outcome =
@@ -240,6 +238,46 @@ pub(super) struct UdpBinding {
     upstream: String,
 }
 
+fn effective_udp_timeout(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        DEFAULT_UDP_IDLE_TIMEOUT
+    } else {
+        timeout
+    }
+}
+
+fn prune_idle_bindings(bindings: &mut HashMap<SocketAddr, UdpBinding>, timeout: Duration) {
+    prune_idle_bindings_at(bindings, timeout, tokio::time::Instant::now());
+}
+
+fn prune_idle_bindings_at(
+    bindings: &mut HashMap<SocketAddr, UdpBinding>,
+    timeout: Duration,
+    now: tokio::time::Instant,
+) {
+    let idle = effective_udp_timeout(timeout);
+    bindings.retain(|_, binding| {
+        now.saturating_duration_since(binding.last_activity) <= idle
+    });
+}
+
+fn insert_binding(
+    bindings: &mut HashMap<SocketAddr, UdpBinding>,
+    peer: SocketAddr,
+    binding: UdpBinding,
+) {
+    if !bindings.contains_key(&peer) && bindings.len() >= MAX_UDP_BINDINGS {
+        if let Some(oldest) = bindings
+            .iter()
+            .min_by_key(|(_, binding)| binding.last_activity)
+            .map(|(peer, _)| *peer)
+        {
+            bindings.remove(&oldest);
+        }
+    }
+    bindings.insert(peer, binding);
+}
+
 pub(super) async fn forward_udp(
     socket: &UdpSocket,
     peer: SocketAddr,
@@ -253,6 +291,8 @@ pub(super) async fn forward_udp(
         return UdpOutcome::new(500, received);
     }
     let virt = select_seat(&meta.seats, None).virt.clone();
+    prune_idle_bindings(bindings, virt.session_timeout);
+    let session_timeout = effective_udp_timeout(virt.session_timeout);
     let _guard = match admit(&virt, peer.ip(), &HeaderMap::new()) {
         Ok(guard) => guard,
         Err(status) => {
@@ -437,7 +477,7 @@ pub(super) async fn forward_udp(
                 outcome.attempts = attempts;
                 return outcome;
             }
-            result = limited(virt.session_timeout, binding.socket.recv(&mut reply)) => {
+            result = limited(session_timeout, binding.socket.recv(&mut reply)) => {
                 match result {
                     Ok(Ok(n)) if n < reply.len() => n,
                     _ => {
@@ -478,10 +518,15 @@ pub(super) async fn forward_udp(
             outcome.vars = Some(variables);
             outcome.logs = Some(virt.access_logs.clone());
             outcome.attempts = attempts;
-            let keep = virt.proxy_requests == 0 || binding.client_datagrams < virt.proxy_requests;
+            let request_limit = if virt.proxy_requests == 0 {
+                DEFAULT_UDP_PROXY_REQUESTS
+            } else {
+                virt.proxy_requests
+            };
+            let keep = binding.client_datagrams < request_limit;
             if keep {
                 binding.last_activity = tokio::time::Instant::now();
-                bindings.insert(peer, binding);
+                insert_binding(bindings, peer, binding);
             }
             return outcome;
         }
@@ -594,5 +639,54 @@ pub(super) fn unspecified(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_binding(last_activity: tokio::time::Instant) -> UdpBinding {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        UdpBinding {
+            socket: bind_udp(address, false).unwrap(),
+            client_datagrams: 0,
+            last_activity,
+            upstream: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_binding_table_evicts_oldest_at_cap() {
+        let now = tokio::time::Instant::now();
+        let mut bindings = HashMap::new();
+        for i in 0..MAX_UDP_BINDINGS {
+            let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 10000 + i as u16));
+            let last = if i == 0 { now } else { now + Duration::from_secs(i as u64) };
+            insert_binding(&mut bindings, peer, test_binding(last));
+        }
+        let newest = SocketAddr::from((Ipv4Addr::LOCALHOST, 9999));
+        insert_binding(
+            &mut bindings,
+            newest,
+            test_binding(now + Duration::from_secs(10_000)),
+        );
+        assert_eq!(bindings.len(), MAX_UDP_BINDINGS);
+        assert!(!bindings.contains_key(&SocketAddr::from((Ipv4Addr::LOCALHOST, 10000))));
+        assert!(bindings.contains_key(&newest));
+    }
+
+    #[tokio::test]
+    async fn udp_idle_bindings_are_pruned_with_zero_timeout() {
+        let now = tokio::time::Instant::now();
+        let stale = SocketAddr::from((Ipv4Addr::LOCALHOST, 10001));
+        let mut bindings = HashMap::new();
+        insert_binding(&mut bindings, stale, test_binding(now));
+        prune_idle_bindings_at(
+            &mut bindings,
+            Duration::ZERO,
+            now + DEFAULT_UDP_IDLE_TIMEOUT + Duration::from_secs(1),
+        );
+        assert!(bindings.is_empty());
     }
 }
