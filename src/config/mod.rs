@@ -119,6 +119,8 @@ pub(crate) fn private_temp_dir(label: &str) -> std::path::PathBuf {
             )
         };
         let path = base.join(format!("nginr-{label}-temp-{suffix}"));
+        // mode() есть только на Unix, на Windows builder не изменяется.
+        #[allow(unused_mut)]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -146,6 +148,8 @@ pub(crate) fn private_temp_dir(label: &str) -> std::path::PathBuf {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0)
     ));
+    // mode() есть только на Unix, на Windows builder не изменяется.
+    #[allow(unused_mut)]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
