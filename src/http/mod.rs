@@ -306,7 +306,10 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod tests {
-    use super::http3_conn::{absorb_h3_body, answer_h3_inner, read_h3_request_body, H3BodyFail};
+    use super::http3_conn::{
+        absorb_h3_body, answer_h3_inner, read_h3_request_body, H3Body, H3BodyFail, H3Recv,
+        H3RecvFuture,
+    };
     use super::*;
     use tokio::io::AsyncWriteExt;
 
@@ -8605,6 +8608,95 @@ mod tests {
         let result =
             read_h3_request_body(std::future::pending, None, 10, Duration::from_millis(20)).await;
         assert_eq!(result, Err(H3BodyFail::Timeout));
+    }
+
+    #[tokio::test]
+    async fn http3_body_is_collected_after_access_and_limit_fails_closed() {
+        use std::sync::atomic::AtomicBool;
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let (auth, auth_task) = auth_set_backend(Arc::clone(&hits)).await;
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&accepted);
+        let upstream_task = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(200), upstream.accept())
+                .await
+                .is_ok()
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_text = root.display().to_string().replace('\\', "/");
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    client_max_body_size 4;
+                    proxy_connect_timeout 1s;
+                    proxy_read_timeout 1s;
+                    proxy_send_timeout 1s;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location / {{
+                            auth_request /auth;
+                            proxy_pass http://127.0.0.1:{upstream_port};
+                        }}
+                        location = /auth {{
+                            internal;
+                            proxy_pass http://{auth};
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let live = extra::Live::new();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+        let recv: H3Recv = Arc::new(move || -> H3RecvFuture {
+            Box::pin(async { Ok::<_, ()>(Some(Bytes::from_static(b"abcde"))) })
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .body(())
+            .unwrap();
+        let (response, _) = answer_h3_inner(
+            request,
+            H3Body::stream(recv, None),
+            7,
+            peer,
+            local,
+            &config,
+            &config.sites,
+            &live,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "access-фаза должна выполниться до чтения тела"
+        );
+        upstream_task.await.unwrap();
+        assert!(
+            !accepted.load(Ordering::Relaxed),
+            "апстрим не должен открываться при превышении лимита"
+        );
+        auth_task.abort();
     }
 
     #[tokio::test]

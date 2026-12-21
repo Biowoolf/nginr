@@ -1,3 +1,4 @@
+use super::http3_conn::H3Body;
 use super::*;
 
 pub(super) struct Pace {
@@ -202,7 +203,7 @@ pub(super) async fn handle_inner(
                         https,
                         http_vars,
                         files_only: false,
-                        h3_body: Bytes::new(),
+                        h3_body: H3Body::Buffered(Bytes::new()),
                         live,
                     },
                 ))

@@ -1,3 +1,4 @@
+use super::http3_conn::H3Body;
 use super::*;
 
 pub(super) struct Routed {
@@ -611,7 +612,7 @@ pub(super) struct Scope<'a> {
     pub(super) https: bool,
     pub(super) http_vars: &'a HttpVars,
     pub(super) files_only: bool,
-    pub(super) h3_body: Bytes,
+    pub(super) h3_body: H3Body,
     pub(super) live: &'a extra::Live,
 }
 
@@ -1191,6 +1192,12 @@ pub(super) async fn route(
                     } else {
                         format!("{target_uri}?{}", req.args)
                     };
+                    let body = match h3_body.collect(max_body, read_timeout).await {
+                        Ok(body) => body,
+                        Err(fail) => {
+                            return finish(text_response(fail.status()), reply, false, guard, &req)
+                        }
+                    };
                     // Закрытие QUIC вызывает tasks.abort_all() и роняет future
                     // маршрута до заголовков апстрима. С директивой обмен живёт
                     // в своей задаче и дочитывает ответ, если получателя уже нет.
@@ -1199,7 +1206,7 @@ pub(super) async fn route(
                         let forward_proxy = proxy.clone();
                         let method = ask.method.clone();
                         let headers = ask.headers.clone();
-                        let body = h3_body.clone();
+                        let body = body.clone();
                         let target = target_uri.clone();
                         let trace_context = crate::trace::current();
                         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1250,7 +1257,7 @@ pub(super) async fn route(
                             Version::HTTP_3,
                             &path_and_query,
                             ask.headers.clone(),
-                            h3_body.clone(),
+                            body,
                             &location.kind,
                             proxy,
                             mirror,
@@ -1555,11 +1562,17 @@ pub(super) async fn route(
                 } else {
                     format!("{target_uri}?{}", req.args)
                 };
+                let body = match h3_body.collect(max_body, read_timeout).await {
+                    Ok(body) => body,
+                    Err(fail) => {
+                        return finish(text_response(fail.status()), reply, false, guard, &req)
+                    }
+                };
                 crate::grpc::forward_buffered(
                     ask.method.clone(),
                     &path_and_query,
                     ask.headers.clone(),
-                    h3_body.clone(),
+                    body,
                     grpc,
                     crate::grpc::Ctx {
                         peer: SocketAddr::new(client, client_port),
@@ -1634,10 +1647,16 @@ pub(super) async fn route(
                 return finish(method_not_allowed(), reply, false, guard, &req);
             }
             let response = if version == Version::HTTP_3 {
+                let body = match h3_body.collect(max_body, read_timeout).await {
+                    Ok(body) => body,
+                    Err(fail) => {
+                        return finish(text_response(fail.status()), reply, false, guard, &req)
+                    }
+                };
                 crate::apps::forward_buffered(
                     ask.method.clone(),
                     ask.headers.clone(),
-                    h3_body.clone(),
+                    body,
                     app,
                     &mut req,
                     max_body,
