@@ -66,7 +66,7 @@ impl Server {
                         Accepted::Quic(Box::new(result))
                     },
                     result = crate::stream::accept_conn(&self.streams), if stream_conn => {
-                        Accepted::Stream(result)
+                        Accepted::Stream(Box::new(result))
                     },
                     result = crate::mail::accept_conn(&self.mails), if mail_conn => {
                         Accepted::Mail(result)
@@ -143,15 +143,15 @@ impl Server {
                         Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(source) => return Err(ServeError::Accept { source }),
                     },
-                    Accepted::Stream(Ok(incoming)) => {
-                        dispatch::spawn_stream(&mut tasks, incoming, permit, &shutdown, &self.live);
-                    }
-                    Accepted::Stream(Err(source))
-                        if source.kind() == std::io::ErrorKind::Interrupted =>
-                    {
-                        continue;
-                    }
-                    Accepted::Stream(Err(source)) => return Err(ServeError::Accept { source }),
+                    Accepted::Stream(result) => match *result {
+                        Ok(incoming) => {
+                            dispatch::spawn_stream(
+                                &mut tasks, incoming, permit, &shutdown, &self.live,
+                            );
+                        }
+                        Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(source) => return Err(ServeError::Accept { source }),
+                    },
                     Accepted::Mail(Ok(incoming)) => {
                         dispatch::spawn_mail(&mut tasks, incoming, permit, &shutdown, &self.live);
                     }

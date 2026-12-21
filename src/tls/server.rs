@@ -205,10 +205,15 @@ pub(super) fn server_provider(request: &TlsRequest) -> Result<Arc<CryptoProvider
     Ok(Arc::new(provider))
 }
 
+type ClientVerifierBuild = (
+    Option<Arc<dyn ClientCertVerifier>>,
+    Option<ClientOcspPolicy>,
+);
+
 pub(super) fn build_client_verifier(
     request: &TlsRequest,
     provider: Arc<CryptoProvider>,
-) -> Result<(Option<Arc<dyn ClientCertVerifier>>, Option<ClientOcspPolicy>), String> {
+) -> Result<ClientVerifierBuild, String> {
     let verify = request.verify_client;
     if verify == ClientVerify::Off {
         if request.trusted_ca.is_some() {

@@ -119,7 +119,9 @@ pub(super) async fn drive_quic(
         let chain: Vec<Vec<u8>> = connection
             .peer_identity()
             .and_then(|identity| {
-                identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()
+                identity
+                    .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                    .ok()
             })
             .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
             .unwrap_or_default();

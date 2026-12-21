@@ -2794,7 +2794,11 @@ async fn ssl_ocsp_slow_responder_does_not_block_other_handshakes() {
         !slow.is_finished(),
         "slow OCSP lookup finished before fast handshake"
     );
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
     drop(responder);
     let slow = timeout(Duration::from_secs(2), slow)
         .await
