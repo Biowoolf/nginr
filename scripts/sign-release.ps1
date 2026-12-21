@@ -27,6 +27,8 @@ External key references (never defaulted, never stored in the repo):
 
 COSIGN_PASSWORD, if needed for an encrypted key, is read directly by cosign
 from the environment; this script never displays or stores it.
+NGINR_COSIGN_PASSWORD or NGINR_COSIGN_PASSWORD_FILE supplies that password
+when COSIGN_PASSWORD is unset.
 NGINR_GPG_PASSPHRASE or NGINR_GPG_PASSPHRASE_FILE unlocks a protected GPG key
 and is never printed.
 
@@ -183,6 +185,44 @@ function Invoke-Native {
     }
 }
 
+function Read-SecretFile {
+    param([string]$Path, [string]$Label)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Fail "$Label is not a readable file"
+    }
+    $full = Assert-OutsideRepo ((Resolve-Path -LiteralPath $Path).Path) $Label
+    $line = Get-Content -LiteralPath $full -TotalCount 1
+    if ($null -eq $line) { return "" }
+    return ([string]$line).TrimEnd("`r")
+}
+
+function Set-CosignPassword {
+    param([string]$KeyRef)
+    if ($KeyRef -match '^[A-Za-z][A-Za-z0-9+.-]*://') {
+        return
+    }
+    $text = Get-Content -LiteralPath $KeyRef -Raw
+    if ($text -notmatch 'ENCRYPTED') {
+        return
+    }
+    if (-not [string]::IsNullOrEmpty($env:COSIGN_PASSWORD) -or (Test-Path Env:COSIGN_PASSWORD)) {
+        return
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:NGINR_COSIGN_PASSWORD_FILE)) {
+        $env:COSIGN_PASSWORD = Read-SecretFile $env:NGINR_COSIGN_PASSWORD_FILE "cosign password file"
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:NGINR_COSIGN_PASSWORD)) {
+        $raw = $env:NGINR_COSIGN_PASSWORD
+        if (Test-Path -LiteralPath $raw -PathType Leaf) {
+            $env:COSIGN_PASSWORD = Read-SecretFile $raw "NGINR_COSIGN_PASSWORD"
+        } else {
+            $env:COSIGN_PASSWORD = $raw.TrimEnd("`r", "`n")
+        }
+    }
+    if (-not (Test-Path Env:COSIGN_PASSWORD)) {
+        Fail "encrypted cosign key needs COSIGN_PASSWORD or NGINR_COSIGN_PASSWORD"
+    }
+}
+
 function Get-GpgPassphraseFile {
     param([string]$HomeDir)
     if (-not [string]::IsNullOrWhiteSpace($env:NGINR_GPG_PASSPHRASE_FILE)) {
@@ -298,6 +338,7 @@ switch ($Command) {
     "cosign-image" {
         if ([string]::IsNullOrWhiteSpace($KeyRef)) { $KeyRef = $env:NGINR_COSIGN_KEY_REF }
         $key = Resolve-ExternalFile $KeyRef "cosign key reference (NGINR_COSIGN_KEY_REF or -KeyRef)"
+        Set-CosignPassword $key
         if (-not (Get-Command cosign -ErrorAction SilentlyContinue)) { Fail "cosign CLI is not in PATH" }
         foreach ($target in $Targets) {
             Assert-DigestRef $target
@@ -307,6 +348,7 @@ switch ($Command) {
     "cosign-blob" {
         if ([string]::IsNullOrWhiteSpace($KeyRef)) { $KeyRef = $env:NGINR_COSIGN_KEY_REF }
         $key = Resolve-ExternalFile $KeyRef "cosign key reference (NGINR_COSIGN_KEY_REF or -KeyRef)"
+        Set-CosignPassword $key
         if (-not (Get-Command cosign -ErrorAction SilentlyContinue)) { Fail "cosign CLI is not in PATH" }
         $files = @()
         foreach ($target in $Targets) { $files += Assert-TargetFile $target "" }

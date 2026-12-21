@@ -47,6 +47,10 @@ eval "$(sh "$script_dir/ci-load-release-keys.sh" load)"
 [ -f "${NGINR_COSIGN_PUB_REF:-}" ] || die "cosign public key file is missing"
 grep -q 'BEGIN ' "$NGINR_COSIGN_KEY_REF" || die "cosign private key is not armored"
 grep -q 'BEGIN ' "$NGINR_COSIGN_PUB_REF" || die "cosign public key is not armored"
+if grep -q 'ENCRYPTED' "$NGINR_COSIGN_KEY_REF"; then
+    [ -f "${NGINR_COSIGN_PASSWORD_FILE:-}" ] || die "cosign password file is missing"
+    [ -s "$NGINR_COSIGN_PASSWORD_FILE" ] || die "cosign password file is empty"
+fi
 
 listing=$(gpg --homedir "$GNUPGHOME" --batch --list-secret-keys --with-colons)
 printf '%s\n' "$listing" | grep -Eq '^sec:' || die "imported GPG home has no secret key"

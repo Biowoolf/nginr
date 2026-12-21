@@ -34,6 +34,8 @@ _AMBIENT_RELEASE_VARS = (
     "NGINR_COSIGN_PUB",
     "NGINR_COSIGN_KEY_REF",
     "NGINR_COSIGN_PUB_REF",
+    "NGINR_COSIGN_PASSWORD",
+    "NGINR_COSIGN_PASSWORD_FILE",
     "NGINR_DEB_KEY_ID",
     "NGINR_RPM_KEY_ID",
     "COSIGN_PASSWORD",
@@ -121,6 +123,7 @@ class CiReleaseKeyTests(unittest.TestCase):
         self.private_armor = exported.stdout
         self.cosign_key = "-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\ndGVzdA==\n-----END ENCRYPTED SIGSTORE PRIVATE KEY-----\n"
         self.cosign_pub = "-----BEGIN PUBLIC KEY-----\ndGVzdA==\n-----END PUBLIC KEY-----\n"
+        self.cosign_password = "test-cosign-password-not-a-secret"
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -132,6 +135,7 @@ class CiReleaseKeyTests(unittest.TestCase):
             "NGINR_GPG_PASSPHRASE": self.passphrase,
             "NGINR_COSIGN_KEY": self.cosign_key,
             "NGINR_COSIGN_PUB": self.cosign_pub,
+            "NGINR_COSIGN_PASSWORD": self.cosign_password,
         }
         env.update(extra)
         return _run([_bash() or "sh", str(LOADER)], env)
@@ -144,8 +148,11 @@ class CiReleaseKeyTests(unittest.TestCase):
         self.assertNotIn(self.private_armor, loaded.stderr)
         self.assertNotIn(self.passphrase, loaded.stdout)
         self.assertNotIn(self.passphrase, loaded.stderr)
+        self.assertNotIn(self.cosign_password, loaded.stdout)
+        self.assertNotIn(self.cosign_password, loaded.stderr)
         self.assertNotIn(encoded, loaded.stdout)
         self.assertIn("export GNUPGHOME=", loaded.stdout)
+        self.assertIn("export NGINR_COSIGN_PASSWORD_FILE=", loaded.stdout)
         self.assertTrue((self.tmp / "loaded" / "gpg-private.asc").is_file())
         mode = (self.tmp / "loaded" / "gpg-private.asc").stat().st_mode
         self.assertEqual(stat.S_IMODE(mode), 0o600)
@@ -202,6 +209,49 @@ class CiReleaseKeyTests(unittest.TestCase):
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
         self.assertNotIn(self.passphrase, loaded.stdout)
         self.assertNotIn(self.passphrase, loaded.stderr)
+
+    def test_load_rejects_missing_cosign_password(self) -> None:
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": self.private_armor,
+                "NGINR_COSIGN_PASSWORD": "",
+            }
+        )
+        self.assertEqual(loaded.returncode, 2)
+        self.assertIn("NGINR_COSIGN_PASSWORD is required", loaded.stderr)
+        self.assertNotIn(self.private_armor, loaded.stderr)
+        self.assertNotIn(self.cosign_password, loaded.stderr)
+
+    def test_load_accepts_cosign_password_file_path(self) -> None:
+        pass_file = self.tmp / "gitlab-cosign-password-var"
+        pass_file.write_text(self.cosign_password + "\n", encoding="ascii")
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": self.private_armor,
+                "NGINR_COSIGN_PASSWORD": str(pass_file),
+            }
+        )
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        self.assertNotIn(self.cosign_password, loaded.stdout)
+        self.assertNotIn(self.cosign_password, loaded.stderr)
+        written = (self.tmp / "loaded" / "cosign-password").read_text(encoding="ascii")
+        self.assertEqual(written, self.cosign_password)
+
+    def test_sign_cosign_requires_password_for_encrypted_key(self) -> None:
+        key = self.tmp / "cosign.key"
+        key.write_text(self.cosign_key, encoding="ascii")
+        signed = _run(
+            [
+                _bash() or "sh",
+                str(SIGN),
+                "--dry-run",
+                "cosign-image",
+                "registry.example/nginr@sha256:" + ("a" * 64),
+            ],
+            {"NGINR_COSIGN_KEY_REF": str(key)},
+        )
+        self.assertEqual(signed.returncode, 2)
+        self.assertIn("encrypted cosign key needs COSIGN_PASSWORD or NGINR_COSIGN_PASSWORD", signed.stderr)
 
     def test_load_rejects_missing_passphrase(self) -> None:
         loaded = self._load(
@@ -382,6 +432,7 @@ class CiReleaseKeyTests(unittest.TestCase):
                     "NGINR_GPG_PASSPHRASE": self.passphrase,
                     "NGINR_COSIGN_KEY": self.cosign_key,
                     "NGINR_COSIGN_PUB": self.cosign_pub,
+                    "NGINR_COSIGN_PASSWORD": self.cosign_password,
                     "DOCKERHUB_USER": "ci-user",
                     "DOCKERHUB_TOKEN": "ci-token-not-a-secret",
                 },
@@ -398,6 +449,8 @@ class CiReleaseKeyTests(unittest.TestCase):
         self.assertNotIn(self.private_armor, verified.stderr)
         self.assertNotIn(self.passphrase, verified.stdout)
         self.assertNotIn(self.passphrase, verified.stderr)
+        self.assertNotIn(self.cosign_password, verified.stdout)
+        self.assertNotIn(self.cosign_password, verified.stderr)
         self.assertNotIn("ci-token-not-a-secret", verified.stdout)
         self.assertNotIn("ci-token-not-a-secret", verified.stderr)
 

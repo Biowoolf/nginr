@@ -41,6 +41,11 @@ Options:
 
 Environment (never printed by this script):
   COSIGN_PASSWORD   optional; read directly by cosign for encrypted keys.
+  NGINR_COSIGN_PASSWORD
+                    optional; copied into COSIGN_PASSWORD when that is unset.
+  NGINR_COSIGN_PASSWORD_FILE
+                    optional; file with the cosign password. Used when
+                    COSIGN_PASSWORD is unset.
   NGINR_GPG_PASSPHRASE
                     optional; unlocks a passphrase-protected GPG key.
                     The value is never printed.
@@ -276,6 +281,37 @@ check_digest_ref() {
     [ "${#_digest}" -eq 64 ] || die "image reference digest must be 64 lowercase hex digits: $_ref"
 }
 
+# cosign reads COSIGN_PASSWORD. CI stores the same secret as
+# NGINR_COSIGN_PASSWORD or as a file written by the key loader.
+prepare_cosign_password() {
+    _key=$1
+    case "$_key" in
+        *://*) return 0 ;;
+    esac
+    grep -q 'ENCRYPTED' "$_key" || return 0
+
+    if [ -z "${COSIGN_PASSWORD+x}" ]; then
+        if [ -n "${NGINR_COSIGN_PASSWORD_FILE:-}" ]; then
+            [ -f "$NGINR_COSIGN_PASSWORD_FILE" ] ||
+                die "NGINR_COSIGN_PASSWORD_FILE is not a readable file"
+            _pass_dir=$(CDPATH= cd -- "$(dirname -- "$NGINR_COSIGN_PASSWORD_FILE")" && pwd -P) ||
+                die "cannot resolve NGINR_COSIGN_PASSWORD_FILE"
+            check_outside_repo "$_pass_dir/$(basename -- "$NGINR_COSIGN_PASSWORD_FILE")" \
+                "cosign password file"
+            COSIGN_PASSWORD=$(tr -d '\r' < "$NGINR_COSIGN_PASSWORD_FILE" | awk 'NR==1 { sub(/\n$/, ""); printf "%s", $0 }')
+        elif [ -n "${NGINR_COSIGN_PASSWORD:-}" ]; then
+            if [ -f "$NGINR_COSIGN_PASSWORD" ]; then
+                COSIGN_PASSWORD=$(tr -d '\r' < "$NGINR_COSIGN_PASSWORD" | awk 'NR==1 { sub(/\n$/, ""); printf "%s", $0 }')
+            else
+                COSIGN_PASSWORD=$(printf '%s' "$NGINR_COSIGN_PASSWORD" | tr -d '\r\n')
+            fi
+        fi
+    fi
+    [ -n "${COSIGN_PASSWORD+x}" ] ||
+        die "encrypted cosign key needs COSIGN_PASSWORD or NGINR_COSIGN_PASSWORD"
+    export COSIGN_PASSWORD
+}
+
 run() {
     if [ "$dry_run" -eq 1 ]; then
         printf '+'
@@ -313,6 +349,7 @@ case "$command_name" in
         ;;
     cosign-image)
         require_external_key_ref "$cosign_key_ref" "cosign key reference (NGINR_COSIGN_KEY_REF or --key-ref)"
+        prepare_cosign_password "$cosign_key_ref"
         command -v cosign >/dev/null 2>&1 || die "cosign CLI is not in PATH"
         for _ref in "$@"; do
             check_digest_ref "$_ref"
@@ -321,6 +358,7 @@ case "$command_name" in
         ;;
     cosign-blob)
         require_external_key_ref "$cosign_key_ref" "cosign key reference (NGINR_COSIGN_KEY_REF or --key-ref)"
+        prepare_cosign_password "$cosign_key_ref"
         command -v cosign >/dev/null 2>&1 || die "cosign CLI is not in PATH"
         for _target in "$@"; do
             check_target_file "$_target" ""

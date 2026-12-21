@@ -85,6 +85,7 @@ jobs:
           NGINR_GPG_PASSPHRASE: ${{ secrets.NGINR_GPG_PASSPHRASE }}
           NGINR_COSIGN_KEY: ${{ secrets.NGINR_COSIGN_KEY }}
           NGINR_COSIGN_PUB: ${{ secrets.NGINR_COSIGN_PUB }}
+          NGINR_COSIGN_PASSWORD: ${{ secrets.NGINR_COSIGN_PASSWORD }}
         run: |
           set -eu
           if [ "${ACTIONS_STEP_DEBUG:-}" = "true" ]; then
@@ -130,6 +131,7 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           NGINR_COSIGN_KEY: ${{ secrets.NGINR_COSIGN_KEY }}
           NGINR_COSIGN_PUB: ${{ secrets.NGINR_COSIGN_PUB }}
+          NGINR_COSIGN_PASSWORD: ${{ secrets.NGINR_COSIGN_PASSWORD }}
           NGINR_GPG_PRIVATE_KEY: ${{ secrets.NGINR_GPG_PRIVATE_KEY }}
           NGINR_GPG_PASSPHRASE: ${{ secrets.NGINR_GPG_PASSPHRASE }}
         run: |
@@ -210,6 +212,7 @@ jobs:
           NGINR_GPG_PASSPHRASE: ${{ secrets.NGINR_GPG_PASSPHRASE }}
           NGINR_COSIGN_KEY: ${{ secrets.NGINR_COSIGN_KEY }}
           NGINR_COSIGN_PUB: ${{ secrets.NGINR_COSIGN_PUB }}
+          NGINR_COSIGN_PASSWORD: ${{ secrets.NGINR_COSIGN_PASSWORD }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu

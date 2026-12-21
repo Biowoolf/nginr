@@ -93,6 +93,8 @@ NGINR_COSIGN_KEY_REF=/secure/cosign.key \
     sh scripts/sign-release.sh cosign-image "$REGISTRY/nginr@sha256:$DIGEST"
 ```
 
+Зашифрованный ключ открывается паролем из `COSIGN_PASSWORD` или `NGINR_COSIGN_PASSWORD`.
+
 ## Запуск
 
 ```sh

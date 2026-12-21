@@ -9,10 +9,11 @@ Usage: scripts/ci-load-release-keys.sh [load|docker-login]
 
 load (default)
   Read GitLab variables and write key files outside this repository.
-  Prints only export lines for GNUPGHOME, NGINR_COSIGN_KEY_REF and
-  NGINR_COSIGN_PUB_REF. Each secret may be a file path or raw armored
-  text. A single-line Base64 encoding is accepted only when the value
-  has no armor header.
+  Prints only export lines for GNUPGHOME, NGINR_COSIGN_KEY_REF,
+  NGINR_COSIGN_PUB_REF and, when a cosign password is present,
+  NGINR_COSIGN_PASSWORD_FILE. Each secret may be a file path or raw
+  armored text. A single-line Base64 encoding is accepted only when
+  the value has no armor header.
 
   Required:
     NGINR_GPG_PRIVATE_KEY
@@ -20,6 +21,8 @@ load (default)
     NGINR_COSIGN_PUB
   Required for the release key:
     NGINR_GPG_PASSPHRASE   value, or a GitLab File path to that value
+  Required when the cosign key is encrypted:
+    NGINR_COSIGN_PASSWORD  value, or a GitLab File path to that value
   Optional:
     NGINR_RELEASE_KEYDIR   existing or new directory outside the checkout
 
@@ -112,14 +115,25 @@ unlock_imported_key() {
 }
 
 # GitLab may store the passphrase as a Variable or as a File path.
-resolve_passphrase() {
-    _val=${NGINR_GPG_PASSPHRASE:-}
-    [ -n "$_val" ] || die "NGINR_GPG_PASSPHRASE is required to unlock the release key"
+resolve_secret_text() {
+    _val=$1
     if [ -f "$_val" ]; then
         tr -d '\r' < "$_val" | awk 'NR==1 { sub(/\n$/, ""); printf "%s", $0 }'
     else
         printf '%s' "$_val" | tr -d '\r\n'
     fi
+}
+
+resolve_passphrase() {
+    _val=${NGINR_GPG_PASSPHRASE:-}
+    [ -n "$_val" ] || die "NGINR_GPG_PASSPHRASE is required to unlock the release key"
+    resolve_secret_text "$_val"
+}
+
+resolve_cosign_password() {
+    _val=${NGINR_COSIGN_PASSWORD:-}
+    [ -n "$_val" ] || die "NGINR_COSIGN_PASSWORD is required to unlock the encrypted cosign key"
+    resolve_secret_text "$_val"
 }
 
 load_keys() {
@@ -143,6 +157,11 @@ load_keys() {
     materialize_secret NGINR_GPG_PRIVATE_KEY "$keydir/gpg-private.asc"
     materialize_secret NGINR_COSIGN_KEY "$keydir/cosign.key"
     materialize_secret NGINR_COSIGN_PUB "$keydir/cosign.pub"
+    if grep -q 'ENCRYPTED' "$keydir/cosign.key"; then
+        resolve_cosign_password > "$keydir/cosign-password"
+        chmod 600 "$keydir/cosign-password"
+        [ -s "$keydir/cosign-password" ] || die "NGINR_COSIGN_PASSWORD is empty"
+    fi
 
     gnupg="$keydir/gnupg"
     mkdir -p "$gnupg"
@@ -183,6 +202,9 @@ load_keys() {
     printf 'export NGINR_COSIGN_PUB_REF=%s\n' "$keydir/cosign.pub"
     if [ -f "$keydir/gpg-passphrase" ]; then
         printf 'export NGINR_GPG_PASSPHRASE_FILE=%s\n' "$keydir/gpg-passphrase"
+    fi
+    if [ -f "$keydir/cosign-password" ]; then
+        printf 'export NGINR_COSIGN_PASSWORD_FILE=%s\n' "$keydir/cosign-password"
     fi
 }
 

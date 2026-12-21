@@ -88,6 +88,7 @@ class GithubWorkflowSecretTests(unittest.TestCase):
             "NGINR_GPG_PASSPHRASE",
             "NGINR_COSIGN_KEY",
             "NGINR_COSIGN_PUB",
+            "NGINR_COSIGN_PASSWORD",
             "DOCKERHUB_USER",
             "DOCKERHUB_TOKEN",
         ):

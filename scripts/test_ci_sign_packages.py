@@ -29,6 +29,8 @@ _AMBIENT_RELEASE_VARS = (
     "NGINR_COSIGN_PUB",
     "NGINR_COSIGN_KEY_REF",
     "NGINR_COSIGN_PUB_REF",
+    "NGINR_COSIGN_PASSWORD",
+    "NGINR_COSIGN_PASSWORD_FILE",
     "NGINR_DEB_KEY_ID",
     "NGINR_RPM_KEY_ID",
     "COSIGN_PASSWORD",
@@ -160,6 +162,7 @@ class CiSignPackagesLiveTests(unittest.TestCase):
         self.private_armor = exported.stdout
         self.cosign_key = "-----BEGIN ENCRYPTED SIGSTORE PRIVATE KEY-----\ndGVzdA==\n-----END ENCRYPTED SIGSTORE PRIVATE KEY-----\n"
         self.cosign_pub = "-----BEGIN PUBLIC KEY-----\ndGVzdA==\n-----END PUBLIC KEY-----\n"
+        self.cosign_password = "test-cosign-password-not-a-secret"
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -175,6 +178,7 @@ class CiSignPackagesLiveTests(unittest.TestCase):
                 "NGINR_GPG_PASSPHRASE": self.passphrase,
                 "NGINR_COSIGN_KEY": self.cosign_key,
                 "NGINR_COSIGN_PUB": self.cosign_pub,
+                "NGINR_COSIGN_PASSWORD": self.cosign_password,
             },
         )
         self.assertEqual(signed.returncode, 0, signed.stderr)
@@ -184,6 +188,8 @@ class CiSignPackagesLiveTests(unittest.TestCase):
         self.assertNotIn(self.private_armor, signed.stderr)
         self.assertNotIn(self.passphrase, signed.stdout)
         self.assertNotIn(self.passphrase, signed.stderr)
+        self.assertNotIn(self.cosign_password, signed.stdout)
+        self.assertNotIn(self.cosign_password, signed.stderr)
 
     def test_rejects_missing_private_key(self) -> None:
         deb = self.tmp / "pkg.deb"
@@ -195,6 +201,7 @@ class CiSignPackagesLiveTests(unittest.TestCase):
                 "NGINR_GPG_PASSPHRASE": self.passphrase,
                 "NGINR_COSIGN_KEY": self.cosign_key,
                 "NGINR_COSIGN_PUB": self.cosign_pub,
+                "NGINR_COSIGN_PASSWORD": self.cosign_password,
             },
         )
         self.assertEqual(signed.returncode, 2)

@@ -33,7 +33,8 @@
 #   * signing loads GitLab variables with scripts/ci-load-release-keys.sh
 #     and signs with scripts/ci-sign-packages.sh. The loader accepts File,
 #     armored text or Base64 and never prints key material. Keys stay
-#     outside the checkout and are removed after the job.
+#     outside the checkout and are removed after the job. An encrypted
+#     cosign key also needs NGINR_COSIGN_PASSWORD.
 #   * Docker Hub login, when publication is enabled, uses GitLab variables
 #     DOCKERHUB_USER and DOCKERHUB_TOKEN. The image name is
 #     docker.io/biowoolf86/nginr. This template still does not push.
