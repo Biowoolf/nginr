@@ -19,23 +19,19 @@
 python scripts/release_policy.py rebuild-plan --release 2 --security
 ```
 
-Ревизия `1` для security rebuild отвергается. Задания `release:deb` и `release:rpm` берут `NGINR_RELEASE` из переменной pipeline; значение по умолчанию `1`.
+Ревизия `1` для security rebuild отвергается. Сборка пакетов берёт `NGINR_RELEASE` из переменной окружения; значение по умолчанию `1`.
 
 ## Toolchain и кэш
 
 - `rust-toolchain.toml` закрепляет канал `1.100.1`.
-- GitLab CI на rust-заданиях требует `rustc 1.100.1` и этот канал.
+- GitHub Actions на rust-заданиях требует `rustc 1.100.1` и этот канал.
 - Кэш cargo лежит в каталоге проекта (`.cargo`) и ключуется по `Cargo.lock`.
 - Базовые образы `Dockerfile.release` закреплены digest.
 
-## Подпись в GitLab
-
-Задания `release:deb` и `release:rpm` можно запустить вручную на ветке и на теге. После сборки они подписывают пакеты ключами GitLab через `scripts/ci-sign-packages.sh`. Deb получает `*.deb.asc`, rpm получает встроенную подпись. `release:checksums` требует `dist/*.deb.asc`. Задания не создают тег, не публикуют пакеты и не создают GitLab Release. `release:oci` по-прежнему только для тега и образ не подписывает.
-
 ## GitHub
 
-Для зеркала `Biowoolf/nginr` подготовлен `.github/workflows/release.yml`. На теге он собирает и подписывает amd64 deb/rpm, пушит OCI в `docker.io/biowoolf86/nginr`, создаёт GitHub Release и выкладывает apt/rpm каналы на GitHub Pages. Ручной запуск по умолчанию ничего не публикует. Имена секретов и порядок включения — в [github-release.md](github-release.md). Ключи в репозиторий не входят.
+Подготовлен `.github/workflows/release.yml`. На теге он собирает и подписывает amd64 deb/rpm, пушит OCI в `docker.io/biowoolf86/nginr`, создаёт GitHub Release и выкладывает apt/rpm каналы на GitHub Pages. Ручной запуск по умолчанию ничего не публикует. Порядок включения — в [github-release.md](github-release.md).
 
 ## Что остаётся решением владельца
 
-Публичный тег, создание секретов GitHub, включение Pages, публикация подписанных артефактов, push в registry и хостинг репозиториев. Сборки Windows и macOS отложены, пока нет отдельного решения и возможности подписи.
+Публичный тег, включение Pages, публикация подписанных артефактов, push в registry и хостинг репозиториев. Сборки Windows и macOS отложены, пока нет отдельного решения и возможности подписи.

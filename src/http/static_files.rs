@@ -1585,6 +1585,37 @@ pub(super) async fn existing_dir_checked(
     }
 }
 
+/// Windows `canonicalize` возвращает путь с префиксом `\\?\`. Сравнение
+/// префиксов `from=` и корня должно видеть тот же путь без этого префикса.
+fn comparable_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.as_os_str().to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if let Some(unc) = rest.strip_prefix(r"UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    comparable_path(path).starts_with(comparable_path(prefix))
+}
+
+/// `from=` сравнивается с путём запроса, в котором последний компонент ещё
+/// не раскрыт. `canonicalize(from)` следует по самой ссылке и ломает префикс.
+async fn resolve_from_prefix(from: &Path) -> Option<PathBuf> {
+    if let (Some(parent), Some(name)) = (from.parent(), from.file_name()) {
+        if let Ok(real_parent) = tokio::fs::canonicalize(parent).await {
+            return Some(real_parent.join(name));
+        }
+    }
+    tokio::fs::canonicalize(from).await.ok()
+}
+
 pub(super) async fn resolve_under_checked(
     core: &HttpCore,
     base: &Path,
@@ -1600,11 +1631,11 @@ pub(super) async fn resolve_under_checked(
     // проверяются все компоненты (ngx_http_set_disable_symlinks).
     let from = match (&core.disable_symlinks_from, core.disable_symlinks) {
         (Some(from), mode) if mode != DisableSymlinks::Off => {
-            if candidate.starts_with(from) {
+            if path_starts_with(candidate, from) {
                 Some(from.clone())
             } else {
-                match tokio::fs::canonicalize(from).await {
-                    Ok(real) if candidate.starts_with(&real) => Some(real),
+                match resolve_from_prefix(from).await {
+                    Some(real) if path_starts_with(candidate, &real) => Some(real),
                     _ => None,
                 }
             }
@@ -1622,7 +1653,7 @@ pub(super) async fn resolve_under_checked(
         // Компоненты до from= включительно не проверяются.
         let skip = from
             .as_ref()
-            .is_some_and(|start| start.starts_with(&current));
+            .is_some_and(|start| path_starts_with(start, current.as_path()));
         let check = core.disable_symlinks != DisableSymlinks::Off && !skip;
         match tokio::fs::symlink_metadata(&current).await {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -1657,7 +1688,7 @@ pub(super) async fn resolve_under_checked(
                     Ok(real) => real,
                     Err(_) => return Ok(None),
                 };
-                if !real.starts_with(base) {
+                if !path_starts_with(&real, base) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 let meta = match tokio::fs::symlink_metadata(&real).await {
@@ -1678,5 +1709,23 @@ pub(super) async fn resolve_under_checked(
     match tokio::fs::symlink_metadata(&current).await {
         Ok(meta) => Ok(Some((current, meta.file_type()))),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod prefix_tests {
+    use super::{comparable_path, path_starts_with};
+    use std::path::Path;
+
+    #[test]
+    fn windows_verbatim_prefix_matches_config_from_path() {
+        let candidate = Path::new(r"\\?\C:\www\from\child.txt");
+        let from = Path::new(r"C:\www\from");
+        assert!(path_starts_with(candidate, from));
+        assert_eq!(
+            comparable_path(candidate),
+            Path::new(r"C:\www\from\child.txt")
+        );
+        assert!(!path_starts_with(candidate, Path::new(r"C:\www\other")));
     }
 }

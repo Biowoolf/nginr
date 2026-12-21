@@ -1,14 +1,12 @@
 # Модули
 
-Руководство: [user.md](../user.md). Схемы и функции: [architecture.md](../architecture.md). Контекст: [context.md](../context.md). Очередь: [plan.md](../../plan.md).
+Руководство: [user.md](../user.md). Схемы запуска, запроса и разбора: [architecture.md](../architecture.md).
 
-Страница пишется в том же изменении, что и модуль. Без страницы компонент не закрыт. Куда вшивать код, не читая длинные файлы: [wiring.md](../wiring.md).
-
-| Модуль | Файл | Страница |
+| Модуль | Каталог | Страница |
 |---|---|---|
-| конфиг | `src/config/`, `src/nginx_conf.rs` | [config.md](config.md) |
+| конфиг | `src/config/`, `src/nginx_conf/` | [config.md](config.md) |
 | приём | `src/server/` | [server.md](server.md) |
-| запрос | `src/http.rs` | [http.md](http.md) |
+| запрос | `src/http/` | [http.md](http.md) |
 | дополнения | `src/extra/` | [extra.md](extra.md) |
 | ответ | `src/reply/` | [reply.md](reply.md) |
 | прокси | `src/proxy/` | [proxy.md](proxy.md) |
@@ -21,4 +19,4 @@
 | ACME | `src/acme/` | [acme.md](acme.md) |
 | доступ | `src/access.rs` | [access.md](access.md) |
 | переменные | `src/vars/` | [vars.md](vars.md) |
-| запуск | `src/main.rs` | [main.md](main.md) |
+| запуск | `src/main.rs`, `src/cli.rs` | [main.md](main.md) |

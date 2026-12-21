@@ -93,9 +93,7 @@ variables:
         python3 scripts/release_policy.py rebuild-plan --release "$NGINR_RELEASE" --security
       fi
       epoch=$(git log -1 --format=%ct)
-      mkdir -p dist/man /tmp/nginr-nfpm
-      gzip -9n -c docs/man/nginr.8 > dist/man/nginr.8.gz
-      gzip -9n -c docs/man/nginr.5 > dist/man/nginr.5.gz
+      mkdir -p dist /tmp/nginr-nfpm
       sh scripts/ci-fetch-nfpm.sh /tmp/nginr-nfpm
       NGINR_BUILD_COMMIT="$CI_COMMIT_SHA" SOURCE_DATE_EPOCH="$epoch" \
         cargo build --locked --release --bin nginr

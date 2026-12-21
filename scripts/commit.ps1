@@ -100,7 +100,11 @@ if ($LASTEXITCODE -ne 0) {
 if ($staged.Count -eq 0) {
     throw "В индексе нет изменений. Сначала git add."
 }
-foreach ($path in $staged) {
+$blocked = @(git diff --cached --name-only --diff-filter=ACMR)
+if ($LASTEXITCODE -ne 0) {
+    throw "git diff --cached --diff-filter=ACMR завершился с кодом $LASTEXITCODE"
+}
+foreach ($path in $blocked) {
     if ($path -match '(^|[\\/])\.env$|(^|[\\/])credentials\.json$|(^|[\\/])pki([\\/]|$)|(^|[\\/])target([\\/]|$)') {
         throw "В индексе файл, который не коммитится: $path"
     }

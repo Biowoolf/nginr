@@ -7,5 +7,7 @@ __pycache__/
 *.pyc
 .rnd
 configs/compare/pki/
+tests/compat/fixtures/pki/
+.cursor/
 .cache/
 .ci-python/

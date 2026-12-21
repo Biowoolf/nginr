@@ -1,14 +1,10 @@
 # tar.gz и zip: детерминированные release-архивы
 
 Сборщик — [`scripts/build-archives.py`](../../scripts/build-archives.py), только
-stdlib (Python ≥ 3.11). Полное описание, ограничения и журнал проверки — в
+stdlib (Python ≥ 3.11). Полное описание — в
 [packaging/README.md](../README.md), раздел «tar.gz и zip».
 
-Статус: **инструмент реализован, архивы проверены локально; D1/D3 не приняты.**
-Корневой `LICENSE` есть (MIT, copyright Andrew Volkomorov).
-`--allow-missing-license` разрешает только непубликуемый
-прототип/репетицию и не создаёт файл лицензии. Подписи, SBOM/checksums рядом
-с архивами, публикации и CI-задания для них нет.
+Архив кладёт бинарник, README, `docs/user.md`, пример конфигурации, `LICENSE` и `NOTICE`.
 
 ## Пример для Linux
 
@@ -43,8 +39,8 @@ target: Linux → `tar.gz`, Windows → `zip`. Имя результата —
 Один корневой каталог `nginr-v<version>-<target>/`:
 
 - `bin/nginr` (0755) или `bin/nginr.exe` (0755) для Windows-целей;
-- `README.md`, `docs/user.md`, `docs/man/**` (0644);
-- `config.example.conf`, `config.example.toml` — если есть в корне;
+- `README.md`, `docs/user.md` (0644);
+- `config.example.conf` — если есть в корне;
 - `LICENSE` — обязателен; `NOTICE`, `CHANGELOG.md`/`CHANGELOG`/`CHANGELOG.txt`
   — если есть в корне.
 
@@ -58,14 +54,4 @@ target: Linux → `tar.gz`, Windows → `zip`. Имя результата —
 - zip: фиксированное DOS-время из того же epoch (UTC, чётные секунды), Unix-
   режимы, прямые слэши, deflate уровня 9.
 
-Проверено 2026-12-15: `python -m unittest scripts.test_release_tools` — 28 tests
-OK на Linux (`python:3.12-slim`, без пропусков) и на Windows (1 symlink-тест
-пропущен); две сборки реального Windows zip дали одинаковый SHA-256
-`cd60a1206fc10132cb53387691ef5302ce8ae7e42a9a6c566ac8726fa93520e4`, две
-сборки Linux tar.gz из ELF, собранного в Docker из `git archive HEAD`, —
-`f1a77ea34809d1ad9ec79703d867ae8503efe732cb795b8ec9f101a1bb32ada7`.
-Извлечённые бинарники отвечают на `--version`. 2026-12-20 zip распакован в
-чистый каталог: `--version`, `--test` и GET `/` прошли. Это не установка на
-чистой Windows-машине. Подробности и ограничения
-(один хост/версия zlib, только реальный `x86_64` Linux и Windows `x86_64`,
-лицензия и подписи отсутствуют) — в [packaging/README.md](../README.md).
+Одинаковые входные файлы и один epoch дают одинаковые байты архива.

@@ -50,8 +50,6 @@ ARCHIVE_EPOCH = 1700000000
 ARCHIVE_DOCS = (
     "README.md",
     "docs/user.md",
-    "docs/man/nginr.5",
-    "docs/man/nginr.8",
     "LICENSE",
     "NOTICE",
     "CHANGELOG.md",
@@ -67,11 +65,9 @@ def _write_build_repo(
     changelog: bool = True,
 ) -> None:
     """Create the minimal repository layout that build-archives.py reads."""
-    (root / "docs" / "man").mkdir(parents=True, exist_ok=True)
+    (root / "docs").mkdir(parents=True, exist_ok=True)
     (root / "README.md").write_bytes(b"# nginr\n")
     (root / "docs" / "user.md").write_bytes(b"# nginr user guide\n")
-    (root / "docs" / "man" / "nginr.5").write_bytes(b".TH NGINR 5\n")
-    (root / "docs" / "man" / "nginr.8").write_bytes(b".TH NGINR 8\n")
     (root / "config.example.conf").write_bytes(b"events {}\n")
     if license_text is not None:
         (root / "LICENSE").write_text(license_text, encoding="utf-8")
@@ -636,7 +632,6 @@ class BuildArchivesTests(unittest.TestCase):
             self.repo / "README.md",
             self.repo / "LICENSE",
             self.repo / "docs" / "user.md",
-            self.repo / "docs" / "man" / "nginr.8",
         ):
             os.utime(source, (1111111111, 2222222222))
         with mock.patch("time.time", return_value=4000000000):

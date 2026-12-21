@@ -501,9 +501,15 @@ mod stapling_file_tests {
 
     #[test]
     fn build_copies_identity_stapling_onto_fallback_ocsp() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let cert = root.join("tests/compat/fixtures/pki/cert.pem");
-        let key = root.join("tests/compat/fixtures/pki/key.pem");
+        let dir = tempfile::tempdir().expect("temp pki");
+        let key_pair = rcgen::KeyPair::generate().expect("stapling key");
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("stapling cert params");
+        let issued = params.self_signed(&key_pair).expect("stapling cert");
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, issued.pem()).expect("write stapling cert");
+        std::fs::write(&key, key_pair.serialize_pem()).expect("write stapling key");
         let mut request = TlsRequest::new(true, true, None, false);
         request.identities = vec![Identity {
             names: vec!["localhost".to_string()],

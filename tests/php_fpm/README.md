@@ -1,8 +1,8 @@
 # PHP-FPM smoke harness
 
-Этот каталог — воспроизводимый тестовый стенд и набор конфигов для проверки реального PHP-FPM с `nginr`. Авторитетная сводка результатов, рабочие и проблемные stock-конфиги, **ROUTE-03 (исправлен на свежем образе)** и оставшиеся блокеры — в [docs/php-fpm-status.md](../../docs/php-fpm-status.md). Исходный срез аудита в docs относится к образам `iter33`/`php-route03`; P1-совместимость ниже проверена на свежем образе `nginr-bench:php-fpm-p1` (бинарник собран из рабочего дерева, без коммита).
+Этот каталог — воспроизводимый тестовый стенд и набор конфигов для проверки реального PHP-FPM с `nginr`.
 
-Исправление ROUTE-03 в исходниках реализует `try_files`/`index` как внутренние redirect'ы: `index.php` в типовом `location /` больше не отдаётся статикой, а уходит в PHP-location. В smoke добавлены `static-index.conf`, `front-controller-plain.conf` и `front-controller-args.conf` (проверяются `PHP_OK`, отсутствие `<?php`, статика, query string и POST через fallback). Для проверки нужен образ, собранный из текущего дерева (`-NginrImage`); старый `nginr-bench:iter33` содержит прежний дефект. Результат реального прогона фиксируется в [docs/php-fpm-status.md](../../docs/php-fpm-status.md).
+`try_files` и `index` работают как внутренние redirect: `index.php` в типовом `location /` уходит в PHP-location. Smoke проверяет `static-index.conf`, `front-controller-plain.conf` и `front-controller-args.conf`: `PHP_OK`, отсутствие `<?php`, статику, query string и POST через fallback. Для проверки нужен образ, собранный из текущего дерева (`-NginrImage`).
 
 Запуск автоматического безопасного TCP-smoke из корня репозитория (Docker Desktop, Linux containers):
 
@@ -21,4 +21,4 @@ P1-совместимость (проверено с реальным PHP 8.3.37
 - `direct-host.conf`: `fastcgi_pass php-fpm:9000;` без upstream; имя разрешается системным resolver при загрузке конфигурации во все A/AAAA peer'ы (IPv4 первыми), ошибка резолва — ошибка конфигурации. Smoke проверяет реальный запрос.
 - `unix-socket.conf`: `fastcgi_pass unix:/run/php/php-fpm.sock;`; транспорт `UnixStream` (`cfg(unix)`), на Windows конфигурация принимается `--test`, но подключение возвращает 502. Smoke проверяет GET и POST через Unix-сокет реального PHP-FPM.
 
-Ограничения P1-набора: `fastcgi_buffering`/`invalid_header` остаются P2; Unix-сокет поддерживается только для `fastcgi_pass` (не для scgi/uwsgi/memcached и не как `server` внутри upstream), пул keepalive для Unix не ведётся (каждое соединение закрывается после ответа; TCP-пул не изменён). Workaround-конфиги лежат в `tests/php_fpm/conf/`, описание — в [docs/php-fpm-status.md](../../docs/php-fpm-status.md).
+Unix-сокет поддерживается только для `fastcgi_pass` (не для scgi/uwsgi/memcached и не как `server` внутри upstream), пул keepalive для Unix не ведётся (каждое соединение закрывается после ответа; TCP-пул не изменён). Конфиги лежат в `tests/php_fpm/conf/`.

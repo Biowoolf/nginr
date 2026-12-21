@@ -15,7 +15,7 @@
 | [`inventory.tsv`](inventory.tsv) | Авторитетный список: `fixture<TAB>directive`, по строке на каждую ожидаемую директиву принятой фикстуры (блоки и `include` считаются). Сейчас 217 строк, 110 уникальных имён. |
 | [`fixtures/accepted/`](fixtures/accepted) | 9 принятых шаблонов; вход — `nginx.conf` в каталоге фикстуры. |
 | [`fixtures/rejected/`](fixtures/rejected) | 7 отвергаемых шаблонов; [`cases.tsv`](fixtures/rejected/cases.tsv) задаёт `case<TAB>expected_error_contains`. |
-| [`fixtures/pki/`](fixtures/pki) | Тестовый self-signed CA + серверный сертификат/ключ (`example.test`, `localhost`). Сгенерированы `rcgen` только для этих тестов; **не секрет и не для повторного использования**. |
+| `fixtures/pki/` | Тестовый CA и серверный сертификат с ключом для `localhost` и `*.example.test`. Каталог создаёт `cargo test --test compat` и в репозиторий не входит. |
 | [`scripts/compat/`](../../scripts/compat) | Обёртки `run.ps1` / `run.sh` вокруг `cargo test --offline --locked --test compat`. |
 
 ### Принятые шаблоны
@@ -78,7 +78,7 @@ stderr `nginr --test`; CLI обязан вернуть код 1 и ничего 
    добавлять нельзя (они создадут файл относительно каталога запуска).
 8. В фикстурах только зарезервированные имена `*.example.test`/`localhost`,
    private/loopback адреса и тестовый PKI. Реальных хостов, паролей и секретов
-   нет. Закрытый ключ в `fixtures/pki` — одноразовый тестовый.
+   нет. Сертификаты и ключ для TLS-фикстур тест создаёт сам перед загрузкой.
 
 ## Запуск
 

@@ -10,7 +10,7 @@ param(
 # Requires Docker Desktop with Linux containers and the two images above.
 # Usage:  powershell -ExecutionPolicy Bypass -File tests\php_fpm\smoke.ps1
 # Start from the repository root. The Dockerfiles/stock config probes are in
-# tests/php_fpm/conf and are described in docs/php-fpm-status.md.
+# tests/php_fpm/conf.
 
 $ErrorActionPreference = 'Continue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Definition

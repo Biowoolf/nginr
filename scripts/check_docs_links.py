@@ -10,12 +10,7 @@ from pathlib import Path
 
 LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 SKIP_PREFIXES = ("http://", "https://", "mailto:", "file:", "#")
-HISTORICAL = {
-    "docs/optimization-log.md",
-    "docs/optimization-plan.md",
-    "docs/code-health-plan.md",
-    "docs/next-steps.md",
-}
+HISTORICAL: set[str] = set()
 
 
 def repo_root() -> Path:

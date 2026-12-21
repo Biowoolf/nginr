@@ -145,7 +145,7 @@ impl Limits {
 /// `proxy_buffers` и `proxy_busy_buffers_size` — настоящие директивы
 /// буферизации прокси (PROXY-04), не hints.
 ///
-/// Контексты сверены с `directives.tsv` и исходниками nginx: `sendfile`,
+/// Контексты сверены с исходниками nginx: `sendfile`,
 /// `sendfile_max_chunk`, `tcp_nopush`, `tcp_nodelay`, `gzip_buffers`,
 /// `types_hash_max_size`, `types_hash_bucket_size` — http, server, location;
 /// `server_names_hash_max_size`, `server_names_hash_bucket_size` — только http.

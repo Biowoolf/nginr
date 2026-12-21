@@ -16,6 +16,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use nginr::load;
 
@@ -38,7 +39,54 @@ fn rejected_dir() -> PathBuf {
 }
 
 fn fixture_config(fixture: &Path) -> PathBuf {
+    ensure_compat_pki();
     fixture.join("nginx.conf")
+}
+
+fn ensure_compat_pki() {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().expect("compat pki lock");
+    let dir = fixtures_dir().join("pki");
+    let ca_path = dir.join("ca.pem");
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    if ca_path.is_file() && cert_path.is_file() && key_path.is_file() {
+        return;
+    }
+    fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
+
+    let mut ca_params = rcgen::CertificateParams::new(vec!["compat-ca.example.test".to_string()])
+        .expect("compat ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_key = rcgen::KeyPair::generate().expect("compat ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("compat ca cert");
+
+    let key = rcgen::KeyPair::generate().expect("compat server key");
+    let mut params = rcgen::CertificateParams::new(vec![
+        "localhost".to_string(),
+        "secure.example.test".to_string(),
+        "mtls.example.test".to_string(),
+        "mail.example.test".to_string(),
+    ])
+    .expect("compat server params");
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let cert = params.signed_by(&key, &issuer).expect("compat server cert");
+
+    fs::write(&ca_path, ca_cert.pem())
+        .unwrap_or_else(|err| panic!("write {}: {err}", ca_path.display()));
+    fs::write(&cert_path, cert.pem())
+        .unwrap_or_else(|err| panic!("write {}: {err}", cert_path.display()));
+    fs::write(&key_path, key.serialize_pem())
+        .unwrap_or_else(|err| panic!("write {}: {err}", key_path.display()));
 }
 
 fn fixture_dirs(root: &Path) -> Vec<(String, PathBuf)> {
@@ -630,6 +678,7 @@ fn rejected_fixtures_fail_cli_test_mode_with_named_directive() {
 
 #[test]
 fn fixtures_are_read_only_for_load_and_cli_test() {
+    ensure_compat_pki();
     let root = fixtures_dir();
     let before = tree_snapshot(&root);
     for (name, fixture) in fixture_dirs(&accepted_dir()) {

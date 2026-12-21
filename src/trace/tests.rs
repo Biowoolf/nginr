@@ -2783,16 +2783,43 @@ fn tls_server_config(pki: &TestPki, alpn: &[&str]) -> Arc<rustls::ServerConfig> 
     Arc::new(config)
 }
 
+/// `localhost` на части Windows-хостов сначала даёт `::1`. Коллектор слушает
+/// оба loopback-адреса на одном порту, иначе клиент не доходит до accept.
+async fn bind_loopback_pair() -> (
+    SocketAddr,
+    tokio::net::TcpListener,
+    Option<tokio::net::TcpListener>,
+) {
+    let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = v4.local_addr().unwrap();
+    let v6 = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, address.port()))
+        .await
+        .ok();
+    (address, v4, v6)
+}
+
+async fn accept_loopback(
+    v4: &tokio::net::TcpListener,
+    v6: Option<&tokio::net::TcpListener>,
+) -> Option<tokio::net::TcpStream> {
+    match v6 {
+        Some(v6) => tokio::select! {
+            accepted = v4.accept() => accepted.ok().map(|(tcp, _)| tcp),
+            accepted = v6.accept() => accepted.ok().map(|(tcp, _)| tcp),
+        },
+        None => v4.accept().await.ok().map(|(tcp, _)| tcp),
+    }
+}
+
 async fn spawn_tls_http_collector(
     pki: TestPki,
     status_line: &'static str,
 ) -> (SocketAddr, JoinHandle<Option<(String, Vec<u8>)>>) {
     use tokio::io::AsyncWriteExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let (address, v4, v6) = bind_loopback_pair().await;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_server_config(&pki, &[]));
     let task = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.ok()?;
+        let tcp = accept_loopback(&v4, v6.as_ref()).await?;
         let mut stream = acceptor.accept(tcp).await.ok()?;
         let (head, body) = read_http_request(&mut stream).await;
         let response =
@@ -2808,11 +2835,10 @@ async fn spawn_tls_grpc_collector(
     pki: TestPki,
     mode: GrpcMock,
 ) -> (SocketAddr, JoinHandle<Option<GrpcCapture>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let (address, v4, v6) = bind_loopback_pair().await;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_server_config(&pki, &["h2"]));
     let task = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.ok()?;
+        let tcp = accept_loopback(&v4, v6.as_ref()).await?;
         let stream = acceptor.accept(tcp).await.ok()?;
         let alpn = stream
             .get_ref()

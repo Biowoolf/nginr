@@ -1,6 +1,6 @@
 [Unit]
-Description=nginr nginx-compatible HTTP server
-Documentation=man:nginr(8) man:nginr(5)
+Description=nginr HTTP server
+Documentation=file:///usr/share/doc/nginr/README.md
 After=network-online.target
 Wants=network-online.target
 

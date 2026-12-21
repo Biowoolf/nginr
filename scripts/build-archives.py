@@ -3,9 +3,9 @@
 
 The archive has one top-level directory, ``nginr-v<version>-<target>/``,
 containing ``bin/nginr`` (``bin/nginr.exe`` for Windows targets), the README,
-``docs/user.md``, the manual pages, the example configuration and the
-available legal/changelog files.  Everything is read from the repository this
-script lives in (or from ``--repo-root``).
+``docs/user.md``, the example configuration and the available legal/changelog
+files.  Everything is read from the repository this script lives in (or from
+``--repo-root``).
 
 Only the Python standard library is used.  Every mutable piece of metadata is
 normalised so that running the script twice, at different wall-clock times,
@@ -86,11 +86,7 @@ _OPTIONAL_ROOT_FILES = (
     "CHANGELOG.txt",
     "NOTICE",
     "config.example.conf",
-    "config.example.toml",
 )
-_MAN_DIR = "docs/man"
-
-
 class ArchiveError(ValueError):
     """Raised for invalid inputs or a repository that cannot be archived."""
 
@@ -245,18 +241,6 @@ def _collect_files(
         source = repo_root / relative
         if _is_file(source):
             add(relative, source, _DOC_MODE)
-
-    man_root = repo_root / _MAN_DIR
-    if man_root.is_dir():
-        for directory, dirnames, filenames in os.walk(man_root, followlinks=False):
-            dirnames.sort()
-            filenames.sort()
-            for filename in filenames:
-                source = Path(directory) / filename
-                if source.is_symlink() or not source.is_file():
-                    continue
-                relative = source.relative_to(repo_root).parts
-                add("/".join(relative), source, _DOC_MODE)
 
     return files
 
@@ -443,7 +427,7 @@ def _argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Build a deterministic nginr release archive (tar.gz for Linux "
-            "targets, zip for Windows targets). Repository docs, man pages, "
+            "targets, zip for Windows targets). Repository docs, "
             "LICENSE/NOTICE/CHANGELOG and examples are copied when present; "
             "a root LICENSE is required unless --allow-missing-license is set."
         ),

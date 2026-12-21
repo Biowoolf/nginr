@@ -41,7 +41,7 @@ jobs:
     name: deb and rpm
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: false
@@ -90,9 +90,7 @@ jobs:
             exit 2
           fi
           epoch=$(git log -1 --format=%ct)
-          mkdir -p dist/man /tmp/nginr-nfpm
-          gzip -9n -c docs/man/nginr.8 > dist/man/nginr.8.gz
-          gzip -9n -c docs/man/nginr.5 > dist/man/nginr.5.gz
+          mkdir -p dist /tmp/nginr-nfpm
           sh scripts/ci-fetch-nfpm.sh /tmp/nginr-nfpm
           NGINR_BUILD_COMMIT="$GITHUB_SHA" SOURCE_DATE_EPOCH="$epoch" \
             cargo build --locked --release --bin nginr
@@ -107,7 +105,7 @@ jobs:
           python3 scripts/sbom.py --version "$NGINR_VERSION" --output dist/sbom.cdx.json
           python3 scripts/release_checksums.py dist --output dist/SHA256SUMS
           (cd dist && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: dist/
@@ -117,9 +115,9 @@ jobs:
     name: OCI image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
       - uses: sigstore/cosign-installer@v3
       - name: Build image
         env:
@@ -162,7 +160,7 @@ jobs:
             mkdir -p dist
             docker save nginr:ci | gzip -n > "dist/nginr-${version}-oci-linux-amd64.tar.gz"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: oci
           path: dist/
@@ -178,12 +176,12 @@ jobs:
       pages: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: packages
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: oci
           path: dist
@@ -233,7 +231,7 @@ jobs:
             --gpg-home "$GNUPGHOME" \
             --key-id "$key_id" \
             --require-sign
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/nginr-pages
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5

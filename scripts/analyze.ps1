@@ -5,7 +5,7 @@ Write-Host "semgrep"
 docker run --rm `
     -v "${root}:/src" `
     semgrep/semgrep `
-    semgrep scan --config p/rust --config p/security-audit --error --metrics=off --exclude raw --exclude target /src
+    semgrep scan --config p/rust --config p/security-audit --error --metrics=off --exclude target /src
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if (-not (Test-Path (Join-Path $root "Cargo.toml"))) {
