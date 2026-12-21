@@ -956,9 +956,9 @@ pub(crate) fn client_ocsp_ok(
     if mode == super::ClientOcsp::Off {
         return true;
     }
-    let mut chain = Vec::with_capacity(1 + intermediates.len());
-    chain.push(end_entity.to_vec());
-    chain.extend(intermediates.iter().cloned());
+    let Some(chain) = validated_client_chain(end_entity, intermediates, trust) else {
+        return false;
+    };
     let check_len = match mode {
         super::ClientOcsp::Leaf => 1,
         super::ClientOcsp::On => {
@@ -983,6 +983,56 @@ pub(crate) fn client_ocsp_ok(
         }
     }
     true
+}
+
+fn validated_client_chain(
+    end_entity: &[u8],
+    intermediates: &[Vec<u8>],
+    trust: &[Vec<u8>],
+) -> Option<Vec<Vec<u8>>> {
+    let mut chain = Vec::new();
+    build_client_chain(end_entity, intermediates, trust, &mut chain).then_some(chain)
+}
+
+fn build_client_chain(
+    der: &[u8],
+    intermediates: &[Vec<u8>],
+    trust: &[Vec<u8>],
+    chain: &mut Vec<Vec<u8>>,
+) -> bool {
+    if chain.len() >= 16 || chain.iter().any(|used| used.as_slice() == der) {
+        return false;
+    }
+    chain.push(der.to_vec());
+    if trust.iter().any(|item| item.as_slice() == der) {
+        return true;
+    }
+    let Ok((_, current)) = X509Certificate::from_der(der) else {
+        chain.pop();
+        return false;
+    };
+    for candidate in intermediates.iter().chain(trust.iter()) {
+        if chain
+            .iter()
+            .any(|used| used.as_slice() == candidate.as_slice())
+        {
+            continue;
+        }
+        let Ok((_, issuer)) = X509Certificate::from_der(candidate) else {
+            continue;
+        };
+        if issuer.subject().as_raw() != current.issuer().as_raw() {
+            continue;
+        }
+        if !cert_signed_by(&current, &issuer) {
+            continue;
+        }
+        if build_client_chain(candidate, intermediates, trust, chain) {
+            return true;
+        }
+    }
+    chain.pop();
+    false
 }
 
 fn cert_is_root(der: &[u8], trust: &[Vec<u8>]) -> bool {
