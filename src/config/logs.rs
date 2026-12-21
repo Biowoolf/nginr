@@ -379,7 +379,7 @@ impl ErrorLog {
             error_timestamp(),
             level.as_str(),
             std::process::id(),
-            message
+            escape_log_message(message)
         );
         for entry in &self.entries {
             if level < entry.level {
@@ -393,6 +393,21 @@ impl ErrorLog {
             }
         }
     }
+}
+
+fn escape_log_message(message: &str) -> String {
+    if !message.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+        return message.to_string();
+    }
+    let mut escaped = String::with_capacity(message.len());
+    for ch in message.chars() {
+        match ch {
+            '\r' => escaped.push_str("\\r"),
+            '\n' => escaped.push_str("\\n"),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn error_timestamp() -> String {
@@ -703,7 +718,7 @@ impl SyslogSink {
         }
         line.push_str(&self.tag);
         line.push_str(": ");
-        line.push_str(message);
+        line.push_str(&escape_log_message(message));
         line
     }
 
