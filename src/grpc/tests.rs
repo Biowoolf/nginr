@@ -3138,6 +3138,43 @@ async fn grpcs_verify_off_and_dynamic_ssl_name_work_without_leaking_verification
 }
 
 #[tokio::test]
+async fn grpcs_dynamic_ssl_name_does_not_reuse_pooled_connection_for_other_name() {
+    let (ca_pem, cert_pem, key_pem) = issued("localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca_pem).unwrap();
+    let (addr, _) = tls_peer(cert_pem, key_pem, b"dynamic-name-body").await;
+    let dynamic = format!(
+        "grpc_pass grpcs://{addr};\ngrpc_ssl_trusted_certificate \"{}\";\ngrpc_ssl_verify on;\ngrpc_ssl_server_name on;\ngrpc_ssl_name $arg_sni;",
+        slash(&ca_path)
+    );
+    let (running, grpc, _) = Running::boot_watched(&conf("127.0.0.1:0", "", &dynamic)).await;
+
+    let good = ask(running.addr, &post("/demo.Svc/Call?sni=localhost", "ping")).await;
+    assert!(good.contains("dynamic-name-body"), "{good}");
+    assert_eq!(grpc.pool_snapshot().opens, 1, "{:?}", grpc.pool_snapshot());
+
+    let bad = ask(
+        running.addr,
+        &post("/demo.Svc/Call?sni=wrong.example", "ping"),
+    )
+    .await;
+    assert!(bad.contains("502") || bad.contains("504"), "{bad}");
+    assert!(!bad.contains("dynamic-name-body"), "{bad}");
+    let stats = grpc.pool_snapshot();
+    assert_eq!(stats.opens, 1, "{stats:?}");
+    assert_eq!(stats.reuses, 0, "connection of another TLS name was reused: {stats:?}");
+    assert_eq!(stats.connect_failures, 1, "{stats:?}");
+
+    let again = ask(running.addr, &post("/demo.Svc/Call?sni=localhost", "ping")).await;
+    assert!(again.contains("dynamic-name-body"), "{again}");
+    let stats = grpc.pool_snapshot();
+    assert_eq!(stats.opens, 1, "{stats:?}");
+    assert_eq!(stats.reuses, 1, "{stats:?}");
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn grpcs_crl_rejects_revoked_server_certificate() {
     let bundle = issued_bundle();
     let dir = tempfile::tempdir().unwrap();

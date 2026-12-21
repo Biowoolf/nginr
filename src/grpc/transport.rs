@@ -120,16 +120,18 @@ pub(super) async fn tls_wrap(
     }
 }
 
-pub(super) fn tls_name(tls: &TlsUp, addr: SocketAddr) -> Result<ServerName<'static>, Fail> {
+pub(super) fn tls_name_text(tls: &TlsUp, addr: SocketAddr) -> String {
     // `grpc_ssl_server_name` управляет только SNI (config.enable_sni);
     // проверяемое имя берётся из `grpc_ssl_name`, а без него — из хоста
     // `grpc_pass` (как в nginx), с fallback на адрес апстрима.
-    let text = tls
-        .name
+    tls.name
         .clone()
         .or_else(|| tls.default_name.clone())
-        .unwrap_or_else(|| addr.ip().to_string());
-    ServerName::try_from(text).map_err(|_| Fail::Error)
+        .unwrap_or_else(|| addr.ip().to_string())
+}
+
+pub(super) fn tls_name(tls: &TlsUp, addr: SocketAddr) -> Result<ServerName<'static>, Fail> {
+    ServerName::try_from(tls_name_text(tls, addr)).map_err(|_| Fail::Error)
 }
 
 pub(super) enum Io {

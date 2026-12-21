@@ -142,7 +142,7 @@ pub(super) async fn try_one(
             ));
         }
         Ok(Err(err)) => {
-            grpc.pool.evict(addr, generation);
+            grpc.pool.evict(grpc, addr, generation);
             let fail = fail_from(&share, false);
             grpc.pool.record_send_failure(fail);
             match fail {
@@ -171,7 +171,7 @@ pub(super) async fn try_one(
             fail
         }
         Err(_) => {
-            grpc.pool.evict(addr, generation);
+            grpc.pool.evict(grpc, addr, generation);
             let fail = fail_from(&share, true);
             grpc.pool.record_send_failure(fail);
             match fail {
