@@ -334,9 +334,7 @@ impl Default for ClientBody {
             } else {
                 8 * 1024
             },
-            // В nginx это путь относительно префикса; у нас префикса нет,
-            // поэтому по умолчанию берётся системный каталог временных файлов.
-            temp_path: std::env::temp_dir().join("nginr-client-temp"),
+            temp_path: crate::config::private_temp_dir("client"),
             temp_levels: vec![1, 2],
         }
     }

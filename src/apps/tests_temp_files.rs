@@ -26,6 +26,54 @@ fn tight_buffers(family: &str) -> String {
     )
 }
 
+fn assert_private_temp_dir(path: &std::path::Path, label: &str) {
+    let temp_root = std::env::temp_dir();
+    assert_eq!(
+        path.parent(),
+        Some(temp_root.as_path()),
+        "{label}: temp directory is not under the system temp root"
+    );
+    assert_ne!(
+        path,
+        temp_root.join(format!("nginr-{label}-temp")),
+        "{label}: predictable temp directory name"
+    );
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    assert!(meta.is_dir(), "{label}: default temp path is not a directory");
+    assert!(!meta.file_type().is_symlink(), "{label}: default temp path is a symlink");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "{label}: default temp directory is not private"
+        );
+    }
+}
+
+#[test]
+fn default_app_temp_dirs_are_private_unique_and_not_predictable() {
+    let first = load_ok(&app_temp_conf(
+        "",
+        "",
+        "location /a { fastcgi_pass 127.0.0.1:9; }",
+    ));
+    let second = load_ok(&app_temp_conf(
+        "",
+        "",
+        "location /a { fastcgi_pass 127.0.0.1:9; }",
+    ));
+    let first_path = temp_caps(&first, 0, 0).2;
+    let second_path = temp_caps(&second, 0, 0).2;
+    assert_private_temp_dir(&first_path, "fastcgi");
+    assert_private_temp_dir(&second_path, "fastcgi");
+    assert_ne!(
+        first_path, second_path,
+        "default backend-app temp directory names must be unique"
+    );
+}
+
 #[test]
 fn app_temp_files_default_inherit_override_and_isolate() {
     let default_write = 2 * 1024 * 1024;
@@ -42,11 +90,7 @@ fn app_temp_files_default_inherit_override_and_isolate() {
         let (max_temp, write, path, levels) = temp_caps(&config, 0, 0);
         assert_eq!(max_temp, 1024 * 1024 * 1024, "{family} default max_temp");
         assert_eq!(write, default_write, "{family} default write size");
-        assert_eq!(
-            path,
-            std::env::temp_dir().join(format!("nginr-{family}-temp")),
-            "{family} default path"
-        );
+        assert_private_temp_dir(&path, family);
         assert_eq!(levels, vec![1, 2], "{family} default levels");
     }
 
@@ -80,10 +124,7 @@ fn app_temp_files_default_inherit_override_and_isolate() {
         "location /fcgi { fastcgi_pass 127.0.0.1:9; } location /scgi { scgi_pass 127.0.0.1:9; } location /uwsgi { uwsgi_pass 127.0.0.1:9; }",
     ));
     assert_eq!(temp_caps(&isolated, 0, 0).2, spool.path());
-    assert_eq!(
-        temp_caps(&isolated, 0, 1).2,
-        std::env::temp_dir().join("nginr-scgi-temp")
-    );
+    assert_private_temp_dir(&temp_caps(&isolated, 0, 1).2, "scgi");
     assert_eq!(
         temp_caps(&isolated, 0, 2).0,
         1024 * 1024 * 1024

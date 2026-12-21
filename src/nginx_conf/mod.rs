@@ -6417,10 +6417,16 @@ mod tests {
         assert_eq!(buffers.max_temp_file_size, 1024 * 1024 * 1024);
         assert_eq!(buffers.temp_file_write_size, 8192);
         assert_eq!(buffers.temp_levels, vec![1, 2]);
-        assert_eq!(
-            buffers.temp_path,
-            crate::proxy::ProxyBuffers::default().temp_path
-        );
+        let temp_root = std::env::temp_dir();
+        assert_eq!(buffers.temp_path.parent(), Some(temp_root.as_path()));
+        assert_ne!(buffers.temp_path, temp_root.join("nginr-proxy-temp"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::symlink_metadata(&buffers.temp_path).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
 
         let config = text_config(
             r#"
@@ -6632,10 +6638,16 @@ mod tests {
             8 * 1024
         };
         assert_eq!(body.buffer_size, expected_buffer);
-        assert_eq!(
-            body.temp_path,
-            std::env::temp_dir().join("nginr-client-temp")
-        );
+        let temp_root = std::env::temp_dir();
+        assert_eq!(body.temp_path.parent(), Some(temp_root.as_path()));
+        assert_ne!(body.temp_path, temp_root.join("nginr-client-temp"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::symlink_metadata(&body.temp_path).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
         assert_eq!(body.temp_levels, vec![1, 2]);
 
         let config = text_config(
