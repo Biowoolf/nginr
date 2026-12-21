@@ -112,7 +112,8 @@ sign_rpm_docker() {
             for name in $NGINR_RPM_NAMES; do
                 rpmsign --addsign --define "_gpg_name $NGINR_RPM_KEY_ID" \
                     --define "_gpg_path /tmp/gnupg" \
-                    --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file /tmp/nginr-pass --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
+                    --define "_gpg_digest_algo sha256" \
+                    --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file /tmp/nginr-pass" \
                     "/pkg/$name"
             done
         '

@@ -82,6 +82,13 @@ class CiSignPackagesSourceTests(unittest.TestCase):
         self.assertNotIn("twine upload", text)
         self.assertNotIn("gh release", text)
 
+    def test_rpm_sign_uses_extra_args_on_modern_rpm(self) -> None:
+        source = (ROOT / "scripts" / "sign-release.sh").read_text(encoding="utf-8")
+        self.assertIn("_gpg_sign_cmd_extra_args", source)
+        self.assertIn("--passphrase-file", source)
+        docker = (ROOT / "scripts" / "ci-sign-packages.sh").read_text(encoding="utf-8")
+        self.assertIn("_gpg_sign_cmd_extra_args", docker)
+
     def test_helper_refuses_debug_trace(self) -> None:
         if not _bash():
             self.skipTest("needs sh")

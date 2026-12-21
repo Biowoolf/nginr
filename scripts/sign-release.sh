@@ -202,6 +202,40 @@ gpg_passphrase_file() {
     fi
 }
 
+# rpm 4.20 and 6 call a parametric %__gpg_sign_cmd and pass the package
+# paths themselves. Replacing that macro leaves the path placeholders
+# unexpanded, and the historical "gpg" argv0 word makes GnuPG treat the
+# following flags as a filename. Extra args keep the distribution command.
+rpm_uses_sign_extra_args() {
+    command -v rpm >/dev/null 2>&1 || return 1
+    rpm --showrc 2>/dev/null | grep -q '_gpg_sign_cmd_extra_args'
+}
+
+sign_one_rpm() {
+    _target=$1
+    _pass=$2
+    if [ -n "$_pass" ]; then
+        case "$_pass" in
+            *[[:space:]]*) die "GPG passphrase file path must not contain whitespace" ;;
+        esac
+    fi
+    if [ -n "$_pass" ] && rpm_uses_sign_extra_args; then
+        run rpmsign --addsign --define "_gpg_name $key_id" \
+            --define "_gpg_path $gpg_home" \
+            --define "_gpg_digest_algo sha256" \
+            --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $_pass" \
+            "$_target"
+    elif [ -n "$_pass" ]; then
+        run rpmsign --addsign --define "_gpg_name $key_id" \
+            --define "_gpg_path $gpg_home" \
+            --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $_pass --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
+            "$_target"
+    else
+        run rpmsign --addsign --define "_gpg_name $key_id" \
+            --define "_gpg_path $gpg_home" "$_target"
+    fi
+}
+
 gpg_detach_sign() {
     _out=$1
     _src=$2
@@ -274,15 +308,7 @@ case "$command_name" in
         require_gpg_prereqs rpm rpmsign "Fedora: dnf install rpm-sign; Debian/Ubuntu: rpm + rpmsign"
         _pass=$(gpg_passphrase_file)
         for _target in "$@"; do
-            if [ -n "$_pass" ]; then
-                run rpmsign --addsign --define "_gpg_name $key_id" \
-                    --define "_gpg_path $gpg_home" \
-                    --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $_pass --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
-                    "$_target"
-            else
-                run rpmsign --addsign --define "_gpg_name $key_id" \
-                    --define "_gpg_path $gpg_home" "$_target"
-            fi
+            sign_one_rpm "$_target" "$_pass"
         done
         ;;
     cosign-image)

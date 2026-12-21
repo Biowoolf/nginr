@@ -277,10 +277,20 @@ switch ($Command) {
             $rpmArgs = @("--addsign", "--define", "_gpg_name $($gpg.Id)",
                 "--define", "_gpg_path $($gpg.Home)", $file)
             if ($passFile -ne "") {
-                $rpmArgs = @("--addsign", "--define", "_gpg_name $($gpg.Id)",
-                    "--define", "_gpg_path $($gpg.Home)",
-                    "--define", "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $passFile --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}",
-                    $file)
+                if ($passFile -match "\s") { Fail "GPG passphrase file path must not contain whitespace" }
+                $showrc = & rpm --showrc 2>$null | Out-String
+                if ($showrc -match "_gpg_sign_cmd_extra_args") {
+                    $rpmArgs = @("--addsign", "--define", "_gpg_name $($gpg.Id)",
+                        "--define", "_gpg_path $($gpg.Home)",
+                        "--define", "_gpg_digest_algo sha256",
+                        "--define", "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $passFile",
+                        $file)
+                } else {
+                    $rpmArgs = @("--addsign", "--define", "_gpg_name $($gpg.Id)",
+                        "--define", "_gpg_path $($gpg.Home)",
+                        "--define", "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $passFile --digest-algo sha256 -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}",
+                        $file)
+                }
             }
             Invoke-Native "rpmsign" $rpmArgs
         }
