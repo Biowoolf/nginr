@@ -32,6 +32,10 @@ python scripts/release_policy.py rebuild-plan --release 2 --security
 
 Задания `release:deb` и `release:rpm` можно запустить вручную на ветке и на теге. После сборки они подписывают пакеты ключами GitLab через `scripts/ci-sign-packages.sh`. Deb получает `*.deb.asc`, rpm получает встроенную подпись. `release:checksums` требует `dist/*.deb.asc`. Задания не создают тег, не публикуют пакеты и не создают GitLab Release. `release:oci` по-прежнему только для тега и образ не подписывает.
 
+## GitHub
+
+Для зеркала `Biowoolf/nginr` подготовлен `.github/workflows/release.yml`. На теге он собирает и подписывает amd64 deb/rpm, пушит OCI в `docker.io/biowoolf86/nginr`, создаёт GitHub Release и выкладывает apt/rpm каналы на GitHub Pages. Ручной запуск по умолчанию ничего не публикует. Имена секретов и порядок включения — в [github-release.md](github-release.md). Ключи в репозиторий не входят.
+
 ## Что остаётся решением владельца
 
-Публичный тег, публикация подписанных артефактов, push в registry и хостинг репозиториев. Сборки Windows и macOS отложены, пока нет отдельного решения и возможности подписи.
+Публичный тег, создание секретов GitHub, включение Pages, публикация подписанных артефактов, push в registry и хостинг репозиториев. Сборки Windows и macOS отложены, пока нет отдельного решения и возможности подписи.

@@ -52,6 +52,9 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(policy.check_tag("v0.1.0", "0.1.0"), "stable")
         self.assertEqual(policy.check_tag("v0.1.0-rc.1", "0.1.0"), "rc")
         self.assertEqual(policy.check_tag("v0.1.0-rc.2", "0.1.0-rc.2"), "rc")
+        self.assertEqual(policy.repo_suite("v0.1.0", "0.1.0", 1), "stable")
+        self.assertEqual(policy.repo_suite("v0.1.0-rc.1", "0.1.0", 1), "rc")
+        self.assertEqual(policy.repo_suite("v0.1.0", "0.1.0", 2), "security")
 
     def test_mismatched_and_malformed_tags_are_rejected(self) -> None:
         rejected = (

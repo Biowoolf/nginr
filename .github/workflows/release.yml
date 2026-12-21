@@ -1,0 +1,239 @@
+name: Release
+
+# Сборка Linux-пакетов и подготовка публикации. Публичный тег создаёт только
+# владелец. workflow_dispatch по умолчанию ничего не публикует.
+# Ключи и токены берутся только из секретов GitHub и в лог не печатаются.
+
+"on":
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Создать GitHub Release, отправить OCI и выложить Pages"
+        type: boolean
+        default: false
+      tag:
+        description: "Тег vX.Y.Z или vX.Y.Z-rc.N; для ручного запуска без публикации можно оставить пустым"
+        type: string
+        default: ""
+      release:
+        description: "Ревизия пакета NGINR_RELEASE"
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+  NGINR_NFPM_VERSION: "2.49.2"
+  NGINR_ARCH: amd64
+
+jobs:
+  packages:
+    name: deb and rpm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+          rustflags: ""
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnupg rpm rpmsign createrepo-c curl gzip tar python3
+      - name: Check version, tag and toolchain
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_RELEASE: ${{ github.event.inputs.release }}
+        run: |
+          set -eu
+          version=$(python3 scripts/release_policy.py check-version)
+          python3 scripts/release_policy.py check-toolchain
+          rustc --version | grep -E '^rustc 1\.100\.1 '
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          fi
+          if [ -n "$tag" ]; then
+            python3 scripts/release_policy.py check-tag --tag "$tag"
+          fi
+          release="${INPUT_RELEASE:-1}"
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            release=1
+          fi
+          if [ "$release" != "1" ]; then
+            python3 scripts/release_policy.py rebuild-plan --release "$release" --security
+          fi
+          echo "NGINR_VERSION=$version" >> "$GITHUB_ENV"
+          echo "NGINR_RELEASE=$release" >> "$GITHUB_ENV"
+          echo "NGINR_TAG=$tag" >> "$GITHUB_ENV"
+      - name: Build and sign packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NGINR_GPG_PRIVATE_KEY: ${{ secrets.NGINR_GPG_PRIVATE_KEY }}
+          NGINR_GPG_PASSPHRASE: ${{ secrets.NGINR_GPG_PASSPHRASE }}
+          NGINR_COSIGN_KEY: ${{ secrets.NGINR_COSIGN_KEY }}
+          NGINR_COSIGN_PUB: ${{ secrets.NGINR_COSIGN_PUB }}
+        run: |
+          set -eu
+          if [ "${ACTIONS_STEP_DEBUG:-}" = "true" ]; then
+            echo "refusing to load release keys while debug logging is enabled" >&2
+            exit 2
+          fi
+          epoch=$(git log -1 --format=%ct)
+          mkdir -p dist/man /tmp/nginr-nfpm
+          gzip -9n -c docs/man/nginr.8 > dist/man/nginr.8.gz
+          gzip -9n -c docs/man/nginr.5 > dist/man/nginr.5.gz
+          sh scripts/ci-fetch-nfpm.sh /tmp/nginr-nfpm
+          NGINR_BUILD_COMMIT="$GITHUB_SHA" SOURCE_DATE_EPOCH="$epoch" \
+            cargo build --locked --release --bin nginr
+          NGINR_VERSION="$NGINR_VERSION" NGINR_RELEASE="$NGINR_RELEASE" SOURCE_DATE_EPOCH="$epoch" \
+            /tmp/nginr-nfpm/nfpm package --config packaging/nfpm.yaml \
+              --packager deb --target dist/
+          NGINR_VERSION="$NGINR_VERSION" NGINR_RELEASE="$NGINR_RELEASE" SOURCE_DATE_EPOCH="$epoch" \
+            /tmp/nginr-nfpm/nfpm package --config packaging/nfpm.yaml \
+              --packager rpm --target dist/
+          sh scripts/ci-sign-packages.sh deb dist/*.deb
+          sh scripts/ci-sign-packages.sh rpm dist/*.rpm
+          python3 scripts/sbom.py --version "$NGINR_VERSION" --output dist/sbom.cdx.json
+          python3 scripts/release_checksums.py dist --output dist/SHA256SUMS
+          (cd dist && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+
+  oci:
+    name: OCI image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: sigstore/cosign-installer@v3
+      - name: Build image
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          PUBLISH: ${{ github.event.inputs.publish }}
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USER }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          NGINR_COSIGN_KEY: ${{ secrets.NGINR_COSIGN_KEY }}
+          NGINR_COSIGN_PUB: ${{ secrets.NGINR_COSIGN_PUB }}
+          NGINR_GPG_PRIVATE_KEY: ${{ secrets.NGINR_GPG_PRIVATE_KEY }}
+          NGINR_GPG_PASSPHRASE: ${{ secrets.NGINR_GPG_PASSPHRASE }}
+        run: |
+          set -eu
+          version=$(python3 scripts/release_policy.py check-version)
+          tag="${GITHUB_REF_NAME}"
+          publish=false
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            publish=true
+          elif [ "${PUBLISH}" = "true" ]; then
+            publish=true
+            tag="${INPUT_TAG}"
+          fi
+          if [ "$publish" = "true" ]; then
+            test -n "$tag"
+            python3 scripts/release_policy.py check-tag --tag "$tag"
+            test -n "${DOCKERHUB_USER}"
+            test -n "${DOCKERHUB_TOKEN}"
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USER" --password-stdin
+            image="docker.io/biowoolf86/nginr:${version}"
+            sh scripts/build-oci.sh --multiarch --push --attest \
+              --tag "$image" --version "$version" --commit "$GITHUB_SHA"
+            eval "$(sh scripts/ci-load-release-keys.sh load)"
+            digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
+            sh scripts/sign-release.sh cosign-image "${image}@${digest}"
+            mkdir -p dist
+            printf '%s\n' "${image}@${digest}" > dist/oci-digest.txt
+          else
+            sh scripts/build-oci.sh --tag "nginr:ci" --version "$version" \
+              --commit "$GITHUB_SHA" --arch amd64
+            mkdir -p dist
+            docker save nginr:ci | gzip -n > "dist/nginr-${version}-oci-linux-amd64.tar.gz"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oci
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: GitHub Release and Pages
+    if: github.event_name == 'push' || github.event.inputs.publish == 'true'
+    needs: [packages, oci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: oci
+          path: dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          fi
+          test -n "$tag"
+          python3 scripts/release_policy.py check-tag --tag "$tag"
+          gh release create "$tag" dist/*.deb dist/*.rpm dist/*.deb.asc dist/SHA256SUMS dist/sbom.cdx.json dist/oci-digest.txt --title "$tag" --generate-notes
+      - name: Build signed apt and rpm repositories
+        env:
+          NGINR_GPG_PRIVATE_KEY: ${{ secrets.NGINR_GPG_PRIVATE_KEY }}
+          NGINR_GPG_PASSPHRASE: ${{ secrets.NGINR_GPG_PASSPHRASE }}
+          NGINR_COSIGN_KEY: ${{ secrets.NGINR_COSIGN_KEY }}
+          NGINR_COSIGN_PUB: ${{ secrets.NGINR_COSIGN_PUB }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          if [ "${ACTIONS_STEP_DEBUG:-}" = "true" ]; then
+            echo "refusing to load release keys while debug logging is enabled" >&2
+            exit 2
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnupg createrepo-c python3
+          version=$(python3 scripts/release_policy.py check-version)
+          assets="$RUNNER_TEMP/nginr-release-assets"
+          mkdir -p "$assets"
+          gh release list --limit 100 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/tags.txt"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            mkdir -p "$assets/$tag"
+            gh release download "$tag" --dir "$assets/$tag" --pattern '*.deb' --pattern '*.rpm' || true
+          done < "$RUNNER_TEMP/tags.txt"
+          eval "$(sh scripts/ci-load-release-keys.sh load)"
+          key_id=$(gpg --homedir "$GNUPGHOME" --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
+          python3 scripts/build-github-pages-repos.py \
+            --assets "$assets" \
+            --out "$RUNNER_TEMP/nginr-pages" \
+            --version "$version" \
+            --gpg-home "$GNUPGHOME" \
+            --key-id "$key_id" \
+            --require-sign
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/nginr-pages
+      - uses: actions/deploy-pages@v4

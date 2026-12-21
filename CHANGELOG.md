@@ -174,6 +174,8 @@
 
 ### Build
 
+- Для зеркала `Biowoolf/nginr` подготовлен `.github/workflows/release.yml`: на теге собирает и подписывает amd64 deb/rpm, пушит OCI в `docker.io/biowoolf86/nginr`, создаёт GitHub Release и выкладывает apt/rpm каналы на GitHub Pages. Ручной запуск по умолчанию ничего не публикует. Ключи в репозиторий не входят.
+- `scripts/build-github-pages-repos.py` собирает деревья `/apt/{stable,rc,security}/` и `/rpm/{stable,rc,security}/` из скачанных пакетов и может подписать метаданные внешним ключом.
 - GitLab `release:deb` и `release:rpm` качают nFPM 2.49.2 с GitHub через `scripts/ci-fetch-nfpm.sh` и сверяют SHA-256. Если задана маскированная переменная `github_token`, скрипт передаёт её GitHub и не печатает. Если загрузка не удалась, берётся `packaging/vendor` или кэш с тем же хешем.
 - GitLab на ветке и на теге `vX.Y.Z` или `vX.Y.Z-rc.N` вручную собирает deb и rpm и подписывает их релизными ключами. Deb получает отдельный `.asc`, rpm — встроенную подпись. Задания ничего не публикуют и не создают GitLab Release.
 - Выпуск закреплён политикой SemVer: стабильный тег `vX.Y.Z`, кандидат `vX.Y.Z-rc.N`. CI требует `rustc 1.100.1` и канал из `rust-toolchain.toml`. Пересборка той же версии из‑за безопасности сохраняет тег и поднимает только `NGINR_RELEASE` до 2 и выше. Публичный тег скрипт не создаёт.
@@ -199,6 +201,7 @@
 ### Docs
 
 - Карта `docs/code-layout.md` описывает каталоги `src/nginx_conf/` и `src/http/`.
+- Контракт сборки и публикации на GitHub записан в `docs/github-release.md`. Имена секретов GitHub Actions перечислены без значений.
 - TRACE-EDGE-01 закрыт: `app.response_headers` и `app.response_body` остаются приближёнными границами протокола, а не socket-level таймингами. При нескольких зонах лимитов трейс пишет только `limit.zones`. Поведение лимитов не менялось.
 - Зафиксированы тихий A/B TRACE-PERF-01 JSON и protobuf 5×30 с на `grpc`, `http` и `proxy_pooled`, 30-минутные soak JSON, protobuf и protobuf с очередью 256, heap-профиль `grpc` и `malloc_trim`. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. JSON бюджет p95 остаётся открытым.
 - Операционная доска приведена к срезу 2026-12-20: UPSTREAM-01 закрыт приёмом `zone`, открытыми оставлены HTTP/3 `CONNECT` и трейлеры, ACME DNS-01, TRACE-PERF-01, остаток TRACE-EDGE-01, PKG-D0, PKG-D1, PKG-D2, PKG-D4, REF и CI-FINAL. Сборки Windows и macOS отложены до отдельного решения и возможности подписи.

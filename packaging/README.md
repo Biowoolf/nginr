@@ -64,6 +64,9 @@ D3 это не закрывает: подписи и публикации арх
 | `scripts/test_repo_tools.py` | `unittest` для сборки apt-репозитория и отказа подписи без внешнего ключа. |
 | `scripts/release_policy.py` | Проверяет SemVer, тег `vX.Y.Z` или `vX.Y.Z-rc.N`, канал toolchain `1.100.1` и план security rebuild. Тег не создаёт, не подписывает и не публикует. |
 | `scripts/test_release_policy.py` | `unittest` для политики выпуска. |
+| `scripts/build-github-pages-repos.py` | Собирает apt/rpm деревья каналов `stable`/`rc`/`security` для GitHub Pages из скачанных пакетов. Может подписать метаданные внешним ключом. Ничего не загружает. |
+| `scripts/test_github_pages_repos.py` | `unittest` для раскладки GitHub Pages и проверки, что workflow релиза не содержит ключей. |
+| `.github/workflows/release.yml` | На теге собирает и подписывает amd64 deb/rpm, пушит OCI и выкладывает GitHub Release и Pages. Ручной запуск по умолчанию не публикует. Секреты только из GitHub Actions. |
 | `packaging/ci/release.gitlab-ci.yml` | Подключён к `.gitlab-ci.yml`. Manual-задания `release:deb`, `release:rpm`, `release:sbom` и `release:checksums` идут на ветке и на тегах `vX.Y.Z` / `vX.Y.Z-rc.N`. После сборки deb/rpm подписываются. `release:oci` остаётся только для тега. Ничего не публикует. На ветке секреты проверяет job `release-keys-check`. |
 
 Устанавливаемые пути согласованы с планом: `/usr/sbin/nginr`,

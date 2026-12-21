@@ -48,6 +48,14 @@ def check_version(version: str) -> str:
     return version
 
 
+def repo_suite(tag: str, version: str, release: int = 1) -> str:
+    """Return the apt/rpm channel for a tag and package revision."""
+    kind = check_tag(tag, version)
+    if parse_release(str(release)) >= 2:
+        return "security"
+    return kind
+
+
 def check_tag(tag: str, version: str) -> str:
     check_version(version)
     stable = _STABLE_TAG_RE.fullmatch(tag)
@@ -147,6 +155,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check-version", help="accept Cargo.toml SemVer")
     tag_parser = sub.add_parser("check-tag", help="match a git tag to Cargo.toml")
     tag_parser.add_argument("--tag", required=True)
+    suite_parser = sub.add_parser(
+        "suite", help="print apt/rpm channel for a tag and package revision"
+    )
+    suite_parser.add_argument("--tag", required=True)
+    suite_parser.add_argument("--release", default="1")
     toolchain_parser = sub.add_parser(
         "check-toolchain", help="require the pinned rust-toolchain channel"
     )
@@ -178,6 +191,9 @@ def main(argv: list[str] | None = None) -> int:
             version = cargo_version(args.manifest)
             kind = check_tag(args.tag, version)
             print(f"{kind} {args.tag} matches {version}")
+        elif args.command == "suite":
+            version = cargo_version(args.manifest)
+            print(repo_suite(args.tag, version, parse_release(args.release)))
         elif args.command == "check-toolchain":
             print(check_toolchain(args.file))
         elif args.command == "next-release":
