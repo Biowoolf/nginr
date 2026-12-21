@@ -40,6 +40,7 @@ jobs:
   packages:
     name: deb and rpm
     runs-on: ubuntu-latest
+    environment: secrets
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -49,7 +50,8 @@ jobs:
       - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gnupg rpm rpmsign createrepo-c curl gzip tar python3
+          sudo apt-get install -y --no-install-recommends gnupg rpm createrepo-c curl gzip tar python3
+          command -v rpmsign
       - name: Check version, tag and toolchain
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
@@ -114,6 +116,7 @@ jobs:
   oci:
     name: OCI image
     runs-on: ubuntu-latest
+    environment: secrets
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -143,8 +146,10 @@ jobs:
           if [ "$publish" = "true" ]; then
             test -n "$tag"
             python3 scripts/release_policy.py check-tag --tag "$tag"
-            test -n "${DOCKERHUB_USER}"
-            test -n "${DOCKERHUB_TOKEN}"
+            if [ -z "${DOCKERHUB_USER}" ] || [ -z "${DOCKERHUB_TOKEN}" ]; then
+              echo "Docker Hub credentials are not available to this job" >&2
+              exit 2
+            fi
             printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USER" --password-stdin
             image="docker.io/biowoolf86/nginr:${version}"
             sh scripts/build-oci.sh --multiarch --push --attest \
@@ -171,6 +176,7 @@ jobs:
     if: github.event_name == 'push' || github.event.inputs.publish == 'true'
     needs: [packages, oci]
     runs-on: ubuntu-latest
+    environment: secrets
     permissions:
       contents: write
       pages: write

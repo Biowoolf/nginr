@@ -96,6 +96,8 @@ class GithubWorkflowSecretTests(unittest.TestCase):
         self.assertNotIn("BEGIN PRIVATE KEY", workflow)
         self.assertIn("workflow_dispatch", workflow)
         self.assertIn("publish", workflow)
+        self.assertIn("environment: secrets", workflow)
+        self.assertNotIn("rpmsign createrepo-c", workflow)
 
     def test_pages_helper_never_prints_secret_values(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")
