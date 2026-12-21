@@ -149,7 +149,7 @@ pub(super) fn maybe_gzip(
     gzip: &Gzip,
 ) -> Response<RespBody> {
     let original_len = content_length(response.headers());
-    let choice = gzip_choice(response.headers(), meta, gzip);
+    let choice = gzip_choice(response.status(), response.headers(), meta, gzip);
     let mut span = trace::start_child("http.gzip", trace::SpanKind::Internal);
     if span.is_recording() {
         span.set_bool("gzip.enabled", gzip.on);
@@ -199,7 +199,12 @@ pub(super) fn maybe_gzip(
     }
 }
 
-fn gzip_choice(headers: &HeaderMap, meta: &OutMeta<'_>, gzip: &Gzip) -> GzipChoice {
+fn gzip_choice(
+    status: StatusCode,
+    headers: &HeaderMap,
+    meta: &OutMeta<'_>,
+    gzip: &Gzip,
+) -> GzipChoice {
     let skip = |reason: &'static str| -> GzipChoice {
         GzipChoice {
             compress: false,
@@ -209,6 +214,12 @@ fn gzip_choice(headers: &HeaderMap, meta: &OutMeta<'_>, gzip: &Gzip) -> GzipChoi
     };
     if !gzip.on {
         return skip("disabled");
+    }
+    if matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::PARTIAL_CONTENT
+    ) {
+        return skip("status");
     }
     if meta.headers.contains_key(header::RANGE) {
         return skip("range");
