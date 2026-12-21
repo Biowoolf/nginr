@@ -1,8 +1,8 @@
 name: CI
 
-# Заготовка для GitHub Actions. Основной репозиторий живёт на GitLab, поэтому
-# workflow начнёт работать только после переноса/зеркалирования на GitHub.
-# Конфигурация GitLab CI этим файлом не заменяется.
+# Проверки зеркала GitHub. Сборка и публикация релиза — в release.yml.
+# Сборки Windows и macOS в релизный контур не входят; Windows-тесты остаются
+# в этой матрице, чтобы ловить регрессии платформы.
 
 "on":
   push:
@@ -73,10 +73,16 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: .github/requirements-ci.txt
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git gnupg rpm createrepo-c
       - name: Install Python dependencies
         run: python -m pip install -r .github/requirements-ci.txt
       - name: Python unit tests
-        run: python -m unittest scripts.test_compare_backends scripts.test_locust_common -v
+        run: python -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys scripts.test_ci_sign_packages scripts.test_ci_fetch_nfpm scripts.test_release_policy scripts.test_scan_oci scripts.test_check_docs_links -v
+      - name: Check documentation links
+        run: python scripts/check_docs_links.py
       - name: Byte-compile Python sources
         run: python -m compileall -q locust scripts
 

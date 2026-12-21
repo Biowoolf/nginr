@@ -14,12 +14,13 @@
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-python -m unittest scripts.test_compare_backends scripts.test_locust_common -v
+python -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys scripts.test_ci_sign_packages scripts.test_ci_fetch_nfpm scripts.test_release_policy scripts.test_scan_oci scripts.test_check_docs_links -v
+python scripts/check_docs_links.py
 ```
 
 Все команды должны завершиться с кодом 0. Предупреждение clippy — ошибка. Для отчётного прогона на Windows используйте последовательный запуск `cargo test --locked -- --test-threads=1`: параллельные QUIC-тесты могут занимать исключённые порты. Сокет `unix:` и поведение только для Linux дополнительно проверяются в Docker скриптом `scripts/test-linux.ps1`; на Windows-хосте они не отменяются и не считаются отказом.
 
-Python-тесты стенда не требуют Docker, nginx или Locust. Сейчас это 79 тестов. Изменение стенда или сценариев Locust сопровождается его тестами.
+Python-тесты стенда не требуют Docker, nginx или Locust. Изменение стенда, сценариев Locust, упаковки или проверки ссылок сопровождается его тестами.
 
 ## Документация
 

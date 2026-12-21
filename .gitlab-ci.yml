@@ -85,7 +85,8 @@ python-tests:
   script:
     - rm -rf .ci-python
     - python -m pip install --break-system-packages --target .ci-python -r .github/requirements-ci.txt
-    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys scripts.test_ci_sign_packages scripts.test_ci_fetch_nfpm scripts.test_release_policy scripts.test_scan_oci -v
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys scripts.test_ci_sign_packages scripts.test_ci_fetch_nfpm scripts.test_release_policy scripts.test_scan_oci scripts.test_check_docs_links -v
+    - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S scripts/check_docs_links.py
     - PYTHONPATH="$CI_PROJECT_DIR/.ci-python" python -S -m compileall -q locust scripts
 
 cargo-audit:

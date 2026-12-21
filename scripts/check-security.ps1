@@ -8,8 +8,8 @@
         pwsh -File scripts/check-security.ps1
         powershell -File scripts/check-security.ps1 -SkipSemgrep
 
-    unsafe: ищет ключевое слово unsafe в src\**\*.rs. Запись
-    #![forbid(unsafe_code)] не срабатывает: unsafe_code не совпадает с \bunsafe\b.
+    unsafe: ищет конструкции unsafe в src\**\*.rs после снятия комментариев
+    и строковых литералов. Слово unsafe в комментарии или строке не считается.
     cargo audit: локальный cargo-audit, если он есть в PATH, иначе Docker-образ
     nginr-audit из docker\audit\Dockerfile. Нужна сеть (база RustSec).
     Semgrep: необязательный шаг в Docker; -SkipSemgrep или отсутствие docker
@@ -51,14 +51,20 @@ if (-not $SkipUnsafe) {
             $lines = @(Get-Content -Path $file.FullName -Encoding UTF8)
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 $line = [string]$lines[$i]
-                if ($line -cmatch '\bunsafe\b') {
+                $code = $line
+                $comment = $code.IndexOf("//")
+                if ($comment -ge 0) {
+                    $code = $code.Substring(0, $comment)
+                }
+                $code = [regex]::Replace($code, '"([^"\\]|\\.)*"', '""')
+                if ($code -cmatch '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)') {
                     $relative = $file.FullName.Substring($root.Length + 1)
                     $hits += ("{0}:{1}: {2}" -f $relative, ($i + 1), $line.Trim())
                 }
             }
         }
         if ($hits.Count -gt 0) {
-            Write-Host "найдено слово unsafe в src (запрещено; #![forbid(unsafe_code)] допустим):"
+            Write-Host "найден unsafe-код в src (запрещено; #![forbid(unsafe_code)] допустим):"
             foreach ($hit in $hits) { Write-Host "  $hit" }
             $failed = $true
         } else {
@@ -109,13 +115,15 @@ if (-not $SkipAudit) {
 
 if (-not $SkipSemgrep) {
     Write-Host "semgrep (необязательно)"
+    # MD5 нужен APR1 и CRAM-MD5. temp_dir — штатные временные каталоги.
+    # args_os — разбор CLI. urllib в стенде ходит на локальные URL.
     if (-not (Test-Tool "docker")) {
         Write-Host "semgrep пропущен: docker не найден (необязательный шаг)"
     } else {
         docker run --rm `
             -v "${root}:/src" `
             semgrep/semgrep `
-            semgrep scan --config p/rust --config p/security-audit --error --metrics=off --exclude raw --exclude target /src
+            semgrep scan --config p/rust --config p/security-audit --error --metrics=off --exclude raw --exclude target --exclude-rule rust.lang.security.insecure-hashes.insecure-hashes --exclude-rule rust.lang.security.temp-dir.temp-dir --exclude-rule rust.lang.security.args-os.args-os --exclude-rule python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected /src
         if ($LASTEXITCODE -ne 0) {
             Write-Host "semgrep: код $LASTEXITCODE (замечания или ошибка сканирования)"
             $failed = $true

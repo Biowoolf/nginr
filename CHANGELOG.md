@@ -192,6 +192,7 @@
 
 ### Tests
 
+- `scripts/check_docs_links.py` проверяет относительные ссылки живой документации. Исторические журналы пропускаются.
 - Тесты `access_check_multi_zone_conn_limit_writes_only_zone_count` и `access_check_multi_zone_req_limit_writes_only_zone_count` закрепляют, что при двух зонах спаны `access.limit_conn` и `access.limit_req` пишут только `limit.zones`. Ключ, IP и имя зоны в атрибуты не попадают.
 - Стенд TRACE-PERF-01 пишет ряд `VmRSS` каждые 30 с во время окна нагрузки.
 
