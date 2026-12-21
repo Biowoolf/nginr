@@ -58,8 +58,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# shellcheck disable=SC2046
-eval "$(sh "$script_dir/ci-load-release-keys.sh" load)"
+load_out=$(sh "$script_dir/ci-load-release-keys.sh" load) || die "release key loader failed"
+# shellcheck disable=SC2086
+eval "$load_out"
 
 [ -n "${GNUPGHOME:-}" ] || die "loader did not export GNUPGHOME"
 [ -d "$GNUPGHOME" ] || die "GNUPGHOME is not a directory"

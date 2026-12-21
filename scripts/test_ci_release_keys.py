@@ -157,6 +157,39 @@ class CiReleaseKeyTests(unittest.TestCase):
         self.assertEqual(loaded.returncode, 0, loaded.stderr)
         self.assertNotIn("BEGIN PGP PRIVATE KEY BLOCK", loaded.stdout)
 
+    def test_load_accepts_raw_armored_env_text(self) -> None:
+        loaded = self._load({"NGINR_GPG_PRIVATE_KEY": self.private_armor})
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        self.assertIn("export GNUPGHOME=", loaded.stdout)
+        self.assertNotIn(self.private_armor, loaded.stdout)
+        self.assertNotIn(self.private_armor, loaded.stderr)
+        self.assertNotIn(self.passphrase, loaded.stdout)
+        self.assertNotIn(self.passphrase, loaded.stderr)
+        written = (self.tmp / "loaded" / "gpg-private.asc").read_text(encoding="ascii")
+        self.assertIn("BEGIN PGP PRIVATE KEY BLOCK", written)
+        self.assertIn("\n", written)
+
+    def test_load_accepts_armored_env_text_with_literal_newlines(self) -> None:
+        escaped = self.private_armor.replace("\n", "\\n")
+        self.assertNotIn("\n", escaped)
+        loaded = self._load(
+            {
+                "NGINR_GPG_PRIVATE_KEY": escaped,
+                "NGINR_COSIGN_KEY": self.cosign_key.replace("\n", "\\n"),
+                "NGINR_COSIGN_PUB": self.cosign_pub.replace("\n", "\\n"),
+            }
+        )
+        self.assertEqual(loaded.returncode, 0, loaded.stderr)
+        self.assertIn("export GNUPGHOME=", loaded.stdout)
+        self.assertNotIn(self.private_armor, loaded.stdout)
+        self.assertNotIn(self.private_armor, loaded.stderr)
+        self.assertNotIn(escaped, loaded.stdout)
+        self.assertNotIn(self.passphrase, loaded.stdout)
+        self.assertNotIn(self.passphrase, loaded.stderr)
+        written = (self.tmp / "loaded" / "gpg-private.asc").read_text(encoding="ascii")
+        self.assertIn("BEGIN PGP PRIVATE KEY BLOCK", written)
+        self.assertIn("\n", written)
+
     def test_load_accepts_passphrase_file_path(self) -> None:
         pass_file = self.tmp / "gitlab-passphrase-var"
         pass_file.write_text(self.passphrase + "\n", encoding="ascii")

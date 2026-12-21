@@ -10,8 +10,9 @@ Usage: scripts/ci-load-release-keys.sh [load|docker-login]
 load (default)
   Read GitLab variables and write key files outside this repository.
   Prints only export lines for GNUPGHOME, NGINR_COSIGN_KEY_REF and
-  NGINR_COSIGN_PUB_REF. Each secret may be a GitLab File path, raw
-  armored text, or a single-line Base64 encoding of that text.
+  NGINR_COSIGN_PUB_REF. Each secret may be a file path or raw armored
+  text. A single-line Base64 encoding is accepted only when the value
+  has no armor header.
 
   Required:
     NGINR_GPG_PRIVATE_KEY
@@ -48,11 +49,33 @@ need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "$1 is not in PATH"
 }
 
-# Copy a GitLab secret into dest. Accepts a file path, armored text, or Base64.
+# Read a named release secret without eval, so raw armored text keeps
+# spaces and real newlines. GitHub environment secrets are stored this way.
+secret_value() {
+    case "$1" in
+        NGINR_GPG_PRIVATE_KEY) printf '%s' "${NGINR_GPG_PRIVATE_KEY-}" ;;
+        NGINR_COSIGN_KEY) printf '%s' "${NGINR_COSIGN_KEY-}" ;;
+        NGINR_COSIGN_PUB) printf '%s' "${NGINR_COSIGN_PUB-}" ;;
+        *) die "unknown secret name" ;;
+    esac
+}
+
+# A one-line secret may store armor newlines as the two characters \ and n.
+expand_literal_newlines() {
+    _file=$1
+    grep -q 'BEGIN ' "$_file" || return 0
+    awk 'NR==2 { found=1 } END { exit !found }' "$_file" && return 0
+    grep -qF '\n' "$_file" || return 0
+    awk '{ gsub(/\\r/, ""); gsub(/\\n/, "\n"); print }' "$_file" > "$_file.expanded"
+    mv "$_file.expanded" "$_file"
+}
+
+# Copy a secret into dest. Accepts a file path or raw armored text.
+# Base64 is used only when the value has no armor header.
 materialize_secret() {
     _name=$1
     _dest=$2
-    eval "_val=\${$_name:-}"
+    _val=$(secret_value "$_name")
     [ -n "$_val" ] || die "$_name is required"
     _src="$_dest.src"
     if [ -f "$_val" ]; then
@@ -60,13 +83,14 @@ materialize_secret() {
     else
         printf '%s\n' "$_val" > "$_src"
     fi
+    expand_literal_newlines "$_src"
     if grep -q 'BEGIN ' "$_src"; then
-        cat -- "$_src" > "$_dest"
+        tr -d '\r' < "$_src" > "$_dest"
     else
         tr -d '\r\n\t ' < "$_src" | base64 -d > "$_dest" ||
-            die "$_name is not a key file, armored text, or Base64"
+            die "$_name is not a key file or armored text"
         grep -q 'BEGIN ' "$_dest" ||
-            die "$_name did not decode to armored key material"
+            die "$_name is not armored key material"
     fi
     chmod 600 "$_dest"
     rm -f "$_src"
@@ -131,7 +155,12 @@ load_keys() {
     [ -s "$keydir/gpg-passphrase" ] || die "NGINR_GPG_PASSPHRASE is empty"
     gpg --homedir "$gnupg" --batch --yes --pinentry-mode loopback \
         --passphrase-file "$keydir/gpg-passphrase" \
-        --import "$keydir/gpg-private.asc" >/dev/null
+        --import "$keydir/gpg-private.asc" >/dev/null 2>"$keydir/gpg-import.err" || true
+    if ! gpg --homedir "$gnupg" --batch --with-colons --list-secret-keys 2>/dev/null | grep -q '^sec:'; then
+        rm -f "$keydir/gpg-import.err"
+        die "GPG import did not produce a secret key"
+    fi
+    rm -f "$keydir/gpg-import.err"
     printf 'nginr-passphrase-probe\n' > "$keydir/passphrase-probe"
     if ! unlock_imported_key "$keydir" "$gnupg"; then
         # A Windows CRLF passphrase file can make GnuPG keep the CR as part
