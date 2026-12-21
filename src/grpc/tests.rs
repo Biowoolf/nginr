@@ -3163,7 +3163,10 @@ async fn grpcs_dynamic_ssl_name_does_not_reuse_pooled_connection_for_other_name(
     assert!(!bad.contains("dynamic-name-body"), "{bad}");
     let stats = grpc.pool_snapshot();
     assert_eq!(stats.opens, 1, "{stats:?}");
-    assert_eq!(stats.reuses, 0, "connection of another TLS name was reused: {stats:?}");
+    assert_eq!(
+        stats.reuses, 0,
+        "connection of another TLS name was reused: {stats:?}"
+    );
     assert_eq!(stats.connect_failures, 1, "{stats:?}");
 
     let again = ask(running.addr, &post("/demo.Svc/Call?sni=localhost", "ping")).await;
