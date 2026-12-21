@@ -100,33 +100,53 @@ async fn opened_file(base: &Path, candidate: &Path) -> Option<tokio::fs::File> {
     if !real.starts_with(base) {
         return None;
     }
-    let checked = tokio::fs::metadata(&real).await.ok()?;
-    if !checked.is_file() {
+    let checked = std::fs::File::open(&real).ok()?;
+    let checked_meta = checked.metadata().ok()?;
+    if !checked_meta.is_file() {
         return None;
     }
     let file = tokio::fs::File::open(candidate).await.ok()?;
     let opened = file.metadata().await.ok()?;
-    if !opened.is_file() || !same_file(&opened, &checked) {
+    if !opened.is_file() || !same_file(&file, &checked, &opened, &checked_meta).await {
         return None;
     }
     Some(file)
 }
 
-fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+async fn same_file(
+    opened_file: &tokio::fs::File,
+    checked_file: &std::fs::File,
+    opened_meta: &std::fs::Metadata,
+    checked_meta: &std::fs::Metadata,
+) -> bool {
     #[cfg(unix)]
     {
+        let _ = (opened_file, checked_file);
         use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
+        opened_meta.dev() == checked_meta.dev() && opened_meta.ino() == checked_meta.ino()
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        left.volume_serial_number() == right.volume_serial_number()
-            && left.file_index() == right.file_index()
+        let _ = (opened_meta, checked_meta);
+        let Ok(opened_std) = opened_file.try_clone().await else {
+            return false;
+        };
+        let Ok(checked_std) = checked_file.try_clone() else {
+            return false;
+        };
+        match (
+            same_file::Handle::from_file(opened_std.into_std().await),
+            same_file::Handle::from_file(checked_std),
+        ) {
+            (Ok(opened), Ok(checked)) => opened == checked,
+            _ => false,
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        left.len() == right.len() && left.modified().ok() == right.modified().ok()
+        let _ = (opened_file, checked_file);
+        opened_meta.len() == checked_meta.len()
+            && opened_meta.modified().ok() == checked_meta.modified().ok()
     }
 }
 
