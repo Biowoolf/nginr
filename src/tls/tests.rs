@@ -1595,6 +1595,46 @@ fn ssl_stapling_verify_on_installs_signed_network_staple() {
 }
 
 #[test]
+fn ssl_stapling_verify_rejects_issuer_with_same_dn_but_wrong_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(vec!["ocsp-ca.test".to_string()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let fake_params = ca_params.clone();
+    let fake_key = rcgen::KeyPair::generate().unwrap();
+    let fake_cert = fake_params.self_signed(&fake_key).unwrap();
+
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+    let fake_der = CertificateDer::from(fake_cert.der().to_vec());
+    let this_update = ocsp_generalized_time(unix_now_secs());
+    let fake_staple = signed_ocsp_for_times(
+        leaf.der().as_ref(),
+        fake_der.as_ref(),
+        &fake_key,
+        true,
+        &this_update,
+        None,
+    );
+    let cert_path = dir.path().join("fake-chain.pem");
+    std::fs::write(
+        &cert_path,
+        format!("{}{}{}", leaf.pem(), fake_cert.pem(), ca_cert.pem()),
+    )
+    .unwrap();
+    assert!(!super::staple_verified(&cert_path, &fake_staple));
+}
+
+#[test]
 fn ssl_stapling_verify_on_rejects_garbage_network_staple() {
     let dir = tempfile::tempdir().unwrap();
     let public = dir.path().join("public");
