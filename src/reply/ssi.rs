@@ -107,6 +107,8 @@ const MAX_BLOCKS: usize = 128;
 const MAX_BLOCK_BYTES: usize = 64 * 1024;
 /// Maximum nested deferred-stub replays before the include fails with errmsg.
 const MAX_STUB_DEPTH: usize = 32;
+/// Maximum total deferred-stub replays in one document, independent of depth.
+const MAX_STUB_EXPANSIONS: usize = 64;
 /// Bounds handed to the regex compiler's NFA/DFA program builders.
 const REGEX_SIZE_LIMIT: usize = 64 * 1024;
 const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
@@ -218,7 +220,10 @@ struct SsiRuntime {
     blocks: Vec<(String, Vec<u8>)>,
     block_captures: Vec<BlockCapture>,
     inert_block_depth: usize,
+    stub_expansions: usize,
     out: Vec<u8>,
+    out_limit: usize,
+    out_overflow: bool,
     stats: SsiStats,
     value_limit: usize,
     req_uri: String,
@@ -230,13 +235,18 @@ struct SsiRuntime {
 }
 
 pub(super) async fn ssi_bytes(body: &[u8], edit: &BodyEdit, max_body: u64) -> (Vec<u8>, SsiStats) {
-    let mut runtime = SsiRuntime::new(edit);
+    let limit = usize::try_from(max_body).unwrap_or(usize::MAX);
+    let mut runtime = SsiRuntime::new(edit, limit);
     runtime.process_body(body, edit, max_body, 0).await;
-    runtime.finish()
+    let (mut out, stats) = runtime.finish();
+    if out.len() > limit {
+        out.truncate(limit);
+    }
+    (out, stats)
 }
 
 impl SsiRuntime {
-    fn new(edit: &BodyEdit) -> Self {
+    fn new(edit: &BodyEdit, out_limit: usize) -> Self {
         Self {
             vars: Vec::new(),
             captures: Vec::new(),
@@ -248,7 +258,10 @@ impl SsiRuntime {
             blocks: Vec::new(),
             block_captures: Vec::new(),
             inert_block_depth: 0,
+            stub_expansions: 0,
             out: Vec::new(),
+            out_limit,
+            out_overflow: false,
             stats: SsiStats::default(),
             value_limit: edit.ssi_value_length,
             req_uri: edit.ssi_request.uri.clone(),
@@ -290,6 +303,10 @@ impl SsiRuntime {
         let mut rest = body;
         while let Some(pos) = find_bytes(rest, b"<!--#") {
             self.emit_literal(&rest[..pos]);
+            if self.out_overflow {
+                self.fail();
+                return;
+            }
             let after = &rest[pos + 5..];
             let Some(end) = find_bytes(after, b"-->") else {
                 self.emit_literal(&rest[pos..]);
@@ -307,9 +324,16 @@ impl SsiRuntime {
                 DirectiveOutcome::IncludeMiss => self.stats.misses += 1,
                 DirectiveOutcome::Neutral => {}
             }
+            if self.out_overflow {
+                return;
+            }
             rest = &after[end + 3..];
         }
         self.emit_literal(rest);
+        if self.out_overflow {
+            self.fail();
+            return;
+        }
         self.commit_unclosed_blocks();
     }
 
@@ -323,20 +347,28 @@ impl SsiRuntime {
         }
     }
 
-    fn emit(&mut self, data: &[u8]) {
+    fn emit(&mut self, data: &[u8]) -> bool {
         if let Some(capture) = self.block_captures.last_mut() {
             if !capture.active || capture.overflow {
-                return;
+                return true;
             }
             if capture.buf.len().saturating_add(data.len()) > MAX_BLOCK_BYTES {
                 capture.overflow = true;
                 capture.buf.clear();
-                return;
+                return false;
             }
             capture.buf.extend_from_slice(data);
-        } else {
-            self.out.extend_from_slice(data);
+            return true;
         }
+        if self.out_overflow {
+            return false;
+        }
+        if self.out.len().saturating_add(data.len()) > self.out_limit {
+            self.out_overflow = true;
+            return false;
+        }
+        self.out.extend_from_slice(data);
+        true
     }
 
     /// Literal document bytes are visible only inside the active branch. The
@@ -364,7 +396,16 @@ impl SsiRuntime {
     /// command's surrounding conditional scope makes that error visible.
     fn fail(&mut self) {
         let msg = self.errmsg.clone();
-        self.emit(msg.as_bytes());
+        if self.block_captures.last().is_some() {
+            self.emit(msg.as_bytes());
+        } else {
+            let remaining = self.out_limit.saturating_sub(self.out.len());
+            let take = remaining.min(msg.len());
+            self.out.extend_from_slice(&msg.as_bytes()[..take]);
+            if self.out.len() >= self.out_limit {
+                self.out_overflow = true;
+            }
+        }
     }
 
     async fn directive(
@@ -454,7 +495,9 @@ impl SsiRuntime {
                                 DirectiveOutcome::IncludeHit
                             }
                         } else {
-                            self.emit(&bytes);
+                            if !self.emit(&bytes) {
+                                self.fail();
+                            }
                             DirectiveOutcome::IncludeHit
                         }
                     }
@@ -515,10 +558,11 @@ impl SsiRuntime {
             // a silent miss rather than nginx's errmsg; keep that behaviour.
             return DirectiveOutcome::IncludeMiss;
         };
-        if stub_depth >= MAX_STUB_DEPTH {
+        if stub_depth >= MAX_STUB_DEPTH || self.stub_expansions >= MAX_STUB_EXPANSIONS {
             self.fail();
             return DirectiveOutcome::Neutral;
         }
+        self.stub_expansions += 1;
         self.process_body(&bytes, edit, max_body, stub_depth + 1)
             .await;
         DirectiveOutcome::IncludeHit
@@ -564,7 +608,9 @@ impl SsiRuntime {
             Encoding::Url => escape_url_html(&value),
             Encoding::None => value,
         };
-        self.emit(encoded.as_bytes());
+        if !self.emit(encoded.as_bytes()) {
+            self.fail();
+        }
     }
 
     fn command_set(&mut self, rest: &str) {
