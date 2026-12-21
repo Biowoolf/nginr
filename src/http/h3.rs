@@ -96,11 +96,7 @@ impl H3Body {
         }
     }
 
-    pub(super) async fn drain(
-        &self,
-        max: u64,
-        read_timeout: Duration,
-    ) -> Result<(), H3BodyFail> {
+    pub(super) async fn drain(&self, max: u64, read_timeout: Duration) -> Result<(), H3BodyFail> {
         match self {
             Self::Buffered(body) => {
                 if body.len() as u64 > max {
