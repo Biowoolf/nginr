@@ -26,6 +26,7 @@ use hyper::body::{Body, Incoming};
 use hyper::header::{self, HeaderMap};
 use hyper::{Method, Request, Response, StatusCode};
 
+use crate::client_body::StoredBody;
 use crate::http::{text_response, RespBody};
 use crate::proxy::Group;
 use crate::trace::{self, SpanKind};
@@ -588,7 +589,7 @@ pub(crate) async fn forward(
             method,
             head_only,
             parts.headers,
-            Bytes::new(),
+            StoredBody::Memory(Bytes::new()),
             false,
             None,
             None,
@@ -628,7 +629,7 @@ pub(crate) async fn forward(
             method,
             head_only,
             parts.headers,
-            Bytes::new(),
+            StoredBody::Memory(Bytes::new()),
             false,
             None,
             Some(StreamBody {
@@ -684,7 +685,15 @@ pub(crate) async fn forward_buffered(
         body
     };
     forward_ready(
-        app, req, method, head_only, headers, body, false, None, None,
+        app,
+        req,
+        method,
+        head_only,
+        headers,
+        StoredBody::Memory(body),
+        false,
+        None,
+        None,
     )
     .await
 }
@@ -702,7 +711,7 @@ async fn forward_ready(
     method: Method,
     head_only: bool,
     headers: HeaderMap,
-    body: Bytes,
+    body: StoredBody,
     cache_refresh: bool,
     refresh_key: Option<String>,
     stream: Option<StreamBody>,
@@ -855,7 +864,7 @@ async fn forward_ready(
                     outgoing
                         .prelude
                         .len()
-                        .saturating_add(outgoing.body.len())
+                        .saturating_add(usize::try_from(outgoing.body_len()).unwrap_or(usize::MAX))
                         .saturating_add(outgoing.epilogue.len()),
                 ),
             );
@@ -1074,7 +1083,7 @@ fn spawn_cache_refresh(app: &App, req: &vars::Req<'_>, headers: &HeaderMap, key:
             Method::GET,
             false,
             headers,
-            Bytes::new(),
+            StoredBody::Memory(Bytes::new()),
             true,
             Some(key),
             None,

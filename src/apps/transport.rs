@@ -1,5 +1,6 @@
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -69,9 +70,28 @@ pub(super) struct StreamPump<'a> {
 pub(super) struct Outgoing {
     pub(super) prelude: Vec<u8>,
     pub(super) body: Bytes,
+    pub(super) spool: Option<SpoolBody>,
     pub(super) epilogue: Vec<u8>,
     /// Expanded memcached key; used to validate the `VALUE <key>` response.
     pub(super) memcached_key: Option<String>,
+}
+
+pub(super) struct SpoolBody {
+    pub(super) file: Arc<crate::client_body::TempFile>,
+    pub(super) len: u64,
+}
+
+impl Outgoing {
+    pub(super) fn body_len(&self) -> u64 {
+        match &self.spool {
+            Some(spool) => spool.len,
+            None => self.body.len() as u64,
+        }
+    }
+
+    pub(super) fn has_body(&self) -> bool {
+        self.body_len() > 0
+    }
 }
 
 /// Соединение с приложением: обычный TCP или Unix domain socket. Оба
@@ -356,8 +376,10 @@ pub(super) async fn read_body(
     max_body: u64,
     send_timeout: Duration,
     client_body: &crate::config::ClientBody,
-) -> Result<Bytes, crate::client_body::BodyError> {
-    crate::client_body::collect(incoming, max_body, client_body, send_timeout).await
+) -> Result<crate::client_body::StoredBody, crate::client_body::BodyError> {
+    let (stored, _) =
+        crate::client_body::buffer_request(incoming, max_body, client_body, send_timeout).await?;
+    Ok(stored)
 }
 
 /// `fastcgi_pass_request_body off`: тело не уходит приложению, но дочитывается
@@ -406,7 +428,7 @@ pub(super) async fn try_one(
     let request_bytes = outgoing
         .prelude
         .len()
-        .saturating_add(outgoing.body.len())
+        .saturating_add(usize::try_from(outgoing.body_len()).unwrap_or(usize::MAX))
         .saturating_add(outgoing.epilogue.len());
     let mut attempt = AttemptTrace::start(app, index, addrs_count, request_bytes);
     let key = super::pool::Key {
@@ -422,7 +444,7 @@ pub(super) async fn try_one(
         None => None,
     };
     let mut retried_fresh = false;
-    let body_sent = !outgoing.body.is_empty();
+    let body_sent = outgoing.has_body();
     loop {
         let was_reused = recycled.is_some();
         let mut conn = match recycled.take() {
@@ -1036,10 +1058,13 @@ async fn send_outgoing(
         }));
     }
     let mut sent = false;
-    let streamed = pump.is_some();
+    let streamed = pump.is_some() || outgoing.spool.is_some();
     if let Some(pump) = pump {
         pump_client_body(stream, app, pump).await?;
         sent = *pump.started;
+    } else if let Some(spool) = &outgoing.spool {
+        sent = spool.len > 0;
+        write_spool(stream, app, spool).await?;
     } else if !outgoing.body.is_empty() {
         sent = true;
         if let Err(fail) = write_deadline(stream, &outgoing.body, send_deadline).await {
@@ -1061,6 +1086,36 @@ async fn send_outgoing(
             sent,
             saw_response: false,
         }));
+    }
+    Ok(())
+}
+
+async fn write_spool(
+    stream: &mut Stream,
+    app: &App,
+    spool: &SpoolBody,
+) -> Result<(), AttemptError> {
+    let fail = |fail| {
+        AttemptError::Miss(Miss {
+            fail,
+            sent: true,
+            saw_response: false,
+        })
+    };
+    let mut file = tokio::fs::File::open(spool.file.path()).await.map_err(|_| fail(Fail::Error))?;
+    let mut left = spool.len;
+    let mut buf = vec![0u8; 32 * 1024];
+    while left > 0 {
+        let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+        file.read_exact(&mut buf[..want]).await.map_err(|error| fail(io_fail(error)))?;
+        let deadline = Instant::now() + app.send_timeout;
+        if app.kind == Kind::Fastcgi {
+            let payload = encode_stdin(&buf[..want]).map_err(|_| fail(Fail::Error))?;
+            write_deadline(stream, &payload, deadline).await.map_err(fail)?;
+        } else {
+            write_deadline(stream, &buf[..want], deadline).await.map_err(fail)?;
+        }
+        left -= want as u64;
     }
     Ok(())
 }

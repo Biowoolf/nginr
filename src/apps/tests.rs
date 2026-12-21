@@ -4536,6 +4536,56 @@ async fn fastcgi_request_body_spills_to_client_temp_and_replays_exact_bytes() {
     door.stop().await;
 }
 
+/// Вытесненное тело FastCGI остаётся в temp-файле и стримится приложению,
+/// а не читается целиком в память до соединения; файл удаляется после ответа.
+#[tokio::test]
+async fn fastcgi_spilled_client_body_keeps_temp_spool_until_forwarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().join("client-temp");
+    let temp_text = temp.display().to_string().replace('\\', "/");
+    let spool_present = Arc::new(AtomicBool::new(false));
+    let check = Arc::clone(&spool_present);
+    let check_temp = temp.clone();
+    let door = keepalive_door(move |_n, _raw| {
+        let check = Arc::clone(&check);
+        let check_temp = check_temp.clone();
+        async move {
+            check.store(!files_under(&check_temp).is_empty(), Ordering::SeqCst);
+            fcgi_stdout(FCGI_PAGE)
+        }
+    })
+    .await;
+    let running = Running::boot(&conf(
+        &format!(
+            "client_max_body_size 1m;\nclient_body_buffer_size 512;\nclient_body_temp_path \"{temp_text}\" 1 2;"
+        ),
+        &format!("fastcgi_pass {};", door.addr),
+    ))
+    .await;
+    let body: Vec<u8> = (0..4096).map(|i| b'a' + (i % 26) as u8).collect();
+    let response = ask(
+        running.addr,
+        &format!(
+            "POST /app HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8(body.clone()).unwrap()
+        ),
+    )
+    .await;
+    assert!(
+        response.contains("200") && response.contains("pool-ok"),
+        "{response}"
+    );
+    assert!(
+        spool_present.load(Ordering::SeqCst),
+        "temp-файл входного тела удалён до отправки приложению"
+    );
+    assert_eq!(fcgi_stdin(&door.raw(0)), body);
+    wait_temp_empty(&temp, "temp-файл входного тела не удалён после успеха").await;
+    running.stop().await;
+    door.stop().await;
+}
+
 /// Недоступный `client_body_temp_path` при вытеснении тела FastCGI даёт 500
 /// до соединения с приложением и не оставляет файлов.
 #[tokio::test]
