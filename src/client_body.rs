@@ -134,6 +134,8 @@ async fn ensure_dir(path: &Path) -> io::Result<()> {
             Ok(())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
+            // mode() есть только на Unix, на Windows builder не изменяется.
+            #[allow(unused_mut)]
             let mut builder = tokio::fs::DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);
