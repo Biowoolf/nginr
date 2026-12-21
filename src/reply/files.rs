@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use tokio::io::AsyncReadExt;
+
 use crate::config::{BodyEdit, BodyJail, FileBase, LocationKind};
 use crate::trace;
 
@@ -39,16 +41,18 @@ pub(super) async fn insert_side(
 
 async fn read_side(uri: &str, edit: &BodyEdit, max_body: u64) -> Option<Vec<u8>> {
     let jail = edit.jail.as_ref()?;
-    let path = locate_uri(jail, uri).await?;
-    read_capped(&path, max_body).await
+    let file = locate_uri(jail, uri).await?;
+    read_capped(file, max_body).await
 }
 
-pub(super) async fn read_capped(path: &Path, max_body: u64) -> Option<Vec<u8>> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
+pub(super) async fn read_capped(file: tokio::fs::File, max_body: u64) -> Option<Vec<u8>> {
+    let meta = file.metadata().await.ok()?;
     if !meta.is_file() || meta.len() >= max_body {
         return None;
     }
-    let bytes = tokio::fs::read(path).await.ok()?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take(max_body);
+    limited.read_to_end(&mut bytes).await.ok()?;
     if bytes.len() as u64 >= max_body {
         None
     } else {
@@ -56,7 +60,7 @@ pub(super) async fn read_capped(path: &Path, max_body: u64) -> Option<Vec<u8>> {
     }
 }
 
-pub(super) async fn locate_uri(jail: &BodyJail, uri: &str) -> Option<PathBuf> {
+pub(super) async fn locate_uri(jail: &BodyJail, uri: &str) -> Option<tokio::fs::File> {
     if uri.contains('$') || uri.contains("://") || !uri.starts_with('/') {
         return None;
     }
@@ -67,7 +71,11 @@ pub(super) async fn locate_uri(jail: &BodyJail, uri: &str) -> Option<PathBuf> {
     opened_file(&base, &candidate).await
 }
 
-pub(super) async fn locate_ssi_file(jail: &BodyJail, doc_uri: &str, spec: &str) -> Option<PathBuf> {
+pub(super) async fn locate_ssi_file(
+    jail: &BodyJail,
+    doc_uri: &str,
+    spec: &str,
+) -> Option<tokio::fs::File> {
     if spec.contains('$') || spec.contains("://") {
         return None;
     }
@@ -87,12 +95,38 @@ pub(super) async fn locate_ssi_file(jail: &BodyJail, doc_uri: &str, spec: &str) 
     opened_file(&base, &candidate).await
 }
 
-async fn opened_file(base: &Path, candidate: &Path) -> Option<PathBuf> {
+async fn opened_file(base: &Path, candidate: &Path) -> Option<tokio::fs::File> {
     let real = tokio::fs::canonicalize(candidate).await.ok()?;
-    if real.starts_with(base) && real.is_file() {
-        Some(real)
-    } else {
-        None
+    if !real.starts_with(base) {
+        return None;
+    }
+    let checked = tokio::fs::metadata(&real).await.ok()?;
+    if !checked.is_file() {
+        return None;
+    }
+    let file = tokio::fs::File::open(candidate).await.ok()?;
+    let opened = file.metadata().await.ok()?;
+    if !opened.is_file() || !same_file(&opened, &checked) {
+        return None;
+    }
+    Some(file)
+}
+
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        left.volume_serial_number() == right.volume_serial_number()
+            && left.file_index() == right.file_index()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        left.len() == right.len() && left.modified().ok() == right.modified().ok()
     }
 }
 

@@ -318,6 +318,46 @@ async fn existing_include_file_virtual_jail_and_value_limit_still_work() {
 }
 
 #[tokio::test]
+async fn include_jail_reads_the_opened_handle_after_path_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let www = dir.path().join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    let inside = www.join("piece.txt");
+    std::fs::write(&inside, b"INSIDE").unwrap();
+    let jail = BodyJail {
+        base: FileBase::Root(www.clone()),
+        kind: LocationKind::Prefix {
+            path: "/".to_string(),
+            skip_regex: false,
+        },
+    };
+    let virtual_file = super::files::locate_uri(&jail, "/piece.txt").await.unwrap();
+    let local_file = super::files::locate_ssi_file(&jail, "/page.html", "piece.txt")
+        .await
+        .unwrap();
+
+    let replacement = www.join("replacement.txt");
+    std::fs::write(&replacement, b"REPLACED").unwrap();
+    std::fs::remove_file(&inside).unwrap();
+    std::fs::rename(&replacement, &inside).unwrap();
+
+    assert_eq!(
+        super::files::read_capped(virtual_file, 1024)
+            .await
+            .unwrap()
+            .as_slice(),
+        b"INSIDE"
+    );
+    assert_eq!(
+        super::files::read_capped(local_file, 1024)
+            .await
+            .unwrap()
+            .as_slice(),
+        b"INSIDE"
+    );
+}
+
+#[tokio::test]
 async fn include_paths_can_use_ssi_variables_after_the_old_length_check() {
     let fixture = include_fixture(255);
     let page = concat!(
