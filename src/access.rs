@@ -803,11 +803,14 @@ pub fn basic_ok(auth: &BasicAuth, headers: &HeaderMap) -> bool {
     if password.len() > MAX_PASSWORD_LEN {
         return false;
     }
-    let Some(found) = auth.users.iter().find(|item| item.name == user) else {
-        let _ = sha1(password.as_bytes());
-        return false;
-    };
-    found.credential.verify(password)
+    let mut authenticated = false;
+    for item in auth.users.iter() {
+        let verified = item.credential.verify(password);
+        if item.name == user && verified {
+            authenticated = true;
+        }
+    }
+    authenticated
 }
 
 fn split_basic(text: &str) -> Option<(&str, &str)> {
@@ -1128,6 +1131,30 @@ mod tests {
         );
         assert!(!basic_ok(&auth, &headers));
         assert!(!basic_ok(&auth, &basic_headers("alice", &"x".repeat(1025))));
+    }
+
+    #[test]
+    fn unknown_user_runs_configured_hash_verification_path() {
+        let text = "alice:$2b$08$bg/u.WLXiP3Ges.APPpSu.3591ppTi4PWp1i9o2Z.es3tjCL/kdK6\n";
+        let auth = BasicAuth {
+            realm: "site".into(),
+            users: Arc::new(parse_users(text.as_bytes()).unwrap()),
+        };
+        let mut unknown_min = Duration::MAX;
+        let mut known_min = Duration::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            assert!(!basic_ok(&auth, &basic_headers("mallory", "password")));
+            unknown_min = unknown_min.min(started.elapsed());
+
+            let started = Instant::now();
+            assert!(!basic_ok(&auth, &basic_headers("alice", "wrong")));
+            known_min = known_min.min(started.elapsed());
+        }
+        assert!(
+            unknown_min * 100 >= known_min,
+            "unknown={unknown_min:?} known={known_min:?}"
+        );
     }
 
     #[test]
