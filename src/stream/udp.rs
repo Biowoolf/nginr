@@ -256,9 +256,7 @@ fn prune_idle_bindings_at(
     now: tokio::time::Instant,
 ) {
     let idle = effective_udp_timeout(timeout);
-    bindings.retain(|_, binding| {
-        now.saturating_duration_since(binding.last_activity) <= idle
-    });
+    bindings.retain(|_, binding| now.saturating_duration_since(binding.last_activity) <= idle);
 }
 
 fn insert_binding(
@@ -662,7 +660,11 @@ mod tests {
         let mut bindings = HashMap::new();
         for i in 0..MAX_UDP_BINDINGS {
             let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 10000 + i as u16));
-            let last = if i == 0 { now } else { now + Duration::from_secs(i as u64) };
+            let last = if i == 0 {
+                now
+            } else {
+                now + Duration::from_secs(i as u64)
+            };
             insert_binding(&mut bindings, peer, test_binding(last));
         }
         let newest = SocketAddr::from((Ipv4Addr::LOCALHOST, 9999));
