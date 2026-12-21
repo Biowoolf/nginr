@@ -134,7 +134,10 @@ async fn ensure_dir(path: &Path) -> io::Result<()> {
             Ok(())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            match tokio::fs::create_dir(path).await {
+            let mut builder = tokio::fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -149,8 +152,25 @@ async fn ensure_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+async fn ensure_base_dir(path: &Path) -> io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    match builder.create(path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::other("temp-путь не каталог"));
+    }
+    Ok(())
+}
+
 async fn temp_dir(cfg: &ClientBody, name: &str) -> io::Result<PathBuf> {
-    tokio::fs::create_dir_all(&cfg.temp_path).await?;
+    ensure_base_dir(&cfg.temp_path).await?;
     let mut dir = tokio::fs::canonicalize(&cfg.temp_path).await?;
     let meta = tokio::fs::symlink_metadata(&dir).await?;
     if !meta.is_dir() {
@@ -323,5 +343,50 @@ pub(crate) async fn drain(
     match tokio::time::timeout(timeout, work).await {
         Ok(result) => result,
         Err(_) => Err(BodyError::Timeout),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_temp_path_is_unique_and_not_fixed() {
+        let first = ClientBody::default();
+        let second = ClientBody::default();
+        assert_ne!(
+            first.temp_path,
+            std::env::temp_dir().join("nginr-client-temp")
+        );
+        assert_ne!(first.temp_path, second.temp_path);
+        assert_eq!(
+            first.temp_path.parent(),
+            Some(std::env::temp_dir().as_path())
+        );
+        let name = first.temp_path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("nginr-client-temp-"));
+        assert!(name.len() > "nginr-client-temp-".len());
+    }
+
+    #[tokio::test]
+    async fn spilled_temp_dir_is_private_and_file_is_removed() {
+        let cfg = ClientBody::default();
+        let (temp, file) = create_temp_file(&cfg).await.unwrap();
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&cfg.temp_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "temp-каталог должен быть приватным");
+        }
+        let spilled = temp.path().to_path_buf();
+        assert!(spilled.is_file());
+        drop(temp);
+        assert!(!spilled.exists(), "temp-файл не удалён");
+        let _ = std::fs::remove_dir_all(&cfg.temp_path);
     }
 }

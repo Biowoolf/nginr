@@ -6633,8 +6633,18 @@ mod tests {
         };
         assert_eq!(body.buffer_size, expected_buffer);
         assert_eq!(
-            body.temp_path,
-            std::env::temp_dir().join("nginr-client-temp")
+            body.temp_path.parent(),
+            Some(std::env::temp_dir().as_path())
+        );
+        let temp_name = body.temp_path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            temp_name.starts_with("nginr-client-temp-")
+                && temp_name.len() > "nginr-client-temp-".len(),
+            "{temp_name}"
+        );
+        assert!(
+            !body.temp_path.exists(),
+            "временный каталог не должен создаваться до spill"
         );
         assert_eq!(body.temp_levels, vec![1, 2]);
 
