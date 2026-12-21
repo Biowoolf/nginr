@@ -18,7 +18,7 @@ pub(super) fn account_material(job: &Job) -> Result<AccountMaterial, String> {
         return Err("не прочитан ключ аккаунта".into());
     } else {
         let pkcs8 = generate_pkcs8()?;
-        atomic_write(&path, pkcs8_pem(&pkcs8).as_bytes())?;
+        atomic_write_private(&path, pkcs8_pem(&pkcs8).as_bytes())?;
         pkcs8
     };
     material_from_pkcs8(pkcs8)

@@ -38,7 +38,7 @@ pub(super) fn read_issued(job: &Job) -> Option<Issued> {
 pub(super) fn write_issued(job: &Job, issued: &Issued) -> Result<(), String> {
     let (cert_path, key_path) = cert_paths(job);
     atomic_write(&cert_path, issued.cert.as_bytes())?;
-    atomic_write(&key_path, issued.key.as_bytes())?;
+    atomic_write_private(&key_path, issued.key.as_bytes())?;
     Ok(())
 }
 
@@ -60,16 +60,47 @@ pub(super) fn read_to_string(path: &Path) -> Result<String, String> {
 }
 
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_inner(path, bytes, false)
+}
+
+pub(super) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_inner(path, bytes, true)
+}
+
+fn atomic_write_inner(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|_| "не записан каталог".to_string())?;
     }
     let tmp = path.with_extension("part");
-    std::fs::write(&tmp, bytes).map_err(|_| "не записан файл".to_string())?;
+    write_bytes(&tmp, bytes, private).map_err(|_| "не записан файл".to_string())?;
     if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp, path).map_err(|_| "не записан файл".to_string())?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn write_bytes(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if !private {
+        return std::fs::write(path, bytes);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn write_bytes(path: &Path, bytes: &[u8], _private: bool) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
 }
 
 pub(super) fn pkcs8_pem(der: &[u8]) -> String {
