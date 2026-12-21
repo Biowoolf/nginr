@@ -201,6 +201,10 @@ fn sha1(data: &[u8]) -> Vec<u8> {
 
 fn fetch_http(url: &str, body: &[u8]) -> Option<Vec<u8>> {
     let deadline = Instant::now() + FETCH_TIMEOUT;
+    fetch_http_until(url, body, deadline)
+}
+
+fn fetch_http_until(url: &str, body: &[u8], deadline: Instant) -> Option<Vec<u8>> {
     let target = parse_http_url(url)?;
     let addr = resolve(&target.host, target.port, deadline)?;
     let remain = remaining(deadline)?;
@@ -270,20 +274,55 @@ fn parse_http_url(url: &str) -> Option<HttpTarget> {
     Some(HttpTarget { host, port, path })
 }
 
+struct ResolveJob {
+    host: String,
+    port: u16,
+    reply: std::sync::mpsc::SyncSender<Option<SocketAddr>>,
+}
+
+const RESOLVER_WORKERS: usize = 4;
+
+fn resolver_pool() -> &'static std::sync::mpsc::Sender<ResolveJob> {
+    static POOL: OnceLock<std::sync::mpsc::Sender<ResolveJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ResolveJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for index in 0..RESOLVER_WORKERS {
+            let worker_rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("nginr-ocsp-dns-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = worker_rx.lock().unwrap_or_else(|err| err.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    let result = (job.host.as_str(), job.port)
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut addrs| addrs.next());
+                    let _ = job.reply.send(result);
+                });
+        }
+        tx
+    })
+}
+
 fn resolve(host: &str, port: u16, deadline: Instant) -> Option<SocketAddr> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Some(SocketAddr::new(ip, port));
     }
-    let host = host.to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = (host.as_str(), port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut addrs| addrs.next());
-        let _ = tx.send(result);
-    });
-    rx.recv_timeout(remaining(deadline)?).ok().flatten()
+    let left = remaining(deadline)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let job = ResolveJob {
+        host: host.to_string(),
+        port,
+        reply: tx,
+    };
+    resolver_pool().send(job).ok()?;
+    rx.recv_timeout(left).ok().flatten()
 }
 
 fn remaining(deadline: Instant) -> Option<Duration> {
@@ -944,7 +983,7 @@ const THIS_UPDATE_SLACK: u64 = 300;
 
 /// Проверить OCSP клиентской цепочки. `leaf` смотрит только лист, `on` —
 /// все сертификаты кроме последнего, если последний является корнем.
-pub(crate) fn client_ocsp_ok(
+pub(crate) async fn client_ocsp_ok(
     mode: super::ClientOcsp,
     end_entity: &[u8],
     intermediates: &[Vec<u8>],
@@ -952,6 +991,45 @@ pub(crate) fn client_ocsp_ok(
     now_unix: u64,
     responder: Option<&str>,
     cache: &super::OcspCache,
+) -> bool {
+    if mode == super::ClientOcsp::Off {
+        return true;
+    }
+    let end_entity = end_entity.to_vec();
+    let intermediates = intermediates.to_vec();
+    let trust = trust.to_vec();
+    let responder = responder.map(str::to_string);
+    let cache = cache.clone();
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let task = tokio::task::spawn_blocking(move || {
+        client_ocsp_ok_blocking(
+            mode,
+            &end_entity,
+            &intermediates,
+            &trust,
+            now_unix,
+            responder.as_deref(),
+            &cache,
+            deadline,
+        )
+    });
+    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task)
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn client_ocsp_ok_blocking(
+    mode: super::ClientOcsp,
+    end_entity: &[u8],
+    intermediates: &[Vec<u8>],
+    trust: &[Vec<u8>],
+    now_unix: u64,
+    responder: Option<&str>,
+    cache: &super::OcspCache,
+    deadline: Instant,
 ) -> bool {
     if mode == super::ClientOcsp::Off {
         return true;
@@ -978,6 +1056,7 @@ pub(crate) fn client_ocsp_ok(
             now_unix,
             responder,
             cache,
+            deadline,
         ) {
             return false;
         }
@@ -1052,6 +1131,7 @@ fn client_cert_ocsp_ok(
     now_unix: u64,
     responder: Option<&str>,
     cache: &super::OcspCache,
+    deadline: Instant,
 ) -> bool {
     let Ok((_, cert)) = X509Certificate::from_der(der) else {
         return false;
@@ -1086,7 +1166,7 @@ fn client_cert_ocsp_ok(
             }
         }
     }
-    let Some(staple) = fetch_http(&url, &request) else {
+    let Some(staple) = fetch_http_until(&url, &request, deadline) else {
         return false;
     };
     if !client_staple_ok(der, &issuer_der, rest, trust, &staple, now_unix) {

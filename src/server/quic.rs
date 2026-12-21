@@ -76,6 +76,7 @@ pub(super) async fn drive_quic(
     shutdown: CancellationToken,
     live: Arc<extra::Live>,
     local: SocketAddr,
+    tls: Option<TlsSetup>,
 ) {
     let mut handshake = crate::trace::start_root("tls.handshake", 0);
     if handshake.is_recording() {
@@ -114,6 +115,24 @@ pub(super) async fn drive_quic(
             return;
         }
     };
+    if let Some(setup) = &tls {
+        let chain: Vec<Vec<u8>> = connection
+            .peer_identity()
+            .and_then(|identity| {
+                identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()
+            })
+            .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
+            .unwrap_or_default();
+        if !setup.verify_client_ocsp(&chain).await {
+            connection.close(quinn::VarInt::from_u32(0), b"client ocsp rejected");
+            if handshake.is_recording() {
+                handshake.record_error("tls");
+            }
+            handshake.finish_with("error");
+            tracing::debug!(%peer, "quic ocsp");
+            return;
+        }
+    }
     let tls_context = handshake.context();
     handshake.finish_with("complete");
     http::serve_h3(

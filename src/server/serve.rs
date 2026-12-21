@@ -117,6 +117,7 @@ impl Server {
                             tracing::debug!(%peer, "quic");
                             let config = self.config.clone();
                             let sites = self.doors[index].sites.clone();
+                            let tls = self.doors[index].tls.clone();
                             self.live.accepted();
                             let live = Arc::clone(&self.live);
                             let active = Arc::clone(&self.live.active);
@@ -134,6 +135,7 @@ impl Server {
                                     child_stop,
                                     live,
                                     local,
+                                    tls,
                                 )
                                 .await;
                             });

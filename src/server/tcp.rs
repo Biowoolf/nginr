@@ -243,28 +243,42 @@ async fn accept_tls<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if !setup.acme_tls_alpn {
+    let stream = if !setup.acme_tls_alpn {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&setup.config));
-        return match timeout(read_timeout, acceptor.accept(stream)).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(err)) => Err(TlsAccept::Failed(err)),
-            Err(_) => Err(TlsAccept::Timeout),
+        match timeout(read_timeout, acceptor.accept(stream)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => return Err(TlsAccept::Failed(err)),
+            Err(_) => return Err(TlsAccept::Timeout),
+        }
+    } else {
+        let deadline = tokio::time::Instant::now() + read_timeout;
+        let acceptor =
+            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+        let start = match tokio::time::timeout_at(deadline, acceptor).await {
+            Ok(Ok(start)) => start,
+            Ok(Err(err)) => return Err(TlsAccept::Failed(err)),
+            Err(_) => return Err(TlsAccept::Timeout),
         };
-    }
-    let deadline = tokio::time::Instant::now() + read_timeout;
-    let acceptor =
-        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
-    let start = match tokio::time::timeout_at(deadline, acceptor).await {
-        Ok(Ok(start)) => start,
-        Ok(Err(err)) => return Err(TlsAccept::Failed(err)),
-        Err(_) => return Err(TlsAccept::Timeout),
+        let chosen = setup.handshake_config(start.client_hello());
+        match tokio::time::timeout_at(deadline, start.into_stream(chosen)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => return Err(TlsAccept::Failed(err)),
+            Err(_) => return Err(TlsAccept::Timeout),
+        }
     };
-    let chosen = setup.handshake_config(start.client_hello());
-    match tokio::time::timeout_at(deadline, start.into_stream(chosen)).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(err)) => Err(TlsAccept::Failed(err)),
-        Err(_) => Err(TlsAccept::Timeout),
+    let chain: Vec<Vec<u8>> = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
+        .unwrap_or_default();
+    if !setup.verify_client_ocsp(&chain).await {
+        return Err(TlsAccept::Failed(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "клиентский OCSP отклонён",
+        )));
     }
+    Ok(stream)
 }
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";

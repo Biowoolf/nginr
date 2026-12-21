@@ -2697,3 +2697,109 @@ async fn ssl_ocsp_cache_shared_skips_override_responder() {
     assert_eq!(aia_responder.hits.load(Ordering::SeqCst), 0);
     running.stop().await;
 }
+
+struct StalledOcspResponder {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StalledOcspResponder {
+    fn spawn() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = [0u8; 512];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        held.push(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        Self {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/ocsp", self.port)
+    }
+}
+
+impl Drop for StalledOcspResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[tokio::test]
+async fn ssl_ocsp_slow_responder_does_not_block_other_handshakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "OCSPSLOW").unwrap();
+    let (server_cert, server_key, server_der) = write_localhost_pair(dir.path());
+    let (ca_params, ca_key, ca_path) = write_ca(dir.path(), "ocsp_slow_ca");
+    let responder = StalledOcspResponder::spawn();
+    let client_cert = issue_client_aia(&ca_params, &ca_key, Some(&responder.url()));
+    let text = ocsp_mtls_text(
+        &server_cert,
+        &server_key,
+        &ca_path,
+        "ssl_verify_client optional; ssl_ocsp leaf;",
+        &public,
+    );
+    let running = Running::boot(&text).await;
+    let addr = running.addrs[0];
+    let started = Instant::now();
+    let slow_config = client(
+        trust(&server_der),
+        &[&TLS12, &TLS13],
+        &[b"http/1.1"],
+        Some((vec![client_cert.der], client_cert.key)),
+    );
+    let slow = tokio::spawn(tls_get(slow_config, addr));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let fast = timeout(
+        Duration::from_secs(2),
+        tls_get(
+            client(trust(&server_der), &[&TLS12, &TLS13], &[b"http/1.1"], None),
+            addr,
+        ),
+    )
+    .await
+    .expect("plain handshake blocked by slow OCSP responder")
+    .unwrap();
+    assert!(fast.contains("OCSPSLOW"), "{fast}");
+    assert!(
+        !slow.is_finished(),
+        "slow OCSP lookup finished before fast handshake"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    drop(responder);
+    let slow = timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("slow lookup did not unblock after responder closed")
+        .unwrap();
+    assert!(slow.is_err(), "{slow:?}");
+    running.stop().await;
+}

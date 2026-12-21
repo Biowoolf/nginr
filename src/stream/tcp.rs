@@ -553,6 +553,20 @@ async fn accept_stream_tls(
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&setup.config));
     match timeout(wait, acceptor.accept(socket)).await {
         Ok(Ok(stream)) => {
+            let chain: Vec<Vec<u8>> = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
+                .unwrap_or_default();
+            if !setup.verify_client_ocsp(&chain).await {
+                if handshake.is_recording() {
+                    handshake.record_error("tls");
+                }
+                handshake.finish_with("error");
+                tracing::debug!(%peer, "stream tls ocsp");
+                return None;
+            }
             if handshake.is_recording() {
                 let connection = stream.get_ref().1;
                 handshake.set_str(

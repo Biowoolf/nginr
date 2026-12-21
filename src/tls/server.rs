@@ -1,9 +1,6 @@
 //! Серверный TLS-профиль: сборка rustls `ServerConfig`, загрузка сертификатов/ключей, SNI-resolver, клиентский verifier, CRL, ciphers и curves.
 
 use super::*;
-use rustls::client::danger::HandshakeSignatureValid;
-use rustls::server::danger::ClientCertVerified;
-use rustls::{DistinguishedName, Error as TlsError};
 
 pub(crate) struct CertSlots {
     keys: Mutex<HashMap<String, Arc<CertifiedKey>>>,
@@ -111,7 +108,7 @@ pub(super) fn finish(slots: Arc<CertSlots>, request: TlsRequest) -> Result<TlsSe
     if let OcspCache::Shared { name, bytes } = &request.ocsp_cache {
         ensure_client_ocsp_cache(name, *bytes)?;
     }
-    let client_verifier = build_client_verifier(&request, Arc::clone(&provider))?;
+    let (client_verifier, client_ocsp) = build_client_verifier(&request, Arc::clone(&provider))?;
     let builder = match &client_verifier {
         Some(verifier) => builder.with_client_cert_verifier(Arc::clone(verifier)),
         None => builder.with_no_client_auth(),
@@ -149,6 +146,7 @@ pub(super) fn finish(slots: Arc<CertSlots>, request: TlsRequest) -> Result<TlsSe
         slots,
         client_auth,
         client_verifier,
+        client_ocsp,
         provider,
         session_storage,
         ticketer,
@@ -210,7 +208,7 @@ pub(super) fn server_provider(request: &TlsRequest) -> Result<Arc<CryptoProvider
 pub(super) fn build_client_verifier(
     request: &TlsRequest,
     provider: Arc<CryptoProvider>,
-) -> Result<Option<Arc<dyn ClientCertVerifier>>, String> {
+) -> Result<(Option<Arc<dyn ClientCertVerifier>>, Option<ClientOcspPolicy>), String> {
     let verify = request.verify_client;
     if verify == ClientVerify::Off {
         if request.trusted_ca.is_some() {
@@ -225,7 +223,7 @@ pub(super) fn build_client_verifier(
         if request.ocsp != ClientOcsp::Off {
             return Err("ssl_ocsp без ssl_verify_client on|optional".into());
         }
-        return Ok(None);
+        return Ok((None, None));
     }
     let ca_roots = match &request.client_ca {
         Some(path) => Some(client_roots(path)?),
@@ -271,7 +269,7 @@ pub(super) fn build_client_verifier(
         .build()
         .map_err(|_| "клиентский verifier: ssl_client_certificate/ssl_crl не принят".to_string())?;
     if request.ocsp == ClientOcsp::Off {
-        return Ok(Some(verifier));
+        return Ok((Some(verifier), None));
     }
     let mut trust = Vec::new();
     if let Some(path) = &request.client_ca {
@@ -284,96 +282,15 @@ pub(super) fn build_client_verifier(
             trust.push(cert.as_ref().to_vec());
         }
     }
-    Ok(Some(Arc::new(OcspClientVerifier {
-        inner: verifier,
-        mode: request.ocsp,
-        trust,
-        responder: request.ocsp_responder.clone(),
-        cache: request.ocsp_cache.clone(),
-    })))
-}
-
-struct OcspClientVerifier {
-    inner: Arc<dyn ClientCertVerifier>,
-    mode: ClientOcsp,
-    trust: Vec<Vec<u8>>,
-    responder: Option<String>,
-    cache: OcspCache,
-}
-
-impl std::fmt::Debug for OcspClientVerifier {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ocsp-client")
-    }
-}
-
-impl ClientCertVerifier for OcspClientVerifier {
-    fn offer_client_auth(&self) -> bool {
-        self.inner.offer_client_auth()
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        self.inner.client_auth_mandatory()
-    }
-
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        self.inner.root_hint_subjects()
-    }
-
-    fn verify_client_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
-    ) -> Result<ClientCertVerified, TlsError> {
-        let verified = self
-            .inner
-            .verify_client_cert(end_entity, intermediates, now)?;
-        let chain: Vec<Vec<u8>> = intermediates
-            .iter()
-            .map(|cert| cert.as_ref().to_vec())
-            .collect();
-        if !client_ocsp_ok(
-            self.mode,
-            end_entity.as_ref(),
-            &chain,
-            &self.trust,
-            now.as_secs(),
-            self.responder.as_deref(),
-            &self.cache,
-        ) {
-            return Err(TlsError::InvalidCertificate(
-                rustls::CertificateError::UnknownRevocationStatus,
-            ));
-        }
-        Ok(verified)
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-
-    fn requires_raw_public_keys(&self) -> bool {
-        self.inner.requires_raw_public_keys()
-    }
+    Ok((
+        Some(verifier),
+        Some(ClientOcspPolicy {
+            mode: request.ocsp,
+            trust,
+            responder: request.ocsp_responder.clone(),
+            cache: request.ocsp_cache.clone(),
+        }),
+    ))
 }
 
 pub(crate) fn certified_from_pem(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, String> {
