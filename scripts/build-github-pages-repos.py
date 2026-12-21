@@ -27,6 +27,7 @@ _RPM_RE = re.compile(
     r"^nginr-(?P<version>.+)-(?P<release>[1-9]\d*)\.(?P<arch>[A-Za-z0-9_]+)\.rpm$"
 )
 _TAG_RE = re.compile(r"^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc\.[1-9]\d*)?$")
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 
 
 class PagesRepoError(ValueError):
@@ -102,7 +103,14 @@ gpgkey=https://biowoolf.github.io/nginr/nginr-archive-keyring.asc</pre>
     (output / ".nojekyll").write_text("", encoding="utf-8")
 
 
+def _validate_key_id(key_id: str) -> str:
+    if not _KEY_ID_RE.fullmatch(key_id):
+        raise PagesRepoError("invalid key id")
+    return key_id
+
+
 def _export_public_key(gpg_home: Path, key_id: str, dest: Path) -> None:
+    key_id = _validate_key_id(key_id)
     completed = subprocess.run(
         [
             "gpg",
@@ -150,6 +158,8 @@ def build_pages_repos(
             raise PagesRepoError("signing requires --gpg-home and --key-id")
         if _inside_repo(gpg_home):
             raise PagesRepoError("GPG home must live outside this repository")
+    if key_id:
+        _validate_key_id(key_id)
 
     output.mkdir(parents=True, exist_ok=True)
     built = False
