@@ -703,11 +703,7 @@ pub(super) fn root_span(
     let start_unix_nanos = now_unix_nanos();
     let parent = parent.filter(TraceContext::is_valid);
     let (trace_id, parent_span_id, parent_flags) = match &parent {
-        Some(parent) => (
-            parent.trace_id,
-            Some(parent.span_id),
-            parent.flags & !0x01,
-        ),
+        Some(parent) => (parent.trace_id, Some(parent.span_id), parent.flags & !0x01),
         None => (random_bytes::<16>(), None, 0),
     };
     let sampled = local_head_sampled;

@@ -363,8 +363,8 @@ fn inbound_sampled_flag_does_not_bypass_local_sample_rate() {
     let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
     for (percent, roll, sampled) in [(0u8, 0u64, false), (1, 1, false), (1, 0, true)] {
         let raw_percent = percent.to_string();
-        let cfg = trace_config_from_env(&[("NGINR_TRACE_SAMPLE_PERCENT", raw_percent.as_str())])
-            .unwrap();
+        let cfg =
+            trace_config_from_env(&[("NGINR_TRACE_SAMPLE_PERCENT", raw_percent.as_str())]).unwrap();
         assert_eq!(cfg.sample_percent, percent);
         let local = head_sampled(cfg.sample_percent, roll);
         assert_eq!(local, sampled, "percent={percent} roll={roll}");
