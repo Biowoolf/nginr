@@ -16,7 +16,7 @@
 
 `sub_filter` заменяет пары в буферизованном теле. Замена не сканируется повторно. `sub_filter_once` по умолчанию заменяет каждую пару один раз. `sub_filter_types` по умолчанию `text/html`.
 
-`ssi on` исполняет SSI для типов из `ssi_types`. Поддерживаются `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. Пути остаются внутри `root` или `alias`. Оболочки и Perl нет.
+`ssi on` исполняет SSI для типов из `ssi_types`. Поддерживаются `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. Пути остаются внутри `root` или `alias`. Оболочки и Perl нет. SSI видит заголовки запроса как `$http_*`, включая `Authorization`, `Cookie` и другие учётные данные; не обрабатывайте недоверенные SSI-шаблоны в запросах с аутентификацией.
 
 `charset`, `source_charset`, `override_charset` и `charset_types` перекодируют буферизованное тело известной длины. `charset_map` задаёт свои таблицы в `http`.
 
