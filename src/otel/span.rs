@@ -141,6 +141,13 @@ pub fn valid_value(value: &str, max: usize) -> bool {
         && !contains_url_userinfo(value)
 }
 
+fn target_path_only(value: &str) -> &str {
+    match value.find(['?', '#']) {
+        Some(index) => &value[..index],
+        None => value,
+    }
+}
+
 fn push_string(attributes: &mut Vec<OtelAttribute>, key: &str, value: &str) {
     if valid_value(value, MAX_ATTR_VALUE) {
         attributes.push(OtelAttribute {
@@ -189,7 +196,11 @@ pub fn build(
 
     let mut attributes = Vec::with_capacity(24);
     push_string(&mut attributes, "http.method", meta.method);
-    push_string(&mut attributes, "http.target", meta.target_path);
+    push_string(
+        &mut attributes,
+        "http.target",
+        target_path_only(meta.target_path),
+    );
     if !meta.location_name.is_empty() {
         push_string(&mut attributes, "http.route", meta.location_name);
     }
