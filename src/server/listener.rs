@@ -29,7 +29,7 @@ pub(super) struct QuicDoor {
 pub(super) enum Accepted {
     Tcp(Result<(usize, TcpStream, SocketAddr), std::io::Error>),
     Quic(Box<Result<(usize, quinn::Incoming, Duration), std::io::Error>>),
-    Stream(std::io::Result<crate::stream::Incoming>),
+    Stream(Box<std::io::Result<crate::stream::Incoming>>),
     Mail(std::io::Result<crate::mail::Incoming>),
 }
 

@@ -70,6 +70,16 @@ pub(crate) enum OcspCache {
     },
 }
 
+/// Политика `ssl_ocsp` для проверки представленной клиентской цепочки после
+/// рукопожатия, уже вне синхронного callback rustls.
+#[derive(Clone, Debug)]
+pub(crate) struct ClientOcspPolicy {
+    pub(crate) mode: ClientOcsp,
+    pub(crate) trust: Vec<Vec<u8>>,
+    pub(crate) responder: Option<String>,
+    pub(crate) cache: OcspCache,
+}
+
 /// Разобранный `ssl_ciphers`: точные TLS1.2-наборы в порядке из конфигурации и
 /// известные DHE-токены, которые ring не исполняет (они дают WARN в TlsSetup).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +131,8 @@ pub struct TlsSetup {
     /// Один verifier на TCP и QUIC: оба протокола запрашивают и проверяют
     /// клиентский сертификат одинаково.
     pub(crate) client_verifier: Option<Arc<dyn ClientCertVerifier>>,
+    /// Клиентский OCSP проверяется после рукопожатия, асинхронно.
+    pub(crate) client_ocsp: Option<ClientOcspPolicy>,
     /// Ring provider после применения `ssl_ciphers` и `ssl_ecdh_curve`.
     /// Его же получает QUIC, поэтому ограничения одинаковы для TCP и HTTP/3.
     pub(crate) provider: Arc<CryptoProvider>,
@@ -167,6 +179,29 @@ impl TlsSetup {
             })
             .min()
             .unwrap_or(STAPLE_RETRY)
+    }
+
+    pub(crate) async fn verify_client_ocsp(&self, chain: &[Vec<u8>]) -> bool {
+        let Some(policy) = &self.client_ocsp else {
+            return true;
+        };
+        let Some(end_entity) = chain.first() else {
+            return true;
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        client_ocsp_ok(
+            policy.mode,
+            end_entity,
+            &chain[1..],
+            &policy.trust,
+            now_unix,
+            policy.responder.as_deref(),
+            &policy.cache,
+        )
+        .await
     }
 }
 
@@ -338,7 +373,7 @@ pub(crate) fn staple_verified(cert_path: &Path, staple: &[u8]) -> bool {
 }
 
 /// Проверить OCSP клиентской цепочки. Любая ошибка даёт `false`.
-pub(crate) fn client_ocsp_ok(
+pub(crate) async fn client_ocsp_ok(
     mode: ClientOcsp,
     end_entity: &[u8],
     intermediates: &[Vec<u8>],
@@ -356,6 +391,7 @@ pub(crate) fn client_ocsp_ok(
         responder,
         cache,
     )
+    .await
 }
 
 /// Зарегистрировать зону `ssl_ocsp_cache shared`. Одно имя с другим размером — ошибка.
