@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,12 +26,93 @@ use super::{
     AccessPath, AccessStats, Ask, LogContext, Noted, RespBody, Routed, Scope, H3_TUNNEL,
 };
 
-/// Обрыв чтения тела HTTP/3 до маршрутизации. Апстрим при этом не открывается.
+/// Обрыв чтения тела HTTP/3. Апстрим при этом не открывается.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum H3BodyFail {
     Limit,
     Timeout,
     Closed,
+}
+
+impl H3BodyFail {
+    pub(super) fn status(self) -> StatusCode {
+        match self {
+            Self::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Timeout => StatusCode::REQUEST_TIMEOUT,
+            Self::Closed => StatusCode::BAD_REQUEST,
+        }
+    }
+}
+
+pub(super) type H3RecvFuture = Pin<Box<dyn Future<Output = Result<Option<Bytes>, ()>> + Send>>;
+pub(super) type H3Recv = Arc<dyn Fn() -> H3RecvFuture + Send + Sync>;
+
+pub(super) struct H3Stream {
+    recv: H3Recv,
+    declared: Option<u64>,
+    consumed: AtomicBool,
+}
+
+#[derive(Clone)]
+pub(super) enum H3Body {
+    Buffered(Bytes),
+    Stream(Arc<H3Stream>),
+}
+
+impl From<Bytes> for H3Body {
+    fn from(body: Bytes) -> Self {
+        Self::Buffered(body)
+    }
+}
+
+impl H3Body {
+    pub(super) fn stream(recv: H3Recv, declared: Option<u64>) -> Self {
+        Self::Stream(Arc::new(H3Stream {
+            recv,
+            declared,
+            consumed: AtomicBool::new(false),
+        }))
+    }
+
+    pub(super) async fn collect(
+        &self,
+        max: u64,
+        read_timeout: Duration,
+    ) -> Result<Bytes, H3BodyFail> {
+        match self {
+            Self::Buffered(body) => {
+                if body.len() as u64 > max {
+                    Err(H3BodyFail::Limit)
+                } else {
+                    Ok(body.clone())
+                }
+            }
+            Self::Stream(stream) => {
+                if stream.consumed.swap(true, Ordering::AcqRel) {
+                    return Err(H3BodyFail::Closed);
+                }
+                read_h3_request_body(|| (*stream.recv)(), stream.declared, max, read_timeout).await
+            }
+        }
+    }
+
+    pub(super) async fn drain(&self, max: u64, read_timeout: Duration) -> Result<(), H3BodyFail> {
+        match self {
+            Self::Buffered(body) => {
+                if body.len() as u64 > max {
+                    Err(H3BodyFail::Limit)
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Stream(stream) => {
+                if stream.consumed.swap(true, Ordering::AcqRel) {
+                    return Ok(());
+                }
+                drain_h3_request_body(|| (*stream.recv)(), stream.declared, max, read_timeout).await
+            }
+        }
+    }
 }
 
 /// Собрать тело из уже полученных чанков. `Ok(None)` — конец потока.
@@ -104,6 +187,43 @@ where
     Ok(Bytes::from(body))
 }
 
+/// Дочитать тело HTTP/3 до конца, не сохраняя его. Лимит и таймаут
+/// срабатывают на очередном чанке, не после полного чтения.
+pub(super) async fn drain_h3_request_body<F, Fut>(
+    mut recv: F,
+    declared: Option<u64>,
+    max: u64,
+    read_timeout: Duration,
+) -> Result<(), H3BodyFail>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<Bytes>, ()>>,
+{
+    if matches!(declared, Some(declared) if declared > max) {
+        return Err(H3BodyFail::Limit);
+    }
+    let mut total = 0u64;
+    loop {
+        let chunk = match tokio::time::timeout(read_timeout, recv()).await {
+            Err(_) => return Err(H3BodyFail::Timeout),
+            Ok(Err(())) => return Err(H3BodyFail::Closed),
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max {
+            return Err(H3BodyFail::Limit);
+        }
+    }
+    if matches!(declared, Some(declared) if declared != total) {
+        return Err(H3BodyFail::Closed);
+    }
+    Ok(())
+}
+
 /// Одно соединение QUIC: файлы того же сайта и того же корня, затем `reply::polish`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_h3(
@@ -150,60 +270,35 @@ pub(crate) async fn serve_h3(
                                 }
                                 Ok(declared) => declared,
                             };
-                            // Поток живёт в слоте, чтобы recv был 'static: read_h3_request_body
-                            // принимает FnMut() -> Fut без привязки Fut к заимствованию потока.
+                            // Поток живёт в слоте, чтобы recv был 'static: тело читается
+                            // только после access-фазы и маршрутизации.
                             let slot = Arc::new(tokio::sync::Mutex::new(Some(stream)));
-                            let reading = Arc::clone(&slot);
                             // CONNECT держит поток открытым: тело туннеля приходит после 200.
-                            // Остальные запросы дочитывают тело до прокси; *_request_buffering off на HTTP/3 не стримит.
+                            // Остальные запросы собирают тело по требованию; *_request_buffering off на HTTP/3 не стримит.
                             let body = if connect {
-                                Bytes::new()
+                                H3Body::Buffered(Bytes::new())
                             } else {
-                                let read = read_h3_request_body(
-                                    move || {
-                                        let reading = Arc::clone(&reading);
-                                        async move {
-                                            let mut guard = reading.lock().await;
-                                            let Some(stream) = guard.as_mut() else {
-                                                return Err(());
-                                            };
-                                            match stream.recv_data().await {
-                                                Ok(None) => Ok(None),
-                                                Ok(Some(mut data)) => {
-                                                    let len = bytes::Buf::remaining(&data);
-                                                    Ok(Some(bytes::Buf::copy_to_bytes(
-                                                        &mut data, len,
-                                                    )))
-                                                }
-                                                Err(_) => Err(()),
+                                let reading = Arc::clone(&slot);
+                                let recv: H3Recv = Arc::new(move || -> H3RecvFuture {
+                                    let reading = Arc::clone(&reading);
+                                    Box::pin(async move {
+                                        let mut guard = reading.lock().await;
+                                        let Some(stream) = guard.as_mut() else {
+                                            return Err(());
+                                        };
+                                        match stream.recv_data().await {
+                                            Ok(None) => Ok(None),
+                                            Ok(Some(mut data)) => {
+                                                let len = bytes::Buf::remaining(&data);
+                                                Ok(Some(bytes::Buf::copy_to_bytes(
+                                                    &mut data, len,
+                                                )))
                                             }
+                                            Err(_) => Err(()),
                                         }
-                                    },
-                                    declared,
-                                    config.max_body_bytes,
-                                    config.read_timeout,
-                                );
-                                match read.await {
-                                    Ok(body) => body,
-                                    Err(fail) => {
-                                        let status = match fail {
-                                            H3BodyFail::Limit => StatusCode::PAYLOAD_TOO_LARGE,
-                                            H3BodyFail::Timeout => StatusCode::REQUEST_TIMEOUT,
-                                            H3BodyFail::Closed => StatusCode::BAD_REQUEST,
-                                        };
-                                        let Some(stream) = slot.lock().await.take() else {
-                                            return;
-                                        };
-                                        if write_h3(stream, h3_error_response(status)).await.is_err()
-                                        {
-                                            return;
-                                        }
-                                        return;
-                                    }
-                                }
-                            };
-                            let Some(stream) = slot.lock().await.take() else {
-                                return;
+                                    })
+                                });
+                                H3Body::stream(recv, declared)
                             };
                             H3_TUNNEL
                                 .scope(Mutex::new(None), async move {
@@ -221,6 +316,9 @@ pub(crate) async fn serve_h3(
                                     let tunnel = H3_TUNNEL.with(|slot| {
                                         slot.lock().unwrap_or_else(|err| err.into_inner()).take()
                                     });
+                                    let Some(stream) = slot.lock().await.take() else {
+                                        return;
+                                    };
                                     if let Some(tunnel) = tunnel {
                                         let _ = write_h3_connect(stream, response, tunnel).await;
                                     } else {
@@ -252,7 +350,7 @@ pub(crate) async fn serve_h3(
 #[allow(clippy::too_many_arguments)]
 async fn answer_h3(
     request: Request<()>,
-    body: Bytes,
+    body: H3Body,
     peer: SocketAddr,
     config: &Config,
     sites: &[Site],
@@ -288,7 +386,7 @@ async fn answer_h3(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn answer_h3_inner(
     mut request: Request<()>,
-    body: Bytes,
+    body: impl Into<H3Body>,
     request_id: u64,
     peer: SocketAddr,
     local: SocketAddr,
@@ -296,6 +394,7 @@ pub(super) async fn answer_h3_inner(
     sites: &[Site],
     live: &extra::Live,
 ) -> (Response<RespBody>, AccessFields) {
+    let body = body.into();
     let acme_on = !config.acme.is_empty();
     let started = Instant::now();
     let method = request.method().clone();
@@ -331,7 +430,8 @@ pub(super) async fn answer_h3_inner(
         limits.record_error("limit");
     }
     limits.finish();
-    let routed = if invalid_headers {
+    let drain_body = !invalid_headers && limited.is_none();
+    let mut routed = if invalid_headers {
         Routed {
             response: text_response(StatusCode::BAD_REQUEST),
             reply: reply_for(&headers, sites, &path),
@@ -383,7 +483,7 @@ pub(super) async fn answer_h3_inner(
                             https: true,
                             http_vars: &config.http_vars,
                             files_only: true,
-                            h3_body: body,
+                            h3_body: body.clone(),
                             live,
                         },
                     ))
@@ -392,6 +492,17 @@ pub(super) async fn answer_h3_inner(
             },
         }
     };
+    if drain_body {
+        if let Err(fail) = body.drain(config.max_body_bytes, config.read_timeout).await {
+            routed = Routed {
+                response: text_response(fail.status()),
+                reply: routed.reply,
+                proxied: false,
+                auth_vars: routed.auth_vars,
+                otel: routed.otel,
+            };
+        }
+    }
     let reply = routed.reply;
     let cache_status = routed
         .response
