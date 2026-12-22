@@ -398,11 +398,7 @@ pub(crate) struct SsiRequestSnapshot {
 
 impl std::fmt::Debug for SsiRequestSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let header_names: Vec<&str> = self
-            .headers
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
+        let header_names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
         f.debug_struct("SsiRequestSnapshot")
             .field("uri", &self.uri)
             .field("args", &self.args)
