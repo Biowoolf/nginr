@@ -956,6 +956,44 @@ fn trace_spans(capture: &trace::Capture) -> Vec<trace::SpanData> {
 }
 
 #[tokio::test]
+async fn gzip_skips_no_content_not_modified_and_partial_content() {
+    let body = "gzip status payload ".repeat(20).into_bytes();
+    let mut reply = Reply::default();
+    reply.gzip.on = true;
+    reply.gzip.min_length = 0;
+    reply.gzip.vary = true;
+    let mut request_headers = HeaderMap::new();
+    request_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    let out_meta = OutMeta {
+        method: &Method::GET,
+        version: Version::HTTP_11,
+        headers: &request_headers,
+        proxied: false,
+    };
+    for status in [
+        StatusCode::NO_CONTENT,
+        StatusCode::NOT_MODIFIED,
+        StatusCode::PARTIAL_CONTENT,
+    ] {
+        let mut response = page(&body, "text/html");
+        *response.status_mut() = status;
+        let response = polish(response, &out_meta, &reply, 1024).await;
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        assert!(response.headers().get(header::VARY).is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), body.as_slice());
+    }
+    let response = polish(page(&body, "text/html"), &out_meta, &reply, 1024).await;
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok()),
+        Some("gzip")
+    );
+}
+
+#[tokio::test]
 async fn trace_gzip_span_follows_lazy_body_and_counts_bytes() {
     let body = b"hello gzip trace payload hello gzip trace payload".to_vec();
     let mut reply = Reply::default();
