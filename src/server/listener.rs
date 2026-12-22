@@ -41,6 +41,46 @@ pub(super) async fn bind_door(
     http3: Http3,
     proxy_protocol: bool,
 ) -> Result<Door, ServeError> {
+    // Порт 0 выбирает система. На Windows выбранный порт иногда запрещён для
+    // UDP, хотя TCP уже открылся: HTTP/3 тогда берёт другую пару сокетов.
+    if addr.port() != 0 {
+        return bind_door_once(addr, tls, sites, http2, http3, proxy_protocol).await;
+    }
+    let mut last = None;
+    for _ in 0..8 {
+        match bind_door_once(
+            addr,
+            tls.clone(),
+            sites.clone(),
+            http2.clone(),
+            http3.clone(),
+            proxy_protocol,
+        )
+        .await
+        {
+            Ok(door) => return Ok(door),
+            Err(ServeError::Bind { addr, source })
+                if matches!(
+                    source.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::AddrInUse
+                ) =>
+            {
+                last = Some(ServeError::Bind { addr, source });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("повтор bind оставил ошибку"))
+}
+
+async fn bind_door_once(
+    addr: SocketAddr,
+    tls: Option<TlsSetup>,
+    sites: Vec<Site>,
+    http2: Http2,
+    http3: Http3,
+    proxy_protocol: bool,
+) -> Result<Door, ServeError> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|source| ServeError::Bind { addr, source })?;

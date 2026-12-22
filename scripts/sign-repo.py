@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 
 
 class SignRepoError(ValueError):
@@ -27,6 +29,12 @@ def _inside_repo(path: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _validate_key_id(key_id: str) -> str:
+    if not _KEY_ID_RE.fullmatch(key_id):
+        raise SignRepoError("invalid key id")
+    return key_id
 
 
 def _gpg(gpg_home: Path, args: list[str]) -> None:
@@ -58,6 +66,7 @@ def _gpg(gpg_home: Path, args: list[str]) -> None:
 
 
 def sign_apt_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
+    key_id = _validate_key_id(key_id)
     release = repo / "Release"
     if not release.is_file():
         raise SignRepoError(f"missing {release}")
@@ -93,6 +102,7 @@ def sign_apt_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
 
 
 def sign_rpm_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
+    key_id = _validate_key_id(key_id)
     repomd = repo / "repodata" / "repomd.xml"
     if not repomd.is_file():
         raise SignRepoError(f"missing {repomd}")
@@ -125,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SignRepoError("GNUPGHOME or --gpg-home is required")
         if not args.key_id:
             raise SignRepoError("NGINR_REPO_KEY_ID or --key-id is required")
+        _validate_key_id(args.key_id)
         gpg_home = Path(args.gpg_home)
         if not gpg_home.is_dir():
             raise SignRepoError(f"GPG home does not exist: {gpg_home}")
