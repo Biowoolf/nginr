@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ring::digest::{digest, SHA256};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -23,6 +25,8 @@ const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Предел одновременных соединений HTTP-эндпоинта.
 const MAX_ENDPOINT_CONNECTIONS: usize = 64;
+/// Небольшая задержка ответа после неудачной авторизации.
+const FAILED_AUTH_DELAY: Duration = Duration::from_millis(100);
 
 /// Занимает TCP-порт HTTP-эндпоинта. Ошибка возвращается строкой для журнала.
 pub(crate) async fn bind_endpoint(endpoint: &EndpointConfig) -> Result<TcpListener, String> {
@@ -226,25 +230,14 @@ fn token_allows(parsed: &ParsedRequest, token: Option<&str>) -> bool {
         return false;
     }
     let value = parsed.authorization[0].as_bytes();
-    if value.len() != "Bearer ".len() + token.len() {
+    const PREFIX: &[u8] = b"Bearer ";
+    if value.len() < PREFIX.len() || !value[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
         return false;
     }
-    if !value[.."Bearer ".len()].eq_ignore_ascii_case(b"Bearer ") {
-        return false;
-    }
-    constant_time_eq(&value["Bearer ".len()..], token.as_bytes())
-}
-
-/// Сравнение без раннего выхода по содержимому: только проверка длины и XOR.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    let credential = &value[PREFIX.len()..];
+    let expected = digest(&SHA256, token.as_bytes());
+    let actual = digest(&SHA256, credential);
+    bool::from(actual.as_ref().ct_eq(expected.as_ref()))
 }
 
 fn http_response(
@@ -364,6 +357,11 @@ async fn serve_endpoint_connection(
             ),
             "/metrics" | "/metrics/prometheus" => {
                 if !token_allows(&parsed, state.token.as_deref()) {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(FAILED_AUTH_DELAY) => {}
+                    }
                     http_response(
                         401,
                         "Unauthorized",

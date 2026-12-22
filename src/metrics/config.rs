@@ -16,6 +16,8 @@ pub(crate) const METRICS_LISTEN_ENV: &str = "NGINR_METRICS_LISTEN";
 /// Переменная окружения с необязательным bearer-токеном эндпоинта.
 pub(crate) const METRICS_TOKEN_ENV: &str = "NGINR_METRICS_TOKEN";
 
+/// Минимальная длина bearer-токена.
+pub(super) const MIN_TOKEN_LEN: usize = 16;
 /// Максимальная длина bearer-токена (заголовки запроса ограничены отдельно).
 pub(super) const MAX_TOKEN_LEN: usize = 4096;
 
@@ -107,6 +109,11 @@ pub(crate) fn parse_endpoint(
     })?;
     let token = token.map(str::trim).filter(|value| !value.is_empty());
     if let Some(token) = token {
+        if token.len() < MIN_TOKEN_LEN {
+            return Err(format!(
+                "{METRICS_TOKEN_ENV}: токен короче {MIN_TOKEN_LEN} символов"
+            ));
+        }
         if token.len() > MAX_TOKEN_LEN {
             return Err(format!(
                 "{METRICS_TOKEN_ENV}: токен длиннее {MAX_TOKEN_LEN} байт"
