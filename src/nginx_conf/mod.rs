@@ -12567,10 +12567,19 @@ mod tests {
     #[test]
     fn rejects_whitespace_and_control_chars_in_proxy_pass_uri_and_mirror_path() {
         let cases = [
-            ("proxy_pass \"http://127.0.0.1:9/a\\rb\";", "proxy_pass: путь"),
-            ("proxy_pass \"http://127.0.0.1:9/a\\nb\";", "proxy_pass: путь"),
+            (
+                "proxy_pass \"http://127.0.0.1:9/a\\rb\";",
+                "proxy_pass: путь",
+            ),
+            (
+                "proxy_pass \"http://127.0.0.1:9/a\\nb\";",
+                "proxy_pass: путь",
+            ),
             ("proxy_pass \"http://127.0.0.1:9/a b\";", "proxy_pass: путь"),
-            ("proxy_pass \"http://127.0.0.1:9/a\\tb\";", "proxy_pass: путь"),
+            (
+                "proxy_pass \"http://127.0.0.1:9/a\\tb\";",
+                "proxy_pass: путь",
+            ),
             ("mirror \"/a\\rb\";", "mirror:"),
             ("mirror \"/a\\nb\";", "mirror:"),
             ("mirror \"/a b\";", "mirror:"),
