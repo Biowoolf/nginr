@@ -542,15 +542,15 @@ fn observe_micros_and_duration_use_the_same_registry() {
 #[test]
 fn endpoint_parser_is_off_when_listen_absent_or_empty() {
     assert!(parse_endpoint(None, None).unwrap().is_none());
+    assert!(parse_endpoint(None, Some("test-metrics-token-not-secret"))
+        .unwrap()
+        .is_none());
+    assert!(parse_endpoint(Some(""), None).unwrap().is_none());
     assert!(
-        parse_endpoint(None, Some("test-metrics-token-not-secret"))
+        parse_endpoint(Some("  "), Some("test-metrics-token-not-secret"))
             .unwrap()
             .is_none()
     );
-    assert!(parse_endpoint(Some(""), None).unwrap().is_none());
-    assert!(parse_endpoint(Some("  "), Some("test-metrics-token-not-secret"))
-        .unwrap()
-        .is_none());
 }
 
 #[test]
@@ -627,9 +627,12 @@ fn endpoint_parser_rejects_bad_listen_and_bad_token_without_leaking_token() {
 
 #[test]
 fn endpoint_debug_redacts_token() {
-    let config = parse_endpoint(Some("127.0.0.1:9100"), Some("test-metrics-token-not-secret"))
-        .unwrap()
-        .unwrap();
+    let config = parse_endpoint(
+        Some("127.0.0.1:9100"),
+        Some("test-metrics-token-not-secret"),
+    )
+    .unwrap()
+    .unwrap();
     let debug = format!("{config:?}");
     assert!(!debug.contains("test-metrics-token-not-secret"), "{debug}");
     assert!(debug.contains("auth: true"), "{debug}");
@@ -690,8 +693,12 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
     live.accepted();
     live.response(200);
     let config = metrics_config();
-    let (addr, stop, task) =
-        start_endpoint(Arc::clone(&live), config, Some("test-metrics-token-not-secret")).await;
+    let (addr, stop, task) = start_endpoint(
+        Arc::clone(&live),
+        config,
+        Some("test-metrics-token-not-secret"),
+    )
+    .await;
 
     // /healthz публичный и без токена.
     let health = http_exchange(
@@ -813,8 +820,12 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
 async fn metrics_endpoint_routing_methods_and_heads() {
     let live = Live::new();
     let config = metrics_config();
-    let (addr, stop, task) =
-        start_endpoint(Arc::clone(&live), config, Some("test-metrics-token-not-secret")).await;
+    let (addr, stop, task) = start_endpoint(
+        Arc::clone(&live),
+        config,
+        Some("test-metrics-token-not-secret"),
+    )
+    .await;
 
     for request in [
             &b"GET /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"[..],
@@ -1372,8 +1383,12 @@ async fn metrics_endpoint_serves_prometheus_with_auth_and_content_type() {
     live.request();
     live.response(503);
     let config = metrics_config();
-    let (addr, stop, task) =
-        start_endpoint(Arc::clone(&live), config, Some("test-metrics-token-not-secret")).await;
+    let (addr, stop, task) = start_endpoint(
+        Arc::clone(&live),
+        config,
+        Some("test-metrics-token-not-secret"),
+    )
+    .await;
 
     let unauthorized = http_exchange(
         addr,
