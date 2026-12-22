@@ -386,7 +386,7 @@ pub struct SubFilter {
 /// The snapshot deliberately includes credential headers when present because
 /// nginx exposes them as `$http_authorization` / `$http_cookie`; this struct
 /// therefore contains sensitive request data and must not be logged.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SsiRequestSnapshot {
     pub uri: String,
     pub args: String,
@@ -394,6 +394,20 @@ pub(crate) struct SsiRequestSnapshot {
     pub method: String,
     pub document_root: String,
     pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for SsiRequestSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("SsiRequestSnapshot")
+            .field("uri", &self.uri)
+            .field("args", &self.args)
+            .field("request_uri", &self.request_uri)
+            .field("method", &self.method)
+            .field("document_root", &self.document_root)
+            .field("headers", &header_names)
+            .finish()
+    }
 }
 
 /// Правка тела ответа: замены `sub_filter`, вставка файла, charset и урезанный SSI.
