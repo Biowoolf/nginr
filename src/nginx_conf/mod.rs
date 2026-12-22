@@ -12563,4 +12563,25 @@ mod tests {
         shutdown.cancel();
         serve.await.unwrap();
     }
+
+    #[test]
+    fn rejects_whitespace_and_control_chars_in_proxy_pass_uri_and_mirror_path() {
+        let cases = [
+            ("proxy_pass \"http://127.0.0.1:9/a\\rb\";", "proxy_pass: путь"),
+            ("proxy_pass \"http://127.0.0.1:9/a\\nb\";", "proxy_pass: путь"),
+            ("proxy_pass \"http://127.0.0.1:9/a b\";", "proxy_pass: путь"),
+            ("proxy_pass \"http://127.0.0.1:9/a\\tb\";", "proxy_pass: путь"),
+            ("mirror \"/a\\rb\";", "mirror:"),
+            ("mirror \"/a\\nb\";", "mirror:"),
+            ("mirror \"/a b\";", "mirror:"),
+            ("mirror \"/a\\tb\";", "mirror:"),
+        ];
+        for (directive, needle) in cases {
+            let text = format!(
+                "events {{}} http {{ server {{ listen 127.0.0.1:9; root t; location / {{ {directive} }} }} }}"
+            );
+            let err = text_config(&text).unwrap_err();
+            assert!(err.to_string().contains(needle), "{directive} -> {err}");
+        }
+    }
 }
