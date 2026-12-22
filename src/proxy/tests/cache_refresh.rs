@@ -869,3 +869,79 @@ async fn cache_revalidate_head_serves_empty_200_and_keeps_cached_body() {
     running.stop().await;
     mock.stop().await;
 }
+
+#[tokio::test]
+async fn cache_revalidate_304_does_not_merge_or_store_uncacheable_or_ignored_headers() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let mock_calls = Arc::clone(&calls);
+    let mock = Mock::run(move |mut socket, hits| {
+        let calls = Arc::clone(&mock_calls);
+        async move {
+            let Some((head, _)) = read_message(&mut socket).await else {
+                return;
+            };
+            let lower = head.to_ascii_lowercase();
+            hits.lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(head);
+            calls.fetch_add(1, Ordering::SeqCst);
+            let response = if lower.contains("if-none-match: \"v1\"") {
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nX-Revalidated: yes\r\nCache-Control: max-age=600\r\nSet-Cookie: leaked=1\r\nVary: *\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\npayload-v1"
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    })
+    .await;
+    let (dir, cache) = cache_root("cache");
+    let running = Running::boot(&conf(
+        &format!("proxy_cache_path {cache} keys_zone=one:1m;"),
+        &format!(
+            "proxy_cache one;\n\
+             proxy_cache_valid 200 1s;\n\
+             proxy_cache_key $uri;\n\
+             proxy_cache_revalidate on;\n\
+             proxy_ignore_headers Cache-Control;\n\
+             add_header X-Cache-Status $upstream_cache_status always;\n\
+             proxy_pass http://{};",
+            mock.addr
+        ),
+    ))
+    .await;
+    let first = ask(running.addr, &get_close("/h")).await;
+    assert!(first.ends_with("payload-v1"), "{first}");
+    sleep(Duration::from_millis(1100)).await;
+    let revalidated = ask(running.addr, &get_close("/h")).await;
+    assert_eq!(response_status(&revalidated), 200, "{revalidated}");
+    assert!(revalidated.ends_with("payload-v1"), "{revalidated}");
+    assert_eq!(
+        response_header_values(&revalidated, "x-cache-status"),
+        vec!["REVALIDATED"],
+        "{revalidated}"
+    );
+    assert_eq!(
+        response_header_values(&revalidated, "x-revalidated"),
+        vec!["yes"],
+        "{revalidated}"
+    );
+    let lower = revalidated.to_ascii_lowercase();
+    assert!(!lower.contains("set-cookie:"), "{revalidated}");
+    assert!(!lower.contains("vary:"), "{revalidated}");
+    assert!(!lower.contains("cache-control:"), "{revalidated}");
+    let hit = ask(running.addr, &get_close("/h")).await;
+    assert_eq!(response_status(&hit), 200, "{hit}");
+    assert_eq!(
+        response_header_values(&hit, "x-cache-status"),
+        vec!["HIT"],
+        "{hit}"
+    );
+    let lower = hit.to_ascii_lowercase();
+    assert!(!lower.contains("set-cookie:"), "{hit}");
+    assert!(!lower.contains("vary:"), "{hit}");
+    assert!(!lower.contains("cache-control:"), "{hit}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let _ = dir;
+    running.stop().await;
+    mock.stop().await;
+}

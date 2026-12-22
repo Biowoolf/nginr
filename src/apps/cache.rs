@@ -13,8 +13,9 @@ use tokio::sync::watch;
 
 use crate::http::RespBody;
 use crate::proxy::{
-    accel_buffering_override, cache_upstream_headers, header_cache_ttl, hit_response, valid_ttl,
-    wait_cache_lock, CacheFillLock, CacheLockWait, CacheStatus, CachedHit,
+    accel_buffering_override, cache_upstream_headers, header_cache_ttl, hit_response,
+    revalidation_header_allowed, valid_ttl, wait_cache_lock, CacheFillLock, CacheLockWait,
+    CacheStatus, CachedHit,
 };
 use crate::vars::Template;
 
@@ -380,6 +381,9 @@ pub(super) async fn revalidated_response(
 ) -> Response<RespBody> {
     for (name, value) in not_modified.iter() {
         if name == header::CONTENT_LENGTH || name == header::CONTENT_ENCODING {
+            continue;
+        }
+        if !revalidation_header_allowed(name, value, app.ignore_headers) {
             continue;
         }
         hit.headers.remove(name);

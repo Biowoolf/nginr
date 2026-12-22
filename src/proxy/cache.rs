@@ -1160,6 +1160,9 @@ pub(super) async fn revalidated_response(
         if name == header::CONTENT_LENGTH || name == header::CONTENT_ENCODING {
             continue;
         }
+        if !revalidation_header_allowed(name, value, proxy.ignore_headers) {
+            continue;
+        }
         headers.remove(name);
         headers.append(name.clone(), value.clone());
     }
@@ -1274,6 +1277,26 @@ pub(super) fn cache_plan(
         headers: headers.clone(),
         status: status.as_u16(),
     })
+}
+
+/// Заголовок из 304 можно перенести в кэшированную запись, только если он
+/// кэшируемый и не перечислен в `*_ignore_headers`; иначе upstream может
+/// подмешать, например, `Set-Cookie` в общий ответ из кэша.
+pub(crate) fn revalidation_header_allowed(
+    name: &HeaderName,
+    value: &HeaderValue,
+    ignore: u32,
+) -> bool {
+    if name == header::SET_COOKIE {
+        return false;
+    }
+    if ignore_header_bit(name.as_str()).is_some_and(|bit| ignore & bit != 0) {
+        return false;
+    }
+    let mut single = HeaderMap::new();
+    single.insert(name.clone(), value.clone());
+    header_cache_ttl(&single, ignore).is_ok()
+        && accel_buffering_override(&single, ignore) != Some(false)
 }
 
 /// `X-Accel-Buffering: no|yes` (регистр не важен), если поле не игнорируется.
