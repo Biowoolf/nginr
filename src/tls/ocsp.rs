@@ -166,11 +166,55 @@ fn find_issuer_der(leaf: &X509Certificate<'_>, rest: &[Vec<u8>]) -> Option<Vec<u
         let Ok((_, candidate)) = X509Certificate::from_der(der) else {
             continue;
         };
-        if candidate.subject().as_raw() == issuer_name {
-            return Some(der.clone());
+        if candidate.subject().as_raw() != issuer_name {
+            continue;
         }
+        if !cert_signed_by(leaf, &candidate) || !issuer_chain_ok(der, rest) {
+            continue;
+        }
+        return Some(der.clone());
     }
     None
+}
+
+fn issuer_chain_ok(candidate: &[u8], pool: &[Vec<u8>]) -> bool {
+    let mut current = candidate.to_vec();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..16 {
+        if seen.iter().any(|item| item == &current) {
+            return false;
+        }
+        let Ok((_, cert)) = X509Certificate::from_der(&current) else {
+            return false;
+        };
+        seen.push(current.clone());
+        if cert.issuer().as_raw() == cert.subject().as_raw() && cert_signed_by(&cert, &cert) {
+            return true;
+        }
+        let mut matched_name = false;
+        let mut parent = None;
+        for der in pool {
+            if der == &current || seen.iter().any(|item| item == der) {
+                continue;
+            }
+            let Ok((_, candidate)) = X509Certificate::from_der(der) else {
+                continue;
+            };
+            if candidate.subject().as_raw() != cert.issuer().as_raw() {
+                continue;
+            }
+            matched_name = true;
+            if cert_signed_by(&cert, &candidate) {
+                parent = Some(der.clone());
+                break;
+            }
+        }
+        match parent {
+            Some(next) => current = next,
+            None => return !matched_name,
+        }
+    }
+    false
 }
 
 fn ocsp_request(leaf: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> Option<Vec<u8>> {
