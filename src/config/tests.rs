@@ -635,3 +635,36 @@ fn error_log_syslog_unix_datagram_sends_error_line() {
     assert!(message.contains(" [error] "), "{message:?}");
     assert!(message.ends_with("unix-error"), "{message:?}");
 }
+
+#[test]
+fn ssi_request_snapshot_debug_redacts_header_values() {
+    let snapshot = super::model::SsiRequestSnapshot {
+        uri: "/index.html".to_string(),
+        args: String::new(),
+        request_uri: "/index.html".to_string(),
+        method: "GET".to_string(),
+        document_root: "/srv/www".to_string(),
+        headers: vec![
+            ("authorization".to_string(), "Bearer test-token".to_string()),
+            ("cookie".to_string(), "session=fake".to_string()),
+        ],
+    };
+    let snapshot_debug = format!("{snapshot:?}");
+    assert!(snapshot_debug.contains("authorization"));
+    assert!(snapshot_debug.contains("cookie"));
+    assert!(!snapshot_debug.contains("Bearer test-token"));
+    assert!(!snapshot_debug.contains("session=fake"));
+
+    let mut edit = BodyEdit::default();
+    edit.set_ssi_request_snapshot(
+        snapshot.uri,
+        snapshot.args,
+        snapshot.request_uri,
+        snapshot.method,
+        snapshot.document_root,
+        snapshot.headers,
+    );
+    let edit_debug = format!("{edit:?}");
+    assert!(!edit_debug.contains("Bearer test-token"));
+    assert!(!edit_debug.contains("session=fake"));
+}
