@@ -542,9 +542,13 @@ fn observe_micros_and_duration_use_the_same_registry() {
 #[test]
 fn endpoint_parser_is_off_when_listen_absent_or_empty() {
     assert!(parse_endpoint(None, None).unwrap().is_none());
-    assert!(parse_endpoint(None, Some("secret")).unwrap().is_none());
+    assert!(
+        parse_endpoint(None, Some("test-metrics-token-not-secret"))
+            .unwrap()
+            .is_none()
+    );
     assert!(parse_endpoint(Some(""), None).unwrap().is_none());
-    assert!(parse_endpoint(Some("  "), Some("secret"))
+    assert!(parse_endpoint(Some("  "), Some("test-metrics-token-not-secret"))
         .unwrap()
         .is_none());
 }
@@ -562,15 +566,18 @@ fn endpoint_parser_allows_loopback_without_token_and_any_with_token() {
             .expect("loopback без токена разрешён");
         assert!(!config.has_token(), "{listen}");
     }
-    let config = parse_endpoint(Some("0.0.0.0:9100"), Some("  tok  "))
-        .unwrap()
-        .expect("с токеном любой адрес");
+    let config = parse_endpoint(
+        Some("0.0.0.0:9100"),
+        Some("  test-metrics-token-not-secret  "),
+    )
+    .unwrap()
+    .expect("с токеном любой адрес");
     assert!(config.has_token());
     assert_eq!(
         config.listen_addr(),
         "0.0.0.0:9100".parse::<SocketAddr>().unwrap()
     );
-    let config = parse_endpoint(Some("[::]:9100"), Some("tok"))
+    let config = parse_endpoint(Some("[::]:9100"), Some("test-metrics-token-not-secret"))
         .unwrap()
         .expect("IPv6 all с токеном");
     assert!(config.has_token());
@@ -592,7 +599,19 @@ fn endpoint_parser_rejects_bad_listen_and_bad_token_without_leaking_token() {
     let err = parse_endpoint(Some("not-an-address"), Some("secret-token-value")).unwrap_err();
     assert!(err.contains(METRICS_LISTEN_ENV), "{err}");
     assert!(!err.contains("secret-token-value"), "{err}");
-    for token in ["has space", "секрет", "tab\there"] {
+    for token in ["short-token", "123456789012345"] {
+        let err = parse_endpoint(Some("127.0.0.1:9100"), Some(token)).unwrap_err();
+        assert!(err.contains(METRICS_TOKEN_ENV), "{err}");
+        assert!(
+            !err.contains(token),
+            "ошибка не должна раскрывать токен: {err}"
+        );
+    }
+    for token in [
+        "has space in the token",
+        "секрет-длинный-токен",
+        "tab\there-and-more-text",
+    ] {
         let err = parse_endpoint(Some("127.0.0.1:9100"), Some(token)).unwrap_err();
         assert!(err.contains(METRICS_TOKEN_ENV), "{err}");
         assert!(
@@ -608,11 +627,11 @@ fn endpoint_parser_rejects_bad_listen_and_bad_token_without_leaking_token() {
 
 #[test]
 fn endpoint_debug_redacts_token() {
-    let config = parse_endpoint(Some("127.0.0.1:9100"), Some("top-secret-token"))
+    let config = parse_endpoint(Some("127.0.0.1:9100"), Some("test-metrics-token-not-secret"))
         .unwrap()
         .unwrap();
     let debug = format!("{config:?}");
-    assert!(!debug.contains("top-secret-token"), "{debug}");
+    assert!(!debug.contains("test-metrics-token-not-secret"), "{debug}");
     assert!(debug.contains("auth: true"), "{debug}");
     assert!(debug.contains("127.0.0.1:9100"), "{debug}");
 }
@@ -671,7 +690,8 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
     live.accepted();
     live.response(200);
     let config = metrics_config();
-    let (addr, stop, task) = start_endpoint(Arc::clone(&live), config, Some("s3cret-token")).await;
+    let (addr, stop, task) =
+        start_endpoint(Arc::clone(&live), config, Some("test-metrics-token-not-secret")).await;
 
     // /healthz публичный и без токена.
     let health = http_exchange(
@@ -705,16 +725,16 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
     // Неверный токен той же длины — тоже 401.
     let wrong = http_exchange(
             addr,
-            b"GET /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer s3cret-tokeN\r\nConnection: close\r\n\r\n",
+            b"GET /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secreT\r\nConnection: close\r\n\r\n",
         )
         .await;
     assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
-    assert!(!wrong.contains("s3cret-token"), "{wrong}");
+    assert!(!wrong.contains("test-metrics-token-not-secret"), "{wrong}");
 
     // Два заголовка Authorization (даже с одним верным) — неоднозначно, 401.
     let duplicate = http_exchange(
             addr,
-            b"GET /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer s3cret-token\r\nAuthorization: Bearer s3cret-token\r\nConnection: close\r\n\r\n",
+            b"GET /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n",
         )
         .await;
     assert!(duplicate.starts_with("HTTP/1.1 401"), "{duplicate}");
@@ -722,7 +742,7 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
     // Верный токен: имя заголовка и схема сравниваются без учёта регистра.
     let ok = http_exchange(
             addr,
-            b"GET /metrics HTTP/1.1\r\nHost: t\r\nauthorization: bearer s3cret-token\r\nConnection: close\r\n\r\n",
+            b"GET /metrics HTTP/1.1\r\nHost: t\r\nauthorization: bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n",
         )
         .await;
     let (head, body) = split_response(&ok);
@@ -730,7 +750,10 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
     assert_eq!(header_value(head, "content-type"), Some("application/json"));
     assert_eq!(header_value(head, "cache-control"), Some("no-store"));
     assert_eq!(header_value(head, "connection"), Some("close"));
-    assert!(!head.contains("s3cret-token"), "токен не эхоится: {head}");
+    assert!(
+        !head.contains("test-metrics-token-not-secret"),
+        "токен не эхоится: {head}"
+    );
     let value: serde_json::Value = serde_json::from_str(body).expect("JSON метрик");
     assert_eq!(value["http"]["accepts"], 2, "{body}");
     assert_eq!(value["http"]["handled"], 2, "{body}");
@@ -790,11 +813,12 @@ async fn metrics_endpoint_requires_bearer_token_and_serves_json() {
 async fn metrics_endpoint_routing_methods_and_heads() {
     let live = Live::new();
     let config = metrics_config();
-    let (addr, stop, task) = start_endpoint(Arc::clone(&live), config, Some("tok")).await;
+    let (addr, stop, task) =
+        start_endpoint(Arc::clone(&live), config, Some("test-metrics-token-not-secret")).await;
 
     for request in [
             &b"GET /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"[..],
-            &b"GET /nope/ HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"[..],
+            &b"GET /nope/ HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n"[..],
         ] {
             let response = http_exchange(addr, request).await;
             assert!(response.starts_with("HTTP/1.1 404 Not Found"), "{response}");
@@ -802,7 +826,7 @@ async fn metrics_endpoint_routing_methods_and_heads() {
 
     let method = http_exchange(
             addr,
-            b"POST /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer tok\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+            b"POST /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
         )
         .await;
     let (head, _) = split_response(&method);
@@ -822,7 +846,7 @@ async fn metrics_endpoint_routing_methods_and_heads() {
 
     let get = http_exchange(
             addr,
-            b"GET /metrics?x=1 HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n",
+            b"GET /metrics?x=1 HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n",
         )
         .await;
     let (get_head, get_body) = split_response(&get);
@@ -832,7 +856,7 @@ async fn metrics_endpoint_routing_methods_and_heads() {
 
     let head_response = http_exchange(
             addr,
-            b"HEAD /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n",
+            b"HEAD /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n",
         )
         .await;
     let (head, body) = split_response(&head_response);
@@ -1348,7 +1372,8 @@ async fn metrics_endpoint_serves_prometheus_with_auth_and_content_type() {
     live.request();
     live.response(503);
     let config = metrics_config();
-    let (addr, stop, task) = start_endpoint(Arc::clone(&live), config, Some("prom-token")).await;
+    let (addr, stop, task) =
+        start_endpoint(Arc::clone(&live), config, Some("test-metrics-token-not-secret")).await;
 
     let unauthorized = http_exchange(
         addr,
@@ -1368,14 +1393,14 @@ async fn metrics_endpoint_serves_prometheus_with_auth_and_content_type() {
 
     let wrong = http_exchange(
             addr,
-            b"GET /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+            b"GET /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secreT\r\nConnection: close\r\n\r\n",
         )
         .await;
     assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
 
     let ok = http_exchange(
             addr,
-            b"GET /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer prom-token\r\nConnection: close\r\n\r\n",
+            b"GET /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n",
         )
         .await;
     let (head, body) = split_response(&ok);
@@ -1418,7 +1443,7 @@ async fn metrics_endpoint_serves_prometheus_with_auth_and_content_type() {
         );
     }
     assert!(
-        !body.contains("prom-token"),
+        !body.contains("test-metrics-token-not-secret"),
         "токен не должен попадать в ответ"
     );
     let get_length = header_value(head, "content-length")
@@ -1430,7 +1455,7 @@ async fn metrics_endpoint_serves_prometheus_with_auth_and_content_type() {
     // HEAD /metrics/prometheus: те же заголовки, пустое тело.
     let head_response = http_exchange(
             addr,
-            b"HEAD /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer prom-token\r\nConnection: close\r\n\r\n",
+            b"HEAD /metrics/prometheus HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n",
         )
         .await;
     let (head_only, head_body) = split_response(&head_response);
@@ -1451,7 +1476,7 @@ async fn metrics_endpoint_serves_prometheus_with_auth_and_content_type() {
     // JSON /metrics с тем же токеном не изменился.
     let json_response = http_exchange(
             addr,
-            b"GET /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer prom-token\r\nConnection: close\r\n\r\n",
+            b"GET /metrics HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer test-metrics-token-not-secret\r\nConnection: close\r\n\r\n",
         )
         .await;
     let (head_json, body_json) = split_response(&json_response);
