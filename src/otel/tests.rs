@@ -3,8 +3,9 @@ use hyper::HeaderMap;
 use super::config::{valid_attr_name, OtelGlobal, OtelLevel, TraceContextMode};
 use super::context::{create_context, RequestState};
 use super::sampling::sampled;
-use super::span::{OtelAttribute, OtelValue, SpanRecord};
+use super::span::{OtelAttribute, OtelValue, SpanMeta, SpanRecord};
 use crate::trace::parse_traceparent;
+use crate::vars::{HttpVars, Parts, Req};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut out = HeaderMap::new();
@@ -156,4 +157,40 @@ fn dynamic_otlp_encodes_resource_service_and_span_state() {
     assert!(text.contains("rojo=1"));
     assert!(text.contains("GET /"));
     assert!(super::otlp::encode_request(&global, &[]).is_empty());
+}
+
+#[test]
+fn http_target_exports_path_without_query_and_fragment() {
+    let mut state = RequestState::default();
+    state.decide(true);
+    state.set_context(create_context(&HeaderMap::new(), TraceContextMode::Ignore));
+
+    let http = HttpVars::default();
+    let mut req = Req::from_parts(Parts::default(), HeaderMap::new(), &http);
+    let meta = SpanMeta {
+        location_name: "root",
+        method: "GET",
+        target_path: "/search?code=secret#frag",
+        scheme: "https",
+        flavor: "1.1",
+        user_agent: None,
+        request_content_length: 0,
+        status: 200,
+        host_name: "example.test",
+        host_port: 443,
+        peer_addr: "127.0.0.1",
+        peer_port: 12345,
+        start_unix_nanos: 1,
+        end_unix_nanos: 2,
+    };
+    let span = super::span::build(&OtelGlobal::default(), &state, &mut req, &meta).unwrap();
+    let target = span.attributes.iter().find(|attribute| attribute.key == "http.target");
+    assert_eq!(
+        target.map(|attribute| &attribute.value),
+        Some(&OtelValue::Str("/search".to_string()))
+    );
+    let encoded = super::otlp::encode_request(&OtelGlobal::default(), &[span]);
+    let text = String::from_utf8_lossy(&encoded);
+    assert!(!text.contains("code=secret"));
+    assert!(!text.contains("#frag"));
 }
