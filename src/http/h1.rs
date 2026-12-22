@@ -27,7 +27,7 @@ pub async fn serve_connection<IO>(
     let header_limit = config.max_header_bytes as usize;
     let max_body = config.max_body_bytes;
     let max_response_body = config.max_response_body_bytes;
-    let read_timeout = config.read_timeout;
+    let read_timeout = config.body_timeout;
     let sites = sites.to_vec();
     let pace = Arc::new(Pace {
         epoch: AtomicU64::new(0),
@@ -36,7 +36,8 @@ pub async fn serve_connection<IO>(
     let requests = Arc::new(AtomicU32::new(0));
     let io = LimitedIo::new(
         socket,
-        config.read_timeout,
+        config.header_timeout,
+        config.body_timeout,
         config.write_timeout,
         header_limit,
         Arc::clone(&pace),
