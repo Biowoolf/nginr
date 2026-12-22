@@ -1741,6 +1741,18 @@ fn https_auth_and_missing_protocol_fail() {
 }
 
 #[test]
+fn auth_http_path_rejects_control_bytes() {
+    let tab = load_err(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http \"http://127.0.0.1:9/a\\tb\"; } }\n",
+    );
+    assert!(tab.contains("auth_http"), "{tab}");
+    let c0 = load_err(
+        "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http \"http://127.0.0.1:9/a\u{0b}b\"; } }\n",
+    );
+    assert!(c0.contains("auth_http"), "{c0}");
+}
+
+#[test]
 fn smtp_server_name_greeting_matches_nginx() {
     assert_eq!(super::smtp_greeting(None), "220 nginr\r\n");
     assert_eq!(

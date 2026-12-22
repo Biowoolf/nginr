@@ -735,10 +735,7 @@ pub(super) fn parse_auth_http(args: &[String], placed: &Placed) -> Result<MailAu
         .split_once('/')
         .ok_or_else(|| placed.invalid("auth_http: путь"))?;
     let path = format!("/{path}");
-    if path
-        .bytes()
-        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0 || byte == b' ')
-    {
+    if path.bytes().any(|byte| byte < 0x20 || byte == 0x7f || byte == b' ') {
         return Err(placed.invalid("auth_http: путь"));
     }
     let (ip, name, port, host) = parse_auth_host(host_port, placed)?;
