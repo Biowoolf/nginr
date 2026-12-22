@@ -169,6 +169,39 @@ fn error_log_writes_level_filtered_nginx_lines_to_file() {
 }
 
 #[test]
+fn error_log_and_syslog_escape_cr_and_lf_in_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("error.log");
+    let file = LogFile::open(&path).unwrap();
+    let log = ErrorLog::single(ErrorLogTarget::File(file), LogLevel::Info);
+    log.write(LogLevel::Error, "first\rsecond\nthird");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text:?}");
+    assert!(text.contains("first\\rsecond\\nthird"), "{text:?}");
+
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sink = Arc::new(SyslogSink::new(
+        SyslogServer::parse(&format!("127.0.0.1:{port}")).unwrap(),
+        23,
+        6,
+        "nginx".to_string(),
+        true,
+    ));
+    ErrorLog::single(ErrorLogTarget::Syslog(sink.clone()), LogLevel::Error)
+        .write(LogLevel::Error, "alert\r\nforged");
+    let datagram = recv_syslog(&listener);
+    assert!(
+        !datagram.contains('\r') && !datagram.contains('\n'),
+        "{datagram:?}"
+    );
+    assert!(datagram.ends_with("alert\\r\\nforged"), "{datagram:?}");
+
+    let direct = sink.render(time::OffsetDateTime::UNIX_EPOCH, "a\nb\rc");
+    assert!(direct.ends_with("a\\nb\\rc"), "{direct:?}");
+}
+
+#[test]
 fn error_log_layer_mirrors_tracing_and_skips_access_target() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("error.log");
