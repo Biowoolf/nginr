@@ -1768,6 +1768,10 @@ pub(super) fn parse_cache_stale(
     Ok(())
 }
 
+fn contains_space_or_control(value: &str) -> bool {
+    value.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
+}
+
 pub(super) fn parse_mirror(
     args: &[String],
     placed: &Placed,
@@ -1785,6 +1789,7 @@ pub(super) fn parse_mirror(
     if !path.starts_with('/')
         || path.contains('\\')
         || path.bytes().any(|byte| byte == 0)
+        || contains_space_or_control(path)
         || path.split('/').any(|part| part == "..")
     {
         return Err(placed.invalid("mirror: URI или off"));
@@ -2963,7 +2968,11 @@ pub(super) fn parse_proxy_pass(
         None => (rest, None),
     };
     if let Some(uri) = &uri {
-        if uri.contains('?') || uri.contains('\\') || uri.bytes().any(|byte| byte == 0) {
+        if uri.contains('?')
+            || uri.contains('\\')
+            || uri.bytes().any(|byte| byte == 0)
+            || contains_space_or_control(uri)
+        {
             return Err(placed.invalid("proxy_pass: путь"));
         }
         if uri.split('/').any(|part| part == "..") {
