@@ -184,7 +184,10 @@ fn http_target_exports_path_without_query_and_fragment() {
         end_unix_nanos: 2,
     };
     let span = super::span::build(&OtelGlobal::default(), &state, &mut req, &meta).unwrap();
-    let target = span.attributes.iter().find(|attribute| attribute.key == "http.target");
+    let target = span
+        .attributes
+        .iter()
+        .find(|attribute| attribute.key == "http.target");
     assert_eq!(
         target.map(|attribute| &attribute.value),
         Some(&OtelValue::Str("/search".to_string()))

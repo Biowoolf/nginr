@@ -196,7 +196,11 @@ pub fn build(
 
     let mut attributes = Vec::with_capacity(24);
     push_string(&mut attributes, "http.method", meta.method);
-    push_string(&mut attributes, "http.target", target_path_only(meta.target_path));
+    push_string(
+        &mut attributes,
+        "http.target",
+        target_path_only(meta.target_path),
+    );
     if !meta.location_name.is_empty() {
         push_string(&mut attributes, "http.route", meta.location_name);
     }
