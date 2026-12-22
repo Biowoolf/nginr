@@ -327,7 +327,7 @@ async fn tail_off_is_head_only_but_keeps_context_ids() {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].spans.len(), 2);
 
-    // sampled=1 удалённого родителя включает запись даже при local=false.
+    // sampled=1 удалённого родителя не включает запись: решение только локальное.
     let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
     let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
     let (root, captured) = build_test_root_tail(
@@ -339,9 +339,14 @@ async fn tail_off_is_head_only_but_keeps_context_ids() {
         8,
         TraceTail::Off,
     );
-    assert!(root.is_recording());
+    let context = root.context();
+    assert_eq!(context.trace_id, trace_id);
+    assert_eq!(context.parent_span_id, Some(remote_span));
+    assert!(!context.sampled);
+    assert_eq!(context.flags, 0);
+    assert!(!root.is_recording());
     root.finish();
-    assert_eq!(exported(&captured).len(), 1);
+    assert!(exported(&captured).is_empty());
 
     // Дефолтный tail=errors по-прежнему сохраняет не-sampled ошибки.
     let (mut root, captured) =
@@ -352,11 +357,42 @@ async fn tail_off_is_head_only_but_keeps_context_ids() {
     assert_eq!(exported(&captured).len(), 1);
 }
 
+#[test]
+fn inbound_sampled_flag_does_not_bypass_local_sample_rate() {
+    let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
+    let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
+    for (percent, roll, sampled) in [(0u8, 0u64, false), (1, 1, false), (1, 0, true)] {
+        let raw_percent = percent.to_string();
+        let cfg = trace_config_from_env(&[("NGINR_TRACE_SAMPLE_PERCENT", raw_percent.as_str())])
+            .unwrap();
+        assert_eq!(cfg.sample_percent, percent);
+        let local = head_sampled(cfg.sample_percent, roll);
+        assert_eq!(local, sampled, "percent={percent} roll={roll}");
+        let (root, captured) = build_test_root_tail(
+            "http.request",
+            14,
+            Some(remote.clone()),
+            local,
+            1_000,
+            8,
+            TraceTail::Off,
+        );
+        let context = root.context();
+        assert_eq!(context.trace_id, trace_id);
+        assert_eq!(context.parent_span_id, Some(remote_span));
+        assert_eq!(context.sampled, sampled);
+        assert_eq!(context.flags, u8::from(sampled));
+        assert_eq!(root.is_recording(), sampled);
+        root.finish();
+        assert_eq!(exported(&captured).len(), if sampled { 1 } else { 0 });
+    }
+}
+
 #[tokio::test]
 async fn roundtrip_and_parent_child_contexts() {
     let (trace_id, remote_span, flags) = parse_traceparent(TRACEPARENT).unwrap();
     let remote = TraceContext::from_remote(trace_id, remote_span, flags).unwrap();
-    let (mut root, captured) = build_test_root("http.request", 7, Some(remote), false, 1_000, 8);
+    let (mut root, captured) = build_test_root("http.request", 7, Some(remote), true, 1_000, 8);
     let root_ctx = root.context();
     assert_eq!(root_ctx.trace_id, trace_id);
     assert_ne!(root_ctx.span_id, remote_span);

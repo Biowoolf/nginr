@@ -8,8 +8,8 @@
 //! который копит завершённые дочерние спаны в памяти; на завершении root
 //! решается, экспортировать ли трейс:
 //!
-//! * head-sampled (случайный бросок `NGINR_TRACE_SAMPLE_PERCENT` или
-//!   `sampled=1` входящего `traceparent`);
+//! * head-sampled (случайный бросок `NGINR_TRACE_SAMPLE_PERCENT`; входящий
+//!   `sampled=1` не учитывается);
 //! * `outcome` не `complete` (`error`, `aborted`, `timeout`, ...);
 //! * `duration_ms >= NGINR_TRACE_SLOW_MS` (по умолчанию 1000).
 //!

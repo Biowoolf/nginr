@@ -618,7 +618,7 @@ pub(crate) type Capture = Arc<Mutex<Vec<TraceBatch>>>;
 
 /// Тестовый root в обход глобального `enabled()`/окружения: пишет пачки в
 /// локальный capture-буфер. `local_head_sampled` — локальное head-решение
-/// (как бросок процента); `sampled=1` родителя всё равно включает экспорт.
+/// (как бросок процента); входящий `sampled=1` родителя не учитывается.
 #[cfg(test)]
 pub(crate) fn build_test_root(
     name: &'static str,
