@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -45,23 +46,40 @@ def _gpg(gpg_home: Path, args: list[str]) -> None:
     command = ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback"]
     passphrase_file = os.environ.get("NGINR_GPG_PASSPHRASE_FILE", "")
     passphrase = os.environ.get("NGINR_GPG_PASSPHRASE", "")
-    written: Path | None = None
-    if passphrase_file:
-        command.extend(["--passphrase-file", passphrase_file])
-    elif passphrase:
-        written = gpg_home / ".nginr-passphrase"
-        written.write_text(passphrase, encoding="utf-8")
-        written.chmod(0o600)
-        command.extend(["--passphrase-file", str(written)])
-    completed = subprocess.run(
-        [*command, *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if written is not None:
-        written.unlink(missing_ok=True)
+    passphrase_path: Path | None = None
+    passphrase_fd: int | None = None
+    try:
+        if passphrase_file:
+            command.extend(["--passphrase-file", passphrase_file])
+        elif passphrase:
+            passphrase_fd, name = tempfile.mkstemp(
+                prefix=".nginr-passphrase-",
+                dir=gpg_home,
+            )
+            passphrase_path = Path(name)
+            os.fchmod(passphrase_fd, 0o600)
+            data = passphrase.encode("utf-8")
+            offset = 0
+            while offset < len(data):
+                offset += os.write(passphrase_fd, data[offset:])
+            os.lseek(passphrase_fd, 0, os.SEEK_SET)
+            command.extend(["--passphrase-fd", str(passphrase_fd)])
+        try:
+            completed = subprocess.run(
+                [*command, *args],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+                pass_fds=(passphrase_fd,) if passphrase_fd is not None else (),
+            )
+        except OSError as exc:
+            raise SignRepoError(f"gpg failed: {exc}") from exc
+    finally:
+        if passphrase_path is not None:
+            passphrase_path.unlink(missing_ok=True)
+        if passphrase_fd is not None:
+            os.close(passphrase_fd)
     if completed.returncode != 0:
         detail = completed.stderr.strip() or "gpg failed"
         raise SignRepoError(detail)

@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +125,101 @@ class AptRepoTests(unittest.TestCase):
 
 
 class SignRepoTests(unittest.TestCase):
+    PASSPHRASE = "test-passphrase-not-a-secret"
+
+    def _mock_run_success(self, observed: dict[str, object]):
+        def run(command, **kwargs):
+            self.assertIn("--passphrase-fd", command)
+            fd = int(command[command.index("--passphrase-fd") + 1])
+            self.assertIn(fd, kwargs["pass_fds"])
+            os.lseek(fd, 0, os.SEEK_SET)
+            observed["passphrase"] = os.read(fd, 4096).decode("utf-8")
+            observed["entries"] = sorted(os.listdir(observed["gpg_home"]))
+            for entry in observed["entries"]:
+                if entry != ".nginr-passphrase":
+                    path = Path(observed["gpg_home"]) / entry
+                    observed["mode"] = path.stat().st_mode & 0o777
+                    observed["name"] = entry
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        return run
+
+    def test_passphrase_file_is_private_unique_and_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gpg_home = Path(tmp) / "gnupg"
+            gpg_home.mkdir()
+            victim = Path(tmp) / "victim"
+            victim.write_text("untouched", encoding="utf-8")
+            (gpg_home / ".nginr-passphrase").symlink_to(victim)
+            observed: dict[str, object] = {"gpg_home": str(gpg_home)}
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "NGINR_GPG_PASSPHRASE": self.PASSPHRASE,
+                    "NGINR_GPG_PASSPHRASE_FILE": "",
+                },
+            ), mock.patch.object(
+                sign_repo.subprocess,
+                "run",
+                side_effect=self._mock_run_success(observed),
+            ):
+                sign_repo._gpg(gpg_home, ["--version"])
+            self.assertEqual(observed["passphrase"], self.PASSPHRASE)
+            self.assertEqual(observed["mode"], 0o600)
+            self.assertNotEqual(observed["name"], ".nginr-passphrase")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(sorted(os.listdir(gpg_home)), [".nginr-passphrase"])
+
+    def test_temp_passphrase_file_removed_on_gpg_missing_or_failure(self) -> None:
+        for side_effect, returncode in ((FileNotFoundError("gpg"), None), (None, 1)):
+            with self.subTest(returncode=returncode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    gpg_home = Path(tmp)
+                    run_args: dict[str, object] = {}
+                    if side_effect is not None:
+                        run_args["side_effect"] = side_effect
+                    else:
+                        run_args["return_value"] = subprocess.CompletedProcess(
+                            [], returncode, "", "gpg failed"
+                        )
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "NGINR_GPG_PASSPHRASE": self.PASSPHRASE,
+                            "NGINR_GPG_PASSPHRASE_FILE": "",
+                        },
+                    ), mock.patch.object(
+                        sign_repo.subprocess, "run", **run_args
+                    ):
+                        with self.assertRaises(sign_repo.SignRepoError):
+                            sign_repo._gpg(gpg_home, ["--version"])
+                    self.assertEqual(os.listdir(gpg_home), [])
+
+    def test_passphrase_file_from_environment_still_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gpg_home = Path(tmp) / "gnupg"
+            gpg_home.mkdir()
+            pass_file = Path(tmp) / "passphrase"
+            pass_file.write_text(self.PASSPHRASE, encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "NGINR_GPG_PASSPHRASE": "",
+                    "NGINR_GPG_PASSPHRASE_FILE": str(pass_file),
+                },
+            ), mock.patch.object(
+                sign_repo.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ) as run:
+                sign_repo._gpg(gpg_home, ["--version"])
+            command = run.call_args.args[0]
+            self.assertIn("--passphrase-file", command)
+            self.assertEqual(
+                command[command.index("--passphrase-file") + 1], str(pass_file)
+            )
+            self.assertEqual(os.listdir(gpg_home), [])
+
     def test_refuses_gpg_home_inside_repository(self) -> None:
         result = subprocess.run(
             [
