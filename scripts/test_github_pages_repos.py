@@ -77,6 +77,22 @@ class GithubPagesRepoTests(unittest.TestCase):
                 )
             self.assertIn("outside this repository", str(raised.exception))
 
+    def test_refuses_gpg_home_inside_repository_without_require_sign(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets" / "v0.1.0"
+            assets.mkdir(parents=True)
+            repo_tools.write_minimal_deb(assets / "nginr_0.1.0-1_amd64.deb")
+            with self.assertRaises(pages.PagesRepoError) as raised:
+                pages.build_pages_repos(
+                    root / "assets",
+                    root / "pages",
+                    "0.1.0",
+                    gpg_home=ROOT / "scripts",
+                    key_id="0123456789ABCDEF",
+                )
+            self.assertIn("outside this repository", str(raised.exception))
+
 
 class GithubWorkflowSecretTests(unittest.TestCase):
     def test_release_workflow_names_secrets_and_does_not_embed_keys(self) -> None:

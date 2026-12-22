@@ -153,13 +153,12 @@ def build_pages_repos(
         kind = "deb" if package.suffix == ".deb" else "rpm"
         grouped[suite][kind].append(package)
 
-    if require_sign:
-        if gpg_home is None or not key_id:
-            raise PagesRepoError("signing requires --gpg-home and --key-id")
-        if _inside_repo(gpg_home):
-            raise PagesRepoError("GPG home must live outside this repository")
+    if require_sign and (gpg_home is None or not key_id):
+        raise PagesRepoError("signing requires --gpg-home and --key-id")
     if key_id:
         _validate_key_id(key_id)
+    if gpg_home is not None and key_id and _inside_repo(gpg_home):
+        raise PagesRepoError("GPG home must live outside this repository")
 
     output.mkdir(parents=True, exist_ok=True)
     built = False
