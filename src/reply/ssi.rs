@@ -1583,21 +1583,21 @@ async fn ssi_include(
     let Some(jail) = edit.jail.as_ref() else {
         return SsiInclude::Miss { stub, set };
     };
-    let path = if virtual_path {
+    let file = if virtual_path {
         if !spec.starts_with('/') {
             return SsiInclude::Miss { stub, set };
         }
         match locate_uri(jail, &spec).await {
-            Some(path) => path,
+            Some(file) => file,
             None => return SsiInclude::Miss { stub, set },
         }
     } else {
         match locate_ssi_file(jail, &edit.doc_uri, &spec).await {
-            Some(path) => path,
+            Some(file) => file,
             None => return SsiInclude::Miss { stub, set },
         }
     };
-    match read_capped(&path, max_body).await {
+    match read_capped(file, max_body).await {
         Some(bytes) => {
             if set.is_some() && bytes.len() > MAX_INCLUDE_SET_BYTES {
                 SsiInclude::Miss { stub: None, set }

@@ -47,6 +47,9 @@ gif = { version = "0.14.2", default-features = false, features = ["std", "color_
 image-webp = "0.2.5"
 crc32fast = "1.5.6"
 
+[target.'cfg(windows)'.dependencies]
+same-file = "1.0.6"
+
 [lints.rust]
 unsafe_code = "forbid"
 
