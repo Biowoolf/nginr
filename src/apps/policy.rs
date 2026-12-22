@@ -1,21 +1,25 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use hyper::header::{self, HeaderMap};
 
+use crate::client_body::StoredBody;
 use crate::vars;
 
 use super::fastcgi::build_fastcgi;
 use super::scgi::build_scgi;
-use super::transport::Outgoing;
+use super::transport::{Outgoing, SpoolBody};
 use super::uwsgi::build_uwsgi;
 use super::{App, Kind};
 
 pub(super) fn build_outgoing(
     app: &App,
     req: &mut vars::Req<'_>,
-    body: &Bytes,
+    body: &StoredBody,
     headers: &HeaderMap,
 ) -> Result<Outgoing, ()> {
-    build_outgoing_with_length(app, req, body, headers, Some(body.len() as u64))
+    let len = body.body_len();
+    build_outgoing_with_length(app, req, body, headers, Some(len))
 }
 
 /// Prelude for `*_request_buffering off`. `content_length` is the declared
@@ -24,7 +28,7 @@ pub(super) fn build_outgoing(
 pub(super) fn build_outgoing_with_length(
     app: &App,
     req: &mut vars::Req<'_>,
-    body: &Bytes,
+    body: &StoredBody,
     headers: &HeaderMap,
     content_length: Option<u64>,
 ) -> Result<Outgoing, ()> {
@@ -34,18 +38,30 @@ pub(super) fn build_outgoing_with_length(
         return Ok(Outgoing {
             prelude,
             body: Bytes::new(),
+            spool: None,
             epilogue: Vec::new(),
             memcached_key: Some(key),
         });
     }
     req.set_fastcgi(app.fastcgi_policy());
     let pairs = merged_params(app, req, content_length, headers)?;
-    match app.kind {
-        Kind::Fastcgi => build_fastcgi(&pairs, body, app.keep_conn),
-        Kind::Scgi => build_scgi(&pairs, body),
-        Kind::Uwsgi => build_uwsgi(&pairs, body, app.modifier1, app.modifier2),
-        Kind::Memcached => Err(()),
+    let bytes: &[u8] = match body {
+        StoredBody::Memory(bytes) => &bytes[..],
+        StoredBody::Temp { .. } => &[],
+    };
+    let mut outgoing = match app.kind {
+        Kind::Fastcgi => build_fastcgi(&pairs, bytes, app.keep_conn)?,
+        Kind::Scgi => build_scgi(&pairs, bytes)?,
+        Kind::Uwsgi => build_uwsgi(&pairs, bytes, app.modifier1, app.modifier2)?,
+        Kind::Memcached => return Err(()),
+    };
+    if let StoredBody::Temp { file, len } = body {
+        outgoing.spool = Some(SpoolBody {
+            file: Arc::clone(file),
+            len: *len,
+        });
     }
+    Ok(outgoing)
 }
 
 fn memcached_key(app: &App, req: &mut vars::Req<'_>) -> Result<String, ()> {

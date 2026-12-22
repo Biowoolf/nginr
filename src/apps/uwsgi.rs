@@ -28,6 +28,7 @@ pub(super) fn build_uwsgi(
     Ok(Outgoing {
         prelude,
         body: Bytes::copy_from_slice(body),
+        spool: None,
         epilogue: Vec::new(),
         memcached_key: None,
     })

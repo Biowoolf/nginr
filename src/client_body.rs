@@ -87,6 +87,13 @@ pub(crate) enum StoredBody {
 }
 
 impl StoredBody {
+    pub(crate) fn body_len(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            Self::Temp { len, .. } => *len,
+        }
+    }
+
     /// Превратить сохранённое тело в единый `Bytes`. Temp-файл читается
     /// целиком и удаляется после возврата (если на него больше никто не
     /// ссылается).
@@ -300,18 +307,6 @@ pub(crate) async fn buffer_request(
         Ok(result) => result,
         Err(_) => Err(BodyError::Timeout),
     }
-}
-
-/// Прочитать тело целиком и вернуть его в памяти (`Bytes`). Временный файл
-/// используется только если тело больше `client_body_buffer_size`.
-pub(crate) async fn collect(
-    incoming: Incoming,
-    max: u64,
-    cfg: &ClientBody,
-    timeout: Duration,
-) -> Result<Bytes, BodyError> {
-    let (stored, _) = buffer_request(incoming, max, cfg, timeout).await?;
-    stored.into_bytes().await.map_err(|_| BodyError::Storage)
 }
 
 /// Дочитать и отбросить тело клиента, не удерживая его в памяти и не создавая
