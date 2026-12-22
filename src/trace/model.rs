@@ -335,7 +335,7 @@ impl fmt::Debug for Emit {
 /// если трейс был выбран к экспорту, иначе молча отбрасываются.
 #[derive(Debug)]
 struct Recorder {
-    /// Решение head-сэмплирования с учётом `sampled=1` входящего родителя.
+    /// Решение head-сэмплирования по локальной конфигурации.
     head_sampled: bool,
     slow_ms: u64,
     /// Сколько дочерних спанов можно сохранить (root занимает один слот).
@@ -626,11 +626,11 @@ pub fn start_root(name: &'static str, request_id: u64) -> Span {
 
 /// Начать корневой спан. Если `parent` валиден (обычно результат
 /// `TraceContext::from_remote`), `trace_id` и `parent_span_id` берутся из него,
-/// `sampled` наследуется (`sampled=1` родителя включает экспорт), а `span_id`
-/// всегда новый. Иначе создаётся новый `trace_id`. `tracestate`/`baggage`
-/// родителя (если есть) наследуются. При `NGINR_TRACE_TAIL=off` и
-/// не-выбранном head-сэмплировании root не получает recorder (ID и контекст
-/// остаются валидными, дочерние спаны — no-op).
+/// а `span_id` всегда новый. `sampled` определяется только локальной
+/// head-выборкой; входящий `sampled=1` не учитывается. Иначе создаётся новый
+/// `trace_id`. `tracestate`/`baggage` родителя (если есть) наследуются. При
+/// `NGINR_TRACE_TAIL=off` и не-выбранном head-сэмплировании root не получает
+/// recorder (ID и контекст остаются валидными, дочерние спаны — no-op).
 pub fn start_root_with_parent(
     name: &'static str,
     request_id: u64,
@@ -651,8 +651,9 @@ pub(crate) fn remote_from_parent(parent: &Option<TraceContext>) -> RemoteState {
 
 /// Начать корневой спан с явным входящим W3C-состоянием (`tracestate` и
 /// `baggage`), уже провалидированным [`RemoteState::new`]. `parent` отвечает за
-/// `trace_id`/`parent_span_id`/`sampled`; состояние сохраняется в контексте
-/// root и наследуется всеми дочерними спанами для исходящей передачи.
+/// `trace_id`/`parent_span_id`; `sampled` вычисляется локально. Состояние
+/// сохраняется в контексте root и наследуется всеми дочерними спанами для
+/// исходящей передачи.
 pub fn start_root_with_remote(
     name: &'static str,
     request_id: u64,
@@ -701,16 +702,11 @@ pub(super) fn root_span(
     let started = Instant::now();
     let start_unix_nanos = now_unix_nanos();
     let parent = parent.filter(TraceContext::is_valid);
-    let (trace_id, parent_span_id, parent_flags, parent_sampled) = match &parent {
-        Some(parent) => (
-            parent.trace_id,
-            Some(parent.span_id),
-            parent.flags & !0x01,
-            parent.flags & 0x01 != 0,
-        ),
-        None => (random_bytes::<16>(), None, 0, false),
+    let (trace_id, parent_span_id, parent_flags) = match &parent {
+        Some(parent) => (parent.trace_id, Some(parent.span_id), parent.flags & !0x01),
+        None => (random_bytes::<16>(), None, 0),
     };
-    let sampled = local_head_sampled || parent_sampled;
+    let sampled = local_head_sampled;
     let flags = parent_flags | u8::from(sampled);
     let span_id = random_bytes::<8>();
     // `NGINR_TRACE_TAIL=off`: не выбранный head-сэмплированием root не
