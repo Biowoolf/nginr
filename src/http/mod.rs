@@ -2834,6 +2834,7 @@ mod tests {
             },
             Duration::from_secs(60),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             8192,
             limited_io_pace(),
             false,
@@ -2918,6 +2919,7 @@ mod tests {
             },
             Duration::from_secs(60),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             8192,
             limited_io_pace(),
             false,
@@ -2987,6 +2989,7 @@ mod tests {
         let mut io = LimitedIo::new(
             PendingIo { vectored_calls: 0 },
             Duration::from_secs(60),
+            Duration::from_secs(60),
             Duration::from_millis(20),
             8192,
             limited_io_pace(),
@@ -3050,6 +3053,7 @@ mod tests {
 
         let mut io = LimitedIo::new(
             ScriptedIo { first: true },
+            Duration::from_secs(60),
             Duration::from_secs(60),
             Duration::from_millis(100),
             8192,

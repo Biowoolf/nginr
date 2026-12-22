@@ -52,7 +52,8 @@ pub struct Config {
     /// (gunzip, sub_filter, XSLT, image_filter). Не зависит от отключения
     /// лимита входного тела через `client_max_body_size 0`.
     pub max_response_body_bytes: u64,
-    pub read_timeout: Duration,
+    pub header_timeout: Duration,
+    pub body_timeout: Duration,
     pub write_timeout: Duration,
     pub shutdown_timeout: Duration,
     pub sites: Vec<Site>,

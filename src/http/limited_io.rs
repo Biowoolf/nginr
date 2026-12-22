@@ -2,7 +2,8 @@ use super::*;
 
 pub(super) struct LimitedIo<S> {
     pub(super) inner: S,
-    pub(super) read_timeout: Duration,
+    pub(super) header_timeout: Duration,
+    pub(super) body_timeout: Duration,
     pub(super) write_timeout: Duration,
     pub(super) header_limit: usize,
     pub(super) headers_seen: usize,
@@ -22,7 +23,8 @@ pub(super) struct LimitedIo<S> {
 impl<S> LimitedIo<S> {
     pub(super) fn new(
         inner: S,
-        read_timeout: Duration,
+        header_timeout: Duration,
+        body_timeout: Duration,
         write_timeout: Duration,
         header_limit: usize,
         pace: Arc<Pace>,
@@ -30,7 +32,8 @@ impl<S> LimitedIo<S> {
     ) -> Self {
         Self {
             inner,
-            read_timeout,
+            header_timeout,
+            body_timeout,
             write_timeout,
             header_limit,
             headers_seen: 0,
@@ -66,8 +69,10 @@ impl<S> LimitedIo<S> {
             let pause = if self.idle_phase {
                 let ms = self.pace.idle_ms.load(Ordering::Relaxed);
                 Duration::from_millis(ms.max(1))
+            } else if self.headers_done {
+                self.body_timeout
             } else {
-                self.read_timeout
+                self.header_timeout
             };
             self.read_deadline = Some(tokio::time::Instant::now() + pause);
         }
