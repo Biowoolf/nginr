@@ -181,7 +181,10 @@ load_keys() {
     fi
     rm -f "$keydir/gpg-import.err"
     printf 'nginr-passphrase-probe\n' > "$keydir/passphrase-probe"
-    if ! unlock_imported_key "$keydir" "$gnupg"; then
+    # Retry the same passphrase once before the CR fallback.
+    # A single failed probe must not skip the original passphrase.
+    if ! unlock_imported_key "$keydir" "$gnupg" &&
+        ! unlock_imported_key "$keydir" "$gnupg"; then
         # A Windows CRLF passphrase file can make GnuPG keep the CR as part
         # of the secret. GitLab Masked variables cannot store that CR.
         cat "$keydir/gpg-passphrase" > "$keydir/gpg-passphrase.cr"
