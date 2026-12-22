@@ -38,6 +38,8 @@ def _validate_key_id(key_id: str) -> str:
 
 
 def _gpg(gpg_home: Path, args: list[str]) -> None:
+    if _inside_repo(gpg_home):
+        raise SignRepoError("GPG home must live outside this repository")
     env = os.environ.copy()
     env["GNUPGHOME"] = str(gpg_home)
     command = ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback"]
@@ -67,6 +69,8 @@ def _gpg(gpg_home: Path, args: list[str]) -> None:
 
 def sign_apt_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
     key_id = _validate_key_id(key_id)
+    if _inside_repo(gpg_home):
+        raise SignRepoError("GPG home must live outside this repository")
     release = repo / "Release"
     if not release.is_file():
         raise SignRepoError(f"missing {release}")
@@ -103,6 +107,8 @@ def sign_apt_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
 
 def sign_rpm_repo(repo: Path, gpg_home: Path, key_id: str) -> None:
     key_id = _validate_key_id(key_id)
+    if _inside_repo(gpg_home):
+        raise SignRepoError("GPG home must live outside this repository")
     repomd = repo / "repodata" / "repomd.xml"
     if not repomd.is_file():
         raise SignRepoError(f"missing {repomd}")

@@ -143,6 +143,37 @@ class SignRepoTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("outside this repository", result.stderr)
 
+    def test_apt_signer_refuses_gpg_home_inside_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "apt"
+            repo.mkdir()
+            (repo / "Release").write_text("Suite: stable\n", encoding="utf-8")
+            with self.assertRaises(sign_repo.SignRepoError) as raised:
+                sign_repo.sign_apt_repo(
+                    repo, ROOT / "scripts", "0123456789ABCDEF"
+                )
+            self.assertIn("outside this repository", str(raised.exception))
+            self.assertFalse((repo / "InRelease").exists())
+
+    def test_rpm_signer_refuses_gpg_home_inside_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "rpm"
+            (repo / "repodata").mkdir(parents=True)
+            (repo / "repodata" / "repomd.xml").write_text(
+                "<repomd/>", encoding="utf-8"
+            )
+            with self.assertRaises(sign_repo.SignRepoError) as raised:
+                sign_repo.sign_rpm_repo(
+                    repo, ROOT / "scripts", "0123456789ABCDEF"
+                )
+            self.assertIn("outside this repository", str(raised.exception))
+            self.assertFalse((repo / "repodata" / "repomd.xml.asc").exists())
+
+    def test_gpg_helper_refuses_gpg_home_inside_repository(self) -> None:
+        with self.assertRaises(sign_repo.SignRepoError) as raised:
+            sign_repo._gpg(ROOT / "scripts", ["--version"])
+        self.assertIn("outside this repository", str(raised.exception))
+
     def test_refuses_missing_key_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = os.environ.copy()
