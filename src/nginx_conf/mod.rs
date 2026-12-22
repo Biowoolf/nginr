@@ -548,11 +548,12 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         (Some(small), None) => small,
         (None, None) => 8 * 1024,
     };
-    let read_timeout = match (limits.header_timeout, limits.body_timeout) {
-        (Some(header), Some(body)) => header.min(body),
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => Duration::from_secs(60),
-    };
+    let header_timeout = limits
+        .header_timeout
+        .unwrap_or_else(|| Duration::from_secs(60));
+    let body_timeout = limits
+        .body_timeout
+        .unwrap_or_else(|| Duration::from_secs(60));
     let mut warnings: Vec<String> = limits
         .hints
         .iter()
@@ -583,7 +584,8 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         // для запроса оставались корректными без особого случая.
         max_body_bytes,
         max_response_body_bytes,
-        read_timeout: check_duration("таймаут чтения", read_timeout)?,
+        header_timeout: check_duration("client_header_timeout", header_timeout)?,
+        body_timeout: check_duration("client_body_timeout", body_timeout)?,
         write_timeout: check_duration(
             "send_timeout",
             limits
@@ -12562,6 +12564,32 @@ mod tests {
         assert!(lower.contains("x-volatile: next"), "{response}");
         shutdown.cancel();
         serve.await.unwrap();
+    }
+
+    fn timeout_config(extra: &str) -> Config {
+        text_config(&format!(
+            "events {{ worker_connections 16; }} http {{ {extra} server {{ listen 127.0.0.1:0; root t; }} }}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn client_header_and_body_timeouts_stay_independent() {
+        let defaults = timeout_config("");
+        assert_eq!(defaults.header_timeout, Duration::from_secs(60));
+        assert_eq!(defaults.body_timeout, Duration::from_secs(60));
+
+        let body = timeout_config("client_body_timeout 120s;");
+        assert_eq!(body.header_timeout, Duration::from_secs(60));
+        assert_eq!(body.body_timeout, Duration::from_secs(120));
+
+        let header = timeout_config("client_header_timeout 90s;");
+        assert_eq!(header.header_timeout, Duration::from_secs(90));
+        assert_eq!(header.body_timeout, Duration::from_secs(60));
+
+        let both = timeout_config("client_header_timeout 30s; client_body_timeout 45s;");
+        assert_eq!(both.header_timeout, Duration::from_secs(30));
+        assert_eq!(both.body_timeout, Duration::from_secs(45));
     }
 
     #[test]

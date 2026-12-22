@@ -32,7 +32,7 @@ pub async fn serve_h2<IO>(
     let max_body = config.max_body_bytes;
     let max_response_body = config.max_response_body_bytes;
     let header_limit = config.max_header_bytes as usize;
-    let read_timeout = config.read_timeout;
+    let read_timeout = config.body_timeout;
     let max_field = http2.max_field_size;
     let chunk = http2.chunk_size;
     let max_requests = http2.max_requests;
@@ -46,6 +46,7 @@ pub async fn serve_h2<IO>(
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let io = LimitedIo::new(
         socket,
+        http2.recv_timeout,
         http2.recv_timeout,
         config.write_timeout,
         config.max_header_bytes as usize,

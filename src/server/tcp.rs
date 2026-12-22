@@ -49,7 +49,7 @@ pub(super) async fn drive(
     let mut prefix = Vec::new();
     let mut proxy = None;
     if proxy_protocol {
-        match crate::server::proxy_protocol::read_header(&mut socket, config.read_timeout).await {
+        match crate::server::proxy_protocol::read_header(&mut socket, config.header_timeout).await {
             Ok((info, rest)) => {
                 proxy = Some(info);
                 prefix = rest;
@@ -74,7 +74,7 @@ pub(super) async fn drive(
                 handshake.set_str("network", "tcp");
                 handshake.set_bool("mtls", mtls);
             }
-            match accept_tls(&setup, stream, config.read_timeout).await {
+            match accept_tls(&setup, stream, config.header_timeout).await {
                 Ok(stream) => {
                     if handshake.is_recording() {
                         let connection = stream.get_ref().1;

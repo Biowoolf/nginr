@@ -479,7 +479,7 @@ pub(super) async fn answer_h3_inner(
                             max_body: config.max_body_bytes,
                             max_response_body: config.max_response_body_bytes,
                             max_header: config.max_header_bytes as usize,
-                            read_timeout: config.read_timeout,
+                            read_timeout: config.body_timeout,
                             https: true,
                             http_vars: &config.http_vars,
                             files_only: true,
@@ -493,7 +493,7 @@ pub(super) async fn answer_h3_inner(
         }
     };
     if drain_body {
-        if let Err(fail) = body.drain(config.max_body_bytes, config.read_timeout).await {
+        if let Err(fail) = body.drain(config.max_body_bytes, config.body_timeout).await {
             routed = Routed {
                 response: text_response(fail.status()),
                 reply: routed.reply,
