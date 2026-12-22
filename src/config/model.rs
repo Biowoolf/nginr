@@ -325,6 +325,32 @@ pub struct ClientBody {
     pub temp_levels: Vec<usize>,
 }
 
+fn unique_client_temp_path() -> PathBuf {
+    use ring::rand::SecureRandom as _;
+    use std::fmt::Write as _;
+    let mut raw = [0u8; 16];
+    let suffix = match ring::rand::SystemRandom::new().fill(&mut raw) {
+        Ok(()) => {
+            let mut out = String::with_capacity(32);
+            for byte in raw {
+                let _ = write!(&mut out, "{byte:02x}");
+            }
+            out
+        }
+        Err(_) => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0);
+            format!("{}-{nanos:x}-{counter:x}", std::process::id())
+        }
+    };
+    std::env::temp_dir().join(format!("nginr-client-temp-{suffix}"))
+}
+
 impl Default for ClientBody {
     fn default() -> Self {
         Self {
@@ -334,7 +360,10 @@ impl Default for ClientBody {
             } else {
                 8 * 1024
             },
-            temp_path: crate::config::private_temp_dir("client"),
+            // В nginx это путь относительно префикса; у нас префикса нет,
+            // поэтому по умолчанию берётся уникальный приватный каталог в
+            // системном каталоге временных файлов.
+            temp_path: unique_client_temp_path(),
             temp_levels: vec![1, 2],
         }
     }

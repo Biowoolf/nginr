@@ -897,12 +897,14 @@ async fn proxy_request_buffering_on_over_limit_cleans_spilled_temp_file() {
 }
 
 /// Обрыв клиента при буферизованном большом ответе прекращает фоновое
-/// чтение и удаляет temp-файлы.
+/// чтение и удаляет temp-файлы. Тело больше предельного TCP send buffer
+/// (на Linux `tcp_wmem` max обычно 4 МиБ), поэтому пока клиент не читает,
+/// ответ остаётся в temp-файле до обрыва.
 #[tokio::test]
 async fn proxy_buffering_on_client_abort_cleans_temp_files() {
     let dir = tempfile::tempdir().unwrap();
     let temp = dir.path().join("proxy-temp");
-    let len = 512 * 1024usize;
+    let len = 8 * 1024 * 1024usize;
     let mut response = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     )
@@ -912,7 +914,7 @@ async fn proxy_buffering_on_client_abort_cleans_temp_files() {
     let mock = Mock::serve(leaked, false).await;
     let running = Running::boot(&conf(
         &format!(
-            "{}\nproxy_buffering on;\nproxy_max_temp_file_size 2m;",
+            "{}\nproxy_buffering on;\nproxy_max_temp_file_size 16m;",
             small_buffers(&temp)
         ),
         &format!("proxy_pass http://{};", mock.addr),
@@ -923,6 +925,8 @@ async fn proxy_buffering_on_client_abort_cleans_temp_files() {
         .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
+    let (head, _) = read_head(&mut client).await;
+    assert!(String::from_utf8_lossy(&head).contains("200 OK"));
     wait_until(
         || !files_under(&temp).is_empty(),
         "temp-файл не создан до обрыва",

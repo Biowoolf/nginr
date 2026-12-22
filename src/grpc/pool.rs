@@ -77,10 +77,26 @@ pub(crate) struct PoolSnapshot {
     pub headers_count: u64,
 }
 
-/// Пул HTTP/2-соединений одного gRPC-локации. Ключ — адрес пира.
-/// TLS-профиль фиксирован для всего `Grpc`, поэтому смешать доверие нельзя.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct PoolKey {
+    addr: SocketAddr,
+    /// Действующее имя проверки TLS: `grpc_ssl_name` (раскрывается на запрос)
+    /// или имя по умолчанию из `grpc_pass`.
+    name: Option<String>,
+}
+
+impl PoolKey {
+    pub(super) fn of(grpc: &Grpc, addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            name: grpc.tls.as_ref().map(|tls| tls_name_text(tls, addr)),
+        }
+    }
+}
+
+/// Пул HTTP/2-соединений одного gRPC-локации. Ключ — адрес пира и имя проверки TLS.
 pub(super) struct GrpcPool {
-    slots: Mutex<HashMap<SocketAddr, Arc<AddrPool>>>,
+    slots: Mutex<HashMap<PoolKey, Arc<AddrPool>>>,
     opens: AtomicU64,
     reuses: AtomicU64,
     evictions: AtomicU64,
@@ -172,9 +188,9 @@ impl GrpcPool {
         }
     }
 
-    pub(super) fn slot(&self, addr: SocketAddr) -> Arc<AddrPool> {
+    pub(super) fn slot(&self, key: PoolKey) -> Arc<AddrPool> {
         let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
-        Arc::clone(slots.entry(addr).or_insert_with(|| {
+        Arc::clone(slots.entry(key).or_insert_with(|| {
             Arc::new(AddrPool {
                 gate: tokio::sync::Mutex::new(()),
                 idle: Mutex::new(Vec::new()),
@@ -189,7 +205,9 @@ impl GrpcPool {
         addr: SocketAddr,
         parent: Option<&TraceContext>,
     ) -> Result<Lease, SenderError> {
-        let slot = self.slot(addr);
+        let key = PoolKey::of(grpc, addr);
+        let addr = key.addr;
+        let slot = self.slot(key);
         // Холодный connect сериализован gate'ом, но ожидание чужой попытки тоже
         // часть connect-фазы запроса: без таймаута очередь из N запросов к
         // молчащему апстриму ждала бы N * connect_timeout вместо одного.
@@ -321,12 +339,14 @@ impl GrpcPool {
     /// на котором она случилась. Если пул уже успел открыть следующее поколение,
     /// поздний evict его не трогает. Уже выданные клоны старых поколений
     /// продолжают жить до завершения своих потоков.
-    pub(super) fn evict(&self, addr: SocketAddr, generation: u64) {
+    pub(super) fn evict(&self, grpc: &Grpc, addr: SocketAddr, generation: u64) {
+        let key = PoolKey::of(grpc, addr);
+        let addr = key.addr;
         let slot = self
             .slots
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .get(&addr)
+            .get(&key)
             .cloned();
         let Some(slot) = slot else {
             self.evicted_stale.fetch_add(1, Ordering::Relaxed);

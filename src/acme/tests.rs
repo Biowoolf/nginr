@@ -119,6 +119,28 @@ async fn issues_and_reuses_the_account() {
     running.stop().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn private_keys_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ca = FakeCa::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = boot_server(&ca, dir.path()).await;
+    ca.set_plain(running.addrs[0].port());
+    let (body, _) = wait_https(&ca, running.addrs[1]).await;
+    assert_eq!(body, "файл\n");
+    running.stop().await;
+
+    for path in [
+        dir.path().join("state/account.pem"),
+        dir.path().join("state/localhost/key.pem"),
+    ] {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+    }
+}
+
 #[tokio::test]
 async fn replaces_a_certificate_inside_thirty_days() {
     let ca = FakeCa::start(true).await;

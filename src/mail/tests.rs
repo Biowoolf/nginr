@@ -880,6 +880,21 @@ async fn xclient_name_unavailable_when_forward_address_differs() {
 }
 
 #[tokio::test]
+async fn xclient_name_rejects_ptr_with_whitespace_or_control() {
+    for ptr in [
+        "client.example login=root",
+        "client.example\r\nxclient addr=evil",
+    ] {
+        assert!(!xclient_token_safe(ptr));
+        let backend = xclient_name_dialogue(ptr, [203, 0, 113, 9]).await;
+        assert!(backend.contains("NAME=[UNAVAILABLE]"), "{ptr:?}: {backend}");
+        assert!(!backend.contains("login=root"), "{ptr:?}: {backend}");
+        assert!(!backend.contains("addr=evil"), "{ptr:?}: {backend}");
+    }
+    assert!(xclient_token_safe("client.example"));
+}
+
+#[tokio::test]
 async fn mail_proxy_protocol_outgoing_off_sends_only_prelude() {
     let pass = pass_sample();
     // M7: IMAP backend получает LOGIN-литералы с эффективными кредами.

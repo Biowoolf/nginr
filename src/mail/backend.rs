@@ -342,8 +342,8 @@ fn backend_safe(value: &str) -> bool {
     value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
 }
 
-/// `LOGIN=` в XCLIENT — только безопасный токен без пробелов и управляющих.
-fn xclient_login_safe(value: &str) -> bool {
+/// `LOGIN=`/`NAME=` в XCLIENT — только безопасный токен без пробелов и управляющих.
+pub(super) fn xclient_token_safe(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| (0x21..0x7f).contains(&byte))
 }
 
@@ -712,7 +712,7 @@ async fn xclient_name(resolver: Option<&crate::dns::Resolver>, ip: IpAddr) -> St
     let Some(name) = names.first() else {
         return "[UNAVAILABLE]".to_string();
     };
-    if name.is_empty() || !header_safe(name) {
+    if !xclient_token_safe(name) {
         return "[UNAVAILABLE]".to_string();
     }
     match resolver.resolve(name).await {
@@ -792,7 +792,7 @@ where
             && !attempt.login.is_empty()
             && !session.proxy_smtp_auth
         {
-            if !xclient_login_safe(&attempt.login) {
+            if !xclient_token_safe(&attempt.login) {
                 return Err(End::error("credentials").into());
             }
             line.push_str(" LOGIN=");

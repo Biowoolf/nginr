@@ -6638,16 +6638,20 @@ mod tests {
             8 * 1024
         };
         assert_eq!(body.buffer_size, expected_buffer);
-        let temp_root = std::env::temp_dir();
-        assert_eq!(body.temp_path.parent(), Some(temp_root.as_path()));
-        assert_ne!(body.temp_path, temp_root.join("nginr-client-temp"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let meta = std::fs::symlink_metadata(&body.temp_path).unwrap();
-            assert!(meta.is_dir());
-            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-        }
+        assert_eq!(
+            body.temp_path.parent(),
+            Some(std::env::temp_dir().as_path())
+        );
+        let temp_name = body.temp_path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            temp_name.starts_with("nginr-client-temp-")
+                && temp_name.len() > "nginr-client-temp-".len(),
+            "{temp_name}"
+        );
+        assert!(
+            !body.temp_path.exists(),
+            "временный каталог не должен создаваться до spill"
+        );
         assert_eq!(body.temp_levels, vec![1, 2]);
 
         let config = text_config(
