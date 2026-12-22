@@ -843,7 +843,7 @@ pub(super) const APP_DEFAULT_REPLY_BUFFER: usize = 8 * 1024 * 1024;
 pub(super) const APP_DEFAULT_MAX_TEMP_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
 pub(super) fn default_app_temp_path(family: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("nginr-{family}-temp"))
+    crate::config::private_temp_dir(family)
 }
 
 /// Merge buffer and temp-file directives like `ngx_http_proxy_merge_loc_conf`.

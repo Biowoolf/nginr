@@ -76,7 +76,7 @@ impl ProxyBuffers {
 /// префикса сервера; у нас префикса нет, поэтому берётся каталог временных
 /// файлов ОС. Явный `proxy_temp_path` всегда имеет приоритет.
 pub fn default_temp_path() -> PathBuf {
-    std::env::temp_dir().join("nginr-proxy-temp")
+    crate::config::private_temp_dir("proxy")
 }
 
 /// Временный файл с автоматическим удалением. Имя непредсказуемо (16

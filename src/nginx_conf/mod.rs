@@ -6417,10 +6417,16 @@ mod tests {
         assert_eq!(buffers.max_temp_file_size, 1024 * 1024 * 1024);
         assert_eq!(buffers.temp_file_write_size, 8192);
         assert_eq!(buffers.temp_levels, vec![1, 2]);
-        assert_eq!(
-            buffers.temp_path,
-            crate::proxy::ProxyBuffers::default().temp_path
-        );
+        let temp_root = std::env::temp_dir();
+        assert_eq!(buffers.temp_path.parent(), Some(temp_root.as_path()));
+        assert_ne!(buffers.temp_path, temp_root.join("nginr-proxy-temp"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::symlink_metadata(&buffers.temp_path).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
 
         let config = text_config(
             r#"

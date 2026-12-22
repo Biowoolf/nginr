@@ -95,3 +95,67 @@ pub enum ConfigError {
 pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
     nginx_conf::load(path.as_ref())
 }
+
+/// Create a private, uniquely named directory under the system temp directory.
+pub(crate) fn private_temp_dir(label: &str) -> std::path::PathBuf {
+    use ring::rand::SecureRandom as _;
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let mut raw = [0u8; 16];
+        let suffix = if ring::rand::SystemRandom::new().fill(&mut raw).is_ok() {
+            use std::fmt::Write as _;
+            let mut text = String::with_capacity(raw.len() * 2);
+            for byte in raw {
+                let _ = write!(&mut text, "{byte:02x}");
+            }
+            text
+        } else {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static FALLBACK: AtomicU64 = AtomicU64::new(0);
+            format!(
+                "{}-{}",
+                std::process::id(),
+                FALLBACK.fetch_add(1, Ordering::Relaxed)
+            )
+        };
+        let path = base.join(format!("nginr-{label}-temp-{suffix}"));
+        // mode() есть только на Unix, на Windows builder не изменяется.
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+                }
+                return path;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return path,
+        }
+    }
+    let path = base.join(format!(
+        "nginr-{label}-temp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    // mode() есть только на Unix, на Windows builder не изменяется.
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    let _ = builder.create(&path);
+    path
+}
