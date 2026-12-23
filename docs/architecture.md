@@ -230,4 +230,4 @@ flowchart TD
 
 ### Трассировка и метрики
 
-Трассировка выключена, пока `NGINR_TRACE_SAMPLE_PERCENT` равен 0. Метрики доступны в журнале по `NGINR_METRICS_INTERVAL_MS` или по HTTP, если задан `NGINR_METRICS_LISTEN`. `GET /healthz` отвечает `ok`.
+Трассировка выключена, пока `NGINR_TRACE_SAMPLE_PERCENT` равен 0. Входящий `traceparent` с `sampled=1` локальную выборку не обходит. OpenTelemetry пишет в `http.target` только путь. Метрики доступны в журнале по `NGINR_METRICS_INTERVAL_MS` или по HTTP, если задан `NGINR_METRICS_LISTEN`. `GET /healthz` отвечает `ok`. Заданный `NGINR_METRICS_TOKEN` короче 16 символов отвергается.

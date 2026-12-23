@@ -14,7 +14,7 @@ python3 scripts/build-rpm-repo.py dist/*.rpm --out /tmp/nginr-rpm --suite rc
 
 ## Подпись
 
-Скрипт ключи не создаёт.
+Скрипт ключи не создаёт. `GNUPGHOME` должен лежать вне этого репозитория.
 
 ```sh
 GNUPGHOME=/secure/gnupg NGINR_REPO_KEY_ID=0123456789ABCDEF \
