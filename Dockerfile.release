@@ -24,6 +24,7 @@ COPY rust-toolchain.toml ./
 RUN rustup show active-toolchain
 
 COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 COPY src ./src
 
 # --locked guarantees that the checked-in Cargo.lock is used. The commit is
