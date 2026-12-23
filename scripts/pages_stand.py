@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Собрать дерево GitHub Pages: apt/rpm, бейджи, графики покрытия и сравнения.
+"""Собрать дерево GitHub Pages: документация, apt/rpm, бейджи, графики покрытия и сравнения.
 
 Живой сайт скачивается целиком. Если на нём есть apt/rpm, пустое дерево
 публиковать нельзя. Секреты не читает.
@@ -25,6 +25,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import coverage_badge  # noqa: E402
+import pages_docs  # noqa: E402
 
 
 class PagesError(RuntimeError):
@@ -243,8 +244,11 @@ def write_coverage_pages(out: Path, percent: float | None) -> None:
     else:
         body = f"<p>Покрытие строк: {percent:.1f}%.</p><p><img src=\"chart.svg\" alt=\"График покрытия\"></p>"
     (coverage_dir / "index.html").write_text(
-        "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>Покрытие nginr</title></head>"
-        f"<body><h1>Покрытие</h1>{body}<p><a href=\"../bench/\">Сравнение</a></p></body></html>\n",
+        pages_docs.wrap_page(
+            "Покрытие nginr",
+            f"<h1>Покрытие</h1>{body}<p><a href=\"../bench/\">Сравнение</a></p>",
+            "coverage/index.html",
+        ),
         encoding="utf-8",
     )
 
@@ -255,8 +259,6 @@ def write_index(bench_dir: Path, rows: list[dict[str, object]], report: dict[str
     if rps is not None:
         (bench_dir / "rps.svg").write_text(rps, encoding="utf-8")
     lines = [
-        "<!DOCTYPE html>",
-        '<html lang="ru"><head><meta charset="utf-8"><title>Сравнение nginr</title></head><body>',
         "<h1>История сравнения</h1>",
     ]
     if report is None and not rows:
@@ -279,8 +281,11 @@ def write_index(bench_dir: Path, rows: list[dict[str, object]], report: dict[str
             f"<td>{row.get('errors') if row.get('errors') is not None else '—'}</td>"
             "</tr>"
         )
-    lines.append('</table><p><a href="../coverage/">Покрытие</a></p></body></html>')
-    (bench_dir / "index.html").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    lines.append('</table><p><a href="../coverage/">Покрытие</a></p>')
+    (bench_dir / "index.html").write_text(
+        pages_docs.wrap_page("Сравнение nginr", "\n".join(lines), "bench/index.html"),
+        encoding="utf-8",
+    )
 
 
 def assemble(
@@ -331,13 +336,11 @@ def assemble(
             encoding="utf-8",
         )
     write_index(bench, rows, payload)
+    try:
+        pages_docs.write_site(out)
+    except pages_docs.PagesDocsError as err:
+        raise PagesError(str(err)) from err
     (out / ".nojekyll").write_text("", encoding="utf-8")
-    if not (out / "index.html").is_file():
-        (out / "index.html").write_text(
-            "<!DOCTYPE html><html lang=\"ru\"><body><p><a href=\"bench/\">Сравнение</a></p>"
-            "<p><a href=\"coverage/\">Покрытие</a></p></body></html>\n",
-            encoding="utf-8",
-        )
 
 
 def copy_stand_artifacts(src_root: Path, dest_root: Path) -> None:

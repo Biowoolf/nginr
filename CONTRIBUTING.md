@@ -14,7 +14,7 @@
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-python -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_external_stand scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys scripts.test_ci_sign_packages scripts.test_ci_fetch_nfpm scripts.test_release_policy scripts.test_scan_oci scripts.test_check_docs_links scripts.test_github_pages_repos -v
+python -m unittest scripts.test_compare_backends scripts.test_locust_common scripts.test_external_stand scripts.test_release_tools scripts.test_repo_tools scripts.test_ci_release_keys scripts.test_ci_sign_packages scripts.test_ci_fetch_nfpm scripts.test_release_policy scripts.test_scan_oci scripts.test_check_docs_links scripts.test_github_pages_repos scripts.test_pages_docs -v
 python scripts/check_docs_links.py
 ```
 

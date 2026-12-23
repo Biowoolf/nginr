@@ -79,28 +79,8 @@ def collect_packages(assets: Path) -> list[tuple[str, Path]]:
 
 
 def _write_index(output: Path) -> None:
-    text = """<!DOCTYPE html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <title>Репозитории nginr</title>
-</head>
-<body>
-  <h1>Репозитории nginr</h1>
-  <p>Каналы: <code>stable</code>, <code>rc</code> и <code>security</code>.</p>
-  <p>Открытый ключ: <a href="nginr-archive-keyring.asc">nginr-archive-keyring.asc</a>.</p>
-  <p>Debian/Ubuntu:</p>
-  <pre>deb [signed-by=/usr/share/keyrings/nginr-archive-keyring.gpg] https://biowoolf.github.io/nginr/apt/stable ./</pre>
-  <p>Fedora/RHEL:</p>
-  <pre>baseurl=https://biowoolf.github.io/nginr/rpm/stable
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=https://biowoolf.github.io/nginr/nginr-archive-keyring.asc</pre>
-</body>
-</html>
-"""
-    (output / "index.html").write_text(text, encoding="utf-8", newline="\n")
-    (output / ".nojekyll").write_text("", encoding="utf-8")
+    docs = _load("nginr_pages_docs", "pages_docs.py")
+    docs.write_site(output)
 
 
 def _validate_key_id(key_id: str) -> str:

@@ -57,7 +57,14 @@ class GithubPagesRepoTests(unittest.TestCase):
             release = (out / "apt" / "stable" / "Release").read_text(encoding="utf-8")
             self.assertIn("Suite: stable\n", release)
             self.assertTrue((out / "index.html").is_file())
+            self.assertTrue((out / "packages" / "index.html").is_file())
+            self.assertTrue((out / "docs" / "user.html").is_file())
             self.assertTrue((out / ".nojekyll").is_file())
+            home = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn("Документация", home)
+            self.assertIn("Пакеты", home)
+            packages = (out / "packages" / "index.html").read_text(encoding="utf-8")
+            self.assertIn("apt/stable", packages)
             self.assertFalse((out / "nginr-archive-keyring.asc").exists())
 
     def test_require_sign_refuses_gpg_home_inside_repository(self) -> None:

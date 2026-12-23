@@ -255,6 +255,10 @@ jobs:
           if [ -f "$RUNNER_TEMP/live-pages/stand.json" ]; then
             cp "$RUNNER_TEMP/live-pages/stand.json" "$RUNNER_TEMP/nginr-pages/stand.json"
           fi
+          python3 scripts/pages_docs.py --out "$RUNNER_TEMP/nginr-pages"
+          test -f "$RUNNER_TEMP/nginr-pages/index.html"
+          test -f "$RUNNER_TEMP/nginr-pages/packages/index.html"
+          test -f "$RUNNER_TEMP/nginr-pages/docs/user.html"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/nginr-pages

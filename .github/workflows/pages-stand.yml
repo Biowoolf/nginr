@@ -1,6 +1,6 @@
 name: Pages stand
 
-# Проверка GitHub Pages на ветке разработки: бейдж покрытия и история стенда.
+# Проверка GitHub Pages на ветке разработки: документация, бейдж покрытия и история стенда.
 # apt/rpm с текущего сайта сохраняются. Релизные ключи этот workflow не читает.
 
 "on":
@@ -63,12 +63,18 @@ jobs:
       - name: Check preserved packages
         run: |
           test -f "$RUNNER_TEMP/nginr-pages/index.html"
+          test -f "$RUNNER_TEMP/nginr-pages/packages/index.html"
+          test -f "$RUNNER_TEMP/nginr-pages/docs/index.html"
+          test -f "$RUNNER_TEMP/nginr-pages/docs/user.html"
+          test -f "$RUNNER_TEMP/nginr-pages/docs/directives/index.html"
           test -f "$RUNNER_TEMP/nginr-pages/coverage.json"
           test -f "$RUNNER_TEMP/nginr-pages/stand.json"
           test -f "$RUNNER_TEMP/nginr-pages/coverage/index.html"
           test -f "$RUNNER_TEMP/nginr-pages/coverage/chart.svg"
           test -f "$RUNNER_TEMP/nginr-pages/bench/index.html"
           test -f "$RUNNER_TEMP/nginr-pages/bench/chart.svg"
+          grep -q "Документация" "$RUNNER_TEMP/nginr-pages/index.html"
+          grep -q "Пакеты" "$RUNNER_TEMP/nginr-pages/index.html"
           if curl -fsI https://biowoolf.github.io/nginr/apt/stable/Release >/dev/null; then
             test -f "$RUNNER_TEMP/nginr-pages/apt/stable/Release"
           fi

@@ -268,6 +268,7 @@ http {
 
 ## Документация
 
+- [GitHub Pages](https://biowoolf.github.io/nginr/) — описание проекта и документация
 - [docs/README.md](docs/README.md) — оглавление документации
 - [docs/user.md](docs/user.md) — руководство и примеры конфигурации
 - [docs/directives/README.md](docs/directives/README.md) — справочник директив и параметров
