@@ -7,19 +7,21 @@
 ## Содержание
 
 1. [Руководство](user.md) — запуск, примеры конфигурации и описание опций
-2. [Техническое описание](architecture.md) — схемы запуска, запроса и разбора конфигурации
-3. [Модули](components/_index.md) — поведение каждого модуля
-4. [Сравнение с nginx](nginx-compat.md) — какие функции реализованы полностью, частично или не реализованы
-5. [Сборка пакетов](../packaging/README.md) — deb, rpm, архивы и подпись
-6. [OCI-образ](../packaging/oci/README.md) — сборка и запуск контейнера
-7. [Архивы tar.gz и zip](../packaging/tar/README.md)
-8. [Локальные apt и rpm репозитории](../packaging/repo/README.md)
-9. [Политика выпуска](release-policy.md) — SemVer и теги
-10. [Сборка и публикация на GitHub](github-release.md)
-11. [Тесты](testing.md) — слои проверок, покрытие и внешний стенд
-12. [Участие в разработке](../CONTRIBUTING.md)
-13. [Политика безопасности](../SECURITY.md)
-14. [История изменений](../CHANGELOG.md)
+2. [Справочник директив](directives/README.md) — синтаксис и параметры всех принимаемых директив
+3. [Техническое описание](architecture.md) — схемы запуска, запроса и разбора конфигурации
+4. [Модули](components/_index.md) — поведение каждого модуля
+5. [Сравнение с nginx](nginx-compat.md) — какие функции реализованы полностью, частично или не реализованы
+6. [План оставшихся компонентов](remaining-components-plan.md) — закрытые волны и то, что в очередь не входит
+7. [Сборка пакетов](../packaging/README.md) — deb, rpm, архивы и подпись
+8. [OCI-образ](../packaging/oci/README.md) — сборка и запуск контейнера
+9. [Архивы tar.gz и zip](../packaging/tar/README.md)
+10. [Локальные apt и rpm репозитории](../packaging/repo/README.md)
+11. [Политика выпуска](release-policy.md) — SemVer и теги
+12. [Сборка и публикация на GitHub](github-release.md)
+13. [Тесты](testing.md) — слои проверок, покрытие и внешний стенд
+14. [Участие в разработке](../CONTRIBUTING.md)
+15. [Политика безопасности](../SECURITY.md)
+16. [История изменений](../CHANGELOG.md)
 
 ## Компоненты
 
@@ -60,6 +62,7 @@ cargo build --locked --release
 
 - Описание продукта, сборка и запуск: [README.md](../README.md)
 - Руководство: [user.md](user.md)
+- Справочник директив: [directives/README.md](directives/README.md)
 - История изменений: [CHANGELOG.md](../CHANGELOG.md)
 - Как участвовать: [CONTRIBUTING.md](../CONTRIBUTING.md)
 - Как сообщить об уязвимости: [SECURITY.md](../SECURITY.md)

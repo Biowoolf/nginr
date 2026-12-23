@@ -1,6 +1,6 @@
 # Ответ клиенту
 
-Руководство: [user.md](../user.md). Функции ответа: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Директивы: [directives/reply.md](../directives/reply.md). Функции ответа: [architecture.md](../architecture.md).
 
 ## Назначение
 

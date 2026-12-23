@@ -1,6 +1,6 @@
 # Переменные
 
-Руководство: [user.md](../user.md). Функции переменных: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Директивы: [directives/vars.md](../directives/vars.md). Функции переменных: [architecture.md](../architecture.md).
 
 ## Назначение
 

@@ -1,6 +1,6 @@
 # Доступ
 
-Руководство: [user.md](../user.md). Функции доступа: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Директивы: [directives/access.md](../directives/access.md). Функции доступа: [architecture.md](../architecture.md).
 
 ## Назначение
 

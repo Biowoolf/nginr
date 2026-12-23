@@ -1,6 +1,6 @@
 # Техническое описание
 
-Пользовательский запуск и примеры конфигурации: [user.md](user.md). Поведение каждого модуля: [components/_index.md](components/_index.md).
+Пользовательский запуск и примеры конфигурации: [user.md](user.md). Синтаксис директив: [directives/README.md](directives/README.md). Поведение каждого модуля: [components/_index.md](components/_index.md).
 
 Своего разбора кадров HTTP, HTTP/2, HPACK и QUIC нет. HTTP/1 и HTTP/2 берёт hyper, HTTP/3 — h3 поверх quinn. TLS берёт rustls. Своими остаются конфиг, приём соединений, маршрут, лимиты и протоколы апстрима.
 

@@ -1,6 +1,6 @@
 # Запуск
 
-Руководство: [user.md](../user.md). Схема запуска: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Справочник директив: [directives/README.md](../directives/README.md). Схема запуска: [architecture.md](../architecture.md).
 
 ## Назначение
 

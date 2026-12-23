@@ -2,7 +2,7 @@
 
 `nginr` читает текстовую конфигурацию и обслуживает HTTP, поток TCP/UDP и почтовые протоколы IMAP, POP3 и SMTP. Это отдельная программа на Rust.
 
-Сборка и запуск на Linux, Windows, macOS, из пакета и из Docker описаны в [корневом README](../README.md). Ниже — как устроен процесс и как писать конфигурацию.
+Сборка и запуск на Linux, Windows, macOS, из пакета и из Docker описаны в [корневом README](../README.md). Ниже — как устроен процесс и как писать конфигурацию. Полный список директив и их параметров — в [справочнике](directives/README.md).
 
 ## Запуск
 
@@ -125,7 +125,7 @@ http {
 | `http2 on` | HTTP/2 на TLS-порту; по умолчанию выключен |
 | `server_name` | имя виртуального хоста |
 
-HTTP/3 включается отдельно: `listen ... quic`, `ssl` и `http3 on` вместе. Без `http3 on` UDP не открывается. Нужен сертификат и TLSv1.3.
+HTTP/3 включается отдельно: `listen ... quic`, `ssl` и `http3 on` вместе. Без `http3 on` UDP не открывается. Нужен сертификат и TLSv1.3. Остальные параметры TLS, HTTP/2 и HTTP/3 — в [tls.md](directives/tls.md) и [http.md](directives/http.md).
 
 Пути сертификатов считаются от каталога файла конфигурации. Переменные в этих путях не подставляются.
 
@@ -183,7 +183,7 @@ location /api/ {
 }
 ```
 
-`proxy_cache_path` задаёт каталог, имя зоны и пределы. `proxy_cache` выбирает зону. `proxy_cache_valid` задаёт срок годности ответа с указанным статусом.
+`proxy_cache_path` задаёт каталог, имя зоны и пределы. `proxy_cache` выбирает зону. `proxy_cache_valid` задаёт срок годности ответа с указанным статусом. Полный набор `proxy_*` и параметров `upstream` — в [proxy.md](directives/proxy.md).
 
 ## Пример: FastCGI
 
@@ -219,7 +219,7 @@ http {
 | `fastcgi_param` | параметры CGI; `SCRIPT_FILENAME` собирает путь к скрипту |
 | `fastcgi_split_path_info` | делит URI на скрипт и `PATH_INFO` |
 
-У `location` один обработчик: файлы, `proxy_pass`, `grpc_pass`, `fastcgi_pass`, `scgi_pass`, `uwsgi_pass` или `memcached_pass`.
+У `location` один обработчик: файлы, `proxy_pass`, `grpc_pass`, `fastcgi_pass`, `scgi_pass`, `uwsgi_pass` или `memcached_pass`. Параметры FastCGI, SCGI, uWSGI и memcached — в [apps.md](directives/apps.md). Параметры gRPC — в [grpc.md](directives/grpc.md).
 
 ## Пример: поток TCP
 
@@ -244,7 +244,7 @@ stream {
 }
 ```
 
-`listen ... udp` пересылает датаграммы. Один worker держит не больше 256 клиентских привязок. Если `proxy_requests` не задан или равен `0`, привязка закрывается после 256 датаграмм клиента. `proxy_timeout 0` на UDP закрывает простой через 60 с. `ssl_preread on` выбирает сервер по имени из ClientHello и передаёт те же байты дальше, без расшифровки. `return` в `stream server` отвечает локальным текстом и к апстриму не ходит.
+`listen ... udp` пересылает датаграммы. Один worker держит не больше 256 клиентских привязок. Если `proxy_requests` не задан или равен `0`, привязка закрывается после 256 датаграмм клиента. `proxy_timeout 0` на UDP закрывает простой через 60 с. `ssl_preread on` выбирает сервер по имени из ClientHello и передаёт те же байты дальше, без расшифровки. `return` в `stream server` отвечает локальным текстом и к апстриму не ходит. Все директивы потока — в [stream.md](directives/stream.md).
 
 ## Пример: почта
 
@@ -290,11 +290,29 @@ mail {
 | `starttls` | `on` разрешает STARTTLS, `only` требует TLS до логина |
 | `ssl_certificate`, `ssl_certificate_key` | сертификат для implicit TLS и STARTTLS |
 
+Остальные директивы почты — в [mail.md](directives/mail.md).
+
 ## Основные директивы HTTP
+
+Короткая таблица ниже нужна для первого конфига. Синтаксис, контекст и все параметры каждой директивы — в справочнике:
+
+- [процесс, блоки и файлы](directives/core.md)
+- [HTTP, HTTP/2 и HTTP/3](directives/http.md)
+- [прокси и апстримы](directives/proxy.md)
+- [gRPC](directives/grpc.md)
+- [приложения](directives/apps.md)
+- [TLS](directives/tls.md)
+- [ACME](directives/acme.md)
+- [доступ](directives/access.md)
+- [ответ](directives/reply.md)
+- [дополнения](directives/extra.md)
+- [переменные](directives/vars.md)
+- [поток](directives/stream.md)
+- [почта](directives/mail.md)
 
 | Директива | Контекст | Смысл |
 |---|---|---|
-| `listen` | `server` | адрес; флаги `ssl`, `http2`, `quic`, `udp`, `proxy_protocol` |
+| `listen` | `server` | адрес; флаги `ssl`, `http2`, `quic`, `proxy_protocol`. Подробнее: [core.md](directives/core.md) |
 | `server_name` | `server` | имя хоста |
 | `root`, `alias` | `http`, `server`, `location` | каталог файлов; `..` и выход по симлинку отвергаются |
 | `index` | `http`, `server`, `location` | индексный файл |
@@ -302,30 +320,30 @@ mail {
 | `location` | `server` | точное совпадение, префикс или регулярное выражение |
 | `error_page` | `http`, `server`, `location` | страница ошибки |
 | `return` | `server`, `location` | код и тело или редирект |
-| `rewrite` | `server`, `location` | перепись URI |
-| `allow`, `deny` | `http`, `server`, `location` | доступ по адресу |
+| `rewrite` | `server`, `location` | перепись URI. Подробнее: [vars.md](directives/vars.md) |
+| `allow`, `deny` | `http`, `server`, `location` | доступ по адресу. Подробнее: [access.md](directives/access.md) |
 | `auth_basic`, `auth_basic_user_file` | `http`, `server`, `location` | Basic; файл хранит хэши `{SHA}`, `{SSHA}`, `$apr1$` или bcrypt |
-| `gzip` | `http`, `server`, `location` | сжатие ответа; 204, 304 и 206 не сжимаются |
+| `gzip` | `http`, `server`, `location` | сжатие ответа; 204, 304 и 206 не сжимаются. Подробнее: [reply.md](directives/reply.md) |
 | `access_log`, `error_log` | см. ниже | журналы |
-| `resolver` | `http`, `server`, `location`, `upstream` | DNS для имён апстрима |
+| `resolver` | `http`, `server`, `location`, `upstream` | DNS для имён апстрима. Подробнее: [proxy.md](directives/proxy.md) |
 
 `types` и `default_type` задают MIME. `include mime.types;` допускается в `http`.
 
 ## Журналы
 
-`access_log path [format]|off` работает в `http`, `server` и `location`. `error_log path|stderr|off [level]` работает в верхнем уровне, `http`, `server` и `location`. Уровни — от `debug` до `emerg`. CR и LF в тексте `error_log` и syslog экранируются.
+`access_log path [format]|off` работает в `http`, `server`, `location` и `stream`. `error_log path|stderr|off [level]` работает в верхнем уровне, `http`, `server` и `location`. Уровни — от `debug` до `emerg`. CR и LF в тексте `error_log` и syslog экранируются.
 
-`log_format` задаётся только в `http`. Встроенный формат — `combined`. Родительские каталоги журналов процесс сам не создаёт.
+`log_format` задаётся в `http` и в `stream`. Встроенный HTTP-формат — `combined`. У потока формат нужно указать явно. Родительские каталоги журналов процесс сам не создаёт. Параметры журналов — в [core.md](directives/core.md).
 
 Без `access_log` файловый журнал доступа не создаётся. Строки доступа по-прежнему могут идти во внутренний журнал процесса.
 
 ## Переменные
 
-В шаблонах доступны `$uri`, `$host`, `$remote_addr`, `$request`, `$status` и другие переменные запроса. `set`, `map`, `geo` и `split_clients` задают свои значения. В `root`, `alias`, путях сертификатов переменные не подставляются.
+В шаблонах доступны `$uri`, `$host`, `$remote_addr`, `$request`, `$status` и другие переменные запроса. `set`, `map`, `geo` и `split_clients` задают свои значения. В `root`, `alias`, путях сертификатов переменные не подставляются. Синтаксис этих директив — в [vars.md](directives/vars.md).
 
 ## ACME
 
-Заказ сертификата описывается в `http`. Проверка HTTP-01 отвечает на путь токена, пока заказ открыт. TLS-ALPN-01 идёт на `listen ssl`. DNS-01 отвечает UDP TXT `_acme-challenge.<имя>`; порт задаёт `acme_dns_port`, по умолчанию 53. На Unix закрытые ключи аккаунта и сертификата пишутся с правами только владельца.
+Заказ сертификата описывается в `http`. Проверка HTTP-01 отвечает на путь токена, пока заказ открыт. TLS-ALPN-01 идёт на `listen ssl`. DNS-01 отвечает UDP TXT `_acme-challenge.<имя>`; порт задаёт `acme_dns_port`, по умолчанию 53. На Unix закрытые ключи аккаунта и сертификата пишутся с правами только владельца. Параметры issuer и сертификата — в [acme.md](directives/acme.md).
 
 ## Наблюдение
 
@@ -333,7 +351,7 @@ mail {
 
 Встроенная трассировка по умолчанию выключена. Её включает `NGINR_TRACE_SAMPLE_PERCENT` от 1 до 100. Адрес коллектора задаёт `NGINR_TRACE_ENDPOINT`. Включение трассировки снижает производительность. Входящий `traceparent` с `sampled=1` сам запись и экспорт не включает: решение принимает только локальная доля выборки.
 
-Директивы OpenTelemetry: `otel_exporter`, `otel_service_name`, `otel_trace` и соседние имена в `http`, `server` и `location`. Атрибут `http.target` содержит только путь запроса, без query и fragment.
+Директивы OpenTelemetry: `otel_exporter`, `otel_service_name`, `otel_trace` и соседние имена в `http`, `server` и `location`. Атрибут `http.target` содержит только путь запроса, без query и fragment. Параметры блока экспортёра — в [extra.md](directives/extra.md).
 
 ## Что конфигурация должна обеспечить
 

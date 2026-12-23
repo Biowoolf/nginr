@@ -1,6 +1,6 @@
 # Приложения
 
-Руководство: [user.md](../user.md). Пример FastCGI: раздел «Пример: FastCGI» в [user.md](../user.md).
+Руководство: [user.md](../user.md). Директивы: [directives/apps.md](../directives/apps.md). Пример FastCGI: раздел «Пример: FastCGI» в [user.md](../user.md).
 
 ## Назначение
 

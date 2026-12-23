@@ -1,6 +1,6 @@
 # Дополнения
 
-Руководство: [user.md](../user.md). Функции дополнений: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Директивы: [directives/extra.md](../directives/extra.md). Функции дополнений: [architecture.md](../architecture.md).
 
 ## Назначение
 
@@ -32,7 +32,7 @@
 
 `geoip_country`, `geoip_city` и `geoip_org` читают локальный MMDB. Поиск идёт по адресу клиента после `real_ip`. `geoip_proxy` задаёт доверенные адреса для `X-Forwarded-For`. База из сети не скачивается.
 
-Директивы OpenTelemetry описаны в [руководстве](../user.md).
+Директивы OpenTelemetry описаны в [справочнике](../directives/extra.md) и в [руководстве](../user.md).
 
 ## Журнал
 

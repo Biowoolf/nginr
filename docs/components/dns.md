@@ -1,6 +1,6 @@
 # DNS
 
-Руководство: [user.md](../user.md). Связанные модули: [proxy.md](proxy.md), [apps.md](apps.md), [mail.md](mail.md).
+Руководство: [user.md](../user.md). Директивы DNS: [directives/proxy.md](../directives/proxy.md). Связанные модули: [proxy.md](proxy.md), [apps.md](apps.md), [mail.md](mail.md).
 
 ## Назначение
 

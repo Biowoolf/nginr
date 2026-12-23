@@ -1,6 +1,6 @@
 # Почта
 
-Руководство: [user.md](../user.md). Пример: раздел «Пример: почта» в [user.md](../user.md).
+Руководство: [user.md](../user.md). Директивы: [directives/mail.md](../directives/mail.md). Пример: раздел «Пример: почта» в [user.md](../user.md).
 
 ## Назначение
 

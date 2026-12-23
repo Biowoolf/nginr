@@ -1,6 +1,6 @@
 # Модули
 
-Руководство: [user.md](../user.md). Схемы запуска, запроса и разбора: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Справочник директив: [directives/README.md](../directives/README.md). Схемы запуска, запроса и разбора: [architecture.md](../architecture.md).
 
 | Модуль | Каталог | Страница |
 |---|---|---|

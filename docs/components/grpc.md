@@ -1,6 +1,6 @@
 # gRPC
 
-Руководство: [user.md](../user.md). Функции gRPC: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Директивы: [directives/grpc.md](../directives/grpc.md). Функции gRPC: [architecture.md](../architecture.md).
 
 ## Назначение
 

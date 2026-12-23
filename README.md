@@ -28,7 +28,7 @@
 
 Пакеты deb/rpm и OCI-образ собираются для Linux. На Windows и macOS сервер собирают из исходников.
 
-Примеры конфигурации и описание опций — в [руководстве](docs/user.md). Сравнение функций с nginx — в [docs/nginx-compat.md](docs/nginx-compat.md).
+Примеры конфигурации и описание опций — в [руководстве](docs/user.md). Полный список директив и параметров — в [справочнике](docs/directives/README.md). Сравнение функций с nginx — в [docs/nginx-compat.md](docs/nginx-compat.md).
 
 ## Функции
 
@@ -270,6 +270,7 @@ http {
 
 - [docs/README.md](docs/README.md) — оглавление документации
 - [docs/user.md](docs/user.md) — руководство и примеры конфигурации
+- [docs/directives/README.md](docs/directives/README.md) — справочник директив и параметров
 - [docs/architecture.md](docs/architecture.md) — схемы запуска и обработки запроса
 - [docs/components/_index.md](docs/components/_index.md) — модули сервера
 - [docs/nginx-compat.md](docs/nginx-compat.md) — сравнение функций с nginx

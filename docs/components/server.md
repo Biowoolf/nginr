@@ -1,6 +1,6 @@
 # Приём соединений
 
-Руководство: [user.md](../user.md). Схема запуска: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Директивы `listen`: [directives/core.md](../directives/core.md). Схема запуска: [architecture.md](../architecture.md).
 
 ## Назначение
 

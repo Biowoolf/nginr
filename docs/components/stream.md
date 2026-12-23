@@ -1,6 +1,6 @@
 # Поток
 
-Руководство: [user.md](../user.md). Пример: раздел «Пример: поток TCP» в [user.md](../user.md).
+Руководство: [user.md](../user.md). Директивы: [directives/stream.md](../directives/stream.md). Пример: раздел «Пример: поток TCP» в [user.md](../user.md).
 
 ## Назначение
 

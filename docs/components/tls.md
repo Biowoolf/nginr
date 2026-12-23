@@ -1,6 +1,6 @@
 # TLS
 
-Руководство: [user.md](../user.md). Пример HTTPS: раздел «Пример: HTTPS» в [user.md](../user.md).
+Руководство: [user.md](../user.md). Директивы: [directives/tls.md](../directives/tls.md). Пример HTTPS: раздел «Пример: HTTPS» в [user.md](../user.md).
 
 ## Назначение
 

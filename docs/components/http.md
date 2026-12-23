@@ -1,6 +1,6 @@
 # Запрос
 
-Руководство: [user.md](../user.md). Схема запроса: [architecture.md](../architecture.md).
+Руководство: [user.md](../user.md). Директивы: [directives/http.md](../directives/http.md). Схема запроса: [architecture.md](../architecture.md).
 
 ## Назначение
 
