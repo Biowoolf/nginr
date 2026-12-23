@@ -53,7 +53,7 @@ def http_exchange(port, case):
             )
             # Контекст — create_default_context с тестовым CA, имя localhost совпадает с CN.
             conn = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
-                "localhost", port, context=context, timeout=8
+                "127.0.0.1", port, context=context, timeout=8
             )
         else:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)

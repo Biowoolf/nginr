@@ -41,6 +41,7 @@ jobs:
     timeout-minutes: 90
     env:
       PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
       NGINR_BENCH_IMAGE: nginr-bench:external
     steps:
       - uses: actions/checkout@v7

@@ -98,6 +98,8 @@ def ensure_pki(run_dir: Path) -> None:
             text=True,
         )
         if inspected.returncode == 0 and "DNS:localhost" in (inspected.stdout or ""):
+            cert.chmod(0o644)
+            key.chmod(0o644)
             return
     log = run_dir / "openssl.txt"
     completed = subprocess.run(
@@ -126,6 +128,8 @@ def ensure_pki(run_dir: Path) -> None:
     log.write_text((completed.stdout or "") + (completed.stderr or ""), encoding="utf-8")
     if completed.returncode != 0:
         raise StandError("openssl не выпустил сертификат")
+    cert.chmod(0o644)
+    key.chmod(0o644)
 
 
 def rewrite_nginx_like(text: str, upstream_host: str) -> str:
@@ -237,23 +241,32 @@ def retry_tcp(port: int, case: dict[str, object], attempts: int = 5) -> tuple[bo
 
 def probe_http(port: int, scenario: str) -> dict[str, object]:
     case = CASES[scenario]
-    status, body = http_exchange(port, case)
     expected_body = case["body"]
     if isinstance(expected_body, str):
         expected_body = expected_body.encode()
-    match = status == case["status"] and body == expected_body
-    return {
-        "match": match,
-        "status": status,
-        "body": body.decode("utf-8", "replace")[:200] if isinstance(body, (bytes, bytearray)) else str(body),
-    }
+    last: dict[str, object] = {"match": False, "status": 0, "body": ""}
+    for _ in range(8):
+        status, body = http_exchange(port, case)
+        match = status == case["status"] and body == expected_body
+        last = {
+            "match": match,
+            "status": status,
+            "body": body.decode("utf-8", "replace")[:200] if isinstance(body, (bytes, bytearray)) else str(body),
+        }
+        if match:
+            return last
+        time.sleep(0.25)
+    return last
 
 
 def h2_exchange(port: int) -> tuple[int, bytes]:
     context = ssl.create_default_context(cafile=str(COMPARE / "pki" / "cert.pem"))
     context.set_alpn_protocols(["h2"])
-    raw = socket.create_connection(("localhost", port), 8)
-    sock = context.wrap_socket(raw, server_hostname="localhost")
+    try:
+        raw = socket.create_connection(("127.0.0.1", port), 8)
+        sock = context.wrap_socket(raw, server_hostname="localhost")
+    except (OSError, ssl.SSLError):
+        return 0, b""
     sock.settimeout(8)
     config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
     client = h2.connection.H2Connection(config=config)
@@ -298,15 +311,27 @@ def h2_exchange(port: int) -> tuple[int, bytes]:
 
 
 def probe_h2(port: int) -> dict[str, object]:
-    status, body = h2_exchange(port)
-    return {"match": status == 200 and body == EXTRA_BODIES["h2"], "status": status, "body": body.decode("utf-8", "replace")}
+    last: dict[str, object] = {"match": False, "status": 0, "body": ""}
+    for _ in range(8):
+        status, body = h2_exchange(port)
+        last = {"match": status == 200 and body == EXTRA_BODIES["h2"], "status": status, "body": body.decode("utf-8", "replace")}
+        if last["match"]:
+            return last
+        time.sleep(0.25)
+    return last
 
 
 def probe_h3(port: int) -> dict[str, object]:
     from h3_client import h3_get
 
-    status, body = h3_get("localhost", port, "/", COMPARE / "pki" / "cert.pem")
-    return {"match": status == 200 and body == EXTRA_BODIES["h3"], "status": status, "body": body.decode("utf-8", "replace")}
+    last: dict[str, object] = {"match": False, "status": 0, "body": ""}
+    for _ in range(8):
+        status, body = h3_get("127.0.0.1", port, "/", COMPARE / "pki" / "cert.pem")
+        last = {"match": status == 200 and body == EXTRA_BODIES["h3"], "status": status, "body": body.decode("utf-8", "replace")}
+        if last["match"]:
+            return last
+        time.sleep(0.25)
+    return last
 
 
 def cleanup() -> None:
@@ -682,7 +707,9 @@ def run_compare(args: argparse.Namespace, run_dir: Path, bench: Path, upstream_h
         docker("rm", "-f", "nginr-ext-nginx", check=False)
         docker("rm", "-f", "nginr-ext-nginr", check=False)
         rows.append(row)
-        print(name, "MATCH" if row.get("match") else "DIFF")
+        print(name, "MATCH" if row.get("match") else "DIFF", flush=True)
+        if not row.get("match"):
+            print(json.dumps(row, ensure_ascii=False), flush=True)
     return rows
 
 
@@ -731,7 +758,9 @@ def run_http_version(args: argparse.Namespace, bench: Path, name: str) -> dict[s
         peers[peer] = item
         match = match and bool(result["match"])
     docker("rm", "-f", "nginr-ext-nginx", "nginr-ext-nginr", "nginr-ext-caddy", check=False)
-    print(name, "MATCH" if match else "DIFF")
+    print(name, "MATCH" if match else "DIFF", flush=True)
+    if not match:
+        print(json.dumps(peers, ensure_ascii=False), flush=True)
     return {"scenario": name, "peers": peers, "match": match}
 
 
