@@ -31,6 +31,26 @@ def percent_from_llvm(path: Path) -> float:
     return 100.0 * covered / count
 
 
+def badge_payload(percent: float) -> dict[str, object]:
+    return {
+        "schemaVersion": 1,
+        "label": "coverage",
+        "message": f"{percent:.1f}%",
+        "color": color_for(percent),
+    }
+
+
+def stand_payload(matched: int, total: int) -> dict[str, object]:
+    if total <= 0:
+        raise ValueError("нет сценариев стенда")
+    return {
+        "schemaVersion": 1,
+        "label": "stand",
+        "message": f"{matched}/{total}",
+        "color": "brightgreen" if matched == total else "red",
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--llvm-json", type=Path)
@@ -43,12 +63,7 @@ def main() -> None:
         percent = args.percent
     else:
         raise SystemExit("нужен --llvm-json или --percent")
-    payload = {
-        "schemaVersion": 1,
-        "label": "coverage",
-        "message": f"{percent:.1f}%",
-        "color": color_for(percent),
-    }
+    payload = badge_payload(percent)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
     print(payload["message"])

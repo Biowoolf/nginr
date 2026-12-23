@@ -15,7 +15,7 @@
 | GitHub Pages стенда | `.github/workflows/pages-stand.yml` | ветка `external-tests`, PR без публикации, ручной запуск |
 | Ночной smoke | `.github/workflows/nightly-bench.yml` | расписание и ручной запуск |
 
-Покрытие измеряет `cargo llvm-cov`. Порог пока не валит CI. Бейдж читает `https://biowoolf.github.io/nginr/coverage.json`.
+Покрытие измеряет `cargo llvm-cov`. Порог пока не валит CI. Бейдж покрытия читает `https://biowoolf.github.io/nginr/coverage.json`, бейдж стенда — `https://biowoolf.github.io/nginr/stand.json`. Графики и страницы: [покрытие](https://biowoolf.github.io/nginr/coverage/) и [сравнение](https://biowoolf.github.io/nginr/bench/). Те же ссылки и графики стоят в корневом README.
 
 ## Внешний стенд
 
@@ -32,7 +32,7 @@ Linux-стенд гоняет тот же набор, что и `scripts/compare
 
 Сценарий `lb` поднимает два именованных апстрима `a` и `b`. Проверка: оба узла получают трафик, после остановки `a` отвечает только `b`. Отдельно проверяются `ip_hash`, веса `1:3` и `least_conn`. Сценарий `reload` держит keep-alive, новое соединение видит новый конфиг, битый файл оставляет старую дверь.
 
-На ветке `external-tests` workflow Pages stand заново измеряет покрытие, гоняет стенд и выкладывает `coverage.json` и `bench/` рядом с apt/rpm. Pull request собирает то же дерево без публикации.
+На ветке `external-tests` workflow Pages stand заново измеряет покрытие, гоняет стенд и выкладывает `coverage.json`, `stand.json`, `coverage/` и `bench/` рядом с apt/rpm. Pull request собирает то же дерево без публикации.
 
 На ветке и pull request стенд по умолчанию проверяет корректность (`--mode probe`). На теге `v*` включается нагрузка: 50 пользователей, 30 секунд. Ручной запуск задаёт режим сам.
 
@@ -51,4 +51,4 @@ PHP-FPM smoke поднимает настоящий PHP 8.3 и проверяе�
 
 ## Что стенд не публикует
 
-Workflow внешнего стенда сам не создаёт релиз. Историю и бейдж на ветке выкладывает Pages stand. Следующий релиз сохраняет `bench/` и `coverage.json`, чтобы каталоги apt/rpm их не затёрли.
+Workflow внешнего стенда сам не создаёт релиз. Историю, графики и бейджи на ветке выкладывает Pages stand. Следующий релиз сохраняет `bench/`, `coverage/`, `coverage.json` и `stand.json`, чтобы каталоги apt/rpm их не затёрли.

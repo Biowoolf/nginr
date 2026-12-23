@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Собрать дерево GitHub Pages: apt/rpm, бейдж покрытия и история стенда.
+"""Собрать дерево GitHub Pages: apt/rpm, бейджи, графики покрытия и сравнения.
 
 Живой сайт скачивается целиком. Если на нём есть apt/rpm, пустое дерево
 публиковать нельзя. Секреты не читает.
@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import shutil
 import subprocess
@@ -17,7 +18,13 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
 LIVE = "https://biowoolf.github.io/nginr/"
+
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import coverage_badge  # noqa: E402
 
 
 class PagesError(RuntimeError):
@@ -71,10 +78,136 @@ def has_packages(tree: Path) -> bool:
     return (tree / "apt").is_dir() or (tree / "rpm").is_dir()
 
 
+def read_json(path: Path) -> object | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+
+
+def coverage_percent(path: Path) -> float | None:
+    payload = read_json(path)
+    if not isinstance(payload, dict):
+        return None
+    message = str(payload.get("message") or "")
+    if not message.endswith("%"):
+        return None
+    try:
+        return float(message[:-1])
+    except ValueError:
+        return None
+
+
+def stand_counts(report: dict[str, object] | None) -> tuple[int, int] | None:
+    if not report:
+        return None
+    rows = [row for row in (report.get("rows") or []) if isinstance(row, dict)]
+    if not rows:
+        return None
+    matched = sum(1 for row in rows if row.get("match"))
+    return matched, len(rows)
+
+
+def svg_escape(text: object) -> str:
+    return html.escape(str(text), quote=True)
+
+
+def empty_chart(title: str) -> str:
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="720" height="120" role="img">'
+        f"<title>{svg_escape(title)}</title>"
+        '<rect width="720" height="120" fill="#f6f8fa"/>'
+        f'<text x="24" y="68" font-size="20" fill="#57606a">{svg_escape(title)}: данных ещё нет</text>'
+        "</svg>\n"
+    )
+
+
+def coverage_chart(percent: float | None) -> str:
+    if percent is None:
+        return empty_chart("Покрытие")
+    width = max(0.0, min(percent, 100.0)) * 6.4
+    color = "#1a7f37" if percent >= 60 else "#9a6700" if percent >= 40 else "#cf222e"
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="720" height="140" role="img">'
+        "<title>Покрытие строк</title>"
+        '<rect width="720" height="140" fill="#f6f8fa"/>'
+        '<text x="24" y="36" font-size="20" fill="#24292f">Покрытие строк</text>'
+        '<rect x="24" y="60" width="640" height="28" fill="#d0d7de"/>'
+        f'<rect x="24" y="60" width="{width:.1f}" height="28" fill="{color}"/>'
+        f'<text x="24" y="118" font-size="18" fill="#24292f">{percent:.1f}%</text>'
+        "</svg>\n"
+    )
+
+
+def latest_scenario_rows(report: dict[str, object] | None) -> list[dict[str, object]]:
+    if not report:
+        return []
+    return [row for row in (report.get("rows") or []) if isinstance(row, dict)]
+
+
+def compare_chart(report: dict[str, object] | None) -> str:
+    rows = latest_scenario_rows(report)
+    if not rows:
+        return empty_chart("Сравнение")
+    height = 56 + len(rows) * 28
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{height}" role="img">',
+        "<title>Совпадение сценариев стенда</title>",
+        f'<rect width="720" height="{height}" fill="#f6f8fa"/>',
+        '<text x="24" y="32" font-size="20" fill="#24292f">Совпадение сценариев</text>',
+    ]
+    for index, row in enumerate(rows):
+        y = 52 + index * 28
+        matched = bool(row.get("match"))
+        color = "#1a7f37" if matched else "#cf222e"
+        label = "совпало" if matched else "расхождение"
+        parts.append(f'<text x="24" y="{y + 16}" font-size="14" fill="#24292f">{svg_escape(row.get("scenario"))}</text>')
+        parts.append(f'<rect x="180" y="{y}" width="360" height="20" fill="{color}"/>')
+        parts.append(f'<text x="552" y="{y + 16}" font-size="14" fill="#24292f">{label}</text>')
+    parts.append("</svg>\n")
+    return "".join(parts)
+
+
+def rps_chart(report: dict[str, object] | None) -> str | None:
+    rows = latest_scenario_rows(report)
+    points: list[tuple[str, str, float]] = []
+    for row in rows:
+        for peer, payload in (row.get("peers") or {}).items():
+            if not isinstance(payload, dict):
+                continue
+            load = payload.get("load") or {}
+            if not isinstance(load, dict) or load.get("rps") is None:
+                continue
+            points.append((str(row.get("scenario")), str(peer), float(load["rps"])))
+    if not points:
+        return None
+    peak = max(value for _, _, value in points) or 1.0
+    height = 56 + len(points) * 24
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{height}" role="img">',
+        "<title>RPS сравнения</title>",
+        f'<rect width="720" height="{height}" fill="#f6f8fa"/>',
+        '<text x="24" y="32" font-size="20" fill="#24292f">RPS последнего прогона</text>',
+    ]
+    for index, (scenario, peer, value) in enumerate(points):
+        y = 52 + index * 24
+        width = 360.0 * value / peak
+        parts.append(
+            f'<text x="24" y="{y + 14}" font-size="13" fill="#24292f">{svg_escape(scenario)} {svg_escape(peer)}</text>'
+        )
+        parts.append(f'<rect x="220" y="{y}" width="{width:.1f}" height="16" fill="#0969da"/>')
+        parts.append(f'<text x="592" y="{y + 14}" font-size="13" fill="#24292f">{value:.1f}</text>')
+    parts.append("</svg>\n")
+    return "".join(parts)
+
+
 def append_history(history_path: Path, report: dict[str, object]) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    if history_path.is_file():
-        rows = json.loads(history_path.read_text(encoding="utf-8"))
+    existing = read_json(history_path)
+    if isinstance(existing, list):
+        rows = existing
     peers = report.get("peers") or {}
     for row in report.get("rows") or []:
         if not isinstance(row, dict):
@@ -89,10 +222,10 @@ def append_history(history_path: Path, report: dict[str, object]) -> list[dict[s
                     "commit": report.get("commit") or "",
                     "scenario": row.get("scenario"),
                     "peer": peer,
-                    "peer_version": peers.get(peer, peer),
-                    "rps": load.get("rps"),
-                    "p95_ms": load.get("p95_ms"),
-                    "errors": load.get("failures", load.get("errors")),
+                    "peer_version": peers.get(peer, peer) if isinstance(peers, dict) else peer,
+                    "rps": load.get("rps") if isinstance(load, dict) else None,
+                    "p95_ms": load.get("p95_ms") if isinstance(load, dict) else None,
+                    "errors": (load.get("failures", load.get("errors")) if isinstance(load, dict) else None),
                     "match": row.get("match"),
                 }
             )
@@ -101,25 +234,52 @@ def append_history(history_path: Path, report: dict[str, object]) -> list[dict[s
     return rows
 
 
-def write_index(bench_dir: Path, rows: list[dict[str, object]]) -> None:
+def write_coverage_pages(out: Path, percent: float | None) -> None:
+    coverage_dir = out / "coverage"
+    coverage_dir.mkdir(exist_ok=True)
+    (coverage_dir / "chart.svg").write_text(coverage_chart(percent), encoding="utf-8")
+    if percent is None:
+        body = "<p>Данных о покрытии ещё нет.</p>"
+    else:
+        body = f"<p>Покрытие строк: {percent:.1f}%.</p><p><img src=\"chart.svg\" alt=\"График покрытия\"></p>"
+    (coverage_dir / "index.html").write_text(
+        "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>Покрытие nginr</title></head>"
+        f"<body><h1>Покрытие</h1>{body}<p><a href=\"../bench/\">Сравнение</a></p></body></html>\n",
+        encoding="utf-8",
+    )
+
+
+def write_index(bench_dir: Path, rows: list[dict[str, object]], report: dict[str, object] | None) -> None:
+    (bench_dir / "chart.svg").write_text(compare_chart(report), encoding="utf-8")
+    rps = rps_chart(report)
+    if rps is not None:
+        (bench_dir / "rps.svg").write_text(rps, encoding="utf-8")
     lines = [
         "<!DOCTYPE html>",
         '<html lang="ru"><head><meta charset="utf-8"><title>Сравнение nginr</title></head><body>',
         "<h1>История сравнения</h1>",
-        "<table border=1><tr><th>Тег</th><th>Сценарий</th><th>Участник</th><th>RPS</th><th>p95</th><th>Ошибки</th></tr>",
     ]
+    if report is None and not rows:
+        lines.append("<p>Данных о сравнении ещё нет.</p>")
+    else:
+        lines.append('<p><img src="chart.svg" alt="График совпадения сценариев"></p>')
+        if rps is not None:
+            lines.append('<p><img src="rps.svg" alt="График RPS"></p>')
+    lines.append(
+        "<table border=1><tr><th>Тег</th><th>Сценарий</th><th>Участник</th><th>RPS</th><th>p95</th><th>Ошибки</th></tr>"
+    )
     for row in rows[-200:]:
         lines.append(
             "<tr>"
-            f"<td>{row.get('tag') or 'ветка'}</td>"
-            f"<td>{row.get('scenario')}</td>"
-            f"<td>{row.get('peer')}</td>"
+            f"<td>{html.escape(str(row.get('tag') or 'ветка'))}</td>"
+            f"<td>{html.escape(str(row.get('scenario')))}</td>"
+            f"<td>{html.escape(str(row.get('peer')))}</td>"
             f"<td>{row.get('rps') if row.get('rps') is not None else '—'}</td>"
             f"<td>{row.get('p95_ms') if row.get('p95_ms') is not None else '—'}</td>"
             f"<td>{row.get('errors') if row.get('errors') is not None else '—'}</td>"
             "</tr>"
         )
-    lines.append("</table></body></html>")
+    lines.append('</table><p><a href="../coverage/">Покрытие</a></p></body></html>')
     (bench_dir / "index.html").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -147,20 +307,47 @@ def assemble(
     bench = out / "bench"
     bench.mkdir(exist_ok=True)
     rows: list[dict[str, object]] = []
+    payload: dict[str, object] | None = None
     if report is not None and report.is_file():
-        payload = json.loads(report.read_text(encoding="utf-8"))
-        rows = append_history(bench / "history.json", payload)
-        shutil.copy2(report, bench / "latest.json")
+        loaded = read_json(report)
+        if isinstance(loaded, dict):
+            payload = loaded
+            rows = append_history(bench / "history.json", payload)
+            shutil.copy2(report, bench / "latest.json")
     elif (bench / "history.json").is_file():
-        rows = json.loads((bench / "history.json").read_text(encoding="utf-8"))
-    write_index(bench, rows)
+        existing = read_json(bench / "history.json")
+        if isinstance(existing, list):
+            rows = existing
+        latest = read_json(bench / "latest.json")
+        if isinstance(latest, dict):
+            payload = latest
+    percent = coverage_percent(out / "coverage.json") if (out / "coverage.json").is_file() else None
+    write_coverage_pages(out, percent)
+    counts = stand_counts(payload)
+    if counts is not None:
+        matched, total = counts
+        (out / "stand.json").write_text(
+            json.dumps(coverage_badge.stand_payload(matched, total), ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    write_index(bench, rows, payload)
     (out / ".nojekyll").write_text("", encoding="utf-8")
     if not (out / "index.html").is_file():
         (out / "index.html").write_text(
             "<!DOCTYPE html><html lang=\"ru\"><body><p><a href=\"bench/\">Сравнение</a></p>"
-            "<p><a href=\"coverage.json\">Покрытие</a></p></body></html>\n",
+            "<p><a href=\"coverage/\">Покрытие</a></p></body></html>\n",
             encoding="utf-8",
         )
+
+
+def copy_stand_artifacts(src_root: Path, dest_root: Path) -> None:
+    for name in ("bench", "coverage", "coverage.json", "stand.json"):
+        src = src_root / name
+        dest = dest_root / name
+        if src.is_dir():
+            copy_tree(src, dest)
+        elif src.is_file():
+            shutil.copy2(src, dest)
 
 
 def main() -> int:
@@ -185,13 +372,7 @@ def main() -> int:
                 raise PagesError("не удалось сохранить apt/rpm с живого Pages")
         assemble(args.out, live_dir, args.coverage, args.report, require_packages)
         if args.keep_stand is not None and args.keep_stand.is_dir():
-            for name in ("bench", "coverage.json"):
-                src = args.keep_stand / name
-                dest = args.out / name
-                if src.is_dir():
-                    copy_tree(src, dest)
-                elif src.is_file():
-                    shutil.copy2(src, dest)
+            copy_stand_artifacts(args.keep_stand, args.out)
     except PagesError as err:
         print(err, file=sys.stderr)
         return 1
