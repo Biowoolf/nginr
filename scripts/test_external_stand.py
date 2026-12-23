@@ -118,7 +118,25 @@ class PagesStandTests(unittest.TestCase):
             pages_stand.assemble(out, live, coverage, report, True)
             self.assertTrue((out / "apt" / "stable" / "Release").is_file())
             self.assertTrue((out / "coverage.json").is_file())
+            self.assertTrue((out / "stand.json").is_file())
+            self.assertTrue((out / "coverage" / "chart.svg").is_file())
+            self.assertTrue((out / "bench" / "chart.svg").is_file())
+            self.assertTrue((out / "bench" / "rps.svg").is_file())
+            self.assertIn("70.0%", (out / "coverage" / "index.html").read_text(encoding="utf-8"))
+            stand = json.loads((out / "stand.json").read_text(encoding="utf-8"))
+            self.assertEqual(stand["message"], "1/1")
             self.assertTrue((out / "bench" / "history.json").is_file())
+
+    def test_missing_inputs_do_not_invent_badge_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            pages_stand.assemble(out, None, None, None, False)
+            self.assertFalse((out / "coverage.json").is_file())
+            self.assertFalse((out / "stand.json").is_file())
+            self.assertIn("данных ещё нет", (out / "coverage" / "chart.svg").read_text(encoding="utf-8"))
+            self.assertIn("данных ещё нет", (out / "bench" / "chart.svg").read_text(encoding="utf-8"))
+            self.assertIn("Данных о покрытии ещё нет", (out / "coverage" / "index.html").read_text(encoding="utf-8"))
+            self.assertIn("Данных о сравнении ещё нет", (out / "bench" / "index.html").read_text(encoding="utf-8"))
 
     def test_refuses_empty_tree_when_packages_required(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

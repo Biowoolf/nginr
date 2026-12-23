@@ -1,6 +1,7 @@
 # nginr
 
-[![coverage](https://img.shields.io/endpoint?url=https://biowoolf.github.io/nginr/coverage.json)](docs/testing.md)
+[![coverage](https://img.shields.io/endpoint?url=https://biowoolf.github.io/nginr/coverage.json)](https://biowoolf.github.io/nginr/coverage/)
+[![stand](https://img.shields.io/endpoint?url=https://biowoolf.github.io/nginr/stand.json)](https://biowoolf.github.io/nginr/bench/)
 
 `nginr` — веб-сервер и обратный прокси на Rust. Конфигурация пишется текстом: директивы, блоки и `include`. Процесс читает один файл конфигурации, при необходимости подключает `include` и слушает адреса из `listen`.
 
@@ -17,8 +18,9 @@
 5. [Запуск](#запуск)
 6. [Командная строка](#командная-строка)
 7. [Конфигурация](#конфигурация)
-8. [Документация](#документация)
-9. [Лицензия](#лицензия)
+8. [Тесты](#тесты)
+9. [Документация](#документация)
+10. [Лицензия](#лицензия)
 
 ## Продукт
 
@@ -251,6 +253,18 @@ http {
 | `try_files` | какой файл искать |
 
 Тот же текст лежит в [`config.example.conf`](config.example.conf). Минимальный пример печатает `nginr --print-default-config`. Пакетный default: [`packaging/nginr.conf`](packaging/nginr.conf). Примеры HTTPS, прокси, FastCGI, потока и почты — в [docs/user.md](docs/user.md).
+
+## Тесты
+
+Покрытие строк и сравнение с nginx, Caddy и HAProxy публикуются на GitHub Pages.
+
+- [Покрытие](https://biowoolf.github.io/nginr/coverage/)
+- [Сравнение](https://biowoolf.github.io/nginr/bench/)
+- [Как устроены проверки](docs/testing.md)
+
+![График покрытия строк](https://biowoolf.github.io/nginr/coverage/chart.svg)
+
+![График совпадения сценариев](https://biowoolf.github.io/nginr/bench/chart.svg)
 
 ## Документация
 

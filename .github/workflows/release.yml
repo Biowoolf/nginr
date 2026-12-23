@@ -246,8 +246,14 @@ jobs:
           if [ -d "$RUNNER_TEMP/live-pages/bench" ]; then
             cp -a "$RUNNER_TEMP/live-pages/bench" "$RUNNER_TEMP/nginr-pages/bench"
           fi
+          if [ -d "$RUNNER_TEMP/live-pages/coverage" ]; then
+            cp -a "$RUNNER_TEMP/live-pages/coverage" "$RUNNER_TEMP/nginr-pages/coverage"
+          fi
           if [ -f "$RUNNER_TEMP/live-pages/coverage.json" ]; then
             cp "$RUNNER_TEMP/live-pages/coverage.json" "$RUNNER_TEMP/nginr-pages/coverage.json"
+          fi
+          if [ -f "$RUNNER_TEMP/live-pages/stand.json" ]; then
+            cp "$RUNNER_TEMP/live-pages/stand.json" "$RUNNER_TEMP/nginr-pages/stand.json"
           fi
       - uses: actions/upload-pages-artifact@v5
         with:
