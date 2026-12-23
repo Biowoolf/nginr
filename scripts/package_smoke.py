@@ -13,11 +13,20 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = os.environ.get("NGINR_BENCH_IMAGE", "nginr-bench:external")
 NFPM_ARCHIVE = ROOT / "packaging" / "vendor" / "nfpm_2.49.2_Linux_x86_64.tar.gz"
+
+
+def cargo_version() -> str:
+    data = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    version = data.get("package", {}).get("version")
+    if not isinstance(version, str) or not version:
+        raise SmokeError("Cargo.toml: package.version is missing")
+    return version
 
 
 class SmokeError(RuntimeError):
@@ -60,9 +69,10 @@ def unpack_nfpm(work: Path) -> Path:
 
 def nfpm_package(packager: str, dest: Path, work: Path, binary: Path) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
+    version = cargo_version()
     env_flags = [
         "-e",
-        "NGINR_VERSION=0.1.0",
+        f"NGINR_VERSION={version}",
         "-e",
         "NGINR_RELEASE=1",
         "-e",
@@ -74,7 +84,7 @@ def nfpm_package(packager: str, dest: Path, work: Path, binary: Path) -> Path:
         target.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, target / "nginr")
         env = os.environ.copy()
-        env.update({"NGINR_VERSION": "0.1.0", "NGINR_RELEASE": "1", "NGINR_ARCH": "amd64"})
+        env.update({"NGINR_VERSION": version, "NGINR_RELEASE": "1", "NGINR_ARCH": "amd64"})
         run(
             [str(nfpm), "package", "--config", "packaging/nfpm.yaml", "--packager", packager, "--target", str(dest)],
             cwd=ROOT,

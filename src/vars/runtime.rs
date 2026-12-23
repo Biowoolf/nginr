@@ -1433,7 +1433,7 @@ impl<'a> Req<'a> {
             // Compatibility name from stock fastcgi_params
             // (`SERVER_SOFTWARE nginx/$nginx_version`). nginx exposes only its
             // own numeric version here; nginr has no nginx version, so the
-            // truthful server version is its own package version ("0.1.0").
+            // truthful server version is its own package version.
             "nginx_version" => env!("CARGO_PKG_VERSION").to_string(),
             "pid" => std::process::id().to_string(),
             "hostname" => crate::config::system_hostname(),

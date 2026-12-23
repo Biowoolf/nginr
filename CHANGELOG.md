@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-23
+
 ### Добавлено
 
 - Короткий набор директив nginx: HTTP `$hostname` и `$pid`, `userid_flags`, stream `geoip_org`, `geo` с `proxy`, `proxy_recursive` и `delete`, файл `pid`, `listen` с `backlog` и `ipv6only`, живые Reading/Writing/Waiting у `stub_status`, `mp4_limit_rate` и `mp4_limit_rate_after`, `ssi_silent_errors` и `ssi_last_modified`, почтовый `listen unix:`, `memcached_buffering` и переменные в `add_before_body` / `add_after_body`.
@@ -32,6 +34,7 @@
 - Директива nginx, которой у `nginr` пока нет, останавливает запуск и reload: в ошибке есть файл, строка и текст «есть в nginx, у нас пока нет».
 - Документация сверена с текущим кодом: справочник директив, Pages, стенд и план оставшихся компонентов.
 - Документация описывает короткий набор директив nginx и отдачу файла через `sendfile`.
+- Версия пакета — `0.2.0`.
 - `NGINR_METRICS_TOKEN` короче 16 символов отвергается.
 - Входящий `traceparent` с `sampled=1` не включает запись и экспорт: решение принимает только локальный `NGINR_TRACE_SAMPLE_PERCENT`.
 - OpenTelemetry пишет в `http.target` только путь запроса, без query и fragment.
