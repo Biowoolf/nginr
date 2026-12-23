@@ -4,6 +4,7 @@
 pub const FLV_PREFIX: [u8; 13] = *b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00";
 
 /// Дальше этого окна атом `moov` не ищем и файл не читаем.
+#[cfg(test)]
 pub const MP4_SCAN: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,9 +78,20 @@ impl Seconds {
 }
 
 /// Смещение медиабайтов. `head` — не больше [`MP4_SCAN`] от начала файла.
+#[cfg(test)]
 pub fn mp4_offset(head: &[u8], entire: bool, start: &str, key_frame: bool) -> Result<u64, Mp4Fail> {
+    mp4_offset_scan(head, entire, start, key_frame, MP4_SCAN)
+}
+
+pub fn mp4_offset_scan(
+    head: &[u8],
+    entire: bool,
+    start: &str,
+    key_frame: bool,
+    scan: u64,
+) -> Result<u64, Mp4Fail> {
     let seconds = parse_seconds(start).map_err(|_| Mp4Fail::Query)?;
-    let window = &head[..head.len().min(MP4_SCAN as usize)];
+    let window = &head[..head.len().min(scan as usize)];
     let moov = find_moov(window, entire).map_err(|_| Mp4Fail::File)?;
     let mut tracks = Vec::new();
     walk_moov(moov, &mut tracks).map_err(|_| Mp4Fail::File)?;

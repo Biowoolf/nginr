@@ -14,7 +14,7 @@ Reload переиспользует уже открытые listen HTTP, stream 
 
 HTTP-сокет уходит в обработку запроса. Сокет блока `stream` уходит в поток. Сокет блока `mail` уходит в почту. Поток и почта не разбираются как HTTP.
 
-На принятом TCP включён `TCP_NODELAY`.
+На принятом TCP включён `TCP_NODELAY`. HTTP `listen` принимает `backlog`, `ipv6only`, `reuseport`, `rcvbuf`, `sndbuf` и `so_keepalive`. `reuseport` на Unix ставит `SO_REUSEPORT` до bind; на Windows параметр принимается и сокет не меняет. `so_keepalive` включает TCP keepalive на принятом соединении.
 
 TLS-рукопожатие укладывается в таймаут чтения. Срыв рукопожатия закрывает этот сокет и процесс не роняет.
 

@@ -97,6 +97,10 @@ impl GeoIp {
         self.city.is_some()
     }
 
+    pub(crate) fn org_installed(&self) -> bool {
+        self.org.is_some()
+    }
+
     pub(crate) fn lookup_addr(&self, remote: &str, headers: &HeaderMap) -> String {
         let Ok(mut current) = remote.parse::<IpAddr>() else {
             return remote.to_string();
@@ -149,6 +153,104 @@ impl GeoIp {
         })
     }
 
+    pub(crate) fn country_code3(&self, addr: &str) -> String {
+        iso3(&self.country_code(addr))
+    }
+
+    pub(crate) fn country_name(&self, addr: &str) -> String {
+        let Some(reader) = &self.country else {
+            return String::new();
+        };
+        lookup_field(reader, addr, |row: CountryNameRow| {
+            row.country
+                .and_then(|item| item.names)
+                .and_then(|names| names.en)
+        })
+    }
+
+    pub(crate) fn city_country_code(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.country.and_then(|item| item.iso_code)
+        })
+    }
+
+    pub(crate) fn city_country_code3(&self, addr: &str) -> String {
+        iso3(&self.city_country_code(addr))
+    }
+
+    pub(crate) fn city_country_name(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.country
+                .and_then(|item| item.names)
+                .and_then(|names| names.en)
+        })
+    }
+
+    pub(crate) fn city_continent_code(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.continent.and_then(|item| item.code)
+        })
+    }
+
+    pub(crate) fn city_region(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.subdivisions
+                .and_then(|items| items.into_iter().next())
+                .and_then(|item| item.iso_code)
+        })
+    }
+
+    pub(crate) fn city_region_name(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.subdivisions
+                .and_then(|items| items.into_iter().next())
+                .and_then(|item| item.names)
+                .and_then(|names| names.en)
+        })
+    }
+
+    pub(crate) fn city_postal(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| row.postal.and_then(|item| item.code))
+    }
+
+    pub(crate) fn city_latitude(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.location
+                .and_then(|item| item.latitude)
+                .map(|value| value.to_string())
+        })
+    }
+
+    pub(crate) fn city_longitude(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.location
+                .and_then(|item| item.longitude)
+                .map(|value| value.to_string())
+        })
+    }
+
+    pub(crate) fn city_dma(&self, addr: &str) -> String {
+        self.city_lookup(addr, |row: CityFull| {
+            row.location
+                .and_then(|item| item.metro_code)
+                .map(|value| value.to_string())
+        })
+    }
+
+    pub(crate) fn city_area(&self, _addr: &str) -> String {
+        String::new()
+    }
+
+    fn city_lookup<F>(&self, addr: &str, pick: F) -> String
+    where
+        F: FnOnce(CityFull) -> Option<String>,
+    {
+        let Some(reader) = &self.city else {
+            return String::new();
+        };
+        lookup_field(reader, addr, pick)
+    }
+
     pub(crate) fn org_name(&self, addr: &str) -> String {
         let Some(reader) = &self.org else {
             return String::new();
@@ -174,9 +276,326 @@ struct CountryRow {
 }
 
 #[derive(Deserialize)]
+struct CountryNameRow {
+    #[serde(default)]
+    country: Option<CountryNamed>,
+}
+
+#[derive(Deserialize)]
 struct CountryIso {
     #[serde(default)]
     iso_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CountryNamed {
+    #[serde(default)]
+    iso_code: Option<String>,
+    #[serde(default)]
+    names: Option<CityNames>,
+}
+
+#[derive(Deserialize)]
+struct CityFull {
+    #[serde(default)]
+    #[allow(dead_code)]
+    city: Option<CityBody>,
+    #[serde(default)]
+    country: Option<CountryNamed>,
+    #[serde(default)]
+    continent: Option<ContinentCode>,
+    #[serde(default)]
+    subdivisions: Option<Vec<Subdivision>>,
+    #[serde(default)]
+    postal: Option<PostalCode>,
+    #[serde(default)]
+    location: Option<CityLocation>,
+}
+
+#[derive(Deserialize)]
+struct ContinentCode {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Subdivision {
+    #[serde(default)]
+    iso_code: Option<String>,
+    #[serde(default)]
+    names: Option<CityNames>,
+}
+
+#[derive(Deserialize)]
+struct PostalCode {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CityLocation {
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
+    #[serde(default)]
+    metro_code: Option<u16>,
+}
+
+fn iso3(code: &str) -> String {
+    match code {
+        "AD" => "AND",
+        "AE" => "ARE",
+        "AF" => "AFG",
+        "AG" => "ATG",
+        "AI" => "AIA",
+        "AL" => "ALB",
+        "AM" => "ARM",
+        "AO" => "AGO",
+        "AQ" => "ATA",
+        "AR" => "ARG",
+        "AS" => "ASM",
+        "AT" => "AUT",
+        "AU" => "AUS",
+        "AW" => "ABW",
+        "AX" => "ALA",
+        "AZ" => "AZE",
+        "BA" => "BIH",
+        "BB" => "BRB",
+        "BD" => "BGD",
+        "BE" => "BEL",
+        "BF" => "BFA",
+        "BG" => "BGR",
+        "BH" => "BHR",
+        "BI" => "BDI",
+        "BJ" => "BEN",
+        "BL" => "BLM",
+        "BM" => "BMU",
+        "BN" => "BRN",
+        "BO" => "BOL",
+        "BQ" => "BES",
+        "BR" => "BRA",
+        "BS" => "BHS",
+        "BT" => "BTN",
+        "BV" => "BVT",
+        "BW" => "BWA",
+        "BY" => "BLR",
+        "BZ" => "BLZ",
+        "CA" => "CAN",
+        "CC" => "CCK",
+        "CD" => "COD",
+        "CF" => "CAF",
+        "CG" => "COG",
+        "CH" => "CHE",
+        "CI" => "CIV",
+        "CK" => "COK",
+        "CL" => "CHL",
+        "CM" => "CMR",
+        "CN" => "CHN",
+        "CO" => "COL",
+        "CR" => "CRI",
+        "CU" => "CUB",
+        "CV" => "CPV",
+        "CW" => "CUW",
+        "CX" => "CXR",
+        "CY" => "CYP",
+        "CZ" => "CZE",
+        "DE" => "DEU",
+        "DJ" => "DJI",
+        "DK" => "DNK",
+        "DM" => "DMA",
+        "DO" => "DOM",
+        "DZ" => "DZA",
+        "EC" => "ECU",
+        "EE" => "EST",
+        "EG" => "EGY",
+        "EH" => "ESH",
+        "ER" => "ERI",
+        "ES" => "ESP",
+        "ET" => "ETH",
+        "FI" => "FIN",
+        "FJ" => "FJI",
+        "FK" => "FLK",
+        "FM" => "FSM",
+        "FO" => "FRO",
+        "FR" => "FRA",
+        "GA" => "GAB",
+        "GB" => "GBR",
+        "GD" => "GRD",
+        "GE" => "GEO",
+        "GF" => "GUF",
+        "GG" => "GGY",
+        "GH" => "GHA",
+        "GI" => "GIB",
+        "GL" => "GRL",
+        "GM" => "GMB",
+        "GN" => "GIN",
+        "GP" => "GLP",
+        "GQ" => "GNQ",
+        "GR" => "GRC",
+        "GS" => "SGS",
+        "GT" => "GTM",
+        "GU" => "GUM",
+        "GW" => "GNB",
+        "GY" => "GUY",
+        "HK" => "HKG",
+        "HM" => "HMD",
+        "HN" => "HND",
+        "HR" => "HRV",
+        "HT" => "HTI",
+        "HU" => "HUN",
+        "ID" => "IDN",
+        "IE" => "IRL",
+        "IL" => "ISR",
+        "IM" => "IMN",
+        "IN" => "IND",
+        "IO" => "IOT",
+        "IQ" => "IRQ",
+        "IR" => "IRN",
+        "IS" => "ISL",
+        "IT" => "ITA",
+        "JE" => "JEY",
+        "JM" => "JAM",
+        "JO" => "JOR",
+        "JP" => "JPN",
+        "KE" => "KEN",
+        "KG" => "KGZ",
+        "KH" => "KHM",
+        "KI" => "KIR",
+        "KM" => "COM",
+        "KN" => "KNA",
+        "KP" => "PRK",
+        "KR" => "KOR",
+        "KW" => "KWT",
+        "KY" => "CYM",
+        "KZ" => "KAZ",
+        "LA" => "LAO",
+        "LB" => "LBN",
+        "LC" => "LCA",
+        "LI" => "LIE",
+        "LK" => "LKA",
+        "LR" => "LBR",
+        "LS" => "LSO",
+        "LT" => "LTU",
+        "LU" => "LUX",
+        "LV" => "LVA",
+        "LY" => "LBY",
+        "MA" => "MAR",
+        "MC" => "MCO",
+        "MD" => "MDA",
+        "ME" => "MNE",
+        "MF" => "MAF",
+        "MG" => "MDG",
+        "MH" => "MHL",
+        "MK" => "MKD",
+        "ML" => "MLI",
+        "MM" => "MMR",
+        "MN" => "MNG",
+        "MO" => "MAC",
+        "MP" => "MNP",
+        "MQ" => "MTQ",
+        "MR" => "MRT",
+        "MS" => "MSR",
+        "MT" => "MLT",
+        "MU" => "MUS",
+        "MV" => "MDV",
+        "MW" => "MWI",
+        "MX" => "MEX",
+        "MY" => "MYS",
+        "MZ" => "MOZ",
+        "NA" => "NAM",
+        "NC" => "NCL",
+        "NE" => "NER",
+        "NF" => "NFK",
+        "NG" => "NGA",
+        "NI" => "NIC",
+        "NL" => "NLD",
+        "NO" => "NOR",
+        "NP" => "NPL",
+        "NR" => "NRU",
+        "NU" => "NIU",
+        "NZ" => "NZL",
+        "OM" => "OMN",
+        "PA" => "PAN",
+        "PE" => "PER",
+        "PF" => "PYF",
+        "PG" => "PNG",
+        "PH" => "PHL",
+        "PK" => "PAK",
+        "PL" => "POL",
+        "PM" => "SPM",
+        "PN" => "PCN",
+        "PR" => "PRI",
+        "PS" => "PSE",
+        "PT" => "PRT",
+        "PW" => "PLW",
+        "PY" => "PRY",
+        "QA" => "QAT",
+        "RE" => "REU",
+        "RO" => "ROU",
+        "RS" => "SRB",
+        "RU" => "RUS",
+        "RW" => "RWA",
+        "SA" => "SAU",
+        "SB" => "SLB",
+        "SC" => "SYC",
+        "SD" => "SDN",
+        "SE" => "SWE",
+        "SG" => "SGP",
+        "SH" => "SHN",
+        "SI" => "SVN",
+        "SJ" => "SJM",
+        "SK" => "SVK",
+        "SL" => "SLE",
+        "SM" => "SMR",
+        "SN" => "SEN",
+        "SO" => "SOM",
+        "SR" => "SUR",
+        "SS" => "SSD",
+        "ST" => "STP",
+        "SV" => "SLV",
+        "SX" => "SXM",
+        "SY" => "SYR",
+        "SZ" => "SWZ",
+        "TC" => "TCA",
+        "TD" => "TCD",
+        "TF" => "ATF",
+        "TG" => "TGO",
+        "TH" => "THA",
+        "TJ" => "TJK",
+        "TK" => "TKL",
+        "TL" => "TLS",
+        "TM" => "TKM",
+        "TN" => "TUN",
+        "TO" => "TON",
+        "TR" => "TUR",
+        "TT" => "TTO",
+        "TV" => "TUV",
+        "TW" => "TWN",
+        "TZ" => "TZA",
+        "UA" => "UKR",
+        "UG" => "UGA",
+        "UM" => "UMI",
+        "US" => "USA",
+        "UY" => "URY",
+        "UZ" => "UZB",
+        "VA" => "VAT",
+        "VC" => "VCT",
+        "VE" => "VEN",
+        "VG" => "VGB",
+        "VI" => "VIR",
+        "VN" => "VNM",
+        "VU" => "VUT",
+        "WF" => "WLF",
+        "WS" => "WSM",
+        "YE" => "YEM",
+        "YT" => "MYT",
+        "ZA" => "ZAF",
+        "ZM" => "ZMB",
+        "ZW" => "ZWE",
+        _ => "",
+    }
+    .to_string()
 }
 
 #[derive(Deserialize)]
@@ -209,7 +628,7 @@ struct OrgRow {
     domain: Option<String>,
 }
 
-fn forwarded_tokens(headers: &HeaderMap) -> Option<Vec<String>> {
+pub(super) fn forwarded_tokens(headers: &HeaderMap) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut seen = false;
     for value in headers.get_all("x-forwarded-for") {
@@ -330,7 +749,7 @@ pub struct Req<'a> {
     pub https: bool,
     pub request_id: String,
     pub request_length: u64,
-    headers: HeaderMap,
+    pub(super) headers: HeaderMap,
     pub(super) assigned: HashMap<String, String>,
     /// Только переменные, объявленные `auth_request_set` и уже получившие
     /// значение. Снимок этих пар переживает конец запроса для access_log.
@@ -365,6 +784,8 @@ pub struct Req<'a> {
     referers: Option<Referers>,
     /// Действующая конфигурация browser-модуля текущего контекста.
     browser: Browser,
+    /// Имя куки `userid` для `$uid_got`.
+    userid_name: String,
     /// Ленивое состояние nginx OTel текущего запроса (не TRACE-001).
     otel: crate::otel::context::RequestState,
 }
@@ -409,6 +830,7 @@ pub(crate) struct DetachedReq {
     upstream_status: Option<u16>,
     referers: Option<Referers>,
     browser: Browser,
+    userid_name: String,
     otel: crate::otel::context::RequestState,
     /// `$proxy_protocol_*` читаются из task-local соединения, не из полей `Req`.
     proxy: Option<crate::server::proxy_protocol::ProxyInfo>,
@@ -466,6 +888,7 @@ impl DetachedReq {
             upstream_status: self.upstream_status,
             referers: self.referers.clone(),
             browser: self.browser.clone(),
+            userid_name: self.userid_name.clone(),
             otel: self.otel.clone(),
         }
     }
@@ -511,6 +934,7 @@ impl<'a> Req<'a> {
             upstream_status: None,
             referers: None,
             browser: Browser::default(),
+            userid_name: "uid".to_string(),
             otel: crate::otel::context::RequestState::default(),
         }
     }
@@ -562,6 +986,7 @@ impl<'a> Req<'a> {
             upstream_status: self.upstream_status,
             referers: self.referers.clone(),
             browser: self.browser.clone(),
+            userid_name: self.userid_name.clone(),
             otel: self.otel.clone(),
             proxy: crate::server::proxy_protocol::current(),
         }
@@ -573,6 +998,10 @@ impl<'a> Req<'a> {
         if self.referers != extra.referers || self.browser != extra.browser {
             self.referers = extra.referers.clone();
             self.browser = extra.browser.clone();
+            self.computed.clear();
+        }
+        if self.userid_name != extra.userid.name {
+            self.userid_name = extra.userid.name.clone();
             self.computed.clear();
         }
         self.otel.set_level(&extra.trace);
@@ -762,6 +1191,7 @@ impl<'a> Req<'a> {
             upstream_status: upstream.then_some(status),
             referers: self.referers.clone(),
             browser: self.browser.clone(),
+            userid_name: self.userid_name.clone(),
             otel: self.otel.clone(),
         };
         for set in sets {
@@ -923,6 +1353,17 @@ impl<'a> Req<'a> {
         }
     }
 
+    fn geoip_field<F>(&self, pick: F) -> String
+    where
+        F: FnOnce(&GeoIp, &str) -> String,
+    {
+        let addr = self
+            .http
+            .geoip
+            .lookup_addr(&self.remote_addr, &self.headers);
+        pick(&self.http.geoip, &addr)
+    }
+
     fn builtin(&self, name: &str) -> String {
         if let Some(header) = name.strip_prefix("upstream_http_") {
             return self
@@ -994,6 +1435,8 @@ impl<'a> Req<'a> {
             // own numeric version here; nginr has no nginx version, so the
             // truthful server version is its own package version ("0.1.0").
             "nginx_version" => env!("CARGO_PKG_VERSION").to_string(),
+            "pid" => std::process::id().to_string(),
+            "hostname" => crate::config::system_hostname(),
             "content_length" => self.content_length.clone(),
             "content_type" => header_value(&self.headers, "content-type"),
             "remote_port" => self.remote_port.clone(),
@@ -1059,6 +1502,36 @@ impl<'a> Req<'a> {
                     .lookup_addr(&self.remote_addr, &self.headers);
                 self.http.geoip.org_name(&addr)
             }
+            "geoip_country_code3" => self.geoip_field(|geo, addr| geo.country_code3(addr)),
+            "geoip_country_name" => self.geoip_field(|geo, addr| geo.country_name(addr)),
+            "geoip_city_country_code" => self.geoip_field(|geo, addr| geo.city_country_code(addr)),
+            "geoip_city_country_code3" => {
+                self.geoip_field(|geo, addr| geo.city_country_code3(addr))
+            }
+            "geoip_city_country_name" => self.geoip_field(|geo, addr| geo.city_country_name(addr)),
+            "geoip_city_continent_code" => {
+                self.geoip_field(|geo, addr| geo.city_continent_code(addr))
+            }
+            "geoip_region" => self.geoip_field(|geo, addr| geo.city_region(addr)),
+            "geoip_region_name" => self.geoip_field(|geo, addr| geo.city_region_name(addr)),
+            "geoip_postal_code" => self.geoip_field(|geo, addr| geo.city_postal(addr)),
+            "geoip_latitude" => self.geoip_field(|geo, addr| geo.city_latitude(addr)),
+            "geoip_longitude" => self.geoip_field(|geo, addr| geo.city_longitude(addr)),
+            "geoip_dma_code" => self.geoip_field(|geo, addr| geo.city_dma(addr)),
+            "geoip_area_code" => self.geoip_field(|geo, addr| geo.city_area(addr)),
+            "uid_got" => {
+                let userid = crate::extra::Userid {
+                    name: self.userid_name.clone(),
+                    ..crate::extra::Userid::default()
+                };
+                crate::extra::uid_got(
+                    &userid,
+                    self.headers
+                        .get(header::COOKIE)
+                        .and_then(|value| value.to_str().ok()),
+                )
+            }
+            "uid_set" => crate::extra::uid_set(),
             "document_root" => self
                 .document_root
                 .as_ref()

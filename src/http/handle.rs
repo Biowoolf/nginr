@@ -39,7 +39,7 @@ pub(super) async fn handle(request: Request<Incoming>, call: Call<'_>) -> Respon
     );
     let context = root.context();
     let error_log = reply_for(request.headers(), call.sites, request.uri().path()).error_log;
-    let (response, mut fields) = trace::in_context(
+    let (response, mut fields) = extra::scope_uid(trace::in_context(
         context,
         crate::config::with_request_error_log(
             error_log,
@@ -47,7 +47,7 @@ pub(super) async fn handle(request: Request<Incoming>, call: Call<'_>) -> Respon
             // крупный кадр маршрута и auth_request на стеке debug-сборки.
             Box::pin(handle_inner(request, call)),
         ),
-    )
+    ))
     .await;
     fields.trace_root = Some(root);
     access_logged(response, fields)

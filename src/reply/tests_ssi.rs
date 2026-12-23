@@ -761,6 +761,28 @@ async fn request_header_snapshot_exposes_authorization_and_cookie_like_nginx() {
 }
 
 #[tokio::test]
+async fn silent_errors_omit_errmsg_from_the_body() {
+    let page = concat!(
+        "A",
+        r#"<!--# echo default=missing-var -->"#,
+        "B",
+        r#"<!--# config errmsg="<ERR>" -->"#,
+        r#"<!--# echo default=still-missing -->"#,
+        "C",
+    );
+    let (loud, _) = render(page).await;
+    assert_eq!(loud, format!("A{ERROR}B<ERR>C"));
+
+    let mut edit = edit_with_limit(255);
+    edit.ssi_silent_errors = true;
+    let (quiet, stats) = render_with(&edit, page).await;
+    assert_eq!(quiet, "ABC");
+    assert!(!quiet.contains(ERROR), "{quiet}");
+    assert!(!quiet.contains("<ERR>"), "{quiet}");
+    assert_eq!(stats.directives, 3);
+}
+
+#[tokio::test]
 async fn time_formatter_supports_the_documented_strftime_subset() {
     // 2000-02-29 12:34:56 UTC, a leap-day Tuesday.
     let dt = OffsetDateTime::from_unix_timestamp(951_827_696).unwrap();

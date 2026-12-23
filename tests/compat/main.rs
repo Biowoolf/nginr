@@ -603,7 +603,6 @@ fn static_mime_fixture_reports_hint_warnings() {
     let conf = fixture_config(&accepted_dir().join("static-mime"));
     let config = load(&conf).unwrap_or_else(|err| panic!("load {}: {err}", conf.display()));
     let hints = [
-        "sendfile",
         "tcp_nopush",
         "tcp_nodelay",
         "types_hash_max_size",

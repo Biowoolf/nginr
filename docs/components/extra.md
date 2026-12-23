@@ -12,7 +12,7 @@
 
 `random_index` берёт из каталога один обычный файл. Пустой каталог — 403.
 
-`stub_status` отдаёт текстовую страницу счётчиков. Active connections — живое число соединений. Reading, Writing и Waiting остаются 0.
+`stub_status` отдаёт текстовую страницу счётчиков. Active connections — живое число соединений. Reading, Writing и Waiting считают текущую фазу HTTP-соединения.
 
 `valid_referers` задаёт допустимые источники. `$invalid_referer` равен `1`, если источник не подошёл. Для статики и WebDAV неверный Referer даёт 403. Прокси сам по Referer не блокирует.
 
@@ -20,17 +20,17 @@
 
 `secure_link_secret` проверяет MD5 пути в URI. Несовпадение — 403. Современные `secure_link` и `secure_link_md5` тоже принимаются.
 
-`userid on` ставит куку идентификации. Повтор с этой кукой её не заменяет. `userid log` куку не ставит.
+`userid on` ставит куку идентификации. Повтор с этой кукой её не заменяет. `userid log` куку не ставит. Без `userid_flags` кука всегда HttpOnly и Secure только на HTTPS. Заданный `userid_flags` ставит HttpOnly и Secure независимо от HTTPS; `off` снимает оба флага. `userid_mark` требует метку в значении и перевыпускает куку без неё. `userid_p3p` добавляет заголовок `P3P`, когда кука выдаётся. `$uid_got` читает куку запроса, `$uid_set` — только что выданное значение.
 
 `dav_methods` включает PUT, DELETE, MKCOL, COPY, MOVE и PROPFIND. GET и HEAD остаются обычным файлом. `dav_access` задаёт права создаваемых файлов и каталогов. PROPFIND Depth 0 и 1 отдаёт живые свойства. Depth infinity — 403.
 
-`flv` с `start=` отдаёт префикс FLV и хвост файла с этого байта. `mp4` с `start=` ищет `moov` в первом 1 МиБ и отдаёт хвост с запрошенного времени.
+`flv` с `start=` отдаёт префикс FLV и хвост файла с этого байта. `mp4` с `start=` ищет `moov` сначала в `mp4_buffer_size` и при необходимости расширяет окно до `mp4_max_buffer_size`, затем отдаёт хвост с запрошенного времени. `mp4_limit_rate` ограничивает скорость этого ответа после `mp4_limit_rate_after` байт.
 
 `image_filter` принимает `off`, `test`, `size`, `rotate`, `resize` и `crop`. `test` и `size` читают заголовок JPEG, PNG, GIF или WebP. Поворот, размер и обрезка сохраняют исходный формат. Качество JPEG задаёт `image_filter_jpeg_quality`, WebP — `image_filter_webp_quality`.
 
 `xslt_stylesheet` применяет стили по порядку. Внешняя сущность, сеть и стиль вне каталога дают 500. `xml_entities` подключает локальный DTD. `xslt_last_modified off` очищает Last-Modified и ETag преобразованного ответа.
 
-`geoip_country`, `geoip_city` и `geoip_org` читают локальный MMDB. Поиск идёт по адресу клиента после `real_ip`. `geoip_proxy` задаёт доверенные адреса для `X-Forwarded-For`. База из сети не скачивается.
+`geoip_country`, `geoip_city` и `geoip_org` читают локальный MMDB. Поиск идёт по адресу клиента после `real_ip`. `geoip_proxy` задаёт доверенные адреса для `X-Forwarded-For`. База из сети не скачивается. HTTP отдаёт `$geoip_country_code`, `$geoip_country_code3`, `$geoip_country_name`, `$geoip_city`, `$geoip_org` и поля города: код и имя страны, континент, регион, индекс, широта, долгота, DMA и area.
 
 Директивы OpenTelemetry описаны в [справочнике](../directives/extra.md) и в [руководстве](../user.md).
 

@@ -214,7 +214,7 @@ pub async fn drive(incoming: Incoming, shutdown: CancellationToken, active: Arc<
         implicit_tls,
         proxy_protocol,
     } = incoming;
-    let local_addr = socket.local_addr().ok();
+    let local_addr = socket.inet_local_addr();
     let mut peer = socket_peer;
     let mut proxy = None;
     let mut prefix = Vec::new();

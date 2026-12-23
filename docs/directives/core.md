@@ -7,6 +7,7 @@
 | Директива | Параметры | Смысл |
 |---|---|---|
 | `worker_shutdown_timeout` | время | сколько ждать закрытия соединений при остановке; по умолчанию 60 с; допустимо от 1 с до 10 мин |
+| `pid` | путь | файл с PID процесса; пишется после успешного bind и удаляется при остановке; `--test` файл не пишет |
 | `error_log` | `path` \| `stderr` \| `syslog:...` \| `off`, необязательный уровень | журнал ошибок; уровни от `debug` до `emerg`; без уровня — `error` |
 | `events` | блок | потолок соединений |
 | `http` | блок | HTTP-серверы |
@@ -22,7 +23,7 @@
 |---|---|---|
 | `worker_connections` | число | потолок одновременных соединений, от 1 до 1 048 576; по умолчанию 512 |
 
-Директивы `daemon`, `pid`, `user`, `master_process` и несколько процессов есть в nginx, у нас пока нет. Процесс один.
+Директивы `daemon`, `user`, `master_process` и несколько процессов есть в nginx, у нас пока нет. Процесс один.
 
 ## Блоки HTTP
 
@@ -36,7 +37,7 @@
 
 ### `listen`
 
-Синтаксис: `listen адрес [default_server] [ssl] [http2] [quic] [proxy_protocol]`.
+Синтаксис: `listen адрес [default_server] [ssl] [http2] [quic] [proxy_protocol] [backlog=число] [ipv6only=on|off] [reuseport] [rcvbuf=размер] [sndbuf=размер] [so_keepalive=on|off|idle:intvl:cnt]`.
 
 - Адрес обязателен. Два `listen` на один адрес, из которых один с `ssl`, а другой без, не стартуют.
 - `default_server` делает этот сервер запасным на адресе.
@@ -44,9 +45,13 @@
 - `http2` включает HTTP/2 на этом сокете. То же можно включить директивой `http2 on`.
 - `quic` открывает UDP для HTTP/3. Вместе нужны `ssl` и `http3 on`.
 - `proxy_protocol` принимает PROXY только на обычном HTTP без `ssl` и `quic`.
-- Другие параметры `listen` (`reuseport`, `ipv6only`, `backlog` и подобные) не принимаются.
+- `backlog=` задаёт очередь accept от 1 до 65535.
+- `ipv6only=` принимает `on` или `off` только на адресе IPv6.
+- `reuseport` включает `SO_REUSEPORT` на Unix до bind. На Windows параметр принимается и сокет не меняет.
+- `rcvbuf=` и `sndbuf=` задают буферы слушающего сокета.
+- `so_keepalive=` включает TCP keepalive на принятом соединении: `on`, `off` или `idle:interval:count`.
 
-В `stream` у `listen` есть ещё `udp`. В `mail` `listen unix:` не принимается.
+В `stream` у `listen` есть ещё `udp`. В `mail` принимается `listen unix:/путь`; `ssl` с unix не принимается. На Windows обращение к unix-сокету во время работы даёт ошибку.
 
 ### `location`
 
@@ -106,14 +111,19 @@
 
 | Директива | Контекст | Параметры |
 |---|---|---|
-| `sendfile` | `http`, `server`, `location` | `on` \| `off` |
 | `tcp_nopush` | `http`, `server`, `location` | `on` \| `off` |
 | `tcp_nodelay` | `http`, `server`, `location` | `on` \| `off` |
-| `sendfile_max_chunk` | `http`, `server`, `location` | размер |
 | `gzip_buffers` | `http`, `server`, `location` | число и размер |
 | `types_hash_max_size` | `http`, `server`, `location` | число |
 | `types_hash_bucket_size` | `http`, `server`, `location` | число |
 | `server_names_hash_max_size` | `http` | число |
 | `server_names_hash_bucket_size` | `http` | число |
 
-`aio` и `directio` есть в nginx, у нас пока нет.
+## Отдача файла
+
+| Директива | Контекст | Параметры | Смысл |
+|---|---|---|---|
+| `sendfile` | `http`, `server`, `location` | `on` \| `off` | ядерная отдача файла; по умолчанию `off` |
+| `sendfile_max_chunk` | те же | размер | потолок одного куска sendfile; по умолчанию 2 МиБ; `off` и `0` не принимаются |
+
+`sendfile on` отдаёт обычный файл по HTTP/1 без TLS через sendfile или TransmitFile кусками не больше `sendfile_max_chunk`. HTTPS, HTTP/2 и HTTP/3 читают файл как раньше. gzip, SSI, charset, `slice` и `limit_rate` тоже оставляют чтение файла. `aio` и `directio` есть в nginx, у нас пока нет.

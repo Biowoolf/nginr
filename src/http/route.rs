@@ -969,6 +969,11 @@ pub(super) async fn route(
         let client_port = screened.client_port;
         let guard = std::mem::take(&mut held_guard);
         let location = &site.locations[index];
+        let cookie = ask
+            .headers
+            .get(hyper::header::COOKIE)
+            .and_then(|value| value.to_str().ok());
+        let _ = extra::userid_cookie(&location.extra.userid, https, cookie);
         // Для proxy add_header со $upstream_cache_status вычисляется после
         // получения ответа upstream (request-time переменные уже раскрыты).
         let (mut reply, deferred_headers) = if location.proxy.is_some() {

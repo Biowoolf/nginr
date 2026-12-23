@@ -20,15 +20,18 @@ use super::fastcgi::{
     read_fcgi_stream_head, stream_fcgi_body, with_optional_context, FcgiBuffered, FcgiStreamBody,
     FcgiStreamHead,
 };
-use super::memcached::read_memcached;
+use super::memcached::{
+    drain_memcached_value, read_memcached, read_memcached_head, stream_memcached_body,
+};
 use super::observe::{
     finish_traced, outcome_for_failure, outcome_for_io_fail, usize_i64, AppOutcome, AttemptTrace,
     ResponseTrace,
 };
 use super::response::{
     attach_upstream_headers, buffer_http_body, busy_stream_response, bytes_response,
-    continue_http_busy, effective_response_buffering, http_stream_body, parse_response_head,
-    read_http, read_http_head, stream_http_body, stream_response, HttpBuffered,
+    continue_http_busy, effective_response_buffering, full_body, http_stream_body,
+    parse_response_head, read_http, read_http_head, stream_http_body, stream_response,
+    HttpBuffered,
 };
 use super::{App, Endpoint, Kind};
 
@@ -986,61 +989,182 @@ pub(super) async fn try_one(
             }
             Kind::Memcached => {
                 let key = outgoing.memcached_key.as_deref().unwrap_or("");
-                match read_memcached(
-                    &mut conn.stream,
-                    read_deadline,
-                    &mut response_trace,
-                    key,
-                    app.gzip_flag,
-                )
-                .await
-                {
-                    Ok(Some(value)) => {
-                        drop(conn);
-                        let status = StatusCode::OK;
-                        let bytes = value.body.len();
-                        attempt.record_response(status, bytes);
-                        response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
-                        attempt.finish(AppOutcome::Complete);
-                        let mut headers = HeaderMap::new();
-                        if value.gzip {
-                            headers
-                                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                if app.buffering {
+                    match read_memcached(
+                        &mut conn.stream,
+                        read_deadline,
+                        &mut response_trace,
+                        key,
+                        app.gzip_flag,
+                    )
+                    .await
+                    {
+                        Ok(Some(value)) => {
+                            drop(conn);
+                            let status = StatusCode::OK;
+                            let bytes = value.body.len();
+                            attempt.record_response(status, bytes);
+                            response_trace.finish(AppOutcome::Complete, Some(status), Some(bytes));
+                            attempt.finish(AppOutcome::Complete);
+                            Ok(bytes_response(
+                                status,
+                                memcached_headers(value.gzip),
+                                value.body,
+                            ))
                         }
-                        Ok(bytes_response(status, headers, value.body))
-                    }
-                    Ok(None) => {
-                        drop(conn);
-                        let status = StatusCode::NOT_FOUND;
-                        attempt.record_response(status, 0);
-                        response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
-                        attempt.finish(AppOutcome::Complete);
-                        Err(AttemptError::Miss(Miss {
-                            fail: Fail::NotFound,
-                            sent: body_sent,
-                            saw_response: true,
-                        }))
-                    }
-                    Err((error, saw_response)) => {
-                        drop(conn);
-                        let outcome = outcome_for_failure(error.fail, error.kind);
-                        response_trace.finish(outcome, None, None);
-                        attempt.finish(outcome);
-                        let fail = if error.kind == "protocol" {
-                            Fail::InvalidResponse
-                        } else {
-                            error.fail
-                        };
-                        Err(AttemptError::Miss(Miss {
-                            fail,
-                            sent: body_sent,
+                        Ok(None) => memcached_not_found(conn, attempt, response_trace, body_sent),
+                        Err((error, saw_response)) => memcached_read_miss(
+                            conn,
+                            attempt,
+                            response_trace,
+                            error,
                             saw_response,
-                        }))
+                            body_sent,
+                        ),
+                    }
+                } else {
+                    match read_memcached_head(
+                        &mut conn.stream,
+                        read_deadline,
+                        &mut response_trace,
+                        key,
+                        app.gzip_flag,
+                    )
+                    .await
+                    {
+                        Ok(Some(head)) => {
+                            let status = StatusCode::OK;
+                            let headers = memcached_headers(head.gzip);
+                            if head_only {
+                                match drain_memcached_value(
+                                    &mut conn.stream,
+                                    head.size,
+                                    read_deadline,
+                                    &mut response_trace,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        drop(conn);
+                                        attempt.record_response(status, head.size);
+                                        response_trace.finish(
+                                            AppOutcome::Complete,
+                                            Some(status),
+                                            Some(head.size),
+                                        );
+                                        attempt.finish(AppOutcome::Complete);
+                                        Ok(busy_stream_response(
+                                            status,
+                                            headers,
+                                            full_body(Bytes::new()),
+                                            Some(head.size),
+                                        ))
+                                    }
+                                    Err((error, saw_response)) => memcached_read_miss(
+                                        conn,
+                                        attempt,
+                                        response_trace,
+                                        error,
+                                        saw_response,
+                                        body_sent,
+                                    ),
+                                }
+                            } else {
+                                let (tx, rx) =
+                                    tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+                                let response = busy_stream_response(
+                                    status,
+                                    headers,
+                                    http_stream_body(rx),
+                                    Some(head.size),
+                                );
+                                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                                    drop(conn);
+                                    let outcome = AppOutcome::Error("runtime");
+                                    response_trace.finish(outcome, Some(status), None);
+                                    attempt.finish(outcome);
+                                    return Ok(text_response(StatusCode::BAD_GATEWAY));
+                                };
+                                let context = crate::trace::current();
+                                handle.spawn(with_optional_context(
+                                    context,
+                                    stream_memcached_body(
+                                        conn,
+                                        head.size,
+                                        app.read_timeout,
+                                        tx,
+                                        response_trace,
+                                        attempt,
+                                        status,
+                                    ),
+                                ));
+                                Ok(response)
+                            }
+                        }
+                        Ok(None) => memcached_not_found(conn, attempt, response_trace, body_sent),
+                        Err((error, saw_response)) => memcached_read_miss(
+                            conn,
+                            attempt,
+                            response_trace,
+                            error,
+                            saw_response,
+                            body_sent,
+                        ),
                     }
                 }
             }
         };
     }
+}
+
+fn memcached_headers(gzip: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if gzip {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    headers
+}
+
+fn memcached_not_found(
+    conn: super::pool::Pooled,
+    mut attempt: AttemptTrace,
+    response_trace: ResponseTrace,
+    body_sent: bool,
+) -> Result<Response<RespBody>, AttemptError> {
+    drop(conn);
+    let status = StatusCode::NOT_FOUND;
+    attempt.record_response(status, 0);
+    response_trace.finish(AppOutcome::Complete, Some(status), Some(0));
+    attempt.finish(AppOutcome::Complete);
+    Err(AttemptError::Miss(Miss {
+        fail: Fail::NotFound,
+        sent: body_sent,
+        saw_response: true,
+    }))
+}
+
+fn memcached_read_miss(
+    conn: super::pool::Pooled,
+    attempt: AttemptTrace,
+    response_trace: ResponseTrace,
+    error: ReadFailure,
+    saw_response: bool,
+    body_sent: bool,
+) -> Result<Response<RespBody>, AttemptError> {
+    drop(conn);
+    let outcome = outcome_for_failure(error.fail, error.kind);
+    response_trace.finish(outcome, None, None);
+    attempt.finish(outcome);
+    let fail = if error.kind == "protocol" {
+        Fail::InvalidResponse
+    } else {
+        error.fail
+    };
+    Err(AttemptError::Miss(Miss {
+        fail,
+        sent: body_sent,
+        saw_response,
+    }))
 }
 
 async fn send_outgoing(

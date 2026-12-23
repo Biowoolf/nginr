@@ -46,7 +46,7 @@ fn expansion_is_data_and_brace_form_works() {
 
 #[test]
 fn unknown_name_is_rejected() {
-    let err = parse_template("$hostname", false, &known()).unwrap_err();
+    let err = parse_template("$msec", false, &known()).unwrap_err();
     assert!(err.contains("ещё не принимается"), "{err}");
 }
 
@@ -179,7 +179,8 @@ fn validation_accepts_snapshot_names_and_dynamic_prefixes() {
     let template = parse_template(
         "$remote_port $server_addr $server_port $content_type $https $is_args $request_id \
          $cookie_sid $sent_http_content_type $status $request_time $request_length \
-         $body_bytes_sent $bytes_sent $request $time_local $remote_user",
+         $body_bytes_sent $bytes_sent $request $time_local $remote_user \
+         $hostname $pid",
         false,
         &known(),
     )
@@ -188,7 +189,7 @@ fn validation_accepts_snapshot_names_and_dynamic_prefixes() {
     assert!(parse_template("$cookie_", false, &known()).is_ok());
     assert!(parse_template("$sent_http_", false, &known()).is_ok());
     // Неизвестные и нереализованные (upstream_*) по-прежнему ошибка.
-    for raw in ["$hostname", "$upstream_addr", "$upstream_status"] {
+    for raw in ["$upstream_addr", "$upstream_status"] {
         let err = parse_template(raw, false, &known()).unwrap_err();
         assert!(err.contains("ещё не принимается"), "{raw}: {err}");
     }
@@ -559,6 +560,8 @@ fn stock_fastcgi_variables_are_aliases_and_server_metadata() {
     // version): SERVER_SOFTWARE from stock fastcgi_params therefore becomes
     // "nginx/<nginr package version>".
     assert_eq!(req.get("nginx_version"), env!("CARGO_PKG_VERSION"));
+    assert_eq!(req.get("pid"), std::process::id().to_string());
+    assert_eq!(req.get("hostname"), crate::config::system_hostname());
     let software = parse_template("nginx/$nginx_version", false, &known()).unwrap();
     assert_eq!(
         req.expand(&software).unwrap(),
@@ -889,4 +892,134 @@ fn rewrite_log_emits_sanitized_diagnostic_only_when_enabled() {
     let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(text.contains("<redacted>"), "{text}");
     assert!(!text.contains("supersecret"), "{text}");
+}
+
+fn geo_req<'a>(http: &'a HttpVars, remote: &str, forwarded: Option<&str>) -> Req<'a> {
+    let mut headers = HeaderMap::new();
+    if let Some(value) = forwarded {
+        headers.insert("x-forwarded-for", value.parse().unwrap());
+    }
+    Req::from_parts(
+        Parts {
+            uri: "/".into(),
+            request_uri: "/".into(),
+            host: "h".into(),
+            remote_addr: remote.into(),
+            scheme: "http".into(),
+            method: "GET".into(),
+            server_name: "h".into(),
+            ..Parts::default()
+        },
+        headers,
+        http,
+    )
+}
+
+fn sample_geo(proxies: Vec<crate::access::Net>, proxy_recursive: bool) -> Geo {
+    Geo {
+        source: "remote_addr".into(),
+        dest: "from_geo".into(),
+        default: Template::literal("default"),
+        rules: vec![
+            (
+                crate::access::parse_net("10.0.0.0/8").unwrap(),
+                Template::literal("internal"),
+            ),
+            (
+                crate::access::parse_net("203.0.113.0/24").unwrap(),
+                Template::literal("client"),
+            ),
+            (
+                crate::access::parse_net("192.0.2.0/24").unwrap(),
+                Template::literal("hop"),
+            ),
+            (
+                crate::access::parse_net("127.0.0.1").unwrap(),
+                Template::literal("local"),
+            ),
+        ],
+        ranges: Vec::new(),
+        ranges_mode: false,
+        volatile: false,
+        proxies,
+        proxy_recursive,
+    }
+}
+
+#[test]
+fn hostname_and_pid_expand() {
+    let http = HttpVars::default();
+    let mut req = phase_req(&http, false);
+    assert_eq!(req.get("hostname"), crate::config::system_hostname());
+    assert_eq!(req.get("pid"), std::process::id().to_string());
+    let template = parse_template("$hostname $pid", false, &known()).unwrap();
+    assert_eq!(
+        req.expand(&template).unwrap(),
+        format!(
+            "{} {}",
+            crate::config::system_hostname(),
+            std::process::id()
+        )
+    );
+}
+
+#[test]
+fn geo_without_proxy_ignores_forwarded_for() {
+    let http = HttpVars {
+        geos: vec![sample_geo(Vec::new(), false)],
+        ..HttpVars::default()
+    };
+    let mut req = geo_req(&http, "10.1.2.3", Some("203.0.113.5"));
+    assert_eq!(req.get("from_geo"), "internal");
+}
+
+#[test]
+fn geo_proxy_uses_forwarded_for_when_remote_is_trusted() {
+    let http = HttpVars {
+        geos: vec![sample_geo(
+            vec![crate::access::parse_net("127.0.0.1").unwrap()],
+            false,
+        )],
+        ..HttpVars::default()
+    };
+    let mut trusted = geo_req(&http, "127.0.0.1", Some("203.0.113.5"));
+    assert_eq!(trusted.get("from_geo"), "client");
+    let mut missing = geo_req(&http, "127.0.0.1", None);
+    assert_eq!(missing.get("from_geo"), "local");
+}
+
+#[test]
+fn geo_proxy_ignores_forwarded_for_when_remote_is_untrusted() {
+    let http = HttpVars {
+        geos: vec![sample_geo(
+            vec![crate::access::parse_net("127.0.0.1").unwrap()],
+            false,
+        )],
+        ..HttpVars::default()
+    };
+    let mut req = geo_req(&http, "10.1.2.3", Some("203.0.113.5"));
+    assert_eq!(req.get("from_geo"), "internal");
+}
+
+#[test]
+fn geo_proxy_recursive_walks_the_forwarded_chain() {
+    let proxies = vec![
+        crate::access::parse_net("127.0.0.1").unwrap(),
+        crate::access::parse_net("192.0.2.0/24").unwrap(),
+    ];
+    let chain = "203.0.113.5, 192.0.2.9, 127.0.0.1";
+
+    let one_hop = HttpVars {
+        geos: vec![sample_geo(proxies.clone(), false)],
+        ..HttpVars::default()
+    };
+    let mut req = geo_req(&one_hop, "127.0.0.1", Some(chain));
+    assert_eq!(req.get("from_geo"), "local");
+
+    let recursive = HttpVars {
+        geos: vec![sample_geo(proxies, true)],
+        ..HttpVars::default()
+    };
+    let mut req = geo_req(&recursive, "127.0.0.1", Some(chain));
+    assert_eq!(req.get("from_geo"), "client");
 }

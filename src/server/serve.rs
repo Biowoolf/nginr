@@ -133,6 +133,7 @@ impl Server {
                     let http2 = door.http2.clone();
                     let alt_svc = door.alt_svc.clone();
                     let proxy_protocol = door.proxy_protocol;
+                    let so_keepalive = door.so_keepalive;
                     self.live.accepted();
                     let live = Arc::clone(&self.live);
                     let active = Arc::clone(&self.live.active);
@@ -150,6 +151,7 @@ impl Server {
                                 http2,
                                 alt_svc,
                                 proxy_protocol,
+                                so_keepalive,
                             },
                             child_stop,
                             live,

@@ -291,6 +291,13 @@ pub(super) fn stamp_userid(
     if let Ok(value) = header::HeaderValue::from_str(&value) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
+    if let Some(p3p) = spec.userid.p3p.as_deref() {
+        if let Ok(value) = header::HeaderValue::from_str(p3p) {
+            response
+                .headers_mut()
+                .insert(header::HeaderName::from_static("p3p"), value);
+        }
+    }
     response
 }
 
@@ -1369,6 +1376,10 @@ pub(super) async fn stream_file(
     reply: &Reply,
 ) -> Response<RespBody> {
     let content_type = content_type(path, &reply.types);
+    if super::sendfile::eligible(reply, head, len) {
+        let response = file_headers(empty_body(), status, content_type, len, None);
+        return super::sendfile::attach(response, path, 0, len, reply.core.sendfile_max_chunk);
+    }
     let body = match ready_body(file, len, head).await {
         Ok(body) => body,
         Err(()) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1423,6 +1434,23 @@ pub(super) async fn ranged_file(
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let content_type = content_type(path, &reply.types);
+    if super::sendfile::eligible(reply, head, count) {
+        let content_range = format!("bytes {start}-{end}/{total}");
+        let response = file_headers(
+            empty_body(),
+            StatusCode::PARTIAL_CONTENT,
+            content_type,
+            count,
+            Some(content_range),
+        );
+        return super::sendfile::attach(
+            response,
+            path,
+            start,
+            count,
+            reply.core.sendfile_max_chunk,
+        );
+    }
     let body = if head {
         empty_body()
     } else if count <= SMALL_FILE {

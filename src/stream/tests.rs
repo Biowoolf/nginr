@@ -4472,12 +4472,67 @@ fn stream_server_geoip_country_fails_load() {
 }
 
 #[test]
-fn stream_geoip_org_fails_load() {
+fn stream_geoip_org_mmdb_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let org = dir.path().join("org.mmdb");
+    std::fs::write(&org, org_mmdb(std::net::Ipv4Addr::LOCALHOST, "Example ASN")).unwrap();
+    let conf = dir.path().join("nginx.conf");
+    std::fs::write(
+        &conf,
+        stream_conf(&format!(
+            "geoip_org \"{}\";\n\
+             server {{ listen 127.0.0.1:9; return $geoip_org; }}\n",
+            tls_path(&org)
+        )),
+    )
+    .unwrap();
+    let config = load_stream_conf(&conf);
+    assert_eq!(config.stream.specs.len(), 1);
+}
+
+#[tokio::test]
+async fn stream_return_geoip_org_for_known_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let org = dir.path().join("org.mmdb");
+    std::fs::write(&org, org_mmdb(std::net::Ipv4Addr::LOCALHOST, "Example ASN")).unwrap();
+    let running = Running::boot(&stream_conf(&format!(
+        "geoip_org \"{}\";\nserver {{ listen 127.0.0.1:0; return $geoip_org; }}\n",
+        tls_path(&org)
+    )))
+    .await;
+    assert_eq!(tcp_return_body(running.addr).await, b"Example ASN");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn stream_return_geoip_org_empty_for_unknown_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let org = dir.path().join("org.mmdb");
+    std::fs::write(
+        &org,
+        org_mmdb(std::net::Ipv4Addr::new(10, 1, 2, 3), "Example ASN"),
+    )
+    .unwrap();
+    let running = Running::boot(&stream_conf(&format!(
+        "geoip_org \"{}\";\nserver {{ listen 127.0.0.1:0; return $geoip_org; }}\n",
+        tls_path(&org)
+    )))
+    .await;
+    assert_eq!(tcp_return_body(running.addr).await, b"");
+    running.stop().await;
+}
+
+#[test]
+fn stream_server_geoip_org_fails_load() {
     let err = load_err(&stream_conf(
-        "geoip_org org.mmdb;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
+        "server { listen 127.0.0.1:9; geoip_org org.mmdb; proxy_pass 127.0.0.1:9; }\n",
     ));
     assert!(err.contains("geoip_org"), "{err}");
-    assert!(err.contains("есть в nginx, у нас пока нет"), "{err}");
+    assert!(err.contains("не в этом блоке"), "{err}");
+}
+
+#[test]
+fn stream_geoip_proxy_fails_load() {
     let proxy = load_err(&stream_conf(
         "geoip_proxy 127.0.0.1;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
     ));
@@ -4529,6 +4584,14 @@ fn city_mmdb(ip: std::net::Ipv4Addr, name: &str) -> Vec<u8> {
     mmdb_string(&mut record, "en");
     mmdb_string(&mut record, name);
     mmdb_file(&[(ip, record)], "GeoIP2-City")
+}
+
+fn org_mmdb(ip: std::net::Ipv4Addr, name: &str) -> Vec<u8> {
+    let mut record = Vec::new();
+    mmdb_size(&mut record, 7, 1);
+    mmdb_string(&mut record, "autonomous_system_organization");
+    mmdb_string(&mut record, name);
+    mmdb_file(&[(ip, record)], "GeoLite2-ASN")
 }
 
 fn mmdb_file(rows: &[(std::net::Ipv4Addr, Vec<u8>)], database_type: &str) -> Vec<u8> {

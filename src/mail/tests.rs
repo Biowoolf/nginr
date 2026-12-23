@@ -1814,7 +1814,7 @@ async fn trace_mail_session_children_are_safe() {
     });
     let (socket, peer) = listener.accept().await.unwrap();
     let incoming = Incoming {
-        socket,
+        socket: MailStream::Tcp(socket),
         peer,
         session,
         implicit_tls: false,
@@ -1969,7 +1969,7 @@ fn mail_listen_ssl_option_errors_are_explicit() {
         ("listen 127.0.0.1:9 ssl ssl;", "ssl повторяется"),
         (
             "listen unix:/tmp/nginr-mail.sock ssl;",
-            "unix: есть в nginx, у нас пока нет",
+            "ssl поддерживается только для TCP",
         ),
         (
             "listen 127.0.0.1:9 proxy_protocol proxy_protocol;",
@@ -6638,4 +6638,113 @@ async fn mail_auth_http_overrides_effective_credentials_and_sends_salt() {
         "{}",
         captured[1]
     );
+}
+
+fn unix_bind_session() -> Arc<Session> {
+    Arc::new(Session {
+        protocol: Protocol::Imap,
+        auth: AuthEndpoint::literal("auth.local".into(), 9, "127.0.0.1".parse().unwrap()),
+        auth_path: "/auth".into(),
+        auth_timeout: Duration::from_secs(2),
+        command_timeout: Duration::from_secs(2),
+        proxy_timeout: Duration::from_millis(500),
+        greeting_delay: Duration::ZERO,
+        max_errors: 3,
+        starttls: StartTls::Off,
+        tls: None,
+        tls_setup: None,
+        client_auth: false,
+        proxy_tls: None,
+        proxy_protocol_out: false,
+        xclient: true,
+        proxy_smtp_auth: false,
+        proxy_pass_error_message: false,
+        server_name: None,
+        capabilities: Vec::new(),
+        smtp_auth: MAIL_AUTH_PLAIN | MAIL_AUTH_LOGIN,
+        pop3_auth: MAIL_AUTH_PLAIN,
+        imap_auth: MAIL_AUTH_PLAIN,
+        auth_http_headers: Vec::new(),
+        auth_http_pass_client_cert: false,
+        real_ip_from: Vec::new(),
+    })
+}
+
+fn unix_bind_runtime(path: PathBuf) -> Runtime {
+    Runtime {
+        doors: vec![Door {
+            listen: MailListen::Unix(path),
+            session: unix_bind_session(),
+            implicit_tls: false,
+            proxy_protocol: false,
+        }],
+    }
+}
+
+#[cfg(not(unix))]
+#[tokio::test]
+async fn mail_unix_listen_is_unsupported_off_unix() {
+    let err = match bind_doors(&unix_bind_runtime(PathBuf::from("/tmp/nginr-mail.sock"))).await {
+        Ok(_) => panic!("unix bind must fail off unix"),
+        Err(err) => err,
+    };
+    match err {
+        BindFail::Unix { path, source } => {
+            assert_eq!(path, "/tmp/nginr-mail.sock");
+            assert_eq!(source.kind(), std::io::ErrorKind::Unsupported);
+            assert_eq!(source.to_string(), "unix");
+        }
+        BindFail::Inet { addr, source } => {
+            panic!("ожидали Unix bind fail, получили Inet {addr}: {source}")
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mail_unix_listen_binds_reuses_and_serves_greeting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.sock");
+    std::fs::write(&path, b"stale").unwrap();
+    let runtime = unix_bind_runtime(path.clone());
+    let bound = match bind_doors(&runtime).await {
+        Ok(bound) => bound,
+        Err(BindFail::Unix { path, source }) => panic!("unix bind {path}: {source}"),
+        Err(BindFail::Inet { addr, source }) => panic!("inet bind {addr}: {source}"),
+    };
+    assert_eq!(bound.len(), 1);
+    assert!(bound[0].inet_addr().is_none());
+
+    let reused = match bind_doors_reusing(&runtime, &bound).await {
+        Ok(reused) => reused,
+        Err(BindFail::Unix { path, source }) => panic!("unix reuse {path}: {source}"),
+        Err(BindFail::Inet { addr, source }) => panic!("inet reuse {addr}: {source}"),
+    };
+    assert_eq!(reused.len(), 1);
+    assert!(reused[0].inet_addr().is_none());
+
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    let serve = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop.cancelled() => break,
+                result = accept_conn(&reused) => result,
+            };
+            let Ok((_, incoming)) = accepted else {
+                break;
+            };
+            let child = stop.child_token();
+            let active = Arc::new(AtomicUsize::new(0));
+            tokio::spawn(async move {
+                drive(incoming, child, active).await;
+            });
+        }
+    });
+
+    let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+    assert_eq!(read_line(&mut client).await, "* OK nginr");
+    drop(client);
+    shutdown.cancel();
+    let _ = serve.await;
 }

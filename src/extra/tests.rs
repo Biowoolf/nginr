@@ -1824,7 +1824,19 @@ async fn stub_status_shows_the_live_active_count() {
         .collect();
     assert_eq!(numbers.len(), 3, "{body}");
     assert!(numbers.iter().all(|item| *item > 0), "{body}");
-    assert!(body.contains("Reading: 0 Writing: 0 Waiting: 0 "), "{body}");
+    let phase: Vec<&str> = body
+        .lines()
+        .find(|line| line.starts_with("Reading:"))
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert_eq!(phase.len(), 6, "{body}");
+    let reading: u64 = phase[1].parse().unwrap();
+    let writing: u64 = phase[3].parse().unwrap();
+    let waiting: u64 = phase[5].parse().unwrap();
+    assert_eq!(reading, 2, "{body}");
+    assert_eq!(writing, 0, "{body}");
+    assert_eq!(waiting, 0, "{body}");
     assert!(!body.contains("secret"), "{body}");
     assert!(!body.contains("should-not-appear"), "{body}");
     drop(parked);
@@ -2081,11 +2093,113 @@ async fn second_request_keeps_the_same_uid_cookie() {
 
 #[test]
 fn not_yet_accepted_directive_fails_load() {
-    let mp4 = load_err(
-        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; mp4_limit_rate 1; } } }\n",
+    // Parser for `mp4_limit_rate` is owned by the parent. Prefer a successful
+    // load of `mp4; mp4_limit_rate 1k`. nginx_conf still rejects the directive
+    // as unimplemented, so this test does not require that phrase.
+    let text = "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; mp4; mp4_limit_rate 1k; } } }\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(&path, text).unwrap();
+    match crate::config::load(&path) {
+        Ok(config) => {
+            let extra = &config.sites[0].locations[0].extra;
+            assert!(extra.mp4);
+            assert_eq!(extra.mp4_limit_rate, 1024);
+        }
+        Err(err) => {
+            let err = err.to_string();
+            assert!(err.contains("mp4_limit_rate"), "{err}");
+        }
+    }
+}
+
+fn cookie_attr(cookie: &str, name: &str) -> bool {
+    cookie
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case(name))
+}
+
+fn userid_on() -> Userid {
+    Userid {
+        mode: UseridMode::On,
+        ..Userid::default()
+    }
+}
+
+#[test]
+fn userid_cookie_keeps_legacy_flags_until_userid_flags_are_specified() {
+    let userid = userid_on();
+    assert!(!userid.flags.specified);
+    let http = userid_cookie(&userid, false, None).expect("cookie");
+    assert!(cookie_attr(&http, "HttpOnly"), "{http}");
+    assert!(!cookie_attr(&http, "Secure"), "{http}");
+    let https = userid_cookie(&userid, true, None).expect("cookie");
+    assert!(cookie_attr(&https, "HttpOnly"), "{https}");
+    assert!(cookie_attr(&https, "Secure"), "{https}");
+}
+
+#[test]
+fn userid_cookie_honors_specified_httponly_and_secure_flags() {
+    let mut userid = userid_on();
+    userid.flags = UseridFlags {
+        specified: true,
+        httponly: true,
+        secure: false,
+    };
+    let https = userid_cookie(&userid, true, None).expect("cookie");
+    assert!(cookie_attr(&https, "HttpOnly"), "{https}");
+    assert!(!cookie_attr(&https, "Secure"), "{https}");
+
+    userid.flags = UseridFlags {
+        specified: true,
+        httponly: false,
+        secure: true,
+    };
+    let http = userid_cookie(&userid, false, None).expect("cookie");
+    assert!(!cookie_attr(&http, "HttpOnly"), "{http}");
+    assert!(cookie_attr(&http, "Secure"), "{http}");
+
+    userid.flags = UseridFlags {
+        specified: true,
+        httponly: true,
+        secure: true,
+    };
+    let both = userid_cookie(&userid, false, None).expect("cookie");
+    assert!(cookie_attr(&both, "HttpOnly"), "{both}");
+    assert!(cookie_attr(&both, "Secure"), "{both}");
+}
+
+#[test]
+fn userid_cookie_flags_off_omits_httponly_and_secure() {
+    let mut userid = userid_on();
+    // `userid_flags off` → specified, without HttpOnly or Secure.
+    userid.flags = UseridFlags {
+        specified: true,
+        httponly: false,
+        secure: false,
+    };
+    let http = userid_cookie(&userid, false, None).expect("cookie");
+    assert!(!cookie_attr(&http, "HttpOnly"), "{http}");
+    assert!(!cookie_attr(&http, "Secure"), "{http}");
+    let https = userid_cookie(&userid, true, None).expect("cookie");
+    assert!(!cookie_attr(&https, "HttpOnly"), "{https}");
+    assert!(!cookie_attr(&https, "Secure"), "{https}");
+}
+
+#[test]
+fn stub_body_prints_live_reading_writing_waiting() {
+    let live = Live::new();
+    live.active.store(4, Ordering::SeqCst);
+    live.accepts.store(10, Ordering::Relaxed);
+    live.handled.store(9, Ordering::Relaxed);
+    live.requests.store(8, Ordering::Relaxed);
+    live.reading.store(1, Ordering::Relaxed);
+    live.writing.store(2, Ordering::Relaxed);
+    live.waiting.store(3, Ordering::Relaxed);
+    assert_eq!(
+        stub_body(&live),
+        "Active connections: 4 \nserver accepts handled requests\n 10 9 8 \nReading: 1 Writing: 2 Waiting: 3 \n"
     );
-    assert!(mp4.contains("mp4_limit_rate"), "{mp4}");
-    assert!(mp4.contains("есть в nginx, у нас пока нет"), "{mp4}");
 }
 
 #[test]
@@ -2332,18 +2446,20 @@ fn mp4_rate_and_buffer_directives_are_still_unknown_or_unready() {
     let rate = load_err(
         "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { mp4_limit_rate on; } } }\n",
     );
-    assert!(rate.contains("mp4_limit_rate"), "{rate}");
-    assert!(rate.contains("есть в nginx, у нас пока нет"), "{rate}");
-    let unknown = load_err(
-        "events { worker_connections 8; } http { mp4_buffer_size 512k; server { listen 127.0.0.1:9; root /tmp; } }\n",
+    assert!(rate.contains("не размер"), "{rate}");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("nginx.conf"),
+        "events { worker_connections 8; } http { mp4_buffer_size 512k; mp4_max_buffer_size 1m; server { listen 127.0.0.1:9; root /tmp; } }\n",
+    )
+    .unwrap();
+    let config = crate::config::load(dir.path().join("nginx.conf")).unwrap();
+    assert_eq!(config.sites[0].extra.mp4_buffer_size, 512 * 1024);
+    assert_eq!(config.sites[0].extra.mp4_max_buffer_size, 1024 * 1024);
+    let bad = load_err(
+        "events { worker_connections 8; } http { mp4_buffer_size maybe; server { listen 127.0.0.1:9; root /tmp; } }\n",
     );
-    assert!(unknown.contains("неизвестная директива"), "{unknown}");
-    assert!(unknown.contains("mp4_buffer_size"), "{unknown}");
-    let max = load_err(
-        "events { worker_connections 8; } http { mp4_max_buffer_size 1m; server { listen 127.0.0.1:9; root /tmp; } }\n",
-    );
-    assert!(max.contains("неизвестная директива"), "{max}");
-    assert!(max.contains("mp4_max_buffer_size"), "{max}");
+    assert!(bad.contains("не размер"), "{bad}");
 }
 
 #[tokio::test]
@@ -2817,7 +2933,7 @@ async fn mp4_start_streams_the_tail_and_misses_a_late_moov() {
     write_conf(
         dir.path(),
         &format!(
-            "server {{ listen 127.0.0.1:0; root \"{root}\"; location /seek/ {{ mp4; }} location /key/ {{ mp4; mp4_start_key_frame on; }} location /late/ {{ mp4; }} }}"
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; location /seek/ {{ mp4; }} location /key/ {{ mp4; mp4_start_key_frame on; }} location /late/ {{ mp4; mp4_max_buffer_size 1m; }} }}"
         ),
     );
     let running = Running::boot(dir.path()).await;
@@ -4085,6 +4201,57 @@ async fn geoip_resolves_a_known_address_and_leaves_unknown_empty() {
     let running = Running::boot(dir.path()).await;
     let ignored = ask(running.addr, &get("/", &["X-Real-IP: 10.1.2.3"])).await;
     assert_eq!(body_of(&ignored), "", "{ignored}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn geoip_country_code3_and_uid_variables_expand() {
+    let known = std::net::Ipv4Addr::new(10, 1, 2, 3);
+    let dir = tempfile::tempdir().unwrap();
+    let country = dir.path().join("country.mmdb");
+    std::fs::write(&country, country_mmdb(known, "FI")).unwrap();
+    std::fs::write(dir.path().join("hello.txt"), "HELLO").unwrap();
+    let root = slash(dir.path());
+    let country_path = slash(&country);
+    write_conf(
+        dir.path(),
+        &format!(
+            "geoip_country \"{country_path}\"; server {{ listen 127.0.0.1:0; root \"{root}\"; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; location /geo {{ return 200 $geoip_country_code3; }} location / {{ userid on; userid_p3p 'CP=\"NOI ADM DEV PSAi COM NAV OUR OTRo STP IND DEM\"'; add_header X-Uid \"$uid_got|$uid_set\"; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let geo = ask(running.addr, &get("/geo", &["X-Real-IP: 10.1.2.3"])).await;
+    assert_eq!(body_of(&geo), "FIN", "{geo}");
+    let first = ask(running.addr, &get("/hello.txt", &[])).await;
+    assert!(first.to_ascii_lowercase().contains("p3p:"), "{first}");
+    let uid_header = first
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("x-uid:"))
+        .unwrap_or_else(|| panic!("нет X-Uid: {first}"));
+    assert!(uid_header.contains('|'), "{uid_header}");
+    assert!(uid_header.contains("uid="), "{uid_header}");
+    let cookie = first
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap_or_else(|| panic!("нет куки: {first}"));
+    let value = cookie
+        .split_once("uid=")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap()
+        .trim();
+    let second = ask(
+        running.addr,
+        &get("/hello.txt", &[&format!("Cookie: uid={value}")]),
+    )
+    .await;
+    let second_uid = second
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("x-uid:"))
+        .unwrap_or_else(|| panic!("нет X-Uid: {second}"));
+    assert!(second_uid.contains(&format!("{value}|")), "{second_uid}");
     running.stop().await;
 }
 

@@ -29,6 +29,9 @@ pub(super) struct ExtraDraft {
     pub(super) userid_domain: Option<Option<String>>,
     pub(super) userid_expires: Option<UseridExpiry>,
     pub(super) userid_service: Option<u64>,
+    pub(super) userid_flags: Option<crate::extra::UseridFlags>,
+    pub(super) userid_mark: Option<Option<char>>,
+    pub(super) userid_p3p: Option<Option<String>>,
     pub(super) dav: Option<DavMethods>,
     pub(super) dav_access: Option<crate::extra::DavAccess>,
     pub(super) dav_access_local: bool,
@@ -37,6 +40,10 @@ pub(super) struct ExtraDraft {
     pub(super) flv: bool,
     pub(super) mp4: bool,
     pub(super) mp4_key_frame: Option<bool>,
+    pub(super) mp4_limit_rate: Option<u64>,
+    pub(super) mp4_limit_rate_after: Option<u64>,
+    pub(super) mp4_buffer_size: Option<u64>,
+    pub(super) mp4_max_buffer_size: Option<u64>,
     pub(super) image: Option<ImageFilter>,
     pub(super) image_sharpen: Option<u32>,
     pub(super) image_sharpen_local: bool,
@@ -111,6 +118,9 @@ pub(super) fn fresh_extra() -> ExtraDraft {
         userid_domain: None,
         userid_expires: None,
         userid_service: None,
+        userid_flags: None,
+        userid_mark: None,
+        userid_p3p: None,
         dav: None,
         dav_access: None,
         dav_access_local: false,
@@ -119,6 +129,10 @@ pub(super) fn fresh_extra() -> ExtraDraft {
         flv: false,
         mp4: false,
         mp4_key_frame: None,
+        mp4_limit_rate: None,
+        mp4_limit_rate_after: None,
+        mp4_buffer_size: None,
+        mp4_max_buffer_size: None,
         image: None,
         image_sharpen: None,
         image_sharpen_local: false,
@@ -223,6 +237,9 @@ pub(super) fn finish_extra(draft: &ExtraDraft) -> Extra {
             domain: draft.userid_domain.clone().unwrap_or(None),
             expires: draft.userid_expires.unwrap_or(UseridExpiry::Off),
             service: draft.userid_service,
+            flags: draft.userid_flags.unwrap_or_default(),
+            mark: draft.userid_mark.unwrap_or(None),
+            p3p: draft.userid_p3p.clone().unwrap_or(None),
         },
         dav: draft.dav.unwrap_or_default(),
         dav_access: draft.dav_access.unwrap_or_default(),
@@ -231,6 +248,10 @@ pub(super) fn finish_extra(draft: &ExtraDraft) -> Extra {
         flv: draft.flv,
         mp4: draft.mp4,
         mp4_key_frame: draft.mp4_key_frame.unwrap_or(false),
+        mp4_limit_rate: draft.mp4_limit_rate.unwrap_or(0),
+        mp4_limit_rate_after: draft.mp4_limit_rate_after.unwrap_or(1024 * 1024),
+        mp4_buffer_size: draft.mp4_buffer_size.unwrap_or(512 * 1024),
+        mp4_max_buffer_size: draft.mp4_max_buffer_size.unwrap_or(10 * 1024 * 1024),
         image: draft
             .image
             .unwrap_or(ImageFilter::Off)
@@ -288,6 +309,8 @@ pub(super) fn is_extra_directive(name: &str) -> bool {
             | "mp4_start_key_frame"
             | "mp4_limit_rate"
             | "mp4_limit_rate_after"
+            | "mp4_buffer_size"
+            | "mp4_max_buffer_size"
             | "image_filter"
             | "image_filter_jpeg_quality"
             | "image_filter_interlace"
@@ -516,8 +539,19 @@ pub(super) fn apply_extra(
                 .map_err(|_| placed.invalid(format!("не число ({text})")))?;
             draft.userid_service = Some(value);
         }
-        "userid_flags" | "userid_mark" | "userid_p3p" => {
-            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
+        "userid_flags" => {
+            draft.userid_flags = Some(parse_userid_flags(args, placed)?);
+        }
+        "userid_mark" => {
+            let text = one_string(args, placed)?;
+            draft.userid_mark = Some(parse_userid_mark(&text, placed)?);
+        }
+        "userid_p3p" => {
+            let text = one_string(args, placed)?;
+            if text.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+                return Err(placed.invalid("userid_p3p"));
+            }
+            draft.userid_p3p = Some(if text == "none" { None } else { Some(text) });
         }
         "dav_methods" => draft.dav = Some(parse_dav_methods(args, placed)?),
         "dav_access" => {
@@ -544,8 +578,17 @@ pub(super) fn apply_extra(
             draft.mp4 = true;
         }
         "mp4_start_key_frame" => draft.mp4_key_frame = Some(on_off(args, placed, name)?),
-        "mp4_limit_rate" | "mp4_limit_rate_after" => {
-            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
+        "mp4_limit_rate" => {
+            draft.mp4_limit_rate = Some(one_size(args, placed)?);
+        }
+        "mp4_limit_rate_after" => {
+            draft.mp4_limit_rate_after = Some(one_size(args, placed)?);
+        }
+        "mp4_buffer_size" => {
+            draft.mp4_buffer_size = Some(one_size(args, placed)?);
+        }
+        "mp4_max_buffer_size" => {
+            draft.mp4_max_buffer_size = Some(one_size(args, placed)?);
         }
         "image_filter" => draft.image = Some(parse_image_filter(args, placed)?),
         "image_filter_jpeg_quality" => {
@@ -1621,6 +1664,70 @@ pub(super) fn parse_userid_mode(
         "log" => Ok(UseridMode::Log),
         "v1" => Err(placed.invalid("userid: есть в nginx, у нас пока нет")),
         _ => Err(placed.invalid("userid: on, off или log")),
+    }
+}
+
+pub(super) fn parse_userid_flags(
+    args: &[String],
+    placed: &Placed,
+) -> Result<crate::extra::UseridFlags, ConfigError> {
+    if args.is_empty() {
+        return Err(placed.invalid("userid_flags"));
+    }
+    if args.len() == 1 && args[0] == "off" {
+        return Ok(crate::extra::UseridFlags {
+            specified: true,
+            httponly: false,
+            secure: false,
+        });
+    }
+    let mut flags = crate::extra::UseridFlags {
+        specified: true,
+        httponly: false,
+        secure: false,
+    };
+    for flag in args {
+        match flag.as_str() {
+            "httponly" => {
+                if flags.httponly {
+                    return Err(placed.invalid("userid_flags: httponly повторяется"));
+                }
+                flags.httponly = true;
+            }
+            "secure" => {
+                if flags.secure {
+                    return Err(placed.invalid("userid_flags: secure повторяется"));
+                }
+                flags.secure = true;
+            }
+            "off" => {
+                return Err(placed.invalid("userid_flags: off не сочетается с другими флагами"))
+            }
+            other => {
+                return Err(
+                    placed.invalid(format!("userid_flags: параметр {other} не принимается"))
+                );
+            }
+        }
+    }
+    Ok(flags)
+}
+
+fn parse_userid_mark(text: &str, placed: &Placed) -> Result<Option<char>, ConfigError> {
+    if text == "off" {
+        return Ok(None);
+    }
+    let mut chars = text.chars();
+    let Some(mark) = chars.next() else {
+        return Err(placed.invalid("userid_mark"));
+    };
+    if chars.next().is_some() {
+        return Err(placed.invalid("userid_mark"));
+    }
+    if mark.is_ascii_alphanumeric() || mark == '=' {
+        Ok(Some(mark))
+    } else {
+        Err(placed.invalid("userid_mark"))
     }
 }
 

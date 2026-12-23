@@ -2,7 +2,7 @@
 
 Дата: 2026-12-23.
 
-Открытый набор этапов 1–18 уже работает. Этот план — очередь после срезов, которые доводят уже начатую функциональность до конечного контракта. Plus, njs/Perl/Lua, Brotli/zstd, настоящий sendfile, HTTP/2 push и полный набор шифров OpenSSL в очередь не входят.
+Открытый набор этапов 1–18 уже работает. Этот план — очередь после срезов, которые доводят уже начатую функциональность до конечного контракта. Plus, njs/Perl/Lua, Brotli/zstd, HTTP/2 push и полный набор шифров OpenSSL в очередь не входят. `sendfile` на обычном HTTP/1 без TLS уже отдаёт файл кусками.
 
 ## Закрыто в этом проходе
 
@@ -45,7 +45,7 @@
 - Несколько `xslt_stylesheet`: список на уровень, цепочка преобразований, ошибка середины даёт 500. Ревью принято, тесты цепочки прошли.
 - `auth_http` `Client-Host` сразу после `Client-IP`: непустое `header_safe` имя сервера, иначе `nginr`. Пробел в имени допустим. Ранний отказ без пароля остаётся.
 - `sticky route`: `$request_uri`, `$uri`, `$remote_addr`, `$arg_имя`, `$cookie_имя`. Совпадение только с `route=` сервера, без `Set-Cookie`. `sticky learn` остаётся отклонённым. Ревью принято, тесты выбора и разбора прошли.
-- `scgi_buffering` и `uwsgi_buffering`: тот же смысл, что у `fastcgi_buffering`, но без пула. `on` требует `Content-Length` и режет тело длиннее 8 МиБ. `off` стримит, в том числе без длины. `memcached_buffering` остаётся ошибкой. Ревью принято, тесты прошли.
+- `scgi_buffering` и `uwsgi_buffering`: тот же смысл, что у `fastcgi_buffering`, но без пула. `on` требует `Content-Length` и режет тело длиннее 8 МиБ. `off` стримит, в том числе без длины. `memcached_buffering` позже закрыт тем же флагом `ProtoDraft.buffering`. Ревью принято, тесты прошли.
 - Stream `access_log syslog:` уже принимается общим разбором и пишется в датаграмму. Тест `stream_access_log_reuses_syslog_destination`. Новый срез не нужен.
 - `ssl_stapling_file`: файл OCSP читается один раз при разборе, не длиннее 64 КиБ, байты уходят в сертификат. Сеть и `ssl_stapling` не включаются. Ревью принято, тесты разбора и сборки прошли.
 - `ssl_stapling on|off` в `http` и `server`. При `on` и без файла загрузка запрашивает OCSP по AIA `http://` и кладёт ответ в сертификат. Файл важнее сети. Отказ responder не мешает HTTPS. Ревью принято. Stream/mail `ssl_stapling` остаются вне среза.
@@ -81,7 +81,7 @@
 | Interlace и transparency `image_filter` | Закрыт: формат совпадает с исходным, `on` пишет progressive JPEG, Adam7 PNG и interlaced GIF, WebP кодируется с `image_filter_webp_quality` | `src/nginx_conf.rs`, `src/extra/image_filter.rs` | нет, общий парсер |
 | AUTH-04 | Закрыт: константное `secure_link`, хеш длиннее 24 и срок `0`. Legacy `secure_link_secret` не менялся | `src/nginx_conf.rs`, `src/extra/tests.rs`, `src/vars/tests.rs` | нет |
 
-После волны 1 P2-05 по картинкам закрыт. Поля GeoIP закрыты: HTTP `geoip_org`, `$geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`. `proxy_bind transparent` закрыт. Тихий JSON и protobuf A/B TRACE-PERF-01 5×30 с выполнен; 30-минутные soak JSON, protobuf и protobuf с очередью 256 на `proxy_pooled` и `grpc` выполнены. Heap-профиль `grpc` и `malloc_trim` выполнены. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. Включение трассировки снижает производительность: JSON p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Несколько `xslt_stylesheet` закрыты. Stream GeoIP MMDB закрыт в объёме HTTP: `geoip_country`, `geoip_city`, `$geoip_country_code`, `$geoip_city`. Stream `geoip_org` и proxy-директивы остаются отклонёнными.
+После волны 1 P2-05 по картинкам закрыт. Поля GeoIP закрыты: HTTP `geoip_org`, `$geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`. `proxy_bind transparent` закрыт. Тихий JSON и protobuf A/B TRACE-PERF-01 5×30 с выполнен; 30-минутные soak JSON, protobuf и protobuf с очередью 256 на `proxy_pooled` и `grpc` выполнены. Heap-профиль `grpc` и `malloc_trim` выполнены. Default `errors`, JSON и очередь 1024 не менялись. Ряд RSS каждые 30 с на 30-минутном JSON soak `proxy_pooled` и `grpc` снят. Включение трассировки снижает производительность: JSON p95 вырос примерно на 10,98 % у `grpc` и на 3,23 % у `proxy_pooled`. Несколько `xslt_stylesheet` закрыты. Stream GeoIP MMDB закрыт: `geoip_country`, `geoip_city`, `geoip_org`, `$geoip_country_code`, `$geoip_city`, `$geoip_org`. Stream `geoip_proxy` и `geoip_proxy_recursive` остаются отклонёнными.
 
 ## Волна 2. Очередь парсера
 
@@ -109,6 +109,8 @@
 
 После волн 1–3 отдельно закрыты reload без обрыва клиентских сессий, покрытие строк, внешний стенд сравнения и публикация бейджей на Pages. Это не открытые срезы этого плана.
 
+Короткий набор директив nginx закрыт: HTTP `$hostname` и `$pid`, `userid_flags`, stream `geoip_org`, `geo` с `proxy`, `proxy_recursive` и `delete`, файл `pid`, `listen` с `backlog` и `ipv6only`, живые Reading/Writing/Waiting у `stub_status`, `mp4_limit_rate` и `mp4_limit_rate_after`, `ssi_silent_errors` и `ssi_last_modified`, почтовый `listen unix:`, `memcached_buffering` и переменные в `add_before_body` / `add_after_body`. Ещё закрыты `userid_mark`, `userid_p3p`, `$uid_got` и `$uid_set`, поля GeoIP из открытого MMDB, HTTP `listen` с `reuseport`, `rcvbuf`, `sndbuf` и `so_keepalive`, `ssi_min_file_chunk`, `mp4_buffer_size` и `mp4_max_buffer_size`, ACME `state_path off`. `sendfile on` отдаёт обычный файл по HTTP/1 без TLS кусками не больше `sendfile_max_chunk`.
+
 ## Не делать
 
-NGINX Plus (API, JWT, health-check, queue, cache_purge), njs/Perl/Lua и `load_module`, Brotli/zstd, настоящие sendfile/aio/directio, HTTP/2 server push, полный профиль шифров OpenSSL, сборки Windows и macOS до отдельного решения и возможности подписи, публикация без решения владельца. Рефакторинг `src/nginx_conf/` и `src/http/` — только в окно, когда эти каталоги никто не меняет по функции.
+NGINX Plus (API, JWT, health-check, queue, cache_purge), njs/Perl/Lua и `load_module`, Brotli/zstd, `aio`/`directio`, HTTP/2 server push, полный профиль шифров OpenSSL, сборки Windows и macOS до отдельного решения и возможности подписи, публикация без решения владельца. Рефакторинг `src/nginx_conf/` и `src/http/` — только в окно, когда эти каталоги никто не меняет по функции.

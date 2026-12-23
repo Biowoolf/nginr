@@ -1394,7 +1394,8 @@ async fn trace_order_http_hierarchy_is_safe() {
     let setup = crate::tls::build_waiting(true, true, None, false).unwrap();
     let job = Job {
         directory: "not-a-url?token=ACME-CANARY-TOKEN".into(),
-        state: state.path().to_path_buf(),
+        state: Some(state.path().to_path_buf()),
+        memory: std::sync::Arc::new(std::sync::Mutex::new(crate::acme::AcmeMemory::default())),
         contact: None,
         account_key: None,
         challenge: ChallengeKind::Http01,

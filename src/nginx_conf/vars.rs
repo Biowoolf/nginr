@@ -639,6 +639,9 @@ pub(super) fn parse_geo(
     // те создают radix tree, после чего `ranges` уже не переключить.
     let mut cidr_seen = false;
     let mut volatile = false;
+    let mut proxies = Vec::new();
+    let mut proxy_recursive = false;
+    let mut proxy_recursive_seen = false;
     for stmt in body {
         let placed = place_of(stmt);
         let Stmt::Dir { name, args, .. } = stmt else {
@@ -656,13 +659,45 @@ pub(super) fn parse_geo(
             continue;
         }
         if name == "proxy_recursive" {
-            return Err(placed.invalid("geo: proxy_recursive есть в nginx, у нас пока нет"));
+            if scope != VarScope::Http {
+                return Err(placed.invalid("geo: proxy_recursive только в http"));
+            }
+            if proxy_recursive_seen {
+                return Err(placed.invalid("geo: proxy_recursive повторяется"));
+            }
+            proxy_recursive = on_off(args, &placed, "proxy_recursive")?;
+            proxy_recursive_seen = true;
+            continue;
         }
         if name == "proxy" {
-            return Err(placed.invalid("geo: proxy есть в nginx, у нас пока нет"));
+            if scope != VarScope::Http {
+                return Err(placed.invalid("geo: proxy только в http"));
+            }
+            let text = one_string(args, &placed)?;
+            let net =
+                crate::access::parse_net(&text).map_err(|_| placed.invalid("geo: proxy адрес"))?;
+            proxies.push(net);
+            continue;
         }
         if name == "delete" {
-            return Err(placed.invalid("geo: delete есть в nginx, у нас пока нет"));
+            let text = one_string(args, &placed)?;
+            if ranges_mode {
+                let (start, end) =
+                    parse_geo_range(&text).map_err(|_| placed.invalid("geo: диапазон"))?;
+                let before = ranges.len();
+                ranges.retain(|range| range.start != start || range.end != end);
+                if ranges.len() == before {
+                    return Err(placed.invalid("geo: delete: сеть не задана"));
+                }
+            } else {
+                let net = parse_geo_net(&text).map_err(|_| placed.invalid("geo: адрес"))?;
+                let before = rules.len();
+                rules.retain(|(have, _)| have != &net);
+                if rules.len() == before {
+                    return Err(placed.invalid("geo: delete: сеть не задана"));
+                }
+            }
+            continue;
         }
         if name == "include" {
             // Парсер раскрывает include до вызова parse_geo; ветка остаётся
@@ -706,6 +741,8 @@ pub(super) fn parse_geo(
         ranges,
         ranges_mode,
         volatile,
+        proxies,
+        proxy_recursive,
     })
 }
 

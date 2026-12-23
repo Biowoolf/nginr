@@ -229,7 +229,9 @@ impl ChallengeKind {
 #[derive(Clone)]
 pub struct Job {
     pub(crate) directory: String,
-    pub(crate) state: PathBuf,
+    pub(crate) state: Option<PathBuf>,
+    /// Память при `state_path off`. На диске ничего не пишется.
+    pub(crate) memory: std::sync::Arc<std::sync::Mutex<AcmeMemory>>,
     pub(crate) contact: Option<String>,
     pub(crate) account_key: Option<PathBuf>,
     pub(crate) challenge: ChallengeKind,
@@ -244,6 +246,25 @@ pub struct Job {
     pub(crate) stapling_verify: bool,
     /// `ssl_stapling_responder` URL.
     pub(crate) stapling_responder: Option<String>,
+}
+
+/// Состояние ACME без диска: ключ аккаунта, URL и выпущенные сертификаты.
+#[derive(Default)]
+pub(crate) struct AcmeMemory {
+    pub(crate) account_pem: Option<Vec<u8>>,
+    pub(crate) account_url: Option<String>,
+    pub(crate) cert_pem: Option<String>,
+    pub(crate) key_pem: Option<String>,
+}
+
+impl Job {
+    pub(super) fn memory_only(&self) -> bool {
+        self.state.is_none()
+    }
+
+    pub(super) fn lock_memory(&self) -> std::sync::MutexGuard<'_, AcmeMemory> {
+        self.memory.lock().unwrap_or_else(|err| err.into_inner())
+    }
 }
 
 impl std::fmt::Debug for Job {
@@ -386,7 +407,11 @@ async fn ensure_inner(
         return Err("acme_certificate: имя".into());
     }
     let material = account_material(job)?;
-    let mut account_url = read_to_string(&job.state.join("account.url")).ok();
+    let mut account_url = if job.memory_only() {
+        job.lock_memory().account_url.clone()
+    } else {
+        read_to_string(&job.state.as_ref().expect("state_path").join("account.url")).ok()
+    };
     let mut renewed_short = false;
     loop {
         if stop.is_cancelled() {

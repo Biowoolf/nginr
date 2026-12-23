@@ -16,12 +16,20 @@ pub(super) struct BodyDraft {
     pub(super) ssi_types_local: bool,
     pub(super) ssi_value_length: Option<usize>,
     pub(super) ssi_value_length_local: bool,
+    pub(super) ssi_silent_errors: Option<bool>,
+    pub(super) ssi_silent_errors_local: bool,
+    pub(super) ssi_last_modified: Option<bool>,
+    pub(super) ssi_last_modified_local: bool,
+    pub(super) ssi_min_file_chunk: Option<usize>,
+    pub(super) ssi_min_file_chunk_local: bool,
     pub(super) addition_types: Option<Vec<String>>,
     pub(super) addition_types_local: bool,
     pub(super) before: Option<String>,
     pub(super) before_local: bool,
     pub(super) after: Option<String>,
     pub(super) after_local: bool,
+    pub(super) before_template: Option<vars::Template>,
+    pub(super) after_template: Option<vars::Template>,
     /// `charset NAME`; `None` — `off`/не задано. `Some` может быть унаследован.
     pub(super) charset: Option<String>,
     pub(super) charset_local: bool,
@@ -52,12 +60,20 @@ pub(super) fn fresh_body() -> BodyDraft {
         ssi_types_local: false,
         ssi_value_length: None,
         ssi_value_length_local: false,
+        ssi_silent_errors: None,
+        ssi_silent_errors_local: false,
+        ssi_last_modified: None,
+        ssi_last_modified_local: false,
+        ssi_min_file_chunk: None,
+        ssi_min_file_chunk_local: false,
         addition_types: None,
         addition_types_local: false,
         before: None,
         before_local: false,
         after: None,
         after_local: false,
+        before_template: None,
+        after_template: None,
         charset: None,
         charset_local: false,
         source_charset: None,
@@ -79,6 +95,9 @@ pub(super) fn child_body(parent: &BodyDraft) -> BodyDraft {
     child.types_local = false;
     child.ssi_types_local = false;
     child.ssi_value_length_local = false;
+    child.ssi_silent_errors_local = false;
+    child.ssi_last_modified_local = false;
+    child.ssi_min_file_chunk_local = false;
     child.addition_types_local = false;
     child.before_local = false;
     child.after_local = false;
@@ -103,6 +122,11 @@ pub(super) fn finish_body(draft: &BodyDraft) -> BodyEdit {
         addition_types: with_html(draft.addition_types.clone()),
         before: draft.before.clone(),
         after: draft.after.clone(),
+        before_template: draft.before_template.clone(),
+        after_template: draft.after_template.clone(),
+        ssi_silent_errors: draft.ssi_silent_errors.unwrap_or(false),
+        ssi_last_modified: draft.ssi_last_modified.unwrap_or(false),
+        ssi_min_file_chunk: draft.ssi_min_file_chunk.unwrap_or(1024),
         charset: draft.charset.clone(),
         charset_utf8: draft
             .charset
@@ -223,6 +247,34 @@ pub(super) fn apply_body(
             draft.ssi_value_length = Some(value);
             draft.ssi_value_length_local = true;
         }
+        "ssi_silent_errors" => {
+            if draft.ssi_silent_errors_local {
+                return Err(placed.invalid("ssi_silent_errors повторяется"));
+            }
+            draft.ssi_silent_errors = Some(on_off(args, placed, name)?);
+            draft.ssi_silent_errors_local = true;
+        }
+        "ssi_last_modified" => {
+            if draft.ssi_last_modified_local {
+                return Err(placed.invalid("ssi_last_modified повторяется"));
+            }
+            draft.ssi_last_modified = Some(on_off(args, placed, name)?);
+            draft.ssi_last_modified_local = true;
+        }
+        "ssi_min_file_chunk" => {
+            if draft.ssi_min_file_chunk_local {
+                return Err(placed.invalid("ssi_min_file_chunk повторяется"));
+            }
+            let [text] = args else {
+                return Err(placed.invalid("ssi_min_file_chunk: один размер"));
+            };
+            let value = parse_size(text)
+                .map_err(|_| placed.invalid(format!("ssi_min_file_chunk: не размер ({text})")))?;
+            let size = usize::try_from(value)
+                .map_err(|_| placed.invalid("ssi_min_file_chunk: слишком большой размер"))?;
+            draft.ssi_min_file_chunk = Some(size);
+            draft.ssi_min_file_chunk_local = true;
+        }
         "sub_filter_last_modified" => {
             if draft.last_modified_local {
                 return Err(placed.invalid("sub_filter_last_modified повторяется"));
@@ -231,16 +283,26 @@ pub(super) fn apply_body(
             draft.last_modified_local = true;
         }
         "add_before_body" => {
-            set_body_uri(
+            set_body_uri_vars(
                 &mut draft.before,
+                &mut draft.before_template,
                 &mut draft.before_local,
                 name,
                 args,
                 placed,
+                known,
             )?;
         }
         "add_after_body" => {
-            set_body_uri(&mut draft.after, &mut draft.after_local, name, args, placed)?;
+            set_body_uri_vars(
+                &mut draft.after,
+                &mut draft.after_template,
+                &mut draft.after_local,
+                name,
+                args,
+                placed,
+                known,
+            )?;
         }
         "charset" => {
             if draft.charset_local {
@@ -444,19 +506,33 @@ pub(super) fn parse_ssi_value_length(text: &str) -> Result<usize, ()> {
     number.checked_mul(factor).ok_or(())
 }
 
-pub(super) fn set_body_uri(
+pub(super) fn set_body_uri_vars(
     slot: &mut Option<String>,
+    template_slot: &mut Option<vars::Template>,
     local: &mut bool,
     name: &str,
     args: &[String],
     placed: &Placed,
+    known: &HashSet<String>,
 ) -> Result<(), ConfigError> {
-    if *local && slot.is_some() {
+    if *local && (slot.is_some() || template_slot.is_some()) {
         return Err(placed.invalid(format!("{name} повторяется")));
     }
     let raw = one_string(args, placed)?;
+    if raw.contains('$') {
+        if !raw.starts_with('/') || raw.contains("://") {
+            return Err(placed.invalid(format!("{name}: локальный URI")));
+        }
+        let template = vars::parse_template(&raw, false, known)
+            .map_err(|err| placed.invalid(format!("{name}: {err}")))?;
+        *slot = None;
+        *template_slot = Some(template);
+        *local = true;
+        return Ok(());
+    }
     local_body_uri(name, &raw, placed)?;
     *slot = Some(raw);
+    *template_slot = None;
     *local = true;
     Ok(())
 }
@@ -559,6 +635,8 @@ pub(super) const CORE_MERGE_SLASHES: u32 = 1 << 8;
 pub(super) const CORE_UNDERSCORES_IN_HEADERS: u32 = 1 << 9;
 pub(super) const CORE_IGNORE_INVALID_HEADERS: u32 = 1 << 10;
 pub(super) const CORE_CHUNKED_TRANSFER_ENCODING: u32 = 1 << 11;
+pub(super) const CORE_SENDFILE: u32 = 1 << 12;
+pub(super) const CORE_SENDFILE_MAX_CHUNK: u32 = 1 << 13;
 
 /// `add_header_inherit on|off|merge` (nginx 1.29.3+).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -583,6 +661,8 @@ pub(super) struct ReplyDraft {
     pub(super) underscores_in_headers: Option<bool>,
     pub(super) ignore_invalid_headers: Option<bool>,
     pub(super) chunked_transfer_encoding: Option<bool>,
+    pub(super) sendfile: Option<bool>,
+    pub(super) sendfile_max_chunk: Option<u64>,
     /// Биты CORE_* для этого уровня (сбрасываются в child_reply).
     pub(super) core_set: u32,
     /// `client_body_buffer_size` / `client_body_temp_path`; `None` наследуется.
@@ -645,6 +725,8 @@ pub(super) fn fresh_reply() -> ReplyDraft {
         underscores_in_headers: None,
         ignore_invalid_headers: None,
         chunked_transfer_encoding: None,
+        sendfile: None,
+        sendfile_max_chunk: None,
         core_set: 0,
         client_body_buffer_size: None,
         client_body_temp_path: None,
@@ -775,6 +857,8 @@ pub(super) fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
         underscores_in_headers: draft.underscores_in_headers.unwrap_or(false),
         ignore_invalid_headers: draft.ignore_invalid_headers.unwrap_or(true),
         chunked_transfer_encoding: draft.chunked_transfer_encoding.unwrap_or(true),
+        sendfile: draft.sendfile.unwrap_or(false),
+        sendfile_max_chunk: draft.sendfile_max_chunk.unwrap_or(2 * 1024 * 1024),
     };
     Reply {
         core,
@@ -858,6 +942,8 @@ pub(super) fn is_reply_directive(name: &str) -> bool {
             | "recursive_error_pages"
             | "disable_symlinks"
             | "chunked_transfer_encoding"
+            | "sendfile"
+            | "sendfile_max_chunk"
             | "client_body_buffer_size"
             | "client_body_temp_path"
     )
@@ -1027,6 +1113,26 @@ pub(super) fn apply_reply(
             let value = on_off(args, placed, name)?;
             set_core_bit(draft, CORE_CHUNKED_TRANSFER_ENCODING, placed, name)?;
             draft.chunked_transfer_encoding = Some(value);
+        }
+        "sendfile" => {
+            let value = on_off(args, placed, name)?;
+            set_core_bit(draft, CORE_SENDFILE, placed, name)?;
+            draft.sendfile = Some(value);
+        }
+        "sendfile_max_chunk" => {
+            let [text] = args else {
+                return Err(placed.invalid("sendfile_max_chunk: один размер"));
+            };
+            if text == "off" {
+                return Err(placed.invalid(format!("sendfile_max_chunk: не размер ({text})")));
+            }
+            let value = parse_size(text)
+                .map_err(|_| placed.invalid(format!("sendfile_max_chunk: не размер ({text})")))?;
+            if value == 0 {
+                return Err(placed.invalid(format!("sendfile_max_chunk: не размер ({text})")));
+            }
+            set_core_bit(draft, CORE_SENDFILE_MAX_CHUNK, placed, name)?;
+            draft.sendfile_max_chunk = Some(value);
         }
         "client_body_buffer_size" => {
             if draft.client_body_seen & 1 != 0 {

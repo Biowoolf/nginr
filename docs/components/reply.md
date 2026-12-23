@@ -16,11 +16,11 @@
 
 `sub_filter` заменяет пары в буферизованном теле. Замена не сканируется повторно. `sub_filter_once` по умолчанию заменяет каждую пару один раз. `sub_filter_types` по умолчанию `text/html`.
 
-`ssi on` исполняет SSI для типов из `ssi_types`. Поддерживаются `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. Пути остаются внутри `root` или `alias`. Оболочки и Perl нет. Повтор stub ограничен по глубине и по числу раскрытий в одном документе. SSI видит заголовки запроса как `$http_*`, включая `Authorization`, `Cookie` и другие учётные данные; не обрабатывайте недоверенные SSI-шаблоны в запросах с аутентификацией.
+`ssi on` исполняет SSI для типов из `ssi_types`. Поддерживаются `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. Пути остаются внутри `root` или `alias`. Оболочки и Perl нет. Повтор stub ограничен по глубине и по числу раскрытий в одном документе. `ssi_silent_errors on` не пишет текст ошибки в тело. `ssi_last_modified on` сохраняет Last-Modified. `ssi_min_file_chunk` задаёт порог куска файла; по умолчанию 1 КиБ. SSI видит заголовки запроса как `$http_*`, включая `Authorization`, `Cookie` и другие учётные данные; не обрабатывайте недоверенные SSI-шаблоны в запросах с аутентификацией.
 
 `charset`, `source_charset`, `override_charset` и `charset_types` перекодируют буферизованное тело известной длины. `charset_map` задаёт свои таблицы в `http`.
 
-`add_before_body` и `add_after_body` читают один локальный URI с `/` из того же `root` или `alias`. Нет файла — основной ответ без вставки.
+`add_before_body` и `add_after_body` читают один локальный URI с `/` из того же `root` или `alias`. Переменные в URI раскрываются из запроса. Нет файла или небезопасный раскрытый путь — основной ответ без вставки.
 
 `limit_rate` делает паузу между кусками. Медленный клиент обрывается по `send_timeout`.
 

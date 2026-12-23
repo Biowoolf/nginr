@@ -243,13 +243,18 @@ pub(crate) async fn serve_h3(
             return;
         }
     };
+    let phase = super::phase::PhaseGuard::enter_reading(Arc::clone(&live));
     let mut tasks = JoinSet::new();
     loop {
+        if tasks.is_empty() {
+            phase.waiting();
+        }
         tokio::select! {
             () = shutdown.cancelled() => break,
             next = h3.accept() => {
                 match next {
                     Ok(Some(resolver)) => {
+                        phase.reading();
                         let config = config.clone();
                         let sites = sites.to_vec();
                         let live = Arc::clone(&live);
@@ -345,6 +350,7 @@ pub(crate) async fn serve_h3(
         }
     }
     tasks.abort_all();
+    drop(phase);
 }
 
 #[allow(clippy::too_many_arguments)]

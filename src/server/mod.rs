@@ -27,7 +27,7 @@ mod tcp;
 #[cfg(test)]
 mod tests;
 
-use self::listener::bind_door;
+use self::listener::{bind_door, ListenBind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -108,6 +108,14 @@ impl Server {
                     config.http2.clone(),
                     config.http3.clone(),
                     config.proxy_protocol,
+                    ListenBind {
+                        backlog: config.listen_backlog,
+                        ipv6only: config.listen_ipv6only,
+                        reuseport: config.listen_reuseport,
+                        rcvbuf: config.listen_rcvbuf,
+                        sndbuf: config.listen_sndbuf,
+                        so_keepalive: config.listen_so_keepalive,
+                    },
                 )
                 .await?,
             );
@@ -120,6 +128,14 @@ impl Server {
                         extra.http2.clone(),
                         extra.http3.clone(),
                         extra.proxy_protocol,
+                        ListenBind {
+                            backlog: extra.backlog,
+                            ipv6only: extra.ipv6only,
+                            reuseport: extra.reuseport,
+                            rcvbuf: extra.rcvbuf,
+                            sndbuf: extra.sndbuf,
+                            so_keepalive: extra.so_keepalive,
+                        },
                     )
                     .await?,
                 );
@@ -140,6 +156,7 @@ impl Server {
             .await
             .map_err(|fail| match fail {
                 crate::mail::BindFail::Inet { addr, source } => ServeError::Bind { addr, source },
+                crate::mail::BindFail::Unix { path, source } => ServeError::Unix { path, source },
             })?;
         if doors.is_empty() && streams.is_empty() && mails.is_empty() {
             return Err(ServeError::Bind {

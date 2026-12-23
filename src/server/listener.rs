@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::future::FutureExt;
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::{Http2, Http3, Site, TlsSetup};
+use crate::config::{Http2, Http3, KeepAlive, Site, TlsSetup};
 
 use super::quic::{quic_endpoint, quic_server_config};
 use super::ServeError;
@@ -24,6 +24,17 @@ pub(super) struct Door {
     pub(super) alt_svc: Option<hyper::header::HeaderValue>,
     /// Новый QUIC-профиль применяется только после успешного commit reload.
     pub(super) pending_quic: Option<quinn::ServerConfig>,
+    pub(super) so_keepalive: Option<KeepAlive>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ListenBind {
+    pub(super) backlog: Option<u32>,
+    pub(super) ipv6only: Option<bool>,
+    pub(super) reuseport: bool,
+    pub(super) rcvbuf: Option<usize>,
+    pub(super) sndbuf: Option<usize>,
+    pub(super) so_keepalive: Option<KeepAlive>,
 }
 
 #[derive(Clone)]
@@ -39,6 +50,7 @@ pub(super) enum Accepted {
     Mail(Box<std::io::Result<(usize, crate::mail::Incoming)>>),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn bind_door(
     addr: SocketAddr,
     tls: Option<TlsSetup>,
@@ -46,8 +58,95 @@ pub(super) async fn bind_door(
     http2: Http2,
     http3: Http3,
     proxy_protocol: bool,
+    bind: ListenBind,
 ) -> Result<Door, ServeError> {
-    bind_door_reusing(addr, tls, sites, http2, http3, proxy_protocol, None, &[]).await
+    bind_door_reusing(
+        addr,
+        tls,
+        sites,
+        http2,
+        http3,
+        proxy_protocol,
+        bind,
+        None,
+        &[],
+    )
+    .await
+}
+
+async fn bind_tcp(addr: SocketAddr, bind: ListenBind) -> io::Result<TcpListener> {
+    if bind.backlog.is_none()
+        && bind.ipv6only.is_none()
+        && !bind.reuseport
+        && bind.rcvbuf.is_none()
+        && bind.sndbuf.is_none()
+    {
+        return TcpListener::bind(addr).await;
+    }
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    if bind.reuseport {
+        socket.set_reuse_port(true)?;
+    }
+    if let Some(size) = bind.rcvbuf {
+        socket.set_recv_buffer_size(size)?;
+    }
+    if let Some(size) = bind.sndbuf {
+        socket.set_send_buffer_size(size)?;
+    }
+    if addr.is_ipv6() {
+        if let Some(only) = bind.ipv6only {
+            socket.set_only_v6(only)?;
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    // backlog=None при заданном ipv6only: listen с тем же значением, что tokio (1024).
+    let listen_backlog = bind.backlog.map(|n| n as i32).unwrap_or(1024);
+    socket.listen(listen_backlog)?;
+    let std_listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(std_listener)
+}
+
+pub(super) fn apply_keepalive(socket: &TcpStream, spec: Option<KeepAlive>) {
+    let Some(spec) = spec else {
+        return;
+    };
+    let sock = socket2::SockRef::from(socket);
+    match spec {
+        KeepAlive::Off => {
+            let _ = sock.set_keepalive(false);
+        }
+        KeepAlive::On => {
+            let _ = sock.set_keepalive(true);
+        }
+        KeepAlive::Timed {
+            idle,
+            interval,
+            count,
+        } => {
+            let _ = sock.set_keepalive(true);
+            let mut keepalive = socket2::TcpKeepalive::new();
+            if let Some(idle) = idle {
+                keepalive = keepalive.with_time(Duration::from_secs(u64::from(idle)));
+            }
+            if let Some(interval) = interval {
+                keepalive = keepalive.with_interval(Duration::from_secs(u64::from(interval)));
+            }
+            #[cfg(any(unix, target_os = "windows"))]
+            if let Some(count) = count {
+                keepalive = keepalive.with_retries(count);
+            }
+            let _ = sock.set_tcp_keepalive(&keepalive);
+        }
+    }
 }
 
 fn take_retired_quic(
@@ -70,6 +169,7 @@ pub(super) async fn bind_door_reusing(
     http2: Http2,
     http3: Http3,
     proxy_protocol: bool,
+    bind: ListenBind,
     reuse: Option<&Door>,
     retired_quic: &[quinn::Endpoint],
 ) -> Result<Door, ServeError> {
@@ -82,6 +182,7 @@ pub(super) async fn bind_door_reusing(
             http2,
             http3,
             proxy_protocol,
+            bind.so_keepalive,
             retired_quic,
         )
         .await;
@@ -98,6 +199,7 @@ pub(super) async fn bind_door_reusing(
                 http2.clone(),
                 http3.clone(),
                 proxy_protocol,
+                bind,
                 retired_quic,
             )
             .await
@@ -121,6 +223,7 @@ pub(super) async fn bind_door_reusing(
             http2.clone(),
             http3.clone(),
             proxy_protocol,
+            bind,
             retired_quic,
         )
         .await
@@ -140,6 +243,7 @@ pub(super) async fn bind_door_reusing(
     Err(last.expect("повтор bind оставил ошибку"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bind_door_once(
     addr: SocketAddr,
     tls: Option<TlsSetup>,
@@ -147,9 +251,10 @@ async fn bind_door_once(
     http2: Http2,
     http3: Http3,
     proxy_protocol: bool,
+    bind: ListenBind,
     retired_quic: &[quinn::Endpoint],
 ) -> Result<Door, ServeError> {
-    let listener = TcpListener::bind(addr)
+    let listener = bind_tcp(addr, bind)
         .await
         .map_err(|source| ServeError::Bind { addr, source })?;
     let local_addr = listener
@@ -167,6 +272,7 @@ async fn bind_door_once(
         proxy_protocol,
         None,
         take_retired_quic(retired_quic, local_addr),
+        bind.so_keepalive,
     )
     .await
 }
@@ -180,6 +286,7 @@ async fn reopen_door(
     http2: Http2,
     http3: Http3,
     proxy_protocol: bool,
+    so_keepalive: Option<KeepAlive>,
     retired_quic: &[quinn::Endpoint],
 ) -> Result<Door, ServeError> {
     let retired = if old.quic.is_none() {
@@ -203,6 +310,7 @@ async fn reopen_door(
         proxy_protocol,
         old.quic.as_ref(),
         retired,
+        so_keepalive,
     )
     .await
 }
@@ -219,6 +327,7 @@ async fn finish_door(
     proxy_protocol: bool,
     reuse_quic: Option<&QuicDoor>,
     retired_quic: Option<&quinn::Endpoint>,
+    so_keepalive: Option<KeepAlive>,
 ) -> Result<Door, ServeError> {
     let (quic, alt_svc, pending_quic) = if http3.on {
         let tls = tls.clone().ok_or_else(|| ServeError::Bind {
@@ -265,6 +374,7 @@ async fn finish_door(
         quic,
         alt_svc,
         pending_quic,
+        so_keepalive,
     })
 }
 

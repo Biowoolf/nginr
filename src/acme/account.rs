@@ -8,10 +8,23 @@ pub(super) struct AccountMaterial {
 }
 
 pub(super) fn account_material(job: &Job) -> Result<AccountMaterial, String> {
+    if job.memory_only() && job.account_key.is_none() {
+        let mut memory = job.lock_memory();
+        let pkcs8 = if let Some(pem) = memory.account_pem.clone() {
+            let key = PrivatePkcs8KeyDer::from_pem_slice(&pem)
+                .map_err(|_| "ключ аккаунта не PKCS8".to_string())?;
+            key.secret_pkcs8_der().to_vec()
+        } else {
+            let pkcs8 = generate_pkcs8()?;
+            memory.account_pem = Some(pkcs8_pem(&pkcs8).into_bytes());
+            pkcs8
+        };
+        return material_from_pkcs8(pkcs8);
+    }
     let path = job
         .account_key
         .clone()
-        .unwrap_or_else(|| job.state.join("account.pem"));
+        .unwrap_or_else(|| job.state.as_ref().expect("state_path").join("account.pem"));
     let pkcs8 = if path.is_file() {
         load_pkcs8(&path)?
     } else if job.account_key.is_some() {

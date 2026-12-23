@@ -5,20 +5,76 @@ use ring::rand::{SecureRandom, SystemRandom};
 use super::secure_link::base64url;
 use super::{Userid, UseridExpiry, UseridMode};
 
-/// `None` — куку не ставить: выключено, режим log или она уже пришла.
+tokio::task_local! {
+    static UID_SET: std::sync::Mutex<String>;
+    static UID_COOKIE: std::sync::Mutex<Option<String>>;
+}
+
+/// Выполнить обработчик с пустым `$uid_set`.
+pub async fn scope_uid<F, T>(fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    UID_COOKIE
+        .scope(
+            std::sync::Mutex::new(None),
+            UID_SET.scope(std::sync::Mutex::new(String::new()), fut),
+        )
+        .await
+}
+
+pub fn uid_got(userid: &Userid, cookie_header: Option<&str>) -> String {
+    cookie_pair(cookie_header, &userid.name).unwrap_or_default()
+}
+
+pub fn uid_set() -> String {
+    UID_SET
+        .try_with(|value| value.lock().unwrap_or_else(|err| err.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+fn note_uid_set(userid: &Userid, value: &str) {
+    let _ = UID_SET.try_with(|slot| {
+        *slot.lock().unwrap_or_else(|err| err.into_inner()) = format!("{}={value}", userid.name);
+    });
+}
+
+/// `None` — куку не ставить: выключено, режим log или она уже пришла с нужной меткой.
 pub fn userid_cookie(userid: &Userid, https: bool, cookie_header: Option<&str>) -> Option<String> {
+    if let Some(ready) = UID_COOKIE
+        .try_with(|slot| slot.lock().unwrap_or_else(|err| err.into_inner()).clone())
+        .ok()
+        .flatten()
+    {
+        return Some(ready);
+    }
     if userid.mode != UseridMode::On {
         return None;
     }
-    if cookie_has(cookie_header, &userid.name) {
-        return None;
+    let existing = cookie_value(cookie_header, &userid.name);
+    let value = if let Some(current) = existing.as_deref() {
+        if userid.mark.is_none() || marked(current, userid.mark) {
+            return None;
+        }
+        remark(current, userid.mark)?
+    } else {
+        let mut bytes = [0u8; 16];
+        if SystemRandom::new().fill(&mut bytes).is_err() {
+            return None;
+        }
+        encode_uid(&bytes, userid.mark)
+    };
+    note_uid_set(userid, &value);
+    let mut cookie = format!("{}={}; Path={}", userid.name, value, userid.path);
+    // Пока `userid_flags` не задан, сохраняется прежнее поведение: всегда HttpOnly.
+    let httponly = if userid.flags.specified {
+        userid.flags.httponly
+    } else {
+        true
+    };
+    if httponly {
+        cookie.push_str("; HttpOnly");
     }
-    let mut bytes = [0u8; 16];
-    if SystemRandom::new().fill(&mut bytes).is_err() {
-        return None;
-    }
-    let value = base64url(&bytes);
-    let mut cookie = format!("{}={}; Path={}; HttpOnly", userid.name, value, userid.path);
     if let Some(domain) = &userid.domain {
         cookie.push_str("; Domain=");
         cookie.push_str(domain);
@@ -33,18 +89,64 @@ pub fn userid_cookie(userid: &Userid, https: bool, cookie_header: Option<&str>) 
             cookie.push_str(&seconds.to_string());
         }
     }
-    if https {
+    // Заданный `secure` в nginx не ограничен HTTPS; без директивы — только HTTPS.
+    let secure = if userid.flags.specified {
+        userid.flags.secure
+    } else {
+        https
+    };
+    if secure {
         cookie.push_str("; Secure");
     }
+    let _ = UID_COOKIE.try_with(|slot| {
+        *slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(cookie.clone());
+    });
     Some(cookie)
 }
 
-fn cookie_has(header: Option<&str>, name: &str) -> bool {
-    let Some(header) = header else {
-        return false;
+fn encode_uid(bytes: &[u8; 16], mark: Option<char>) -> String {
+    let mut value = crate::access::base64_encode(bytes);
+    if let Some(mark) = mark {
+        if let Some(pos) = value.find('=') {
+            value.replace_range(pos..pos + 1, &mark.to_string());
+        }
+    } else {
+        value = base64url(bytes);
+    }
+    value
+}
+
+fn marked(value: &str, mark: Option<char>) -> bool {
+    let Some(mark) = mark else {
+        return true;
     };
-    header.split(';').any(|part| {
-        let (key, _) = part.trim().split_once('=').unwrap_or((part.trim(), ""));
-        key == name
+    value.contains(mark)
+}
+
+fn remark(value: &str, mark: Option<char>) -> Option<String> {
+    let mark = mark?;
+    let mut raw = value.replace(mark, "=");
+    while raw.len() % 4 != 0 {
+        raw.push('=');
+    }
+    let bytes = crate::access::base64_decode(&raw)
+        .or_else(|| super::secure_link::base64url_decode(value))?;
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut array = [0u8; 16];
+    array.copy_from_slice(&bytes);
+    Some(encode_uid(&array, Some(mark)))
+}
+
+fn cookie_value(header: Option<&str>, name: &str) -> Option<String> {
+    let header = header?;
+    header.split(';').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        (key == name).then(|| value.to_string())
     })
+}
+
+fn cookie_pair(header: Option<&str>, name: &str) -> Option<String> {
+    cookie_value(header, name).map(|value| format!("{name}={value}"))
 }

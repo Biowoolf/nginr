@@ -419,6 +419,89 @@ async fn ask(addr: std::net::SocketAddr, method: &str, path: &str) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn addition_template(raw: &str) -> crate::vars::Template {
+    crate::vars::parse_template(raw, false, &std::collections::HashSet::new()).unwrap()
+}
+
+#[tokio::test]
+async fn add_before_body_uri_template_inserts_the_expanded_file() {
+    let mut fixture = fixture(None, None, &[]);
+    fixture.edit.before_template = Some(addition_template("$uri"));
+    fixture.edit.set_ssi_request_snapshot(
+        "/head.txt".to_string(),
+        String::new(),
+        "/head.txt".to_string(),
+        "GET".to_string(),
+        String::new(),
+        Vec::new(),
+    );
+    let response = validators(page(b"PAGE", "text/html"));
+    let response = apply(&fixture.edit, response, Method::GET).await;
+    assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "8");
+    assert_eq!(body_bytes(response).await.as_ref(), b"HEADPAGE");
+
+    let response = validators(page(b"PAGE", "text/html"));
+    let response = apply(&fixture.edit, response, Method::HEAD).await;
+    assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "8");
+    assert_eq!(body_bytes(response).await.as_ref(), b"PAGE");
+}
+
+#[tokio::test]
+async fn add_after_body_http_and_document_uri_templates_expand() {
+    let mut fixture = fixture(None, None, &[]);
+    fixture.edit.after_template = Some(addition_template("/$http_x_file"));
+    fixture.edit.set_ssi_request_snapshot(
+        "/page.html".to_string(),
+        String::new(),
+        "/page.html".to_string(),
+        "GET".to_string(),
+        String::new(),
+        vec![("x_file".to_string(), "tail.txt".to_string())],
+    );
+    let response = apply(&fixture.edit, page(b"PAGE", "text/html"), Method::GET).await;
+    assert_eq!(body_bytes(response).await.as_ref(), b"PAGETAIL");
+
+    fixture.edit.after_template = Some(addition_template("$document_uri"));
+    fixture.edit.set_ssi_request_snapshot(
+        "/tail.txt".to_string(),
+        String::new(),
+        "/tail.txt".to_string(),
+        "GET".to_string(),
+        String::new(),
+        Vec::new(),
+    );
+    let response = apply(&fixture.edit, page(b"PAGE", "text/html"), Method::GET).await;
+    assert_eq!(body_bytes(response).await.as_ref(), b"PAGETAIL");
+}
+
+#[tokio::test]
+async fn expanded_addition_uri_that_leaves_root_is_treated_as_missing() {
+    let mut fixture = fixture(None, None, &[]);
+    std::fs::write(fixture._dir.path().join("secret.txt"), b"SECRET").unwrap();
+    fixture.edit.before_template = Some(addition_template("$uri"));
+    for uri in ["/../secret.txt", "http://127.0.0.1/head.txt", "head.txt"] {
+        fixture.edit.set_ssi_request_snapshot(
+            uri.to_string(),
+            String::new(),
+            uri.to_string(),
+            "GET".to_string(),
+            String::new(),
+            Vec::new(),
+        );
+        let response = apply(&fixture.edit, page(b"PAGE", "text/html"), Method::GET).await;
+        let body = body_bytes(response).await;
+        assert_eq!(body.as_ref(), b"PAGE", "{uri}");
+        assert!(!body.as_ref().windows(6).any(|window| window == b"SECRET"));
+    }
+}
+
+#[tokio::test]
+async fn literal_addition_uri_is_used_when_template_is_absent() {
+    let fixture = fixture(Some("/head.txt"), Some("/tail.txt"), &[]);
+    let response = apply(&fixture.edit, page(b"PAGE", "text/html"), Method::GET).await;
+    assert_eq!(body_bytes(response).await.as_ref(), b"HEADPAGETAIL");
+}
+
 #[tokio::test]
 async fn addition_headers_over_live_http_get_and_head() {
     let dir = tempfile::tempdir().unwrap();

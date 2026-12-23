@@ -22,7 +22,7 @@ use crate::extra::{
     XsltParam,
 };
 use crate::mail::{
-    AuthEndpoint, AuthHttpHeader, Door as MailDoor, Protocol as MailProtocol,
+    AuthEndpoint, AuthHttpHeader, Door as MailDoor, MailListen, Protocol as MailProtocol,
     Runtime as MailRuntime, Session, StartTls,
 };
 use crate::otel::{OtelExporter, OtelGlobal, OtelLevel, OtelSpanAttr, TraceContextMode};
@@ -117,6 +117,7 @@ struct Limits {
     log_files: HashMap<PathBuf, Arc<LogFile>>,
     dns_listen: SocketAddr,
     dns_ttl: u32,
+    pid_file: Option<PathBuf>,
 }
 
 impl Limits {
@@ -163,16 +164,6 @@ struct CompatHint {
 /// Единственный allowlist P0-04. Расширять только осознанно и вместе с
 /// тестом `compat_hint_registry_is_exact_allowlist`.
 const COMPAT_HINTS: &[CompatHint] = &[
-    CompatHint {
-        name: "sendfile",
-        server: true,
-        location: true,
-    },
-    CompatHint {
-        name: "sendfile_max_chunk",
-        server: true,
-        location: true,
-    },
     CompatHint {
         name: "tcp_nopush",
         server: true,
@@ -233,8 +224,7 @@ fn is_compat_hint_name(name: &str) -> bool {
 }
 
 /// Текст предупреждения, которое main печатает с target `compat`: директива
-/// распознана ради stock-конфигов, но ничего не настраивает (sendfile — именно
-/// подсказка: сейчас используется vectored write).
+/// распознана ради stock-конфигов, но ничего не настраивает.
 fn compat_hint_warning(name: &str) -> String {
     format!("директива {name} принята как compatibility hint и не меняет поведение (no-op)")
 }
@@ -252,19 +242,11 @@ fn apply_compat_hint(
         return Err(placed.invalid(format!("директива {name} не в этом блоке")));
     };
     match hint.name {
-        "sendfile" | "tcp_nopush" | "tcp_nodelay" => {
+        "tcp_nopush" | "tcp_nodelay" => {
             if args.len() != 1 {
                 return Err(placed.invalid(format!("{}: on или off", hint.name)));
             }
             on_off(args, placed, hint.name)?;
-        }
-        "sendfile_max_chunk" => {
-            let [value] = args else {
-                return Err(placed.invalid(format!("{}: один размер", hint.name)));
-            };
-            if value == "off" || parse_size(value).is_err() {
-                return Err(placed.invalid(format!("{}: не размер ({value})", hint.name)));
-            }
         }
         "gzip_buffers" => {
             let [number, size] = args else {
@@ -411,6 +393,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         log_files: HashMap::new(),
         dns_listen: SocketAddr::from(([0, 0, 0, 0], 53)),
         dns_ttl: 1,
+        pid_file: None,
     };
     let mut http = None;
     let mut stream_body = None;
@@ -423,6 +406,13 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
             Stmt::Dir { name, args, .. } if name == "worker_shutdown_timeout" => {
                 let value = one_time(&args, &placed)?;
                 Limits::set(&mut limits.shutdown_timeout, value, &placed, &name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "pid" => {
+                if limits.pid_file.is_some() {
+                    return Err(placed.invalid("pid повторяется"));
+                }
+                let text = one_string(&args, &placed)?;
+                limits.pid_file = Some(config_file(base, &text, &placed, "pid")?);
             }
             Stmt::Dir { name, args, .. } if name == "error_log" => {
                 apply_error_log(
@@ -498,6 +488,12 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         http2,
         http3,
         proxy_protocol,
+        listen_backlog,
+        listen_ipv6only,
+        listen_reuseport,
+        listen_rcvbuf,
+        listen_sndbuf,
+        listen_so_keepalive,
         others,
         jobs,
         zones,
@@ -517,6 +513,12 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
             first.http2,
             first.http3,
             first.proxy_protocol,
+            first.backlog,
+            first.ipv6only,
+            first.reuseport,
+            first.rcvbuf,
+            first.sndbuf,
+            first.so_keepalive,
             endpoints.collect::<Vec<_>>(),
             jobs,
             zones,
@@ -531,6 +533,12 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
             super::Http2::default(),
             super::Http3::default(),
             false,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
             Vec::new(),
             Vec::new(),
             Arc::new(Zones::default()),
@@ -617,6 +625,13 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         http2,
         http3,
         proxy_protocol,
+        listen_backlog,
+        listen_ipv6only,
+        listen_reuseport,
+        listen_rcvbuf,
+        listen_sndbuf,
+        listen_so_keepalive,
+        pid_file: limits.pid_file.clone(),
         serve_http,
         stream,
         mail,
@@ -1633,7 +1648,7 @@ fn parse_http(
 
 struct IssuerDraft {
     directory: String,
-    state: PathBuf,
+    state: Option<PathBuf>,
     contact: Option<String>,
     account_key: Option<PathBuf>,
     challenge: crate::acme::ChallengeKind,
@@ -1653,7 +1668,7 @@ fn parse_issuer(
         return Err(placed.invalid("имя acme_issuer"));
     }
     let mut directory = None;
-    let mut state = None;
+    let mut state: Option<Option<PathBuf>> = None;
     let mut contact = None;
     let mut account_key = None;
     let mut terms = false;
@@ -1678,9 +1693,10 @@ fn parse_issuer(
                 }
                 let value = one_string(args, &placed)?;
                 if value == "off" {
-                    return Err(placed.invalid("state_path off есть в nginx, у нас пока нет"));
+                    state = Some(None);
+                } else {
+                    state = Some(Some(config_file(base, &value, &placed, name)?));
                 }
-                state = Some(config_file(base, &value, &placed, name)?);
             }
             Stmt::Dir { name, args, .. } if name == "accept_terms_of_service" => {
                 if !args.is_empty() {
@@ -1760,7 +1776,10 @@ fn parse_issuer(
         return Err(placed.invalid("нет accept_terms_of_service"));
     }
     let directory = directory.ok_or_else(|| placed.invalid("нет uri"))?;
-    let state = state.unwrap_or_else(|| base.join(format!("acme_{name}")));
+    let state = match state {
+        Some(value) => value,
+        None => Some(base.join(format!("acme_{name}"))),
+    };
     let account_key = account_key.flatten();
     Ok((
         name,
@@ -2012,6 +2031,30 @@ fn finish_group(
         servers.iter().map(|server| server.listen_proxy_protocol),
         "listen proxy_protocol различается на одном адресе",
     )?;
+    let backlog = same_value(
+        servers.iter().map(|server| server.listen_backlog),
+        "listen backlog различается на одном адресе",
+    )?;
+    let ipv6only = same_value(
+        servers.iter().map(|server| server.listen_ipv6only),
+        "listen ipv6only различается на одном адресе",
+    )?;
+    let reuseport = same_value(
+        servers.iter().map(|server| server.listen_reuseport),
+        "listen reuseport различается на одном адресе",
+    )?;
+    let rcvbuf = same_value(
+        servers.iter().map(|server| server.listen_rcvbuf),
+        "listen rcvbuf различается на одном адресе",
+    )?;
+    let sndbuf = same_value(
+        servers.iter().map(|server| server.listen_sndbuf),
+        "listen sndbuf различается на одном адресе",
+    )?;
+    let so_keepalive = same_value(
+        servers.iter().map(|server| server.listen_so_keepalive),
+        "listen so_keepalive различается на одном адресе",
+    )?;
     // PROXY protocol читается до HTTP/TLS, поэтому для TLS-порта (и QUIC/HTTP3)
     // он потребовал бы отдельной pre-TLS обработки. Честно отвергаем.
     if proxy_protocol && (ssl || quic || http3.on) {
@@ -2139,6 +2182,9 @@ fn finish_group(
             jobs.push(crate::acme::Job {
                 directory: issuer.directory.clone(),
                 state: issuer.state.clone(),
+                memory: std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::acme::AcmeMemory::default(),
+                )),
                 contact: issuer.contact.clone(),
                 account_key: issuer.account_key.clone(),
                 challenge: issuer.challenge,
@@ -2167,6 +2213,12 @@ fn finish_group(
             http2,
             http3,
             proxy_protocol,
+            backlog,
+            ipv6only,
+            reuseport,
+            rcvbuf,
+            sndbuf,
+            so_keepalive,
         },
         jobs,
     ))
@@ -2196,6 +2248,12 @@ struct BuiltServer {
     listen_http2: bool,
     listen_quic: bool,
     listen_proxy_protocol: bool,
+    listen_backlog: Option<u32>,
+    listen_ipv6only: Option<bool>,
+    listen_reuseport: bool,
+    listen_rcvbuf: Option<usize>,
+    listen_sndbuf: Option<usize>,
+    listen_so_keepalive: Option<crate::config::KeepAlive>,
     ssl_draft: SslDraft,
     /// В этом server явно стояла хотя бы одна ssl-директива (а не только
     /// унаследованная из http).
@@ -2259,6 +2317,12 @@ fn parse_server(
         listen_http2: false,
         listen_quic: false,
         listen_proxy_protocol: false,
+        listen_backlog: None,
+        listen_ipv6only: None,
+        listen_reuseport: false,
+        listen_rcvbuf: None,
+        listen_sndbuf: None,
+        listen_so_keepalive: None,
         ssl_draft: SslDraft::default(),
         ssl_explicit: false,
         acme_issuer: None,
@@ -2291,25 +2355,36 @@ fn parse_server(
         let placed = place_of(stmt);
         match stmt {
             Stmt::Dir { name, args, .. } if name == "listen" => {
-                let (addr, default_server, ssl, http2, quic, proxy_protocol) =
-                    parse_listen(args, &placed)?;
+                let spec = parse_listen(args, &placed)?;
                 if let Some(existing) = server.listen {
-                    if existing != addr
-                        || server.ssl != ssl
-                        || server.listen_http2 != http2
-                        || server.listen_quic != quic
-                        || server.listen_proxy_protocol != proxy_protocol
+                    if existing != spec.addr
+                        || server.ssl != spec.ssl
+                        || server.listen_http2 != spec.http2
+                        || server.listen_quic != spec.quic
+                        || server.listen_proxy_protocol != spec.proxy_protocol
+                        || server.listen_backlog != spec.backlog
+                        || server.listen_ipv6only != spec.ipv6only
+                        || server.listen_reuseport != spec.reuseport
+                        || server.listen_rcvbuf != spec.rcvbuf
+                        || server.listen_sndbuf != spec.sndbuf
+                        || server.listen_so_keepalive != spec.so_keepalive
                     {
                         return Err(placed.invalid("listen задан по-разному"));
                     }
                 } else {
-                    server.listen = Some(addr);
-                    server.ssl = ssl;
-                    server.listen_http2 = http2;
-                    server.listen_quic = quic;
-                    server.listen_proxy_protocol = proxy_protocol;
+                    server.listen = Some(spec.addr);
+                    server.ssl = spec.ssl;
+                    server.listen_http2 = spec.http2;
+                    server.listen_quic = spec.quic;
+                    server.listen_proxy_protocol = spec.proxy_protocol;
+                    server.listen_backlog = spec.backlog;
+                    server.listen_ipv6only = spec.ipv6only;
+                    server.listen_reuseport = spec.reuseport;
+                    server.listen_rcvbuf = spec.rcvbuf;
+                    server.listen_sndbuf = spec.sndbuf;
+                    server.listen_so_keepalive = spec.so_keepalive;
                 }
-                if default_server {
+                if spec.default_server {
                     server.default = true;
                 }
             }
@@ -3164,10 +3239,22 @@ fn files_of(
     Ok(Some(build_files(&own, inherited)?))
 }
 
-fn parse_listen(
-    args: &[String],
-    placed: &Placed,
-) -> Result<(SocketAddr, bool, bool, bool, bool, bool), ConfigError> {
+struct ListenSpec {
+    addr: SocketAddr,
+    default_server: bool,
+    ssl: bool,
+    http2: bool,
+    quic: bool,
+    proxy_protocol: bool,
+    backlog: Option<u32>,
+    ipv6only: Option<bool>,
+    reuseport: bool,
+    rcvbuf: Option<usize>,
+    sndbuf: Option<usize>,
+    so_keepalive: Option<crate::config::KeepAlive>,
+}
+
+fn parse_listen(args: &[String], placed: &Placed) -> Result<ListenSpec, ConfigError> {
     let Some(spec) = args.first() else {
         return Err(placed.invalid("listen без адреса"));
     };
@@ -3176,6 +3263,12 @@ fn parse_listen(
     let mut http2 = false;
     let mut quic = false;
     let mut proxy_protocol = false;
+    let mut backlog = None;
+    let mut ipv6only = None;
+    let mut reuseport = false;
+    let mut rcvbuf = None;
+    let mut sndbuf = None;
+    let mut so_keepalive = None;
     for flag in &args[1..] {
         match flag.as_str() {
             "default_server" => default_server = true,
@@ -3183,6 +3276,63 @@ fn parse_listen(
             "http2" => http2 = true,
             "quic" => quic = true,
             "proxy_protocol" => proxy_protocol = true,
+            "reuseport" => {
+                if reuseport {
+                    return Err(placed.invalid("listen: параметр reuseport повторяется"));
+                }
+                reuseport = true;
+            }
+            other if other.starts_with("rcvbuf=") => {
+                if rcvbuf.is_some() {
+                    return Err(placed.invalid("listen: параметр rcvbuf повторяется"));
+                }
+                rcvbuf = Some(parse_listen_size(
+                    &other["rcvbuf=".len()..],
+                    placed,
+                    "rcvbuf",
+                )?);
+            }
+            other if other.starts_with("sndbuf=") => {
+                if sndbuf.is_some() {
+                    return Err(placed.invalid("listen: параметр sndbuf повторяется"));
+                }
+                sndbuf = Some(parse_listen_size(
+                    &other["sndbuf=".len()..],
+                    placed,
+                    "sndbuf",
+                )?);
+            }
+            other if other.starts_with("so_keepalive=") => {
+                if so_keepalive.is_some() {
+                    return Err(placed.invalid("listen: параметр so_keepalive повторяется"));
+                }
+                so_keepalive = Some(parse_so_keepalive(&other["so_keepalive=".len()..], placed)?);
+            }
+            other if other.starts_with("backlog=") => {
+                if backlog.is_some() {
+                    return Err(placed.invalid("listen: параметр backlog повторяется"));
+                }
+                let text = &other["backlog=".len()..];
+                let value: u32 = text
+                    .parse()
+                    .map_err(|_| placed.invalid(format!("listen: backlog {text}")))?;
+                if value == 0 || value > 65535 {
+                    return Err(placed.invalid(format!("listen: backlog {text}")));
+                }
+                backlog = Some(value);
+            }
+            other if other.starts_with("ipv6only=") => {
+                if ipv6only.is_some() {
+                    return Err(placed.invalid("listen: параметр ipv6only повторяется"));
+                }
+                ipv6only = Some(match &other["ipv6only=".len()..] {
+                    "on" => true,
+                    "off" => false,
+                    value => {
+                        return Err(placed.invalid(format!("listen: ipv6only {value}")));
+                    }
+                });
+            }
             other => return Err(placed.invalid(format!("listen: параметр {other} не принимается"))),
         }
     }
@@ -3190,14 +3340,81 @@ fn parse_listen(
         return Err(placed
             .invalid("listen proxy_protocol несовместим с ssl/quic/http3 (только plain HTTP)"));
     }
-    Ok((
-        parse_socket(spec).map_err(|err| placed.wrap(err))?,
+    let addr = parse_socket(spec).map_err(|err| placed.wrap(err))?;
+    if ipv6only.is_some() && !addr.is_ipv6() {
+        return Err(placed.invalid("listen: ipv6only только для IPv6"));
+    }
+    Ok(ListenSpec {
+        addr,
         default_server,
         ssl,
         http2,
         quic,
         proxy_protocol,
-    ))
+        backlog,
+        ipv6only,
+        reuseport,
+        rcvbuf,
+        sndbuf,
+        so_keepalive,
+    })
+}
+
+fn parse_listen_size(text: &str, placed: &Placed, name: &str) -> Result<usize, ConfigError> {
+    let value = parse_size(text).map_err(|_| placed.invalid(format!("listen: {name} {text}")))?;
+    if value == 0 {
+        return Err(placed.invalid(format!("listen: {name} {text}")));
+    }
+    usize::try_from(value).map_err(|_| placed.invalid(format!("listen: {name} {text}")))
+}
+
+fn parse_so_keepalive(
+    text: &str,
+    placed: &Placed,
+) -> Result<crate::config::KeepAlive, ConfigError> {
+    match text {
+        "on" => Ok(crate::config::KeepAlive::On),
+        "off" => Ok(crate::config::KeepAlive::Off),
+        other => {
+            let parts: Vec<&str> = other.split(':').collect();
+            if parts.len() != 3 {
+                return Err(placed.invalid(format!("listen: so_keepalive {text}")));
+            }
+            Ok(crate::config::KeepAlive::Timed {
+                idle: parse_keepalive_part(parts[0], placed, true)?,
+                interval: parse_keepalive_part(parts[1], placed, true)?,
+                count: parse_keepalive_part(parts[2], placed, false)?,
+            })
+        }
+    }
+}
+
+fn parse_keepalive_part(
+    text: &str,
+    placed: &Placed,
+    time: bool,
+) -> Result<Option<u32>, ConfigError> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if time {
+        let duration =
+            parse_time(text).map_err(|_| placed.invalid(format!("listen: so_keepalive {text}")))?;
+        let value = u32::try_from(duration.as_secs())
+            .map_err(|_| placed.invalid(format!("listen: so_keepalive {text}")))?;
+        if value == 0 {
+            return Err(placed.invalid(format!("listen: so_keepalive {text}")));
+        }
+        Ok(Some(value))
+    } else {
+        let value: u32 = text
+            .parse()
+            .map_err(|_| placed.invalid(format!("listen: so_keepalive {text}")))?;
+        if value == 0 {
+            return Err(placed.invalid(format!("listen: so_keepalive {text}")));
+        }
+        Ok(Some(value))
+    }
 }
 
 fn config_file(
@@ -3457,6 +3674,7 @@ fn known_directive(name: &str) -> bool {
     matches!(
         name,
         "worker_shutdown_timeout"
+            | "pid"
             | "worker_connections"
             | "events"
             | "http"
@@ -3639,7 +3857,8 @@ mod tests {
 
     #[test]
     fn rejects_if_unknown_directive_and_backref() {
-        let broken = text_config("http { server { if ($hostname) { return 200; } } }").unwrap_err();
+        let broken =
+            text_config("http { server { if ($no_such_var) { return 200; } } }").unwrap_err();
         assert!(
             broken.to_string().contains("есть в nginx, у нас пока нет"),
             "{broken}"
@@ -3861,13 +4080,16 @@ mod tests {
             proxied.to_string().contains("есть в nginx, у нас пока нет"),
             "{proxied}"
         );
-        let variable = text_config(
-            "http { server { listen 127.0.0.1:9; root t; add_header X-A $hostname; } }",
+        let variable =
+            text_config("http { server { listen 127.0.0.1:9; root t; add_header X-A $uri; } }");
+        assert!(variable.is_ok(), "{variable:?}");
+        let unknown_var = text_config(
+            "http { server { listen 127.0.0.1:9; root t; add_header X-A $no_such_var; } }",
         )
         .unwrap_err();
         assert!(
-            variable.to_string().contains("ещё не принимается"),
-            "{variable}"
+            unknown_var.to_string().contains("ещё не принимается"),
+            "{unknown_var}"
         );
         let newline = text_config(
             "http { server { listen 127.0.0.1:9; root t; add_header X-A \"a\\r\\nb\"; } }",
@@ -4701,7 +4923,7 @@ mod tests {
     fn stage8_rejects_paths_files_and_unknown_names() {
         let cases = [
             (
-                "http { server { listen 127.0.0.1:9; return 200 $hostname; } }",
+                "http { server { listen 127.0.0.1:9; return 200 $no_such_var; } }",
                 "ещё не принимается",
             ),
             (
@@ -4713,7 +4935,7 @@ mod tests {
                 "есть в nginx, у нас пока нет",
             ),
             (
-                "http { server { listen 127.0.0.1:9; if ($hostname = x) { return 200 x; } } }",
+                "http { server { listen 127.0.0.1:9; if ($no_such_var = x) { return 200 x; } } }",
                 "есть в nginx, у нас пока нет",
             ),
             (
@@ -6068,9 +6290,7 @@ mod tests {
 
     /// Allowlist P0-04: имя, валидная строка, допустимо ли в server/location
     /// (в http допустимы все имена).
-    const COMPAT_HINT_CASES: [(&str, &str, bool, bool); 9] = [
-        ("sendfile", "sendfile on;", true, true),
-        ("sendfile_max_chunk", "sendfile_max_chunk 1m;", true, true),
+    const COMPAT_HINT_CASES: [(&str, &str, bool, bool); 7] = [
         ("tcp_nopush", "tcp_nopush on;", true, true),
         ("tcp_nodelay", "tcp_nodelay off;", true, true),
         ("gzip_buffers", "gzip_buffers 4 8k;", true, true),
@@ -6144,8 +6364,6 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "sendfile",
-                "sendfile_max_chunk",
                 "tcp_nopush",
                 "tcp_nodelay",
                 "gzip_buffers",
@@ -6218,7 +6436,6 @@ mod tests {
             );
         }
         // Обе формы булевого значения допустимы.
-        assert!(hint_in("http", "sendfile off;").is_ok());
         assert!(hint_in("http", "tcp_nopush off;").is_ok());
         assert!(hint_in("http", "tcp_nodelay on;").is_ok());
     }
@@ -6229,7 +6446,6 @@ mod tests {
             r#"
             events {}
             http {
-                sendfile on;
                 tcp_nopush on;
                 tcp_nodelay on;
                 gzip_buffers 4 8k;
@@ -6240,20 +6456,16 @@ mod tests {
                 server {
                     listen 127.0.0.1:9;
                     root t;
-                    sendfile off;
-                    sendfile_max_chunk 1m;
                     tcp_nopush off;
                     location / {
-                        sendfile on;
                         tcp_nopush off;
-                        sendfile_max_chunk 2m;
                     }
                 }
             }
             "#,
         )
         .unwrap();
-        assert_eq!(config.warnings.len(), 9, "{:?}", config.warnings);
+        assert_eq!(config.warnings.len(), 7, "{:?}", config.warnings);
         for (name, ..) in COMPAT_HINT_CASES {
             let needle = format!("директива {name} ");
             let count = config
@@ -6286,14 +6498,8 @@ mod tests {
     #[test]
     fn compat_hints_reject_invalid_values() {
         let cases = [
-            ("http", "sendfile 1;", "sendfile"),
-            ("http", "sendfile;", "sendfile"),
-            ("http", "sendfile on off;", "sendfile"),
             ("server", "tcp_nopush maybe;", "tcp_nopush"),
             ("location", "tcp_nodelay 0;", "tcp_nodelay"),
-            ("http", "sendfile_max_chunk;", "sendfile_max_chunk"),
-            ("http", "sendfile_max_chunk off;", "sendfile_max_chunk"),
-            ("http", "sendfile_max_chunk 1x;", "sendfile_max_chunk"),
             ("http", "gzip_buffers 4;", "gzip_buffers"),
             ("http", "gzip_buffers four 8k;", "gzip_buffers"),
             ("http", "gzip_buffers 0 8k;", "gzip_buffers"),
@@ -6397,7 +6603,7 @@ mod tests {
         )
         .unwrap();
         let config = load(&conf).unwrap();
-        assert_eq!(config.warnings.len(), 9, "{:?}", config.warnings);
+        assert_eq!(config.warnings.len(), 7, "{:?}", config.warnings);
         for (name, ..) in COMPAT_HINT_CASES {
             assert!(
                 config
@@ -9243,7 +9449,7 @@ mod tests {
 
         // Valid in http/server/location, not inside upstream. scgi_buffering
         // and uwsgi_buffering are the same flag on their own ProtoDraft.
-        // memcached_buffering stays unsupported.
+        // memcached_buffering uses the same ProtoDraft.buffering flag.
         assert!(text_config(
             "events {} http { upstream u { server 127.0.0.1:9; fastcgi_buffering off; } server { listen 127.0.0.1:9; root t; location /a { fastcgi_pass u; } } }",
         )
@@ -9264,10 +9470,15 @@ mod tests {
             .as_ref()
             .unwrap()
             .test_buffering());
-        assert!(config_with_location(
-            "location /a { memcached_pass 127.0.0.1:9; memcached_buffering off; }"
+        let memcached_off = config_with_location(
+            "location /a { memcached_pass 127.0.0.1:9; memcached_buffering off; }",
         )
-        .is_err());
+        .unwrap();
+        assert!(!memcached_off.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
 
         // http scgi_buffering off reaches the location; a location directive
         // replaces it. fastcgi_buffering does not touch the scgi draft.
@@ -10373,7 +10584,7 @@ mod tests {
             ("if () { return 200; }", "пустое условие"),
             ("if $uri = /x { return 200; }", "скобках"),
             (
-                "if ($hostname) { return 200; }",
+                "if ($no_such_var) { return 200; }",
                 "есть в nginx, у нас пока нет",
             ),
             (
@@ -12359,7 +12570,6 @@ mod tests {
             "ranges; 10.0.0.5-10.0.0.6 a; 10.0.0.0-10.0.0.10 b;",
             "ranges; 10.0.0.0-10.0.0.1 a; 10.0.0.2-10.0.0.3 b; 10.0.0.0-10.0.0.3 c;",
             "ranges; default;",
-            "proxy 127.0.0.1;",
             "proxy_recursive;",
             "hostnames;",
             "delete 10.0.0.0/8;",
@@ -12376,6 +12586,14 @@ mod tests {
         assert!(geo.ranges_mode && geo.volatile);
         assert_eq!(arg_lookup(&config, "value", "10.0.0.1"), "a");
         assert_eq!(arg_lookup(&config, "value", "10.0.0.2"), "new");
+        let proxied =
+            geo_config("proxy 127.0.0.1; proxy_recursive on; 10.0.0.0/8 ten; default out;")
+                .unwrap();
+        assert_eq!(proxied.http_vars.geos[0].proxies.len(), 1);
+        assert!(proxied.http_vars.geos[0].proxy_recursive);
+        let deleted =
+            geo_config("10.0.0.0/8 ten; 10.1.0.0/16 one; delete 10.0.0.0/8; default out;").unwrap();
+        assert_eq!(deleted.http_vars.geos[0].rules.len(), 1);
     }
 
     #[test]
@@ -12651,6 +12869,172 @@ mod tests {
             );
             let err = text_config(&text).unwrap_err();
             assert!(err.to_string().contains(needle), "{directive} -> {err}");
+        }
+    }
+
+    #[test]
+    fn short_nginx_directives_are_accepted() {
+        let http = text_config(
+            r#"
+            pid logs/nginr.pid;
+            events { worker_connections 8; }
+            http {
+                geo $remote_addr $from_lan {
+                    proxy 127.0.0.1;
+                    proxy_recursive on;
+                    10.0.0.0/8 lan;
+                    10.1.0.0/16 drop;
+                    delete 10.1.0.0/16;
+                    default wan;
+                }
+                server {
+                    listen 127.0.0.1:9 backlog=128;
+                    root t;
+                    userid on;
+                    userid_flags httponly secure;
+                    location / {
+                        ssi on;
+                        ssi_silent_errors on;
+                        ssi_last_modified on;
+                        add_before_body /$uri;
+                        mp4;
+                        mp4_limit_rate 1k;
+                        mp4_limit_rate_after 2k;
+                        return 200 "$hostname $pid";
+                    }
+                }
+                server {
+                    listen [::1]:9 ipv6only=on backlog=64;
+                    root t;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            http.pid_file.as_deref(),
+            Some(std::path::Path::new(".").join("logs/nginr.pid").as_path())
+        );
+        assert_eq!(http.listen_backlog, Some(128));
+        assert_eq!(http.others[0].ipv6only, Some(true));
+        assert_eq!(http.others[0].backlog, Some(64));
+        let extra = &http.sites[0].locations[0].extra;
+        assert!(extra.userid.flags.specified);
+        assert!(extra.userid.flags.httponly);
+        assert!(extra.userid.flags.secure);
+        assert_eq!(extra.mp4_limit_rate, 1024);
+        assert_eq!(extra.mp4_limit_rate_after, 2048);
+        let body = &http.sites[0].locations[0].reply.body;
+        assert!(body.ssi_silent_errors);
+        assert!(body.ssi_last_modified);
+        assert!(body.before_template.is_some());
+        assert_eq!(http.http_vars.geos[0].rules.len(), 1);
+        assert!(http.http_vars.geos[0].proxy_recursive);
+        assert!(text_config(
+            "pid a; pid b; events {} http { server { listen 127.0.0.1:9; root t; } }"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("pid повторяется"));
+        assert!(
+            text_config("events {} http { pid x; server { listen 127.0.0.1:9; root t; } }")
+                .unwrap_err()
+                .to_string()
+                .contains("не в этом блоке")
+        );
+        assert!(text_config(
+            "events {} http { server { listen 127.0.0.1:9 ipv6only=on; root t; } }"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("ipv6only"));
+        let mail = text_config(
+            "events {} mail { server { listen unix:/tmp/nginr-mail-short.sock; protocol imap; auth_http http://127.0.0.1:9/a; } }",
+        )
+        .unwrap();
+        assert!(matches!(
+            mail.mail.doors[0].listen,
+            crate::mail::MailListen::Unix(_)
+        ));
+        let memcached = text_config(
+            "events {} http { server { listen 127.0.0.1:9; location / { memcached_pass 127.0.0.1:9; memcached_buffering off; } } }",
+        )
+        .unwrap();
+        assert!(!memcached.sites[0].locations[0]
+            .app
+            .as_ref()
+            .unwrap()
+            .test_buffering());
+    }
+
+    #[test]
+    fn short_remainder_and_sendfile_are_accepted() {
+        let config = text_config(
+            "events {} http { sendfile on; sendfile_max_chunk 1m; ssi_min_file_chunk 2k; userid on; userid_mark A; userid_p3p 'CP=\"NOI ADM DEV PSAi COM NAV OUR OTRo STP IND DEM\"'; mp4_buffer_size 256k; mp4_max_buffer_size 2m; server { listen 127.0.0.1:9 reuseport rcvbuf=16k sndbuf=16k so_keepalive=30:10:3; root /tmp; location / { add_header X-Uid \"$uid_got:$uid_set\"; add_header X-Geo $geoip_country_code3; } } }",
+        )
+        .unwrap();
+        assert!(config.sites[0].reply.core.sendfile);
+        assert_eq!(config.sites[0].reply.core.sendfile_max_chunk, 1024 * 1024);
+        assert_eq!(config.sites[0].reply.body.ssi_min_file_chunk, 2048);
+        assert_eq!(config.sites[0].extra.userid.mark, Some('A'));
+        assert!(config.sites[0].extra.userid.p3p.is_some());
+        assert_eq!(config.sites[0].extra.mp4_buffer_size, 256 * 1024);
+        assert_eq!(config.sites[0].extra.mp4_max_buffer_size, 2 * 1024 * 1024);
+        assert!(config.listen_reuseport);
+        assert_eq!(config.listen_rcvbuf, Some(16 * 1024));
+        assert_eq!(config.listen_sndbuf, Some(16 * 1024));
+        assert_eq!(
+            config.listen_so_keepalive,
+            Some(crate::config::KeepAlive::Timed {
+                idle: Some(30),
+                interval: Some(10),
+                count: Some(3),
+            })
+        );
+        assert!(
+            config
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("sendfile")),
+            "{:?}",
+            config.warnings
+        );
+        let maybe =
+            text_config("events {} http { sendfile maybe; server { listen 127.0.0.1:9; } }")
+                .unwrap_err()
+                .to_string();
+        assert!(maybe.contains("sendfile"), "{maybe}");
+        let chunk = text_config(
+            "events {} http { sendfile_max_chunk off; server { listen 127.0.0.1:9; } }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(chunk.contains("sendfile_max_chunk"), "{chunk}");
+        let p3p = text_config(
+            "events {} http { userid_p3p \"bad\r\nvalue\"; server { listen 127.0.0.1:9; } }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(p3p.contains("userid_p3p"), "{p3p}");
+    }
+
+    #[test]
+    fn acme_state_path_off_is_accepted() {
+        let config = text_config(
+            "events {} http { acme_issuer letsencrypt { uri https://127.0.0.1:9/dir; state_path off; accept_terms_of_service; } server { listen 127.0.0.1:9 ssl; server_name example.test; acme_certificate letsencrypt; ssl_certificate cert.pem; ssl_certificate_key key.pem; } }",
+        );
+        // Сертификаты могут отсутствовать: достаточно, что state_path off не отвергается как неизвестный синтаксис.
+        match config {
+            Ok(config) => {
+                assert!(config.acme.iter().all(|job| job.state.is_none()));
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    !text.contains("state_path") && !text.contains("неизвестная"),
+                    "{text}"
+                );
+            }
         }
     }
 }

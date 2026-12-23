@@ -47,9 +47,13 @@ gif = { version = "0.14.2", default-features = false, features = ["std", "color_
 image-webp = "0.2.5"
 crc32fast = "1.5.6"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.0.8", default-features = false, features = ["fs", "std"] }
+
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
 winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
+nginr-transmitfile = { path = "crates/nginr-transmitfile" }
 
 [lints.rust]
 unsafe_code = "forbid"

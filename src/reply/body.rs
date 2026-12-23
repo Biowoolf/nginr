@@ -99,7 +99,15 @@ async fn edit_body_inner(
         apply_sub_filter_headers(response.headers_mut(), edit.sub_last_modified);
     }
     let scan_sub = !head && sub_eligible && small;
-    let scan_ssi = !head && edit.ssi && len != Some(0) && small && media_ok(&kind, &edit.ssi_types);
+    // nginx `ngx_http_ssi_header_filter`: валидаторы меняются в header-фазе,
+    // если SSI включён, длина не ноль и тип содержимого подходит. HEAD и
+    // слишком большое тело фильтр заголовков тоже затрагивают; само тело
+    // сканируется только когда `scan_ssi`.
+    let ssi_eligible = edit.ssi && len != Some(0) && media_ok(&kind, &edit.ssi_types);
+    if ssi_eligible {
+        apply_sub_filter_headers(response.headers_mut(), edit.ssi_last_modified);
+    }
+    let scan_ssi = !head && ssi_eligible && small;
     let scan_charset = charset_recode.is_some() && !head && len != Some(0) && small;
     // nginx `ngx_http_addition_header_filter`: вставки применяются только к
     // ответу 200 основного запроса, если задан непустой before/after и
@@ -127,17 +135,17 @@ async fn edit_body_inner(
         span.set_bool("head", head);
     }
     let before_uri = if add_eligible {
-        edit.before.as_deref()
+        addition_side_uri(edit.before.as_deref(), edit.before_template.as_ref(), edit)
     } else {
         None
     };
     let after_uri = if add_eligible {
-        edit.after.as_deref()
+        addition_side_uri(edit.after.as_deref(), edit.after_template.as_ref(), edit)
     } else {
         None
     };
-    let prefix = insert_side(before_uri, "prefix", edit, max_body, span).await;
-    let suffix = insert_side(after_uri, "suffix", edit, max_body, span).await;
+    let prefix = insert_side(before_uri.as_deref(), "prefix", edit, max_body, span).await;
+    let suffix = insert_side(after_uri.as_deref(), "suffix", edit, max_body, span).await;
     if head {
         span.set_bool("buffered", false);
         let response = bump_length(response, prefix.len(), suffix.len());
@@ -280,9 +288,80 @@ fn apply_addition_filter_headers(headers: &mut HeaderMap) {
 
 /// В nginx пустое значение `before_body`/`after_body` (`len == 0`) не включает
 /// addition filter; `Option::Some("")` в `BodyEdit` ведёт себя так же.
+/// Шаблон с `$` включает фильтр даже если литеральный слот пуст: URI станет
+/// известен только после раскрытия на запрос.
 fn addition_configured(edit: &BodyEdit) -> bool {
-    edit.before.as_deref().is_some_and(|uri| !uri.is_empty())
-        || edit.after.as_deref().is_some_and(|uri| !uri.is_empty())
+    addition_side_configured(edit.before.as_deref(), edit.before_template.as_ref())
+        || addition_side_configured(edit.after.as_deref(), edit.after_template.as_ref())
+}
+
+fn addition_side_configured(
+    literal: Option<&str>,
+    template: Option<&crate::vars::Template>,
+) -> bool {
+    template.is_some() || literal.is_some_and(|uri| !uri.is_empty())
+}
+
+/// Литеральный URI или раскрытый шаблон. Небезопасный результат (не `/…`,
+/// схема, выход из корня) дальше отсекает `locate_uri` как промах файла.
+fn addition_side_uri(
+    literal: Option<&str>,
+    template: Option<&crate::vars::Template>,
+    edit: &BodyEdit,
+) -> Option<String> {
+    if let Some(template) = template {
+        let captures = Default::default();
+        return Some(
+            template
+                .expand_with(|name| addition_request_variable(edit, name), &captures)
+                .unwrap_or_default(),
+        );
+    }
+    literal.map(str::to_string)
+}
+
+/// Переменные, доступные `add_before_body`/`add_after_body` из снимка
+/// `BodyEdit.ssi_request`. Неизвестные имена раскрываются в пустую строку.
+fn addition_request_variable(edit: &BodyEdit, name: &str) -> String {
+    let snap = &edit.ssi_request;
+    match name {
+        "uri" | "document_uri" => snap.uri.clone(),
+        "args" | "query_string" => snap.args.clone(),
+        "request_uri" => snap.request_uri.clone(),
+        "request_method" => snap.method.clone(),
+        "document_root" => snap.document_root.clone(),
+        _ => {
+            let Some(suffix) = name.strip_prefix("http_") else {
+                return String::new();
+            };
+            let normalize = |byte: u8| {
+                if byte == b'-' {
+                    b'_'
+                } else {
+                    byte.to_ascii_lowercase()
+                }
+            };
+            let wanted: Vec<u8> = suffix.bytes().map(normalize).collect();
+            let mut out = String::new();
+            for (key, value) in &snap.headers {
+                if key.len() != wanted.len() {
+                    continue;
+                }
+                if !key
+                    .bytes()
+                    .zip(wanted.iter())
+                    .all(|(byte, want)| normalize(byte) == *want)
+                {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str(value);
+            }
+            out
+        }
+    }
 }
 
 fn bump_length(

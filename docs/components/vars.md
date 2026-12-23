@@ -16,9 +16,9 @@
 
 `if` принимает `=`, `!=`, `~`, `~*`, `!~`, `!~*` , истинность и проверки `-f`, `-d`, `-e`, `-x`. В теле допустимы `set`, `rewrite`, `return` и `break`.
 
-`map` выбирает значение по точному ключу, маске `hostnames` или регулярному выражению. `geo` выбирает по адресу. `split_clients` делит ключ по долям. `volatile` пересчитывает значение при каждом использовании.
+`map` выбирает значение по точному ключу, маске `hostnames` или регулярному выражению. `geo` выбирает по адресу. В HTTP `geo proxy` берёт клиента из `X-Forwarded-For`, если исходный адрес доверенный; `proxy_recursive` идёт по цепочке. `delete` снимает ранее заданную сеть. `split_clients` делит ключ по долям. `volatile` пересчитывает значение при каждом использовании.
 
-В шаблонах доступны `$uri`, `$host`, `$remote_addr`, `$request`, `$status`, `$document_root`, `$request_filename` и другие переменные запроса. `$http_*` читает заголовок; `-` и `_` в имени считаются одинаковыми. `$proxy_protocol_addr` и соседние переменные доступны, если разобран PROXY.
+В шаблонах доступны `$uri`, `$host`, `$remote_addr`, `$request`, `$status`, `$document_root`, `$request_filename`, `$hostname`, `$pid`, `$uid_got`, `$uid_set` и другие переменные запроса. `$http_*` читает заголовок; `-` и `_` в имени считаются одинаковыми. `$proxy_protocol_addr` и соседние переменные доступны, если разобран PROXY. HTTP GeoIP отдаёт код и имя страны, поля города и `$geoip_org`.
 
 Для FastCGI есть `$fastcgi_script_name`, `$fastcgi_path_info`, `$query_string`, `$request_scheme`, `$server_protocol` и `$realpath_root`. `$nginx_version` равен версии `nginr`.
 

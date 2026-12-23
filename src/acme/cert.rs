@@ -29,6 +29,13 @@ pub(super) fn not_after_unix(der: &[u8]) -> Result<i64, String> {
 }
 
 pub(super) fn read_issued(job: &Job) -> Option<Issued> {
+    if job.memory_only() {
+        let memory = job.lock_memory();
+        return Some(Issued {
+            cert: memory.cert_pem.clone()?,
+            key: memory.key_pem.clone()?,
+        });
+    }
     let (cert_path, key_path) = cert_paths(job);
     let cert = read_to_string(&cert_path).ok()?;
     let key = read_to_string(&key_path).ok()?;
@@ -36,6 +43,12 @@ pub(super) fn read_issued(job: &Job) -> Option<Issued> {
 }
 
 pub(super) fn write_issued(job: &Job, issued: &Issued) -> Result<(), String> {
+    if job.memory_only() {
+        let mut memory = job.lock_memory();
+        memory.cert_pem = Some(issued.cert.clone());
+        memory.key_pem = Some(issued.key.clone());
+        return Ok(());
+    }
     let (cert_path, key_path) = cert_paths(job);
     atomic_write(&cert_path, issued.cert.as_bytes())?;
     atomic_write_private(&key_path, issued.key.as_bytes())?;
@@ -51,7 +64,11 @@ pub(crate) fn cert_paths(job: &Job) -> (PathBuf, PathBuf) {
     if stem.len() > 80 {
         stem.truncate(80);
     }
-    let dir = job.state.join(stem);
+    let dir = job
+        .state
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("acme-memory"))
+        .join(stem);
     (dir.join("cert.pem"), dir.join("key.pem"))
 }
 

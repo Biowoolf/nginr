@@ -125,6 +125,7 @@ async fn run_server(path: PathBuf) -> ExitCode {
     nginr::trace::init();
     // nginx-профиль OTel: отдельный worker только при otel_exporter в конфиге.
     nginr::otel::init(&config.http_vars.otel);
+    let pid_file = config.pid_file.clone();
     let server = match nginr::Server::bind(config).await {
         Ok(server) => server,
         Err(err) => {
@@ -133,6 +134,21 @@ async fn run_server(path: PathBuf) -> ExitCode {
             nginr::otel::shutdown(Duration::from_secs(2)).await;
             return ExitCode::from(1);
         }
+    };
+
+    let wrote_pid = if let Some(path) = pid_file.as_ref() {
+        match write_pid_file(path) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!("не удалось записать pid-файл {}: {err}", path.display());
+                let _ = std::fs::remove_file(path);
+                let _ = nginr::trace::shutdown(Duration::from_secs(2)).await;
+                nginr::otel::shutdown(Duration::from_secs(2)).await;
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        false
     };
 
     let shutdown = CancellationToken::new();
@@ -154,6 +170,13 @@ async fn run_server(path: PathBuf) -> ExitCode {
     start_windows_reload(server.clone(), path.clone());
 
     let served = server.serve(shutdown).await;
+    if wrote_pid {
+        if let Some(path) = pid_file.as_ref() {
+            if let Err(err) = std::fs::remove_file(path) {
+                tracing::warn!("не удалось удалить pid-файл {}: {err}", path.display());
+            }
+        }
+    }
     // Штатная остановка: закрыть очередь и дождаться отправки накопленных
     // трейсов, но не дольше двух секунд.
     let _ = nginr::trace::shutdown(Duration::from_secs(2)).await;
@@ -163,6 +186,10 @@ async fn run_server(path: PathBuf) -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+fn write_pid_file(path: &Path) -> io::Result<()> {
+    std::fs::write(path, format!("{}\n", std::process::id()))
 }
 
 /// Вывести предупреждения о принятых no-op compatibility hints (P0-04) с
@@ -351,5 +378,16 @@ mod tests {
             warn_compat(&[]);
         });
         assert!(capture.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pid_file_contains_decimal_pid_and_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nginr.pid");
+        super::write_pid_file(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{}\n", std::process::id()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
     }
 }

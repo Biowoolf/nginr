@@ -53,8 +53,8 @@
 | `sub_filter_types` | MIME | типы; по умолчанию `text/html` |
 | `sub_filter_last_modified` | `on` \| `off` | сохранять Last-Modified |
 | `addition_types` | MIME | типы для вставки |
-| `add_before_body` | локальный URI с `/` | вставка перед телом |
-| `add_after_body` | локальный URI с `/` | вставка после тела |
+| `add_before_body` | локальный URI с `/`, можно с переменными | вставка перед телом |
+| `add_after_body` | локальный URI с `/`, можно с переменными | вставка после тела |
 | `charset` | кодировка или `off` | кодировка ответа |
 | `source_charset` | кодировка | исходная кодировка; `off` не принимается |
 | `override_charset` | `on` \| `off` | перекодировать даже при указанной кодировке |
@@ -63,5 +63,8 @@
 | `ssi` | `on` \| `off` | включить SSI |
 | `ssi_types` | MIME | типы SSI |
 | `ssi_value_length` | размер | потолок значения SSI |
+| `ssi_silent_errors` | `on` \| `off` | не писать текст ошибки SSI в тело; по умолчанию `off` |
+| `ssi_last_modified` | `on` \| `off` | сохранять Last-Modified после SSI; по умолчанию `off` |
+| `ssi_min_file_chunk` | размер | порог куска файла SSI; по умолчанию 1 КиБ |
 
-Другие `ssi_*` есть в nginx, у нас пока нет. SSI исполняет `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. `add_before_body` и `add_after_body` с переменными не принимаются.
+Другие `ssi_*` есть в nginx, у нас пока нет. SSI исполняет `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. Переменные в URI `add_before_body` и `add_after_body` раскрываются из снимка запроса; неизвестное имя — ошибка запуска.

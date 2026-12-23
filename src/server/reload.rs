@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 
-use super::listener::{bind_door_reusing, Door};
+use super::listener::{bind_door_reusing, Door, ListenBind};
 use super::ServeError;
 
 pub(super) struct Prepared {
@@ -34,6 +34,7 @@ pub(super) async fn prepare(
         .await
         .map_err(|fail| match fail {
             crate::mail::BindFail::Inet { addr, source } => ServeError::Bind { addr, source },
+            crate::mail::BindFail::Unix { path, source } => ServeError::Unix { path, source },
         })?;
     if doors.is_empty() && streams.is_empty() && mails.is_empty() {
         return Err(ServeError::Bind {
@@ -67,6 +68,14 @@ async fn bind_http_doors(
             config.http2.clone(),
             config.http3.clone(),
             config.proxy_protocol,
+            ListenBind {
+                backlog: config.listen_backlog,
+                ipv6only: config.listen_ipv6only,
+                reuseport: config.listen_reuseport,
+                rcvbuf: config.listen_rcvbuf,
+                sndbuf: config.listen_sndbuf,
+                so_keepalive: config.listen_so_keepalive,
+            },
             take_reuse(old_doors, &mut used, config.listen),
             retired_quic,
         )
@@ -81,6 +90,14 @@ async fn bind_http_doors(
                 extra.http2.clone(),
                 extra.http3.clone(),
                 extra.proxy_protocol,
+                ListenBind {
+                    backlog: extra.backlog,
+                    ipv6only: extra.ipv6only,
+                    reuseport: extra.reuseport,
+                    rcvbuf: extra.rcvbuf,
+                    sndbuf: extra.sndbuf,
+                    so_keepalive: extra.so_keepalive,
+                },
                 take_reuse(old_doors, &mut used, extra.listen),
                 retired_quic,
             )
@@ -141,11 +158,16 @@ fn graft_sessions(config: &mut Config, old: &Config) {
             crate::tls::reuse_sessions(next, previous);
         }
     }
-    let listens: Vec<(usize, std::net::SocketAddr)> = config
+    let listens: Vec<(usize, crate::mail::MailListen)> = config
         .mail
         .doors
         .iter()
-        .map(|door| (std::sync::Arc::as_ptr(&door.session) as usize, door.listen))
+        .map(|door| {
+            (
+                std::sync::Arc::as_ptr(&door.session) as usize,
+                door.listen.clone(),
+            )
+        })
         .collect();
     let mut grafted = std::collections::HashMap::new();
     for door in &mut config.mail.doors {
@@ -158,12 +180,10 @@ fn graft_sessions(config: &mut Config, old: &Config) {
             if *candidate_key != key {
                 return None;
             }
-            old.mail.doors.iter().find(|old_door| {
-                old_door.listen == *listen
-                    || (listen.port() == 0
-                        && old_door.listen.port() == 0
-                        && old_door.listen.ip() == listen.ip())
-            })
+            old.mail
+                .doors
+                .iter()
+                .find(|old_door| crate::mail::same_mail_listen(&old_door.listen, listen))
         });
         let Some(previous) = previous else {
             continue;

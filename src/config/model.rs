@@ -20,6 +20,30 @@ pub struct Endpoint {
     /// обязателен заголовок PROXY protocol. Поддерживается только plain HTTP
     /// (без ssl/quic/http3); parser отвергает несовместимые комбинации.
     pub proxy_protocol: bool,
+    /// `listen ... backlog=N`. `None` — системное значение bind.
+    pub backlog: Option<u32>,
+    /// `listen ... ipv6only=on|off`. `None` — значение ОС/токийского bind.
+    pub ipv6only: Option<bool>,
+    /// `listen ... reuseport`.
+    pub reuseport: bool,
+    /// `listen ... rcvbuf=size`. `None` — буфер ОС.
+    pub rcvbuf: Option<usize>,
+    /// `listen ... sndbuf=size`. `None` — буфер ОС.
+    pub sndbuf: Option<usize>,
+    /// `listen ... so_keepalive=...`. `None` — не задано.
+    pub so_keepalive: Option<KeepAlive>,
+}
+
+/// `listen ... so_keepalive=on|off|idle:intvl:cnt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAlive {
+    Off,
+    On,
+    Timed {
+        idle: Option<u32>,
+        interval: Option<u32>,
+        count: Option<u32>,
+    },
 }
 
 /// Параметры HTTP/3 одного слушающего сокета.
@@ -235,6 +259,11 @@ pub struct HttpCore {
     pub underscores_in_headers: bool,
     pub ignore_invalid_headers: bool,
     pub chunked_transfer_encoding: bool,
+    /// `sendfile on|off`. nginx default off.
+    pub sendfile: bool,
+    /// `sendfile_max_chunk`. nginx default 2m; `0` в nginx снимал лимит до 1.21.4,
+    /// у нас default 2m и `0` не принимается.
+    pub sendfile_max_chunk: u64,
 }
 
 impl Default for HttpCore {
@@ -253,6 +282,8 @@ impl Default for HttpCore {
             underscores_in_headers: false,
             ignore_invalid_headers: true,
             chunked_transfer_encoding: true,
+            sendfile: false,
+            sendfile_max_chunk: 2 * 1024 * 1024,
         }
     }
 }
@@ -423,10 +454,20 @@ pub struct BodyEdit {
     pub ssi_types: Vec<String>,
     /// `ssi_value_length`: максимальная длина значения параметра SSI-команды.
     pub ssi_value_length: usize,
+    /// `ssi_silent_errors on`: не вставлять errmsg в тело. По умолчанию off.
+    pub ssi_silent_errors: bool,
+    /// `ssi_last_modified on`: сохранить Last-Modified после SSI. По умолчанию off.
+    pub ssi_last_modified: bool,
+    /// `ssi_min_file_chunk`: порог sendfile для куска SSI. nginx default 1k.
+    pub ssi_min_file_chunk: usize,
     /// `addition_types`: MIME-типы, для которых применяются add_before/add_after.
     pub addition_types: Vec<String>,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// Шаблон `add_before_body`, если URI содержит `$`. Иначе `None`.
+    pub before_template: Option<crate::vars::Template>,
+    /// Шаблон `add_after_body`, если URI содержит `$`. Иначе `None`.
+    pub after_template: Option<crate::vars::Template>,
     /// `charset NAME`: целевая кодировка; `None` — `charset off` (значение по
     /// умолчанию). Имя хранится как задано в конфиге (nginx пишет его в
     /// `Content-Type` без нормализации регистра).
@@ -496,9 +537,14 @@ impl Default for BodyEdit {
             sub_types: vec!["text/html".to_string()],
             ssi_types: vec!["text/html".to_string()],
             ssi_value_length: DEFAULT_SSI_VALUE_LENGTH,
+            ssi_silent_errors: false,
+            ssi_last_modified: false,
+            ssi_min_file_chunk: 1024,
             addition_types: vec!["text/html".to_string()],
             before: None,
             after: None,
+            before_template: None,
+            after_template: None,
             charset: None,
             charset_utf8: false,
             source_charset: None,

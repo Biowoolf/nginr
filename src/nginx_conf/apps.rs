@@ -559,7 +559,12 @@ pub(super) fn apply_app(
             draft.keep_conn_local = true;
             Ok(())
         }
-        "buffering" if family == "fastcgi" || family == "scgi" || family == "uwsgi" => {
+        "buffering"
+            if family == "fastcgi"
+                || family == "scgi"
+                || family == "uwsgi"
+                || family == "memcached" =>
+        {
             app_flag_once(
                 &mut draft.buffering,
                 &mut draft.buffering_local,

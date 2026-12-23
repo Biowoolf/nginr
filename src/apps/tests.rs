@@ -1991,6 +1991,101 @@ async fn memcached_malformed_replies_are_502_without_upstream_body() {
 }
 
 #[tokio::test]
+async fn memcached_buffering_default_and_on_return_the_value() {
+    let door = memcached_door(memcached_served_reply).await;
+    let default = Running::boot(&conf("", &format!("memcached_pass {};", door.addr))).await;
+    let hit = ask(default.addr, &get("/box")).await;
+    assert!(hit.starts_with("HTTP/1.1 200"), "{hit}");
+    assert!(hit.contains("served"), "{hit}");
+    default.stop().await;
+
+    let on = Running::boot(&conf(
+        "",
+        &format!("memcached_pass {};\nmemcached_buffering on;", door.addr),
+    ))
+    .await;
+    let hit = ask(on.addr, &get("/box")).await;
+    assert!(hit.starts_with("HTTP/1.1 200"), "{hit}");
+    assert!(hit.contains("served"), "{hit}");
+    on.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_buffering_off_still_returns_the_value() {
+    let door = memcached_door(|line| {
+        let key = line.strip_prefix("get ").unwrap_or("");
+        if key == "/gz" {
+            b"VALUE /gz 4 9\r\ngzip-body\r\nEND\r\n".to_vec()
+        } else {
+            memcached_served_reply(line)
+        }
+    })
+    .await;
+    let running = Running::boot(&conf_locations(
+        "",
+        &format!(
+            "location / {{ memcached_pass {0};\nmemcached_buffering off; }}\n\
+             location /gz {{ memcached_pass {0};\nmemcached_buffering off;\nmemcached_gzip_flag 4; }}",
+            door.addr
+        ),
+    ))
+    .await;
+    let hit = ask(running.addr, &get("/box")).await;
+    assert!(hit.starts_with("HTTP/1.1 200"), "{hit}");
+    assert!(hit.contains("served"), "{hit}");
+    assert_eq!(hit.matches("served").count(), 1, "{hit}");
+
+    let gz = ask(running.addr, &get("/gz")).await;
+    assert!(gz.starts_with("HTTP/1.1 200"), "{gz}");
+    assert!(
+        gz.to_ascii_lowercase().contains("content-encoding: gzip"),
+        "{gz}"
+    );
+    assert!(gz.contains("gzip-body"), "{gz}");
+
+    let head = ask(
+        running.addr,
+        "HEAD /box HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(!head.contains("served"), "{head}");
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
+async fn memcached_buffering_off_malformed_reply_is_502() {
+    let door = memcached_door(|line| {
+        let key = line.strip_prefix("get ").unwrap_or("");
+        let reply = match key {
+            "/badkey" => "VALUE /other 0 6\r\nserved\r\nEND\r\n",
+            "/error" => "ERROR\r\n",
+            "/badlen" => "VALUE /badlen 0 nope\r\nserved\r\nEND\r\n",
+            _ => "ERROR\r\n",
+        };
+        reply.as_bytes().to_vec()
+    })
+    .await;
+    let running = Running::boot(&conf(
+        "",
+        &format!(
+            "memcached_pass {};\nmemcached_buffering off;\nmemcached_read_timeout 1s;",
+            door.addr
+        ),
+    ))
+    .await;
+    for path in ["/badkey", "/error", "/badlen"] {
+        let response = ask(running.addr, &get(path)).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{path}: {response}");
+        assert!(!response.contains("served"), "{path}: {response}");
+    }
+    running.stop().await;
+    door.stop().await;
+}
+
+#[tokio::test]
 async fn memcached_read_timeout_is_504_and_refused_connect_is_502() {
     let stall = stall_door().await;
     let running = Running::boot(&conf(

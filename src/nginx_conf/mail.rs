@@ -95,7 +95,7 @@ pub(super) struct MailClientTlsDraft {
 
 pub(super) struct MailBuilt {
     /// `listen` адрес, неявный TLS и обязательный входной PROXY protocol.
-    pub(super) listens: Vec<(SocketAddr, bool, bool)>,
+    pub(super) listens: Vec<(MailListen, bool, bool)>,
     pub(super) session: Arc<Session>,
 }
 
@@ -958,13 +958,10 @@ pub(super) fn parse_mail_protocol(
 pub(super) fn parse_mail_listen(
     args: &[String],
     placed: &Placed,
-) -> Result<(SocketAddr, bool, bool), ConfigError> {
+) -> Result<(MailListen, bool, bool), ConfigError> {
     let Some(spec) = args.first() else {
         return Err(placed.invalid("listen без адреса"));
     };
-    if spec.starts_with("unix:") {
-        return Err(placed.invalid("unix: есть в nginx, у нас пока нет"));
-    }
     let mut ssl = false;
     let mut proxy_protocol = false;
     for flag in &args[1..] {
@@ -986,11 +983,15 @@ pub(super) fn parse_mail_listen(
             }
         }
     }
-    Ok((
-        parse_socket(spec).map_err(|err| placed.wrap(err))?,
-        ssl,
-        proxy_protocol,
-    ))
+    let listen = if let Some(path) = spec.strip_prefix("unix:") {
+        if ssl {
+            return Err(placed.invalid("listen: ssl поддерживается только для TCP"));
+        }
+        MailListen::Unix(stream_unix_path(path, placed)?)
+    } else {
+        MailListen::Inet(parse_socket(spec).map_err(|err| placed.wrap(err))?)
+    };
+    Ok((listen, ssl, proxy_protocol))
 }
 
 pub(super) fn finish_mail_session(

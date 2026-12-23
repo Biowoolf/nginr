@@ -6,6 +6,9 @@
 
 ### Добавлено
 
+- Короткий набор директив nginx: HTTP `$hostname` и `$pid`, `userid_flags`, stream `geoip_org`, `geo` с `proxy`, `proxy_recursive` и `delete`, файл `pid`, `listen` с `backlog` и `ipv6only`, живые Reading/Writing/Waiting у `stub_status`, `mp4_limit_rate` и `mp4_limit_rate_after`, `ssi_silent_errors` и `ssi_last_modified`, почтовый `listen unix:`, `memcached_buffering` и переменные в `add_before_body` / `add_after_body`.
+- Ещё короткий набор: `userid_mark`, `userid_p3p`, `$uid_got` и `$uid_set`, поля GeoIP из открытого MMDB, HTTP `listen` с `reuseport`, `rcvbuf`, `sndbuf` и `so_keepalive`, `ssi_min_file_chunk`, `mp4_buffer_size` и `mp4_max_buffer_size`, ACME `state_path off`.
+- `sendfile on` отдаёт обычный файл по HTTP/1 без TLS кусками не больше `sendfile_max_chunk`. HTTPS, HTTP/2 и HTTP/3 читают файл как раньше.
 - Справочник директив в `docs/directives/` описывает синтаксис и параметры всех принимаемых директив конфигурации.
 - GitHub Pages открывает описание проекта и документацию; пакеты доступны на отдельной странице.
 - Покрытие строк измеряется `cargo llvm-cov` и сохраняется артефактом workflow Coverage.
@@ -28,6 +31,7 @@
 
 - Директива nginx, которой у `nginr` пока нет, останавливает запуск и reload: в ошибке есть файл, строка и текст «есть в nginx, у нас пока нет».
 - Документация сверена с текущим кодом: справочник директив, Pages, стенд и план оставшихся компонентов.
+- Документация описывает короткий набор директив nginx и отдачу файла через `sendfile`.
 - `NGINR_METRICS_TOKEN` короче 16 символов отвергается.
 - Входящий `traceparent` с `sampled=1` не включает запись и экспорт: решение принимает только локальный `NGINR_TRACE_SAMPLE_PERCENT`.
 - OpenTelemetry пишет в `http.target` только путь запроса, без query и fragment.

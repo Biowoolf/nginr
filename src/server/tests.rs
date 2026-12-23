@@ -11,7 +11,9 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, FileBase, Files, Location, LocationKind, Reply, Site, TryItem};
+use crate::config::{
+    Config, Endpoint, FileBase, Files, Location, LocationKind, Reply, Site, TryItem,
+};
 
 fn config(max_connections: u32, read_timeout: Duration, shutdown_timeout: Duration) -> Config {
     Config {
@@ -34,6 +36,13 @@ fn config(max_connections: u32, read_timeout: Duration, shutdown_timeout: Durati
         http2: crate::config::Http2::default(),
         http3: crate::config::Http3::default(),
         proxy_protocol: false,
+        listen_backlog: None,
+        listen_ipv6only: None,
+        listen_reuseport: false,
+        listen_rcvbuf: None,
+        listen_sndbuf: None,
+        listen_so_keepalive: None,
+        pid_file: None,
         serve_http: true,
         stream: crate::stream::Runtime::default(),
         mail: crate::mail::Runtime::default(),
@@ -4490,4 +4499,159 @@ async fn reload_restores_removed_http3_listen() {
 
     shutdown.cancel();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn bind_honours_listen_backlog() {
+    let mut cfg = config(4, Duration::from_secs(2), Duration::from_secs(2));
+    cfg.listen_backlog = Some(16);
+    let server = Server::bind(cfg).await.unwrap();
+    let addr = server.local_addr();
+    let _client = TcpStream::connect(addr).await.unwrap();
+}
+
+#[tokio::test]
+async fn bind_others_honours_endpoint_backlog() {
+    let mut cfg = config(4, Duration::from_secs(2), Duration::from_secs(2));
+    cfg.others.push(Endpoint {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        sites: Vec::new(),
+        tls: None,
+        http2: crate::config::Http2::default(),
+        http3: crate::config::Http3::default(),
+        proxy_protocol: false,
+        backlog: Some(8),
+        ipv6only: None,
+        reuseport: false,
+        rcvbuf: None,
+        sndbuf: None,
+        so_keepalive: None,
+    });
+    let server = Server::bind(cfg).await.unwrap();
+    let addrs = server.local_addrs();
+    assert_eq!(addrs.len(), 2);
+    let _client = TcpStream::connect(addrs[1]).await.unwrap();
+}
+
+#[tokio::test]
+async fn bind_ipv6only_on_localhost_if_available() {
+    let probe = tokio::net::TcpListener::bind("[::1]:0").await;
+    let Ok(probe) = probe else {
+        return;
+    };
+    drop(probe);
+    let mut cfg = config(4, Duration::from_secs(2), Duration::from_secs(2));
+    cfg.listen = "[::1]:0".parse().unwrap();
+    cfg.listen_ipv6only = Some(true);
+    cfg.listen_backlog = Some(32);
+    let server = Server::bind(cfg).await.unwrap();
+    let addr = server.local_addr();
+    assert!(addr.is_ipv6(), "{addr}");
+    let _client = TcpStream::connect(addr).await.unwrap();
+}
+
+#[tokio::test]
+async fn http1_connection_moves_reading_writing_waiting() {
+    let server = Server::bind(config(4, Duration::from_secs(5), Duration::from_secs(2)))
+        .await
+        .unwrap();
+    let live = Arc::clone(&server.live);
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_shutdown = shutdown.clone();
+    let serve = tokio::spawn(async move { server.serve(serve_shutdown).await.unwrap() });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    wait_until(|| live.reading.load(Ordering::SeqCst) >= 1).await;
+    assert_eq!(live.active.load(Ordering::SeqCst), 1);
+
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let _ = timeout(
+        Duration::from_secs(2),
+        crate::http::read_response(&mut client),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    wait_until(|| live.waiting.load(Ordering::SeqCst) >= 1).await;
+    assert_eq!(live.reading.load(Ordering::SeqCst), 0);
+    assert_eq!(live.writing.load(Ordering::SeqCst), 0);
+
+    drop(client);
+    wait_until(|| {
+        live.reading.load(Ordering::SeqCst) == 0
+            && live.writing.load(Ordering::SeqCst) == 0
+            && live.waiting.load(Ordering::SeqCst) == 0
+            && live.active.load(Ordering::SeqCst) == 0
+    })
+    .await;
+
+    shutdown.cancel();
+    serve.await.unwrap();
+}
+
+#[tokio::test]
+async fn sendfile_http1_serves_the_same_bytes_and_https_h2_h3_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("hello.txt"), "SENDFILE-BODY").unwrap();
+    let root = slash(&public);
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 8; }} http {{ sendfile on; sendfile_max_chunk 4; server {{ listen 127.0.0.1:0; root \"{root}\"; }} }}"
+    ))
+    .await;
+    let plain = String::from_utf8_lossy(
+        &raw(
+            live.addr,
+            b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await,
+    )
+    .into_owned();
+    assert!(plain.contains("200"), "{plain}");
+    assert!(
+        plain.to_ascii_lowercase().contains("content-length: 13"),
+        "{plain}"
+    );
+    assert!(plain.contains("SENDFILE-BODY"), "{plain}");
+    live.stop().await;
+
+    let h2 = Live::boot(&format!(
+        "events {{ worker_connections 8; }} http {{ sendfile on; server {{ listen 127.0.0.1:0 http2; root \"{root}\"; }} }}"
+    ))
+    .await;
+    let body = h2_body(h2.addr, "/hello.txt").await.unwrap();
+    assert_eq!(body, b"SENDFILE-BODY");
+    h2.stop().await;
+
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let tls = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ sendfile on; server {{ listen 127.0.0.1:0 ssl; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+    ))
+    .await;
+    let https = tls_text(
+        tls.addr,
+        issued.der.clone(),
+        b"http/1.1",
+        b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(https.contains("SENDFILE-BODY"), "{https}");
+    tls.stop().await;
+
+    let h3 = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ sendfile on; server {{ listen 127.0.0.1:0 quic ssl; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+    ))
+    .await;
+    let (status, body) = h3_get(h3.addr, issued.der.clone(), "/hello.txt")
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"SENDFILE-BODY");
+    h3.stop().await;
 }

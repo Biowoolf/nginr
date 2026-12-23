@@ -254,9 +254,16 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// Адрес `listen` почтового server: TCP `IP:port` или `unix:/path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailListen {
+    Inet(std::net::SocketAddr),
+    Unix(std::path::PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub struct Door {
-    pub listen: SocketAddr,
+    pub listen: MailListen,
     pub session: Arc<Session>,
     /// Рукопожатие TLS выполняется до приветствия протокола.
     pub implicit_tls: bool,
@@ -270,9 +277,16 @@ pub struct Runtime {
 }
 
 #[derive(Clone)]
+enum MailListener {
+    Tcp(Arc<TcpListener>),
+    #[cfg(unix)]
+    Unix(Arc<tokio::net::UnixListener>),
+}
+
+#[derive(Clone)]
 pub struct Bound {
-    listener: Arc<TcpListener>,
-    listen: SocketAddr,
+    listener: MailListener,
+    listen: MailListen,
     session: Arc<Session>,
     implicit_tls: bool,
     proxy_protocol: bool,
@@ -283,10 +297,75 @@ pub enum BindFail {
         addr: SocketAddr,
         source: std::io::Error,
     },
+    Unix {
+        path: String,
+        source: std::io::Error,
+    },
+}
+
+/// Клиентский поток почтовой сессии: TCP или unix-сокет `listen unix:`.
+pub(super) enum MailStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+impl MailStream {
+    pub(super) fn inet_local_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(socket) => socket.local_addr().ok(),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+}
+
+impl AsyncRead for MailStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MailStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_shutdown(cx),
+        }
+    }
 }
 
 pub struct Incoming {
-    pub(super) socket: TcpStream,
+    pub(super) socket: MailStream,
     pub(super) peer: SocketAddr,
     pub(super) session: Arc<Session>,
     pub(super) implicit_tls: bool,
@@ -320,31 +399,22 @@ pub async fn bind_doors_reusing(runtime: &Runtime, old: &[Bound]) -> Result<Vec<
             if used[index] {
                 return None;
             }
-            let same = bound.listen == door.listen
-                || (door.listen.port() == 0
-                    && bound.listen.port() == 0
-                    && bound.listen.ip() == door.listen.ip());
-            same.then_some(index)
+            same_mail_listen(&bound.listen, &door.listen).then_some(index)
         }) {
             used[index] = true;
             doors.push(Bound {
-                listener: Arc::clone(&old[index].listener),
-                listen: door.listen,
+                listener: old[index].listener.clone(),
+                listen: door.listen.clone(),
                 session: Arc::clone(&door.session),
                 implicit_tls: door.implicit_tls,
                 proxy_protocol: door.proxy_protocol,
             });
             continue;
         }
-        let listener = TcpListener::bind(door.listen)
-            .await
-            .map_err(|source| BindFail::Inet {
-                addr: door.listen,
-                source,
-            })?;
+        let listener = bind_mail_listener(&door.listen).await?;
         doors.push(Bound {
-            listener: Arc::new(listener),
-            listen: door.listen,
+            listener,
+            listen: door.listen.clone(),
             session: Arc::clone(&door.session),
             implicit_tls: door.implicit_tls,
             proxy_protocol: door.proxy_protocol,
@@ -353,9 +423,70 @@ pub async fn bind_doors_reusing(runtime: &Runtime, old: &[Bound]) -> Result<Vec<
     Ok(doors)
 }
 
+pub(crate) fn same_mail_listen(old: &MailListen, new: &MailListen) -> bool {
+    match (old, new) {
+        (MailListen::Inet(old_addr), MailListen::Inet(new_addr)) => {
+            old_addr == new_addr
+                || (new_addr.port() == 0 && old_addr.port() == 0 && old_addr.ip() == new_addr.ip())
+        }
+        (MailListen::Unix(old_path), MailListen::Unix(new_path)) => old_path == new_path,
+        _ => false,
+    }
+}
+
+async fn bind_mail_listener(listen: &MailListen) -> Result<MailListener, BindFail> {
+    match listen {
+        MailListen::Inet(addr) => {
+            let listener = TcpListener::bind(*addr)
+                .await
+                .map_err(|source| BindFail::Inet {
+                    addr: *addr,
+                    source,
+                })?;
+            Ok(MailListener::Tcp(Arc::new(listener)))
+        }
+        MailListen::Unix(path) => bind_unix_listener(path),
+    }
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(path: &std::path::Path) -> Result<MailListener, BindFail> {
+    Ok(MailListener::Unix(Arc::new(bind_unix(path)?)))
+}
+
+#[cfg(not(unix))]
+fn bind_unix_listener(path: &std::path::Path) -> Result<MailListener, BindFail> {
+    Err(BindFail::Unix {
+        path: path.display().to_string(),
+        source: std::io::Error::new(std::io::ErrorKind::Unsupported, "unix"),
+    })
+}
+
+#[cfg(unix)]
+fn bind_unix(path: &std::path::Path) -> Result<tokio::net::UnixListener, BindFail> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(BindFail::Unix {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    }
+    tokio::net::UnixListener::bind(path).map_err(|source| BindFail::Unix {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
 impl Bound {
     pub fn inet_addr(&self) -> Option<SocketAddr> {
-        self.listener.local_addr().ok()
+        match &self.listener {
+            MailListener::Tcp(listener) => listener.local_addr().ok(),
+            #[cfg(unix)]
+            MailListener::Unix(_) => None,
+        }
     }
 
     pub fn apply_incoming(&self, incoming: &mut Incoming) {
@@ -369,23 +500,51 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<(usize, Incoming)> 
     let mut waits = Vec::new();
     for (index, door) in doors.iter().enumerate() {
         let session = Arc::clone(&door.session);
-        waits.push(
-            async move {
-                let (socket, peer) = door.listener.accept().await?;
-                crate::http::disable_nagle(&socket);
-                Ok((
-                    index,
-                    Incoming {
-                        socket,
-                        peer,
-                        session,
-                        implicit_tls: door.implicit_tls,
-                        proxy_protocol: door.proxy_protocol,
-                    },
-                ))
+        let implicit_tls = door.implicit_tls;
+        let proxy_protocol = door.proxy_protocol;
+        match &door.listener {
+            MailListener::Tcp(listener) => {
+                let listener = Arc::clone(listener);
+                waits.push(
+                    async move {
+                        let (socket, peer) = listener.accept().await?;
+                        crate::http::disable_nagle(&socket);
+                        Ok((
+                            index,
+                            Incoming {
+                                socket: MailStream::Tcp(socket),
+                                peer,
+                                session,
+                                implicit_tls,
+                                proxy_protocol,
+                            },
+                        ))
+                    }
+                    .boxed(),
+                );
             }
-            .boxed(),
-        );
+            #[cfg(unix)]
+            MailListener::Unix(listener) => {
+                let listener = Arc::clone(listener);
+                waits.push(
+                    async move {
+                        let (socket, _) = listener.accept().await?;
+                        let peer = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+                        Ok((
+                            index,
+                            Incoming {
+                                socket: MailStream::Unix(socket),
+                                peer,
+                                session,
+                                implicit_tls,
+                                proxy_protocol,
+                            },
+                        ))
+                    }
+                    .boxed(),
+                );
+            }
+        }
     }
     if waits.is_empty() {
         return Err(std::io::Error::new(

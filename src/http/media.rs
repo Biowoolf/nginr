@@ -26,7 +26,25 @@ pub(super) async fn media_response(
     if spec.flv {
         return Some(flv_at(path, start, head).await);
     }
-    Some(mp4_at(path, start, spec.mp4_key_frame, head).await)
+    let mut response = mp4_at(
+        path,
+        start,
+        spec.mp4_key_frame,
+        head,
+        spec.mp4_buffer_size,
+        spec.mp4_max_buffer_size,
+    )
+    .await;
+    if !head && spec.mp4_limit_rate > 0 && response.status() == StatusCode::OK {
+        response = apply_mp4_rate(response, spec);
+    }
+    Some(response)
+}
+
+/// Ограничивает тело MP4 тем же `Rated`, что и `limit_rate`.
+/// Location `limit_rate` в `handle` может наложиться вторым слоем.
+fn apply_mp4_rate(response: Response<RespBody>, spec: &extra::Extra) -> Response<RespBody> {
+    crate::reply::limit_rate_body(response, spec.mp4_limit_rate, spec.mp4_limit_rate_after)
 }
 
 async fn flv_at(path: &Path, start: &str, head: bool) -> Response<RespBody> {
@@ -70,7 +88,14 @@ async fn flv_at(path: &Path, start: &str, head: bool) -> Response<RespBody> {
     file_headers(body, StatusCode::OK, "video/x-flv", total, None)
 }
 
-async fn mp4_at(path: &Path, start: &str, key_frame: bool, head: bool) -> Response<RespBody> {
+async fn mp4_at(
+    path: &Path,
+    start: &str,
+    key_frame: bool,
+    head: bool,
+    buffer_size: u64,
+    max_buffer_size: u64,
+) -> Response<RespBody> {
     if !extra::valid_seconds(start) {
         return text_response(StatusCode::BAD_REQUEST);
     }
@@ -88,21 +113,35 @@ async fn mp4_at(path: &Path, start: &str, key_frame: bool, head: bool) -> Respon
             return text_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let capped = len.min(extra::MP4_SCAN);
-    let Ok(take) = usize::try_from(capped) else {
-        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
-    };
-    let mut buf = vec![0u8; take];
-    if take > 0 && file.read_exact(&mut buf).await.is_err() {
+    let max_scan = max_buffer_size.max(buffer_size).max(1);
+    if len > max_scan && buffer_size == 0 {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
     }
-    let offset = match extra::mp4_offset(&buf, len <= extra::MP4_SCAN, start, key_frame) {
-        Ok(offset) => offset,
-        Err(extra::Mp4Fail::Query) => return text_response(StatusCode::BAD_REQUEST),
-        Err(extra::Mp4Fail::Past) => return text_response(StatusCode::RANGE_NOT_SATISFIABLE),
-        Err(extra::Mp4Fail::File) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    let mut take_len = len.min(buffer_size.max(1)).min(max_scan);
+    let offset = loop {
+        let Ok(take) = usize::try_from(take_len) else {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        if let Err(err) = file.seek(std::io::SeekFrom::Start(0)).await {
+            tracing::error!(%err, "файл не открыт");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let mut buf = vec![0u8; take];
+        if take > 0 && file.read_exact(&mut buf).await.is_err() {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        match extra::mp4_offset_scan(&buf, len <= take_len, start, key_frame, take_len) {
+            Ok(offset) => break offset,
+            Err(extra::Mp4Fail::Query) => return text_response(StatusCode::BAD_REQUEST),
+            Err(extra::Mp4Fail::Past) => return text_response(StatusCode::RANGE_NOT_SATISFIABLE),
+            Err(extra::Mp4Fail::File) if take_len < len.min(max_scan) => {
+                take_len = (take_len.saturating_mul(2)).min(len).min(max_scan);
+            }
+            Err(extra::Mp4Fail::File) => {
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
     };
-    drop(buf);
     if offset > len {
         return text_response(StatusCode::RANGE_NOT_SATISFIABLE);
     }

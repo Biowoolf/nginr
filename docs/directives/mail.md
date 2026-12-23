@@ -2,13 +2,13 @@
 
 Справочник: [directives/README.md](README.md). Поведение: [components/mail.md](../components/mail.md).
 
-Блок `mail` стоит рядом с `http` и `stream`. Нет `protocol` или `auth_http` — процесс не стартует. `listen unix:` не принимается.
+Блок `mail` стоит рядом с `http` и `stream`. Нет `protocol` или `auth_http` — процесс не стартует.
 
 ## Сервер
 
 | Директива | Контекст | Параметры | Смысл |
 |---|---|---|---|
-| `listen` | `server` | адрес, необязательные `ssl` и `proxy_protocol` | TCP-сокет |
+| `listen` | `server` | адрес или `unix:/путь`, необязательные `ssl` и `proxy_protocol` | TCP-сокет или unix; `ssl` только для TCP |
 | `protocol` | `server` | `imap` \| `pop3` \| `smtp` | протокол |
 | `server_name` | `mail`, `server` | имя | имя в приветствии |
 | `auth_http` | `mail`, `server` | `http://` URL | проверка логина |

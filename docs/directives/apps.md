@@ -98,5 +98,6 @@
 | `memcached_gzip_flag` | число | флаг gzip в ответе |
 | `memcached_bind` | адрес или `off` | локальный адрес; `transparent` не принимается |
 | `memcached_socket_keepalive` | `on` \| `off` | `SO_KEEPALIVE` |
+| `memcached_buffering` | `on` \| `off` | буферизовать `VALUE`; по умолчанию `on`; `off` отдаёт тело потоком после верного заголовка |
 
-`memcached_buffering` есть в nginx, у нас пока нет. `*_cache_purge` есть в nginx, у нас пока нет.
+`*_cache_purge` есть в nginx, у нас пока нет.

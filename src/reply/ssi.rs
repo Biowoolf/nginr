@@ -216,6 +216,7 @@ struct SsiRuntime {
     inert_if_depth: usize,
     encoding: Encoding,
     errmsg: String,
+    silent_errors: bool,
     timefmt: String,
     blocks: Vec<(String, Vec<u8>)>,
     block_captures: Vec<BlockCapture>,
@@ -254,6 +255,7 @@ impl SsiRuntime {
             inert_if_depth: 0,
             encoding: Encoding::Entity,
             errmsg: DEFAULT_ERRMSG.to_string(),
+            silent_errors: edit.ssi_silent_errors,
             timefmt: DEFAULT_TIMEFMT.to_string(),
             blocks: Vec::new(),
             block_captures: Vec::new(),
@@ -394,7 +396,12 @@ impl SsiRuntime {
 
     /// Emit the currently configured error text. Callers decide whether the
     /// command's surrounding conditional scope makes that error visible.
+    /// `ssi_silent_errors on` suppresses every errmsg, including a custom
+    /// `config errmsg`, so a failed command contributes no body bytes.
     fn fail(&mut self) {
+        if self.silent_errors {
+            return;
+        }
         let msg = self.errmsg.clone();
         if self.block_captures.last().is_some() {
             self.emit(msg.as_bytes());

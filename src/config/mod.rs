@@ -37,8 +37,8 @@ pub use logs::{SYSLOG_FACILITIES, SYSLOG_SEVERITIES};
 pub use model::FALLBACK_CONTENT_TYPE;
 pub use model::{
     AddHeader, BodyEdit, BodyJail, CharsetMap, ClientBody, ContentTypes, DisableSymlinks, Endpoint,
-    Expires, FileBase, Files, Gzip, GzipStatic, Http2, Http3, HttpCore, IfModifiedSince, Location,
-    LocationKind, Reply, ReturnTo, ServerTokens, Site, SubFilter, TlsSetup, TryItem,
+    Expires, FileBase, Files, Gzip, GzipStatic, Http2, Http3, HttpCore, IfModifiedSince, KeepAlive,
+    Location, LocationKind, Reply, ReturnTo, ServerTokens, Site, SubFilter, TlsSetup, TryItem,
 };
 
 #[derive(Debug, Clone)]
@@ -68,11 +68,25 @@ pub struct Config {
     /// `listen ... proxy_protocol` первого (основного) HTTP listener'а.
     /// Для остальных слушающих флаг лежит в соответствующем `Endpoint`.
     pub proxy_protocol: bool,
+    /// `listen ... backlog=` первого HTTP listener'а.
+    pub listen_backlog: Option<u32>,
+    /// `listen ... ipv6only=` первого HTTP listener'а.
+    pub listen_ipv6only: Option<bool>,
+    /// `listen ... reuseport` первого HTTP listener'а.
+    pub listen_reuseport: bool,
+    /// `listen ... rcvbuf=` первого HTTP listener'а.
+    pub listen_rcvbuf: Option<usize>,
+    /// `listen ... sndbuf=` первого HTTP listener'а.
+    pub listen_sndbuf: Option<usize>,
+    /// `listen ... so_keepalive=` первого HTTP listener'а.
+    pub listen_so_keepalive: Option<KeepAlive>,
+    /// `pid PATH`. `None` — файл не пишется.
+    pub pid_file: Option<std::path::PathBuf>,
     pub serve_http: bool,
     pub stream: crate::stream::Runtime,
     pub mail: crate::mail::Runtime,
     /// Предупреждения времени загрузки конфига: принятые compatibility-hint
-    /// директивы (`sendfile`, `tcp_nopush`, ...) и явные небезопасные
+    /// директивы (`tcp_nopush`, `tcp_nodelay`, ...) и явные небезопасные
     /// настройки (`proxy_ssl_verify off`). main печатает их с target `compat`.
     pub warnings: Vec<String>,
     /// Глобальный (main/http) nginx-совместимый error_log. `None` — отдельного

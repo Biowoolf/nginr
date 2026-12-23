@@ -65,3 +65,18 @@ pub(crate) async fn polish(
     }
     apply_add_trailers(response, meta.method, &reply.trailers)
 }
+
+/// Ограничивает уже собранное тело тем же `Rated`, что и `limit_rate`.
+/// Нужен MP4-ответу до общего `polish`, чтобы не прогонять фильтры дважды.
+pub(crate) fn limit_rate_body(
+    response: Response<RespBody>,
+    rate: u64,
+    after: u64,
+) -> Response<RespBody> {
+    if rate == 0 {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let body = Rated::new(body, rate, after).boxed();
+    Response::from_parts(parts, body)
+}

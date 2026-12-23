@@ -44,8 +44,10 @@ pub async fn serve_h2<IO>(
     });
     let requests = Arc::new(AtomicU32::new(0));
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let live = Arc::clone(&transport.live);
+    let phase = super::phase::PhaseGuard::enter_reading(Arc::clone(&live));
     let io = LimitedIo::new(
-        socket,
+        super::phase::PhaseIo::new(socket, Arc::clone(&phase)),
         http2.recv_timeout,
         http2.recv_timeout,
         config.write_timeout,
@@ -59,7 +61,6 @@ pub async fn serve_h2<IO>(
     let http_vars = Arc::clone(&config.http_vars);
     let https = transport.https;
     let alt_svc = transport.alt_svc;
-    let live = transport.live;
     let local = transport.local;
     let connection_proxy = crate::server::proxy_protocol::current();
     let service = service_fn(move |request| {
@@ -144,4 +145,5 @@ pub async fn serve_h2<IO>(
             }
         }
     }
+    drop(phase);
 }

@@ -55,7 +55,14 @@ pub(super) async fn place_order_inner(
             &mut nonce,
         )
         .await?;
-        atomic_write(&job.state.join("account.url"), url.as_bytes())?;
+        if job.memory_only() {
+            job.lock_memory().account_url = Some(url.clone());
+        } else {
+            atomic_write(
+                &job.state.as_ref().expect("state_path").join("account.url"),
+                url.as_bytes(),
+            )?;
+        }
         *account_url = Some(url);
     }
     let kid = account_url.clone().ok_or("нет аккаунта")?;

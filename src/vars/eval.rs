@@ -3,9 +3,11 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use hyper::HeaderMap;
+
 use crate::access::Net;
 
-use super::runtime::Req;
+use super::runtime::{forwarded_tokens, Req};
 use super::script::write_captures;
 use super::template::Template;
 
@@ -53,6 +55,10 @@ pub struct Geo {
     pub ranges: Vec<GeoRange>,
     pub ranges_mode: bool,
     pub volatile: bool,
+    /// Доверенные прокси `geo ... proxy`. Пустой список — адрес клиента как есть.
+    pub proxies: Vec<Net>,
+    /// `geo ... proxy_recursive`: идти по X-Forwarded-For справа налево.
+    pub proxy_recursive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +256,7 @@ impl Req<'_> {
     pub(super) fn eval_geo(&mut self, index: usize) -> String {
         let geo = self.http.geos[index].clone();
         let source = self.get(&geo.source);
+        let source = geo_client_source(&geo, &source, &self.headers);
         let value = select_geo(&geo, &source);
         self.expand(value).unwrap_or_default()
     }
@@ -262,6 +269,41 @@ impl Req<'_> {
             None => String::new(),
         }
     }
+}
+
+/// Адрес клиента для `geo ... proxy`: если исходный адрес входит в
+/// доверенные сети, берём клиента из `X-Forwarded-For` (справа налево),
+/// как `GeoIp::lookup_addr`. Пустой список прокси, недоверенный источник
+/// или отсутствие заголовка оставляют исходную строку.
+fn geo_client_source(geo: &Geo, source: &str, headers: &HeaderMap) -> String {
+    if geo.proxies.is_empty() {
+        return source.to_string();
+    }
+    let Ok(mut current) = source.parse::<IpAddr>() else {
+        return source.to_string();
+    };
+    if !geo.proxies.iter().any(|net| net.contains(current)) {
+        return source.to_string();
+    }
+    let Some(tokens) = forwarded_tokens(headers) else {
+        return source.to_string();
+    };
+    if tokens.is_empty() {
+        return source.to_string();
+    }
+    for token in tokens.iter().rev() {
+        if !geo.proxies.iter().any(|net| net.contains(current)) {
+            break;
+        }
+        let Ok(next) = token.parse::<IpAddr>() else {
+            break;
+        };
+        current = next;
+        if !geo.proxy_recursive {
+            break;
+        }
+    }
+    current.to_string()
 }
 
 /// Адрес для geo: как в nginx, IPv4-mapped IPv6 (`::ffff:a.b.c.d`)

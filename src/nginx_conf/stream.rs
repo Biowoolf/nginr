@@ -177,6 +177,7 @@ pub(super) fn is_stream_directive(name: &str) -> bool {
             | "proxy_responses"
             | "geoip_country"
             | "geoip_city"
+            | "geoip_org"
     ) || (is_ssl_directive(name) && name != "ssl_conf_command")
         || stream_unready(name)
 }
@@ -222,7 +223,6 @@ pub(super) fn stream_unready(name: &str) -> bool {
                 | "proxy_session_drop"
                 | "resolver"
                 | "resolver_timeout"
-                | "geoip_org"
                 | "geoip_proxy"
                 | "geoip_proxy_recursive"
         )
@@ -588,6 +588,12 @@ pub(super) fn apply_stream_geoip(
                 ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
             })?;
         }
+        "geoip_org" => {
+            let src = mmdb_path(base, args, placed, name, catalog.geoip.org_installed())?;
+            catalog.geoip.install_org(&src.path).map_err(|_| {
+                ConfigError::Invalid(format!("{}:{}: нужен файл mmdb", src.file, src.line))
+            })?;
+        }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
     Ok(())
@@ -682,7 +688,9 @@ pub(super) fn parse_stream(
                 }
                 zones.insert_conn(zone, key, size);
             }
-            Stmt::Dir { name, args, .. } if name == "geoip_country" || name == "geoip_city" => {
+            Stmt::Dir { name, args, .. }
+                if name == "geoip_country" || name == "geoip_city" || name == "geoip_org" =>
+            {
                 apply_stream_geoip(name, args, &placed, base, &mut catalog)?;
             }
             Stmt::Dir { name, args, .. } if stream_setting(name) => {

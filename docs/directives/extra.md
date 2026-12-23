@@ -11,7 +11,7 @@
 | `autoindex_localtime` | те же | `on` \| `off` | местное время в HTML |
 | `autoindex_format` | те же | `html` \| `json` \| `jsonp` \| `xml` | формат списка |
 | `random_index` | `location` | `on` \| `off` | случайный файл каталога |
-| `stub_status` | `location` | нет | страница счётчиков; Reading, Writing и Waiting остаются 0 |
+| `stub_status` | `location` | нет | страница счётчиков, включая Reading, Writing и Waiting |
 | `empty_gif` | `location` | нет | GIF 1×1 |
 
 ## Браузер и Referer
@@ -39,8 +39,11 @@
 | `userid_domain` | домен | домен куки |
 | `userid_expires` | время | срок куки |
 | `userid_service` | число | поле service |
+| `userid_flags` | `off` \| `httponly` \| `secure` | флаги куки; без директивы кука всегда HttpOnly и Secure только на HTTPS |
+| `userid_mark` | буква, цифра, `=` или `off` | метка в значении куки; без метки кука перевыпускается |
+| `userid_p3p` | строка или `none` | заголовок `P3P` при выдаче куки; CR/LF не принимаются |
 
-`userid_flags`, `userid_mark` и `userid_p3p` есть в nginx, у нас пока нет. `userid v1` тоже есть в nginx, у нас пока нет.
+`userid v1` есть в nginx, у нас пока нет. `$uid_got` — значение куки из запроса. `$uid_set` — значение, которое сервер только что выдал.
 
 ## WebDAV, медиа, картинки, XSLT
 
@@ -53,6 +56,10 @@
 | `flv` | `location` | нет | перемотка FLV через `start=` |
 | `mp4` | `location` | нет | перемотка MP4 через `start=` |
 | `mp4_start_key_frame` | `http`, `server`, `location` | `on` \| `off` | начинать с ключевого кадра |
+| `mp4_limit_rate` | `http`, `server`, `location` | байт/с | скорость ответа `mp4` с `start=`; `0` без лимита |
+| `mp4_limit_rate_after` | те же | размер | сколько байт отдать без лимита; по умолчанию 1 МиБ |
+| `mp4_buffer_size` | те же | размер | начальное окно разбора `moov`; по умолчанию 512 КиБ |
+| `mp4_max_buffer_size` | те же | размер | потолок буфера `moov`; по умолчанию 10 МиБ |
 | `image_filter` | `location` | `off` \| `test` \| `size` \| `rotate 90\|180\|270` \| `resize ширина высота` \| `crop ширина высота` | фильтр картинки; сторона от 1 до 4096 |
 | `image_filter_jpeg_quality` | `http`, `server`, `location` | `1..100` | качество JPEG |
 | `image_filter_webp_quality` | те же | `1..100` | качество WebP |
@@ -67,7 +74,7 @@
 | `xml_external_entities` | те же | `on` \| `off` | внешние сущности |
 | `xml_entities` | те же | путь | локальный DTD |
 
-PROPFIND Depth infinity — 403. Картинки сохраняют исходный формат. `mp4_limit_rate` и `mp4_limit_rate_after` есть в nginx, у нас пока нет.
+PROPFIND Depth infinity — 403. Картинки сохраняют исходный формат. `mp4_limit_rate` действует на ответ модуля `mp4` с параметром `start=`.
 
 ## GeoIP
 
@@ -79,7 +86,7 @@ PROPFIND Depth infinity — 403. Картинки сохраняют исход�
 | `geoip_proxy` | `http` | адрес или сеть | доверенный источник `X-Forwarded-For` |
 | `geoip_proxy_recursive` | `http` | `on` \| `off` | пройти цепочку |
 
-Старый формат `.dat` не читается. В `stream` принимаются только `geoip_country` и `geoip_city`.
+Старый формат `.dat` не читается. В `stream` принимаются `geoip_country`, `geoip_city` и `geoip_org`. HTTP отдаёт `$geoip_country_code`, `$geoip_country_code3`, `$geoip_country_name`, `$geoip_city` и поля города: код и имя страны, континент, регион, индекс, широта, долгота, DMA и area.
 
 ## OpenTelemetry
 

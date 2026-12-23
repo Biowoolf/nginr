@@ -321,6 +321,45 @@ async fn sub_filter_rewrites_validators_in_the_header_filter_like_nginx() {
 }
 
 #[tokio::test]
+async fn ssi_last_modified_keeps_or_strips_validators_like_nginx() {
+    let mut reply = Reply::default();
+    reply.body.ssi = true;
+    let stripped = rendered(with_validators(page(b"PAGE", "text/html")), &reply, 1024).await;
+    assert!(stripped.headers().get(header::ETAG).is_none());
+    assert!(stripped.headers().get(header::LAST_MODIFIED).is_none());
+    assert_eq!(
+        stripped
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"PAGE"
+    );
+
+    reply.body.ssi_last_modified = true;
+    let kept = rendered(with_validators(page(b"PAGE", "text/html")), &reply, 1024).await;
+    assert_eq!(kept.headers().get(header::ETAG).unwrap(), "W/\"strong\"");
+    assert_eq!(
+        kept.headers().get(header::LAST_MODIFIED).unwrap(),
+        "Wed, 21 Oct 2015 07:28:00 GMT"
+    );
+
+    // SSI не включался: чужой MIME и выключенный фильтр оставляют валидаторы.
+    reply.body.ssi_last_modified = false;
+    let css = rendered(with_validators(page(b"PAGE", "text/css")), &reply, 1024).await;
+    assert_eq!(css.headers().get(header::ETAG).unwrap(), "\"strong\"");
+    assert!(css.headers().get(header::LAST_MODIFIED).is_some());
+
+    let mut off = Reply::default();
+    off.body.ssi = false;
+    let untouched = rendered(with_validators(page(b"PAGE", "text/html")), &off, 1024).await;
+    assert_eq!(untouched.headers().get(header::ETAG).unwrap(), "\"strong\"");
+    assert!(untouched.headers().get(header::LAST_MODIFIED).is_some());
+}
+
+#[tokio::test]
 async fn sub_filter_types_wildcard_matches_any_nonempty_type_only() {
     let reply = edited("foo", "BAR", false, &["*"]);
     let binary = rendered(
@@ -465,7 +504,7 @@ fn unsupported_charsets_and_other_body_directives_do_not_start() {
         ("charset_map koi8-r utf-8;", "charset_map"),
         ("sub_filter a $nope;", "$nope"),
         ("add_before_body http://127.0.0.1/a;", "локальный URI"),
-        ("add_before_body $uri;", "есть в nginx, у нас пока нет"),
+        ("add_before_body /$no_such_var;", "ещё не принимается"),
     ];
     for (directive, needle) in cases {
         let err = load_location(dir.path(), directive)

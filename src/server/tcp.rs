@@ -22,6 +22,7 @@ pub(super) struct TcpServe {
     pub(super) alt_svc: Option<hyper::header::HeaderValue>,
     /// На этом listener'е перед HTTP обязателен PROXY protocol заголовок.
     pub(super) proxy_protocol: bool,
+    pub(super) so_keepalive: Option<crate::config::KeepAlive>,
 }
 
 pub(super) async fn drive(
@@ -38,11 +39,13 @@ pub(super) async fn drive(
         http2,
         alt_svc,
         proxy_protocol,
+        so_keepalive,
     } = job;
     let local = socket
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::new(peer.ip(), 0));
     http::disable_nagle(&socket);
+    super::listener::apply_keepalive(&socket, so_keepalive);
     // PROXY-заголовок читается до всего остального: до TLS/HTTP/2 классификации
     // и до HTTP-парсера. Всё, что прочитано после заголовка (возможные байты
     // уже начавшегося запроса), возвращается в поток через Prefixed.
@@ -61,6 +64,14 @@ pub(super) async fn drive(
             }
         }
     }
+    let sendfile = if tls.is_none() {
+        socket2::SockRef::from(&socket)
+            .try_clone()
+            .ok()
+            .map(|cloned| std::sync::Arc::new(std::net::TcpStream::from(cloned)))
+    } else {
+        None
+    };
     let stream = Prefixed {
         prefix,
         pos: 0,
@@ -105,6 +116,7 @@ pub(super) async fn drive(
                                     alt_svc: alt_svc.clone(),
                                     live: Arc::clone(&live),
                                     local,
+                                    sendfile: crate::http::sendfile_none(),
                                 },
                                 &http2,
                                 Some(tls_context.clone()),
@@ -123,6 +135,7 @@ pub(super) async fn drive(
                                     alt_svc: alt_svc.clone(),
                                     live: Arc::clone(&live),
                                     local,
+                                    sendfile: crate::http::sendfile_none(),
                                 },
                                 Some(tls_context.clone()),
                             )
@@ -140,6 +153,7 @@ pub(super) async fn drive(
                                     alt_svc,
                                     live: Arc::clone(&live),
                                     local,
+                                    sendfile: crate::http::sendfile_none(),
                                 },
                                 Some(tls_context),
                             )
@@ -179,6 +193,7 @@ pub(super) async fn drive(
                             alt_svc: alt_svc.clone(),
                             live: Arc::clone(&live),
                             local,
+                            sendfile: crate::http::sendfile_none(),
                         },
                         &http2,
                         None,
@@ -197,6 +212,7 @@ pub(super) async fn drive(
                             alt_svc,
                             live: Arc::clone(&live),
                             local,
+                            sendfile: crate::http::sendfile_plain(sendfile.clone()),
                         },
                         None,
                     )
@@ -219,6 +235,7 @@ pub(super) async fn drive(
                 alt_svc,
                 live,
                 local,
+                sendfile: crate::http::sendfile_plain(sendfile),
             },
             None,
         )

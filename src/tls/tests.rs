@@ -444,7 +444,7 @@ fn rejects_old_protocols_and_unknown_return_variable() {
             "ниже 1.2",
         ),
         (
-            "http { server { listen 127.0.0.1:9; return 301 https://$hostname; } }\n",
+            "http { server { listen 127.0.0.1:9; return 301 https://$no_such_var; } }\n",
             "ещё не принимается",
         ),
         (

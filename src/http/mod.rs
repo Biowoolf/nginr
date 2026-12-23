@@ -36,9 +36,15 @@ mod http2_conn;
 mod http3_conn;
 mod limited_io;
 mod media;
+mod phase;
 mod prepare;
 mod route;
 mod screen;
+mod sendfile;
+pub(crate) use sendfile::{plain as sendfile_plain, SendfileConn};
+pub(crate) fn sendfile_none() -> SendfileConn {
+    SendfileConn::default()
+}
 mod static_files;
 
 use access_log::*;
@@ -65,6 +71,8 @@ pub(crate) struct Transport {
     pub live: Arc<extra::Live>,
     /// Локальный адрес принятого соединения (для `$server_addr`/`$server_port`).
     pub local: SocketAddr,
+    /// Plain TCP-сокет и слот плана `sendfile`. Пусто на TLS/HTTP/2/HTTP/3.
+    pub sendfile: sendfile::SendfileConn,
 }
 
 tokio::task_local! {

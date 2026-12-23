@@ -122,10 +122,11 @@ pub struct App {
     pass_request_body: bool,
     /// `fastcgi_keep_conn on` для этого location (nginx default off).
     keep_conn: bool,
-    /// `fastcgi_buffering on|off` (nginx default on). `on` reads the whole
-    /// FastCGI response into memory before replying (the historical nginr
-    /// behaviour); `off` forwards `FCGI_STDOUT` chunks to the client as soon
-    /// as the CGI header block is complete, with bounded backpressure.
+    /// `*_buffering on|off` (nginx default on). `on` reads the whole
+    /// FastCGI/SCGI/uWSGI response or memcached VALUE into memory before
+    /// replying (the historical nginr behaviour); `off` forwards body chunks
+    /// to the client as soon as the protocol header is complete, with
+    /// bounded backpressure.
     buffering: bool,
     /// `*_request_buffering on|off` (nginx default on). `on` reads the whole
     /// client body before connecting. `off` sends the protocol prelude and

@@ -31,6 +31,12 @@ pub struct Live {
     pub accepts: AtomicU64,
     pub handled: AtomicU64,
     pub requests: AtomicU64,
+    /// Соединения, которые сейчас читают заголовок запроса (`stub_status` Reading).
+    pub reading: AtomicUsize,
+    /// Соединения, которые сейчас пишут ответ (`stub_status` Writing).
+    pub writing: AtomicUsize,
+    /// Keep-alive соединения, ждущие следующий запрос (`stub_status` Waiting).
+    pub waiting: AtomicUsize,
     /// Монотонный идентификатор HTTP-запроса в пределах процесса.
     pub next_request_id: AtomicU64,
     pub responses_1xx: AtomicU64,
@@ -48,6 +54,9 @@ impl Live {
             accepts: AtomicU64::new(0),
             handled: AtomicU64::new(0),
             requests: AtomicU64::new(0),
+            reading: AtomicUsize::new(0),
+            writing: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             next_request_id: AtomicU64::new(0),
             responses_1xx: AtomicU64::new(0),
             responses_2xx: AtomicU64::new(0),
@@ -150,6 +159,25 @@ pub enum UseridExpiry {
     Seconds(u64),
 }
 
+/// Флаги куки `userid_flags`. Пока директива не задана, сохраняется прежнее
+/// поведение nginr: всегда `HttpOnly`, и `Secure` на HTTPS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UseridFlags {
+    pub specified: bool,
+    pub httponly: bool,
+    pub secure: bool,
+}
+
+impl Default for UseridFlags {
+    fn default() -> Self {
+        Self {
+            specified: false,
+            httponly: true,
+            secure: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Userid {
     pub mode: UseridMode,
@@ -158,6 +186,11 @@ pub struct Userid {
     pub domain: Option<String>,
     pub expires: UseridExpiry,
     pub service: Option<u64>,
+    pub flags: UseridFlags,
+    /// `userid_mark`: символ метки или `None` при `off`.
+    pub mark: Option<char>,
+    /// `userid_p3p`: значение заголовка P3P; `None` — `none`/не задано.
+    pub p3p: Option<String>,
 }
 
 impl Default for Userid {
@@ -169,6 +202,9 @@ impl Default for Userid {
             domain: None,
             expires: UseridExpiry::Off,
             service: None,
+            flags: UseridFlags::default(),
+            mark: None,
+            p3p: None,
         }
     }
 }
@@ -332,6 +368,14 @@ pub struct Extra {
     pub flv: bool,
     pub mp4: bool,
     pub mp4_key_frame: bool,
+    /// `mp4_limit_rate`: байт/с после `mp4_limit_rate_after`. `0` — без лимита.
+    pub mp4_limit_rate: u64,
+    /// `mp4_limit_rate_after`: байт без лимита в начале ответа. nginx default 1m.
+    pub mp4_limit_rate_after: u64,
+    /// `mp4_buffer_size`: начальное окно разбора. nginx default 512K.
+    pub mp4_buffer_size: u64,
+    /// `mp4_max_buffer_size`: потолок буфера moov. nginx default 10M.
+    pub mp4_max_buffer_size: u64,
     pub image: ImageFilter,
     pub image_sharpen: u32,
     pub jpeg_quality: u8,
@@ -368,6 +412,10 @@ impl Default for Extra {
             flv: false,
             mp4: false,
             mp4_key_frame: false,
+            mp4_limit_rate: 0,
+            mp4_limit_rate_after: 1024 * 1024,
+            mp4_buffer_size: 512 * 1024,
+            mp4_max_buffer_size: 10 * 1024 * 1024,
             image: ImageFilter::Off,
             image_sharpen: 0,
             jpeg_quality: 75,
@@ -409,6 +457,10 @@ impl std::fmt::Debug for Extra {
             .field("flv", &self.flv)
             .field("mp4", &self.mp4)
             .field("mp4_key_frame", &self.mp4_key_frame)
+            .field("mp4_limit_rate", &self.mp4_limit_rate)
+            .field("mp4_limit_rate_after", &self.mp4_limit_rate_after)
+            .field("mp4_buffer_size", &self.mp4_buffer_size)
+            .field("mp4_max_buffer_size", &self.mp4_max_buffer_size)
             .field("image", &self.image)
             .field("image_sharpen", &self.image_sharpen)
             .field("jpeg_quality", &self.jpeg_quality)
@@ -439,13 +491,15 @@ pub use self::dav::{
     propfind_depth, propfind_xml_body, DavAccess, PendingPut,
 };
 pub use self::empty_gif::{EMPTY_GIF, EMPTY_GIF_MODIFIED};
+#[cfg(test)]
+pub use self::media::mp4_offset;
 pub use self::media::{
-    mp4_offset, parse_byte_offset, query_start, valid_seconds, Mp4Fail, FLV_PREFIX, MP4_SCAN,
+    mp4_offset_scan, parse_byte_offset, query_start, valid_seconds, Mp4Fail, FLV_PREFIX,
 };
 pub use self::referer::referer_blocked;
 pub use self::secure_link::unlock_uri;
 pub use self::stub_status::stub_body;
-pub use self::userid::userid_cookie;
+pub use self::userid::{scope_uid, uid_got, uid_set, userid_cookie};
 
 pub(crate) use self::image_filter::{filter_image_blocking, ImageOut};
 pub(crate) use self::referer::referer_invalid;

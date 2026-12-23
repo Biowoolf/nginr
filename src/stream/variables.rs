@@ -306,6 +306,7 @@ impl StreamVars {
             "hostname" => crate::config::system_hostname(),
             "geoip_country_code" => self.catalog.geoip.country_code(&self.remote_addr),
             "geoip_city" => self.catalog.geoip.city_name(&self.remote_addr),
+            "geoip_org" => self.catalog.geoip.org_name(&self.remote_addr),
             "upstream_addr"
             | "upstream_bytes_sent"
             | "upstream_bytes_received"

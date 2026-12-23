@@ -34,8 +34,13 @@ pub async fn serve_connection<IO>(
         idle_ms: AtomicU64::new(75_000),
     });
     let requests = Arc::new(AtomicU32::new(0));
+    let live = Arc::clone(&transport.live);
+    let phase = super::phase::PhaseGuard::enter_reading(Arc::clone(&live));
     let io = LimitedIo::new(
-        socket,
+        super::phase::PhaseIo::new(
+            super::sendfile::SendfileIo::new(socket, transport.sendfile.clone()),
+            Arc::clone(&phase),
+        ),
         config.header_timeout,
         config.body_timeout,
         config.write_timeout,
@@ -49,12 +54,14 @@ pub async fn serve_connection<IO>(
     let http_vars = Arc::clone(&config.http_vars);
     let https = transport.https;
     let alt_svc = transport.alt_svc;
-    let live = transport.live;
     let local = transport.local;
     // H2-сервис hyper исполняет в собственной задаче, поэтому task-local
     // соединения не наследуется автоматически: фиксируем его здесь и
     // выставляем заново вокруг обработки каждого запроса.
     let connection_proxy = crate::server::proxy_protocol::current();
+    let sendfile_plan = transport.sendfile.plan.clone();
+    let sendfile_done = transport.sendfile.done.clone();
+    let sendfile_on = transport.sendfile.sock.is_some();
     let service = service_fn(move |request| {
         let sites = sites.clone();
         let board = board.clone();
@@ -65,6 +72,9 @@ pub async fn serve_connection<IO>(
         let live = Arc::clone(&live);
         let connection_proxy = connection_proxy;
         let tls_parent = tls_parent.clone();
+        let sendfile_plan = sendfile_plan.clone();
+        let sendfile_done = sendfile_done.clone();
+        let sendfile_on = sendfile_on;
         async move {
             let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
             let request_id = live.request();
@@ -95,10 +105,14 @@ pub async fn serve_connection<IO>(
                     tls_parent,
                 },
             ));
-            let response = match connection_proxy {
-                Some(info) => crate::server::proxy_protocol::scope(info, work).await,
-                None => work.await,
-            };
+            let response =
+                super::sendfile::scope_with(sendfile_plan, sendfile_done, sendfile_on, async {
+                    match connection_proxy {
+                        Some(info) => crate::server::proxy_protocol::scope(info, work).await,
+                        None => work.await,
+                    }
+                })
+                .await;
             Ok::<_, std::convert::Infallible>(response)
         }
     });
@@ -114,4 +128,5 @@ pub async fn serve_connection<IO>(
             }
         }
     }
+    drop(phase);
 }
