@@ -67,6 +67,7 @@ fn help_aliases_print_usage_and_succeed() {
             "--print-default-config",
             "--version",
             "-V",
+            "-s reload",
             "конец опций",
         ] {
             assert!(out.contains(needle), "{option}: нет {needle:?} в {out}");
@@ -217,6 +218,256 @@ fn print_default_config_is_commented_valid_and_creates_no_files() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(files, vec![OsString::from("nginr.conf")]);
+}
+
+#[test]
+fn signal_reload_without_command_exits_2() {
+    let output = bin().args(["-s"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let err = stderr(&output);
+    assert!(err.contains("опция -s"), "{err}");
+    assert!(err.contains("использование"), "{err}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn signal_reload_on_unix_exits_1() {
+    let output = bin().args(["-s", "reload", "a.conf"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(err.contains("Windows"), "{err}");
+    assert!(err.contains("SIGHUP"), "{err}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn signal_reload_without_process_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        "nginx.conf",
+        "events {\n    worker_connections 16;\n}\nhttp {\n    server {\n        listen 127.0.0.1:0;\n        root public;\n    }\n}\n",
+    );
+    let output = bin().args(["-s", "reload"]).arg(&path).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("не запущен"), "{err}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn signal_reload_keeps_keepalive_and_serves_new_header() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("www");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("index.html"), "HOME").unwrap();
+    let port = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let root_text = root.display().to_string().replace('\\', "/");
+    let first = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:{port}; root {root_text}; add_header X-Gen one; }} }}"
+    );
+    let path = write_config(dir.path(), "nginx.conf", &first);
+    let mut child = bin()
+        .arg(&path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let stderr_pipe = child.stderr.take().unwrap();
+    thread::spawn(move || {
+        let mut stdout_pipe = stdout_pipe;
+        let mut sink = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut sink);
+    });
+    thread::spawn(move || {
+        let mut stderr_pipe = stderr_pipe;
+        let mut sink = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut sink);
+    });
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match TcpStream::connect(&addr) {
+            Ok(stream) => break stream,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("сервер не начал слушать {addr}: {err}");
+            }
+        }
+    };
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n\r\n")
+        .unwrap();
+    let first_text = read_http(&mut client);
+    assert!(
+        first_text.to_ascii_lowercase().contains("x-gen: one"),
+        "{first_text}"
+    );
+
+    let second = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:{port}; root {root_text}; add_header X-Gen two; }} }}"
+    );
+    fs::write(&path, second).unwrap();
+    let reload = bin().args(["-s", "reload"]).arg(&path).output().unwrap();
+    assert_eq!(reload.status.code(), Some(0), "{}", stderr(&reload));
+
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n\r\n")
+        .unwrap();
+    let kept = read_http(&mut client);
+    assert!(kept.contains("200"), "{kept}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let fresh_text = loop {
+        let mut fresh = TcpStream::connect(&addr).unwrap();
+        fresh
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        fresh
+            .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let text = read_http(&mut fresh);
+        if text.to_ascii_lowercase().contains("x-gen: two") {
+            break text;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{text}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        fresh_text.to_ascii_lowercase().contains("x-gen: two"),
+        "{fresh_text}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(windows)]
+#[test]
+fn signal_reload_keeps_old_door_when_new_config_is_broken() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("www");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("index.html"), "HOME").unwrap();
+    let port = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let root_text = root.display().to_string().replace('\\', "/");
+    let first = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:{port}; root {root_text}; add_header X-Gen one; }} }}"
+    );
+    let path = write_config(dir.path(), "nginx.conf", &first);
+    let mut child = bin()
+        .arg(&path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr_pipe = child.stderr.take().unwrap();
+    thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut sink = Vec::new();
+        let _ = stdout.read_to_end(&mut sink);
+    });
+    thread::spawn(move || {
+        let mut stderr_pipe = stderr_pipe;
+        let mut sink = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut sink);
+    });
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpStream::connect(&addr) {
+            Ok(_) => break,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("сервер не начал слушать {addr}: {err}");
+            }
+        }
+    }
+
+    fs::write(&path, "events {\n").unwrap();
+    let reload = bin().args(["-s", "reload"]).arg(&path).output().unwrap();
+    assert_eq!(reload.status.code(), Some(0), "{}", stderr(&reload));
+    thread::sleep(Duration::from_millis(300));
+
+    let mut client = TcpStream::connect(&addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let text = read_http(&mut client);
+    assert!(text.to_ascii_lowercase().contains("x-gen: one"), "{text}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(windows)]
+fn read_http(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(header_end) = find_header_end(&buf) {
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= header_end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(windows)]
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 #[test]

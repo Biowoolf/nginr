@@ -16,7 +16,7 @@ ALPN без HTTP/2 — только `http/1.1`. С HTTP/2 на этой двер
 
 `ssl_verify_client on` требует сертификат. `optional` пускает без сертификата и отклоняет предъявленный невалидный. `ssl_client_certificate`, `ssl_trusted_certificate` и `ssl_crl` задают корни и список отзыва.
 
-Принимаются `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_ecdh_curve`, `ssl_session_cache`, `ssl_session_timeout` и `ssl_session_tickets`. `ssl_dhparam`, `ssl_verify_depth` и `ssl_password_file` не принимаются.
+Принимаются `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_ecdh_curve`, `ssl_session_cache`, `ssl_session_timeout` и `ssl_session_tickets`. `ssl_dhparam`, `ssl_verify_depth` и `ssl_password_file` не принимаются. При reload кэш сессий и ticketer сохраняются, если байты сертификата двери и политика `ssl_session_*` не менялись. Смена сертификата сбрасывает старые TLS-сессии этой двери.
 
 `ssl_stapling on` без файла запрашивает OCSP по AIA или по `ssl_stapling_responder`. `ssl_stapling_file` важнее сети. `ssl_stapling_verify on` ставит staple только после проверки ответа. Провал оставляет staple пустым и не мешает HTTPS.
 

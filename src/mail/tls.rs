@@ -5,6 +5,7 @@ use super::*;
 /// server'а, поэтому rustls in-memory session store переиспользуется между
 /// ними. Имя проверки/SNI выбирается на каждое соединение: явный
 /// `proxy_ssl_name` либо адрес backend из ответа `auth_http`.
+#[derive(Clone)]
 pub struct MailProxyTls {
     pub(crate) config: Arc<rustls::client::ClientConfig>,
     pub(crate) name: Option<String>,

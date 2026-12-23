@@ -13,9 +13,7 @@ Group=nginr
 # it does not bind ports, but it may create the log files named in the config.
 ExecStartPre=/usr/sbin/nginr --test /etc/nginr/nginr.conf
 ExecStart=/usr/sbin/nginr /etc/nginr/nginr.conf
-
-# There is deliberately no ExecReload: nginr has no reload signal yet.
-# Use "systemctl restart nginr" after changing the configuration.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=40s

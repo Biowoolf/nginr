@@ -1,18 +1,34 @@
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::extra;
 
-pub(super) async fn spawn(
+pub(super) async fn spawn_metrics_and_runtime(
     tasks: &mut JoinSet<()>,
     live: &Arc<extra::Live>,
     config: &Config,
-    streams: &[crate::stream::Bound],
-    slots: &Arc<Semaphore>,
+    metrics_stop: &CancellationToken,
+    runtime_stop: &CancellationToken,
+) {
+    spawn_metrics(tasks, live, config, metrics_stop).await;
+    spawn_runtime(tasks, config, runtime_stop).await;
+}
+
+pub(super) async fn spawn_runtime(
+    tasks: &mut JoinSet<()>,
+    config: &Config,
+    shutdown: &CancellationToken,
+) {
+    spawn_workers(tasks, config, shutdown).await;
+}
+
+async fn spawn_metrics(
+    tasks: &mut JoinSet<()>,
+    live: &Arc<extra::Live>,
+    config: &Config,
     shutdown: &CancellationToken,
 ) {
     match crate::metrics::interval_from_env() {
@@ -71,6 +87,9 @@ pub(super) async fn spawn(
             );
         }
     }
+}
+
+async fn spawn_workers(tasks: &mut JoinSet<()>, config: &Config, shutdown: &CancellationToken) {
     if config
         .acme
         .iter()
@@ -99,18 +118,6 @@ pub(super) async fn spawn(
         }
     }
     spawn_file_staple_refresh(tasks, config, shutdown);
-    for door in streams {
-        let Some(socket) = door.udp() else {
-            continue;
-        };
-        let meta = door.meta();
-        let slots_udp = Arc::clone(slots);
-        let stop = shutdown.clone();
-        let active = Arc::clone(&live.active);
-        tasks.spawn(async move {
-            crate::stream::run_udp(socket, meta, slots_udp, stop, active).await;
-        });
-    }
 
     // CACHE-04 loader + M1 manager: по одному task'у каждого на уникальную
     // зону кэша. Идентичность зоны — `Arc`, а не имя: клонированный Config и

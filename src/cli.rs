@@ -10,6 +10,7 @@ pub const USAGE: &str = "\
   nginr [--] <конфиг>           запустить сервер
   nginr --test <конфиг>         проверить конфигурацию без запуска сервера
   nginr -t <конфиг>             то же, что --test
+  nginr -s reload <конфиг>      на Windows перечитать конфигурацию работающего процесса
   nginr --print-default-config  вывести минимальный пример конфигурации в stdout
   nginr --help | -h             показать эту справку
   nginr --version | -V          показать версию и (если известен) commit сборки
@@ -23,6 +24,9 @@ pub const USAGE: &str = "\
                                 при ошибке печатает её в stderr и выходит с кодом 1
       --print-default-config    вывести в stdout минимальный валидный пример
                                 конфигурации; файлы не создаются
+  -s reload <конфиг>            на Windows послать работающему процессу reload
+                                того же файла конфигурации; на Unix процесс
+                                перечитывает конфигурацию по SIGHUP
       --                        конец опций; следующий аргумент — путь к конфигу
 
 Коды возврата: 0 — успех, 1 — ошибка конфигурации/запуска сервера,
@@ -54,6 +58,7 @@ http {
 pub enum Action {
     Run(PathBuf),
     Test(PathBuf),
+    SignalReload(PathBuf),
     PrintDefaultConfig,
     Help,
     Version,
@@ -63,6 +68,8 @@ pub enum Action {
 pub enum ArgsError {
     MissingConfig,
     MissingTestConfig,
+    MissingSignal,
+    UnknownSignal(String),
     UnknownOption(String),
     UnexpectedArgument(String),
 }
@@ -73,6 +80,12 @@ impl fmt::Display for ArgsError {
             Self::MissingConfig => formatter.write_str("не указан путь к конфигурационному файлу"),
             Self::MissingTestConfig => {
                 formatter.write_str("опция --test/-t требует путь к конфигурационному файлу")
+            }
+            Self::MissingSignal => {
+                formatter.write_str("опция -s требует команду и путь к конфигурации")
+            }
+            Self::UnknownSignal(signal) => {
+                write!(formatter, "неизвестная команда -s: {signal}")
             }
             Self::UnknownOption(option) => write!(formatter, "неизвестная опция: {option}"),
             Self::UnexpectedArgument(argument) => {
@@ -118,6 +131,24 @@ where
                 };
                 reject_extra(&mut args)?;
                 return Ok(Action::Test(PathBuf::from(path)));
+            }
+            "-s" => {
+                let Some(command) = args.next() else {
+                    return Err(ArgsError::MissingSignal);
+                };
+                let Some(command) = command.to_str() else {
+                    return Err(ArgsError::UnknownSignal(
+                        command.to_string_lossy().into_owned(),
+                    ));
+                };
+                if command != "reload" {
+                    return Err(ArgsError::UnknownSignal(command.to_owned()));
+                }
+                let Some(path) = args.next() else {
+                    return Err(ArgsError::MissingConfig);
+                };
+                reject_extra(&mut args)?;
+                return Ok(Action::SignalReload(PathBuf::from(path)));
             }
             "--" => {
                 let Some(path) = args.next() else {
@@ -209,6 +240,24 @@ mod tests {
     fn version_aliases_are_recognized() {
         assert_eq!(parse(&["--version"]), Ok(Action::Version));
         assert_eq!(parse(&["-V"]), Ok(Action::Version));
+    }
+
+    #[test]
+    fn signal_reload_takes_a_config_path() {
+        assert_eq!(
+            parse(&["-s", "reload", "a.conf"]),
+            Ok(Action::SignalReload(PathBuf::from("a.conf")))
+        );
+        assert_eq!(parse(&["-s"]), Err(ArgsError::MissingSignal));
+        assert_eq!(parse(&["-s", "reload"]), Err(ArgsError::MissingConfig));
+        assert_eq!(
+            parse(&["-s", "stop", "a.conf"]),
+            Err(ArgsError::UnknownSignal("stop".to_string()))
+        );
+        assert!(matches!(
+            parse(&["-s", "reload", "a.conf", "b.conf"]),
+            Err(ArgsError::UnexpectedArgument(_))
+        ));
     }
 
     #[test]

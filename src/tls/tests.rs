@@ -2847,3 +2847,136 @@ async fn ssl_ocsp_slow_responder_does_not_block_other_handshakes() {
     assert!(slow.is_err(), "{slow:?}");
     running.stop().await;
 }
+
+#[tokio::test]
+async fn reload_keeps_tls_session_when_certificate_and_session_policy_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "SECURE").unwrap();
+    let (cert_pem, key_pem, server_der) = localhost_material();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, cert_pem).unwrap();
+    std::fs::write(&key, key_pem).unwrap();
+    let path = dir.path().join("nginx.conf");
+    let text = format!(
+        "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; root \"{}\"; ssl_certificate \"{}\"; ssl_certificate_key \"{}\"; ssl_protocols TLSv1.2; ssl_session_cache builtin:4; ssl_session_tickets off; add_header X-Gen one; }} }}",
+        slash(&public),
+        slash(&cert),
+        slash(&key)
+    );
+    std::fs::write(&path, &text).unwrap();
+    let config = load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        serve_server.serve(token).await.unwrap();
+    });
+
+    let roots = trust(&server_der);
+    let persistent = client(roots.clone(), &[&TLS12], &[b"http/1.1"], None);
+    let (_, _, first) = connect_info(persistent.clone(), addr).await.unwrap();
+    assert!(!first);
+
+    let next = text.replace("X-Gen one", "X-Gen two");
+    std::fs::write(&path, next).unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    let (_, _, resumed) = connect_info(persistent, addr).await.unwrap();
+    assert!(resumed, "reload сбросил TLS session cache");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_drops_tls_session_when_certificate_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("index.html"), "SECURE").unwrap();
+    let (cert_pem, key_pem, server_der) = localhost_material();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, &cert_pem).unwrap();
+    std::fs::write(&key, &key_pem).unwrap();
+    let path = dir.path().join("nginx.conf");
+    let text = format!(
+        "http {{ server {{ listen 127.0.0.1:0 ssl; server_name localhost; root \"{}\"; ssl_certificate \"{}\"; ssl_certificate_key \"{}\"; ssl_protocols TLSv1.2; ssl_session_cache builtin:4; ssl_session_tickets off; }} }}",
+        slash(&public),
+        slash(&cert),
+        slash(&key)
+    );
+    std::fs::write(&path, &text).unwrap();
+    let config = load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        serve_server.serve(token).await.unwrap();
+    });
+
+    let persistent = client(trust(&server_der), &[&TLS12], &[b"http/1.1"], None);
+    let (_, _, first) = connect_info(persistent.clone(), addr).await.unwrap();
+    assert!(!first);
+
+    let (next_pem, next_key, next_der) = localhost_material();
+    std::fs::write(&cert, next_pem).unwrap();
+    std::fs::write(&key, next_key).unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    let resumed_client = client(trust(&next_der), &[&TLS12], &[b"http/1.1"], None);
+    // Старый клиентский кэш не должен возобновить сессию на новом сертификате.
+    let old_try = connect_info(persistent, addr).await;
+    assert!(old_try.is_err() || !old_try.unwrap().2);
+    let (_, _, fresh) = connect_info(resumed_client, addr).await.unwrap();
+    assert!(!fresh);
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_keeps_mail_tls_session_when_server_has_two_listens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_pem, key_pem, server_der) = localhost_material();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, cert_pem).unwrap();
+    std::fs::write(&key, key_pem).unwrap();
+    let path = dir.path().join("nginx.conf");
+    let text = format!(
+        "mail {{ auth_http http://127.0.0.1:9/auth; server {{ listen 127.0.0.1:0 ssl; listen 127.0.0.2:0 ssl; protocol smtp; server_name localhost; ssl_certificate \"{}\"; ssl_certificate_key \"{}\"; ssl_protocols TLSv1.2; ssl_session_cache builtin:4; ssl_session_tickets off; }} }}",
+        slash(&cert),
+        slash(&key)
+    );
+    std::fs::write(&path, &text).unwrap();
+    let config = load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addrs = server.local_addrs();
+    assert_eq!(addrs.len(), 2, "{addrs:?}");
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        serve_server.serve(token).await.unwrap();
+    });
+
+    let persistent = client(trust(&server_der), &[&TLS12], &[], None);
+    let (_, _, first) = connect_info(persistent.clone(), addrs[0]).await.unwrap();
+    assert!(!first);
+
+    server.reload_path(&path).await.unwrap();
+
+    let (_, _, resumed) = connect_info(persistent, addrs[1]).await.unwrap();
+    assert!(resumed, "reload сбросил mail TLS session cache");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}

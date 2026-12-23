@@ -16,11 +16,11 @@ use super::ServeError;
 
 const H3_UNI_STREAMS: u32 = 8;
 
-pub(super) async fn quic_endpoint(
+pub(super) fn quic_server_config(
     local_addr: SocketAddr,
     tls: &TlsSetup,
     http3: &Http3,
-) -> Result<quinn::Endpoint, ServeError> {
+) -> Result<quinn::ServerConfig, ServeError> {
     let rustls_config = crate::tls::quic_rustls(tls).map_err(|message| ServeError::Bind {
         addr: local_addr,
         source: io::Error::new(ErrorKind::InvalidInput, message),
@@ -44,6 +44,15 @@ pub(super) async fn quic_endpoint(
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(H3_UNI_STREAMS))
         .max_idle_timeout(Some(idle));
     server.transport = Arc::new(transport);
+    Ok(server)
+}
+
+pub(super) async fn quic_endpoint(
+    local_addr: SocketAddr,
+    tls: &TlsSetup,
+    http3: &Http3,
+) -> Result<quinn::Endpoint, ServeError> {
+    let server = quic_server_config(local_addr, tls, http3)?;
     let udp = UdpSocket::bind(local_addr)
         .await
         .map_err(|source| ServeError::Bind {
@@ -155,5 +164,11 @@ pub(super) fn close_quic(doors: &[Door]) {
         if let Some(quic) = &door.quic {
             quic.endpoint.close(quinn::VarInt::from_u32(0), b"");
         }
+    }
+}
+
+pub(super) fn close_retired_quic(endpoints: &[quinn::Endpoint]) {
+    for endpoint in endpoints {
+        endpoint.close(quinn::VarInt::from_u32(0), b"");
     }
 }

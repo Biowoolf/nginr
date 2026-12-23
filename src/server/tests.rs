@@ -3861,3 +3861,615 @@ async fn proxy_protocol_listener_is_independent_from_other_listens() {
     shutdown.cancel();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn reload_keeps_keepalive_session_and_serves_new_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("www");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("index.html"), "HOME").unwrap();
+    let path = dir.path().join("nginx.conf");
+    let first = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; add_header X-Gen one; }} }}",
+        slash(&root)
+    );
+    std::fs::write(&path, &first).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let first_response = timeout(
+        Duration::from_secs(3),
+        crate::http::read_response(&mut client),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first_text = String::from_utf8_lossy(&first_response).to_ascii_lowercase();
+    assert!(first_text.contains("x-gen: one"), "{first_text}");
+
+    let second = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; add_header X-Gen two; }} }}",
+        slash(&root)
+    );
+    std::fs::write(&path, &second).unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let kept = timeout(
+        Duration::from_secs(3),
+        crate::http::read_response(&mut client),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let kept_text = String::from_utf8_lossy(&kept).to_ascii_lowercase();
+    assert!(kept_text.contains("200"), "{kept_text}");
+
+    let fresh = raw(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let fresh_text = String::from_utf8_lossy(&fresh).to_ascii_lowercase();
+    assert!(fresh_text.contains("x-gen: two"), "{fresh_text}");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_rejects_broken_config_and_keeps_old_door() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("www");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("index.html"), "HOME").unwrap();
+    let path = dir.path().join("nginx.conf");
+    let first = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; add_header X-Gen one; }} }}",
+        slash(&root)
+    );
+    std::fs::write(&path, &first).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    std::fs::write(
+        &path,
+        "events { worker_connections 16; } http { server { listen",
+    )
+    .unwrap();
+    let err = server.reload_path(&path).await.unwrap_err();
+    let message = err.to_string();
+    assert!(!message.is_empty(), "{message}");
+
+    let response = raw(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(text.contains("x-gen: one"), "{text}");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_keeps_stream_tcp_session_and_serves_new_proxy() {
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_up = first.local_addr().unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_up = second.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = first.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16];
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if socket.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = second.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16];
+                if socket.read(&mut buf).await.is_ok() {
+                    let _ = socket.write_all(b"two").await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    let first_conf = format!(
+        "events {{ worker_connections 16; }} stream {{ server {{ listen 127.0.0.1:0; proxy_pass {first_up}; }} }}"
+    );
+    std::fs::write(&path, &first_conf).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(b"one").await.unwrap();
+    let mut buf = [0u8; 8];
+    let n = timeout(Duration::from_secs(3), client.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"one");
+
+    let second_conf = format!(
+        "events {{ worker_connections 16; }} stream {{ server {{ listen 127.0.0.1:0; proxy_pass {second_up}; }} }}"
+    );
+    std::fs::write(&path, &second_conf).unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    client.write_all(b"stay").await.unwrap();
+    let n = timeout(Duration::from_secs(3), client.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"stay");
+
+    let mut fresh = TcpStream::connect(addr).await.unwrap();
+    fresh.write_all(b"new").await.unwrap();
+    let n = timeout(Duration::from_secs(3), fresh.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"two");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_keeps_stream_udp_binding() {
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&peers);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        loop {
+            let Ok((n, peer)) = echo.recv_from(&mut buf).await else {
+                break;
+            };
+            seen.lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(peer);
+            let _ = echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    let text = format!(
+        "events {{ worker_connections 16; }} stream {{ server {{ listen 127.0.0.1:0 udp; proxy_pass {echo_addr}; proxy_requests 0; proxy_timeout 2s; }} }}"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"one", addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+
+    server.reload_path(&path).await.unwrap();
+    client.send_to(b"two", addr).await.unwrap();
+    timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let seen = peers.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], seen[1], "reload сбросил UDP binding");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_serves_new_mail_greeting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    let first = "events { worker_connections 16; } mail { auth_http http://127.0.0.1:9/auth; server { listen 127.0.0.1:0; protocol smtp; server_name one.local; } }";
+    std::fs::write(&path, first).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut line = vec![0u8; 64];
+    let n = timeout(Duration::from_secs(3), client.read(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let greeting = String::from_utf8_lossy(&line[..n]);
+    assert!(greeting.starts_with("220 one.local"), "{greeting}");
+
+    let second = "events { worker_connections 16; } mail { auth_http http://127.0.0.1:9/auth; server { listen 127.0.0.1:0; protocol smtp; server_name two.local; } }";
+    std::fs::write(&path, second).unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    client.write_all(b"NOOP\r\n").await.unwrap();
+    let n = timeout(Duration::from_secs(3), client.read(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n > 0);
+
+    let mut fresh = TcpStream::connect(addr).await.unwrap();
+    let n = timeout(Duration::from_secs(3), fresh.read(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let greeting = String::from_utf8_lossy(&line[..n]);
+    assert!(greeting.starts_with("220 two.local"), "{greeting}");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_stream_tcp_keeps_tcp_door_when_udp_shares_the_port() {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    let first = format!(
+        "events {{ worker_connections 16; }} stream {{ server {{ listen 127.0.0.1:{port} udp; return \"udp-one\"; }} server {{ listen 127.0.0.1:{port}; return \"tcp-one\"; }} }}"
+    );
+    std::fs::write(&path, &first).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = timeout(Duration::from_secs(3), client.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"tcp-one");
+
+    let second = format!(
+        "events {{ worker_connections 16; }} stream {{ server {{ listen 127.0.0.1:{port} udp; return \"udp-two\"; }} server {{ listen 127.0.0.1:{port}; return \"tcp-two\"; }} }}"
+    );
+    std::fs::write(&path, &second).unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    let mut fresh = TcpStream::connect(addr).await.unwrap();
+    let n = timeout(Duration::from_secs(3), fresh.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"tcp-two");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_stops_removed_udp_listen_and_can_bind_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    let first = "events { worker_connections 16; } stream { server { listen 127.0.0.1:0 udp; return \"udp-one\"; } }";
+    std::fs::write(&path, first).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"ping", addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let (n, _) = timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"udp-one");
+
+    std::fs::write(
+        &path,
+        "events { worker_connections 16; } stream { server { listen 127.0.0.1:0; return \"tcp\"; } }",
+    )
+    .unwrap();
+    server.reload_path(&path).await.unwrap();
+    client.send_to(b"ping", addr).await.unwrap();
+    let gone = timeout(Duration::from_millis(300), client.recv_from(&mut buf)).await;
+    assert!(gone.is_err(), "снятый UDP listen продолжил отвечать");
+
+    let restored = format!(
+        "events {{ worker_connections 16; }} stream {{ server {{ listen 127.0.0.1:{} udp; return \"udp-two\"; }} }}",
+        addr.port()
+    );
+    std::fs::write(&path, restored).unwrap();
+    server.reload_path(&path).await.unwrap();
+    client.send_to(b"ping", addr).await.unwrap();
+    let (n, _) = timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"udp-two");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_http3_can_bind_port_after_udp_listen_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("hello.txt"), "H3FILE").unwrap();
+    let root = slash(&public);
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(
+        &path,
+        "events { worker_connections 16; } stream { server { listen 127.0.0.1:0 udp; return \"udp-one\"; } }",
+    )
+    .unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"ping", addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let (n, _) = timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"udp-one");
+
+    std::fs::write(
+        &path,
+        "events { worker_connections 16; } stream { server { listen 127.0.0.1:0; return \"tcp\"; } }",
+    )
+    .unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    let restored = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:{} quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}",
+        addr.port()
+    );
+    std::fs::write(&path, restored).unwrap();
+    server.reload_path(&path).await.unwrap();
+    let (status, body) = h3_get(addr, issued.der.clone(), "/hello.txt")
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"H3FILE");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_http3_binds_after_retired_udp_binding_idles() {
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        loop {
+            let Ok((n, peer)) = echo.recv_from(&mut buf).await else {
+                break;
+            };
+            let _ = echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("hello.txt"), "H3FILE").unwrap();
+    let root = slash(&public);
+    let path = dir.path().join("nginx.conf");
+    let text = format!(
+        "events {{ worker_connections 16; }} stream {{ server {{ listen 127.0.0.1:0 udp; proxy_pass {echo_addr}; proxy_requests 0; proxy_timeout 1s; }} }}"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"one", addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+
+    std::fs::write(
+        &path,
+        "events { worker_connections 16; } stream { server { listen 127.0.0.1:0; return \"tcp\"; } }",
+    )
+    .unwrap();
+    server.reload_path(&path).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let restored = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:{} quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}",
+        addr.port()
+    );
+    std::fs::write(&path, restored).unwrap();
+    server.reload_path(&path).await.unwrap();
+    let (status, body) = h3_get(addr, issued.der.clone(), "/hello.txt")
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"H3FILE");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_can_turn_http3_off_and_on_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("hello.txt"), "H3FILE").unwrap();
+    let root = slash(&public);
+    let path = dir.path().join("nginx.conf");
+    let on = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+    );
+    std::fs::write(&path, &on).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let (status, body) = h3_get(addr, issued.der.clone(), "/hello.txt")
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"H3FILE");
+
+    let off = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 ssl http2; http3 off; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+    );
+    std::fs::write(&path, off).unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    std::fs::write(&path, &on).unwrap();
+    server.reload_path(&path).await.unwrap();
+    let (status, body) = h3_get(addr, issued.der.clone(), "/hello.txt")
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"H3FILE");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_restores_removed_http3_listen() {
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    std::fs::write(public.join("hello.txt"), "H3FILE").unwrap();
+    let root = slash(&public);
+    let path = dir.path().join("nginx.conf");
+    let on = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0 quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}"
+    );
+    std::fs::write(&path, &on).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+
+    let (status, body) = h3_get(addr, issued.der.clone(), "/hello.txt")
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"H3FILE");
+
+    std::fs::write(
+        &path,
+        "events { worker_connections 16; } stream { server { listen 127.0.0.1:0; return \"tcp\"; } }",
+    )
+    .unwrap();
+    server.reload_path(&path).await.unwrap();
+
+    let restored = format!(
+        "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:{} quic ssl http2; http3 on; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; }} }}",
+        addr.port()
+    );
+    std::fs::write(&path, restored).unwrap();
+    server.reload_path(&path).await.unwrap();
+    let (status, body) = h3_get(addr, issued.der.clone(), "/hello.txt")
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"H3FILE");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}

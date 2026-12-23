@@ -139,6 +139,8 @@ pub struct TlsSetup {
     pub(crate) session_storage: Arc<dyn StoresServerSessions>,
     pub(crate) ticketer: Arc<dyn ProducesTickets>,
     pub(crate) send_tls13_tickets: usize,
+    /// Политика `ssl_session_*` этой двери. Reload сверяет её вместе с сертификатом.
+    pub(crate) sessions: SessionSettings,
     pub(crate) ignore_client_order: bool,
     /// WARN, порождённые эффективной TLS-политикой (DHE, shared-кэш, ...).
     pub(crate) warnings: Vec<String>,
@@ -161,6 +163,26 @@ pub(crate) struct NetworkStaple {
 }
 
 const STAPLE_RETRY: Duration = Duration::from_secs(300);
+
+/// Оставляет session cache и ticketer, если сертификат и `ssl_session_*` те же.
+pub(crate) fn reuse_sessions(new: &mut TlsSetup, old: &TlsSetup) {
+    if new.sessions != old.sessions {
+        return;
+    }
+    let next = new.slots.identity_ders();
+    let previous = old.slots.identity_ders();
+    if next.is_empty() || next != previous {
+        return;
+    }
+    let mut config = (*new.config).clone();
+    config.session_storage = Arc::clone(&old.session_storage);
+    config.ticketer = Arc::clone(&old.ticketer);
+    config.send_tls13_tickets = old.send_tls13_tickets;
+    new.config = Arc::new(config);
+    new.session_storage = Arc::clone(&old.session_storage);
+    new.ticketer = Arc::clone(&old.ticketer);
+    new.send_tls13_tickets = old.send_tls13_tickets;
+}
 
 impl TlsSetup {
     /// Один проход обновления сетевых staple этого профиля.

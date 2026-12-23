@@ -49,6 +49,7 @@ crc32fast = "1.5.6"
 
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
 
 [lints.rust]
 unsafe_code = "forbid"

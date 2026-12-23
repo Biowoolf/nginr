@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+#[cfg(windows)]
+mod win_reload;
 
 use std::env;
 use std::io::{self, Write as _};
@@ -27,6 +29,7 @@ fn main() -> ExitCode {
         cli::Action::Version => write_stdout(&format!("{}\n", cli::version_text())),
         cli::Action::PrintDefaultConfig => write_stdout(cli::DEFAULT_CONFIG),
         cli::Action::Test(path) => check_config(&path),
+        cli::Action::SignalReload(path) => signal_reload(&path),
         cli::Action::Run(path) => run(path),
     }
 }
@@ -139,6 +142,17 @@ async fn run_server(path: PathBuf) -> ExitCode {
         signal_shutdown.cancel();
     });
 
+    #[cfg(unix)]
+    {
+        let reloader = server.clone();
+        let reload_path = path.clone();
+        tokio::spawn(async move {
+            watch_reload(reloader, reload_path).await;
+        });
+    }
+    #[cfg(windows)]
+    start_windows_reload(server.clone(), path.clone());
+
     let served = server.serve(shutdown).await;
     // Штатная остановка: закрыть очередь и дождаться отправки накопленных
     // трейсов, но не дольше двух секунд.
@@ -156,6 +170,90 @@ async fn run_server(path: PathBuf) -> ExitCode {
 fn warn_compat(warnings: &[String]) {
     for warning in warnings {
         tracing::warn!(target: "compat", "{warning}");
+    }
+}
+
+#[cfg(windows)]
+fn signal_reload(path: &Path) -> ExitCode {
+    let name = match win_reload::event_name(path) {
+        Ok(name) => name,
+        Err(err) => {
+            eprintln!(
+                "nginr: не удалось определить событие reload для {}: {err}",
+                path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = win_reload::signal(&name) {
+        eprintln!("nginr: процесс с этой конфигурацией не запущен: {err}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
+fn signal_reload(path: &Path) -> ExitCode {
+    eprintln!(
+        "nginr: -s reload доступен на Windows; на Unix процесс перечитывает конфигурацию по SIGHUP ({})",
+        path.display()
+    );
+    ExitCode::from(1)
+}
+
+#[cfg(windows)]
+fn start_windows_reload(server: nginr::Server, path: PathBuf) {
+    let name = match win_reload::event_name(&path) {
+        Ok(name) => name,
+        Err(err) => {
+            tracing::error!("reload Windows недоступен: {err}");
+            return;
+        }
+    };
+    let event = match win_reload::create(&name) {
+        Ok(event) => event,
+        Err(err) => {
+            tracing::error!("событие reload не создано: {err}");
+            return;
+        }
+    };
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || watch_reload_windows(server, path, event, runtime));
+}
+
+#[cfg(windows)]
+fn watch_reload_windows(
+    server: nginr::Server,
+    path: PathBuf,
+    event: winsafe::guard::CloseHandleGuard<winsafe::HEVENT>,
+    runtime: tokio::runtime::Handle,
+) {
+    loop {
+        if let Err(err) = win_reload::wait(&event) {
+            tracing::error!("ожидание reload: {err}");
+            return;
+        }
+        if let Err(err) = runtime.block_on(server.reload_path(&path)) {
+            tracing::error!("reload отклонён: {err}");
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn watch_reload(server: nginr::Server, path: PathBuf) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut hangup = match signal(SignalKind::hangup()) {
+        Ok(signal) => signal,
+        Err(err) => {
+            tracing::error!("SIGHUP недоступен: {err}");
+            return;
+        }
+    };
+    while hangup.recv().await.is_some() {
+        match server.reload_path(&path).await {
+            Ok(()) => {}
+            Err(err) => tracing::error!("reload отклонён: {err}"),
+        }
     }
 }
 
