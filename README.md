@@ -193,6 +193,7 @@ docker run --rm nginr:dev --test /etc/nginr/nginr.conf
 nginr [--] <конфиг>           запустить сервер
 nginr --test <конфиг>         проверить конфигурацию без запуска сервера
 nginr -t <конфиг>             то же, что --test
+nginr -s reload <конфиг>      на Windows перечитать конфигурацию работающего процесса
 nginr --print-default-config  вывести минимальный пример конфигурации
 nginr --help | -h             показать справку
 nginr --version | -V          показать версию и commit сборки

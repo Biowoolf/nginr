@@ -122,7 +122,7 @@ NGINR_COSIGN_KEY_REF=/secure/cosign.key \
     sh scripts/sign-release.sh cosign-image registry.example/nginr@sha256:<digest>
 ```
 
-Зашифрованный ключ cosign открывается паролем из `COSIGN_PASSWORD` или `NGINR_COSIGN_PASSWORD`. `--dry-run` печатает команды и файлы не меняет. Подпись метаданных apt/rpm делает `scripts/sign-repo.py`.
+Зашифрованный ключ cosign открывается паролем из `COSIGN_PASSWORD` или `NGINR_COSIGN_PASSWORD`. `--dry-run` печатает команды и файлы не меняет. Подпись метаданных apt/rpm делает `scripts/sign-repo.py`. `GNUPGHOME` должен лежать вне этого репозитория.
 
 ## Архивы tar.gz и zip
 

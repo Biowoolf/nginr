@@ -136,7 +136,7 @@ docker compose -f packaging/oci/compose.yaml down
 
 ## Health и метрики
 
-`NGINR_METRICS_LISTEN` по умолчанию не задан. `/healthz` отвечает без дополнительной проверки. `/metrics` и `/metrics/prometheus` закрываются `NGINR_METRICS_TOKEN`. Без этой переменной слушатель разрешён только на петлевом адресе.
+`NGINR_METRICS_LISTEN` по умолчанию не задан. `/healthz` отвечает без дополнительной проверки. `/metrics` и `/metrics/prometheus` закрываются `NGINR_METRICS_TOKEN`. Заданный токен должен быть длиной от 16 до 4096 видимых ASCII-символов без пробелов. Без этой переменной слушатель разрешён только на петлевом адресе.
 
 ```sh
 docker run --rm --name nginr-health \

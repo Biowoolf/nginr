@@ -18,9 +18,9 @@ ALPN без HTTP/2 — только `http/1.1`. С HTTP/2 на этой двер
 
 Принимаются `ssl_ciphers`, `ssl_prefer_server_ciphers`, `ssl_ecdh_curve`, `ssl_session_cache`, `ssl_session_timeout` и `ssl_session_tickets`. `ssl_dhparam`, `ssl_verify_depth` и `ssl_password_file` не принимаются. При reload кэш сессий и ticketer сохраняются, если байты сертификата двери и политика `ssl_session_*` не менялись. Смена сертификата сбрасывает старые TLS-сессии этой двери.
 
-`ssl_stapling on` без файла запрашивает OCSP по AIA или по `ssl_stapling_responder`. `ssl_stapling_file` важнее сети. `ssl_stapling_verify on` ставит staple только после проверки ответа. Провал оставляет staple пустым и не мешает HTTPS.
+`ssl_stapling on` без файла запрашивает OCSP по AIA или по `ssl_stapling_responder`. `ssl_stapling_file` важнее сети. `ssl_stapling_verify on` ставит staple только после проверки ответа, включая подпись издателя и цепочку. Провал оставляет staple пустым и не мешает HTTPS.
 
-`ssl_ocsp on|leaf` после проверки клиентской цепочки запрашивает OCSP клиента. Провал закрывает рукопожатие. `ssl_ocsp_cache shared` хранит уже проверенный ответ в зоне процесса.
+`ssl_ocsp on|leaf` после проверки клиентской цепочки запрашивает OCSP клиента. Ответ принимается только после проверки подписи издателя и цепочки. Сетевой запрос не блокирует асинхронное рукопожатие. Провал закрывает рукопожатие. `ssl_ocsp_cache shared` хранит уже проверенный ответ в зоне процесса.
 
 Те же директивы stapling и OCSP принимаются в `stream`. В `mail` `ssl_stapling` и `ssl_ocsp` не принимаются.
 

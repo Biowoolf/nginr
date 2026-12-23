@@ -11,12 +11,13 @@
 ```text
 nginr [--] <конфиг>
 nginr --test <конфиг>
+nginr -s reload <конфиг>
 nginr --print-default-config
 nginr --help
 nginr --version
 ```
 
-`--test` загружает конфигурацию и не открывает слушающие сокеты. Файлы журналов из конфигурации при этом могут быть созданы. `--print-default-config` печатает минимальный пример в stdout. Коды возврата: `0` успех, `1` ошибка конфигурации или запуска, `2` ошибка аргументов.
+`--test` загружает конфигурацию и не открывает слушающие сокеты. Файлы журналов из конфигурации при этом могут быть созданы. `--print-default-config` печатает минимальный пример в stdout. На Windows `nginr -s reload <конфиг>` будит уже запущенный процесс с тем же файлом. Коды возврата: `0` успех, `1` ошибка конфигурации или запуска, `2` ошибка аргументов.
 
 Из каталога проекта пример запускается так:
 
@@ -243,7 +244,7 @@ stream {
 }
 ```
 
-`listen ... udp` пересылает датаграммы. `ssl_preread on` выбирает сервер по имени из ClientHello и передаёт те же байты дальше, без расшифровки. `return` в `stream server` отвечает локальным текстом и к апстриму не ходит.
+`listen ... udp` пересылает датаграммы. Один worker держит не больше 256 клиентских привязок. Если `proxy_requests` не задан или равен `0`, привязка закрывается после 256 датаграмм клиента. `proxy_timeout 0` на UDP закрывает простой через 60 с. `ssl_preread on` выбирает сервер по имени из ClientHello и передаёт те же байты дальше, без расшифровки. `return` в `stream server` отвечает локальным текстом и к апстриму не ходит.
 
 ## Пример: почта
 
@@ -304,7 +305,7 @@ mail {
 | `rewrite` | `server`, `location` | перепись URI |
 | `allow`, `deny` | `http`, `server`, `location` | доступ по адресу |
 | `auth_basic`, `auth_basic_user_file` | `http`, `server`, `location` | Basic; файл хранит хэши `{SHA}`, `{SSHA}`, `$apr1$` или bcrypt |
-| `gzip` | `http`, `server`, `location` | сжатие ответа |
+| `gzip` | `http`, `server`, `location` | сжатие ответа; 204, 304 и 206 не сжимаются |
 | `access_log`, `error_log` | см. ниже | журналы |
 | `resolver` | `http`, `server`, `location`, `upstream` | DNS для имён апстрима |
 
@@ -312,7 +313,7 @@ mail {
 
 ## Журналы
 
-`access_log path [format]|off` работает в `http`, `server` и `location`. `error_log path|stderr|off [level]` работает в верхнем уровне, `http`, `server` и `location`. Уровни — от `debug` до `emerg`.
+`access_log path [format]|off` работает в `http`, `server` и `location`. `error_log path|stderr|off [level]` работает в верхнем уровне, `http`, `server` и `location`. Уровни — от `debug` до `emerg`. CR и LF в тексте `error_log` и syslog экранируются.
 
 `log_format` задаётся только в `http`. Встроенный формат — `combined`. Родительские каталоги журналов процесс сам не создаёт.
 
@@ -324,15 +325,15 @@ mail {
 
 ## ACME
 
-Заказ сертификата описывается в `http`. Проверка HTTP-01 отвечает на путь токена, пока заказ открыт. TLS-ALPN-01 идёт на `listen ssl`. DNS-01 отвечает UDP TXT `_acme-challenge.<имя>`; порт задаёт `acme_dns_port`, по умолчанию 53.
+Заказ сертификата описывается в `http`. Проверка HTTP-01 отвечает на путь токена, пока заказ открыт. TLS-ALPN-01 идёт на `listen ssl`. DNS-01 отвечает UDP TXT `_acme-challenge.<имя>`; порт задаёт `acme_dns_port`, по умолчанию 53. На Unix закрытые ключи аккаунта и сертификата пишутся с правами только владельца.
 
 ## Наблюдение
 
-`NGINR_METRICS_LISTEN` включает HTTP-эндпоинт метрик. `GET /healthz` отвечает `ok`. `GET /metrics` и `GET /metrics/prometheus` отдают снимок счётчиков. Без `NGINR_METRICS_TOKEN` эндпоинт разрешён только на петлевом адресе.
+`NGINR_METRICS_LISTEN` включает HTTP-эндпоинт метрик. `GET /healthz` отвечает `ok`. `GET /metrics` и `GET /metrics/prometheus` отдают снимок счётчиков. Без `NGINR_METRICS_TOKEN` эндпоинт разрешён только на петлевом адресе. Заданный токен должен быть из видимых ASCII-символов без пробелов, длиной от 16 до 4096.
 
-Встроенная трассировка по умолчанию выключена. Её включает `NGINR_TRACE_SAMPLE_PERCENT` от 1 до 100. Адрес коллектора задаёт `NGINR_TRACE_ENDPOINT`. Включение трассировки снижает производительность.
+Встроенная трассировка по умолчанию выключена. Её включает `NGINR_TRACE_SAMPLE_PERCENT` от 1 до 100. Адрес коллектора задаёт `NGINR_TRACE_ENDPOINT`. Включение трассировки снижает производительность. Входящий `traceparent` с `sampled=1` сам запись и экспорт не включает: решение принимает только локальная доля выборки.
 
-Директивы OpenTelemetry: `otel_exporter`, `otel_service_name`, `otel_trace` и соседние имена в `http`, `server` и `location`.
+Директивы OpenTelemetry: `otel_exporter`, `otel_service_name`, `otel_trace` и соседние имена в `http`, `server` и `location`. Атрибут `http.target` содержит только путь запроса, без query и fragment.
 
 ## Что конфигурация должна обеспечить
 

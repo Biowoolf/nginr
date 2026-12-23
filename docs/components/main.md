@@ -20,7 +20,7 @@
 
 Обычный запуск слушает, пока не придёт Ctrl+C, на Unix ещё SIGTERM. На Unix SIGHUP перечитывает тот же файл конфигурации через `Server::reload_path`. На Windows то же делает именованное событие, которое создаётся при старте и будится командой `nginr -s reload <конфиг>`. Ошибка reload пишется в журнал и процесс продолжает работу на прежней конфигурации. Журнал процесса идёт в stdout через `tracing`. Уровень задаёт `RUST_LOG`, иначе `info`.
 
-Встроенная трассировка по умолчанию выключена. Её включает `NGINR_TRACE_SAMPLE_PERCENT`. Адрес коллектора задаёт `NGINR_TRACE_ENDPOINT`. Для TLS к коллектору можно указать `NGINR_TRACE_CA_CERTIFICATE`. Повторы экспорта задают `NGINR_TRACE_EXPORT_RETRIES` и `NGINR_TRACE_EXPORT_BACKOFF_MS`. Подробности — в [руководстве](../user.md).
+Встроенная трассировка по умолчанию выключена. Её включает `NGINR_TRACE_SAMPLE_PERCENT`. Входящий `traceparent` с `sampled=1` сам экспорт не включает. Адрес коллектора задаёт `NGINR_TRACE_ENDPOINT`. Для TLS к коллектору можно указать `NGINR_TRACE_CA_CERTIFICATE`. Повторы экспорта задают `NGINR_TRACE_EXPORT_RETRIES` и `NGINR_TRACE_EXPORT_BACKOFF_MS`. Подробности — в [руководстве](../user.md).
 
 ## Журнал
 
