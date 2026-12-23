@@ -230,7 +230,7 @@ fn app_temp_files_reject_duplicates_bad_levels_and_small_merge() {
         "location /a { memcached_pass 127.0.0.1:9; memcached_temp_path /tmp; }",
     ));
     assert!(
-        memcached.contains("ещё не принимается") || memcached.contains("неизвестная"),
+        memcached.contains("есть в nginx, у нас пока нет") || memcached.contains("неизвестная"),
         "{memcached}"
     );
     let memcached_max = load_err(&app_temp_conf(
@@ -239,7 +239,7 @@ fn app_temp_files_reject_duplicates_bad_levels_and_small_merge() {
         "location /a { memcached_pass 127.0.0.1:9; memcached_max_temp_file_size 8m; }",
     ));
     assert!(
-        memcached_max.contains("ещё не принимается") || memcached_max.contains("неизвестная"),
+        memcached_max.contains("есть в nginx, у нас пока нет") || memcached_max.contains("неизвестная"),
         "{memcached_max}"
     );
 }

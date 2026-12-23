@@ -474,7 +474,7 @@ fn rejects_unknown_balancer_and_a_second_method() {
     let cases = [
         (
             "upstream u { server 127.0.0.1:1; hash $host; }",
-            "ещё не принимается",
+            "есть в nginx, у нас пока нет",
         ),
         (
             "upstream u { server 127.0.0.1:1; hash $uri; ip_hash; }",
@@ -482,7 +482,7 @@ fn rejects_unknown_balancer_and_a_second_method() {
         ),
         (
             "upstream u { server 127.0.0.1:1; sticky learn name=x; }",
-            "ещё не принимаются",
+            "есть в nginx, у нас пока нет",
         ),
     ];
     for (extra, needle) in cases {
@@ -519,7 +519,7 @@ fn sticky_route_accepts_listed_variables() {
         std::fs::write(&path, text).unwrap();
         let err = crate::config::load(&path).unwrap_err();
         assert!(
-            err.to_string().contains("ещё не принимается"),
+            err.to_string().contains("есть в nginx, у нас пока нет"),
             "{directive} -> {err}"
         );
     }

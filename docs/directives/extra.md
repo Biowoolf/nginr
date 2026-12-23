@@ -40,7 +40,7 @@
 | `userid_expires` | время | срок куки |
 | `userid_service` | число | поле service |
 
-`userid_flags`, `userid_mark` и `userid_p3p` не принимаются. `userid v1` тоже не принимается.
+`userid_flags`, `userid_mark` и `userid_p3p` есть в nginx, у нас пока нет. `userid v1` тоже есть в nginx, у нас пока нет.
 
 ## WebDAV, медиа, картинки, XSLT
 
@@ -67,7 +67,7 @@
 | `xml_external_entities` | те же | `on` \| `off` | внешние сущности |
 | `xml_entities` | те же | путь | локальный DTD |
 
-PROPFIND Depth infinity — 403. Картинки сохраняют исходный формат. `mp4_limit_rate` и `mp4_limit_rate_after` не принимаются.
+PROPFIND Depth infinity — 403. Картинки сохраняют исходный формат. `mp4_limit_rate` и `mp4_limit_rate_after` есть в nginx, у нас пока нет.
 
 ## GeoIP
 

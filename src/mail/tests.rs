@@ -1720,11 +1720,11 @@ fn buffer_directive_is_unknown() {
     );
     assert!(err.contains("неизвестная директива"), "{err}");
     assert!(err.contains("imap_client_buffer"), "{err}");
-    assert!(!err.contains("ещё не принимается"), "{err}");
+    assert!(!err.contains("есть в nginx, у нас пока нет"), "{err}");
     let ssl = load_err(
         "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http http://127.0.0.1:9/a; ssl_conf_command Options x; } }\n",
     );
-    assert!(ssl.contains("не поддерживается"), "{ssl}");
+    assert!(ssl.contains("есть в nginx, у нас пока нет"), "{ssl}");
     assert!(ssl.contains("ssl_conf_command"), "{ssl}");
 }
 
@@ -1734,7 +1734,7 @@ fn https_auth_and_missing_protocol_fail() {
         "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; protocol imap; auth_http https://127.0.0.1:9/a; } }\n",
     );
     assert!(https.contains("auth_http"), "{https}");
-    assert!(https.contains("ещё не принимается"), "{https}");
+    assert!(https.contains("есть в nginx, у нас пока нет"), "{https}");
     let missing = load_err(
         "events { worker_connections 8; } mail { server { listen 127.0.0.1:9; auth_http http://127.0.0.1:9/a; } }\n",
     );
@@ -1969,7 +1969,7 @@ fn mail_listen_ssl_option_errors_are_explicit() {
         ("listen 127.0.0.1:9 ssl ssl;", "ssl повторяется"),
         (
             "listen unix:/tmp/nginr-mail.sock ssl;",
-            "unix: ещё не принимается",
+            "unix: есть в nginx, у нас пока нет",
         ),
         (
             "listen 127.0.0.1:9 proxy_protocol proxy_protocol;",
@@ -2008,7 +2008,10 @@ fn mail_tls_profile_rejects_duplicates_and_unsupported_directives() {
             "events {{ worker_connections 8; }} mail {{ auth_http http://127.0.0.1:9/a; server {{ listen 127.0.0.1:9 ssl; protocol imap; {base} {directive} }} }}\n"
         );
         let err = load_err(&text);
-        assert!(err.contains("не поддерживается"), "{directive} -> {err}");
+        assert!(
+            err.contains("есть в nginx, у нас пока нет"),
+            "{directive} -> {err}"
+        );
         assert!(
             err.contains(directive.split_whitespace().next().unwrap()),
             "{directive} -> {err}"
@@ -2526,7 +2529,7 @@ fn mail_capabilities_are_rejected_outside_mail() {
     ] {
         let err = load_err(text);
         assert!(err.contains("_capabilities"), "{err}");
-        assert!(!err.contains("ещё не принимается"), "{err}");
+        assert!(!err.contains("есть в nginx, у нас пока нет"), "{err}");
     }
 }
 
@@ -3918,25 +3921,28 @@ fn mail_proxy_ssl_rejects_bad_values_duplicates_and_unsupported() {
         ),
         (
             "proxy_ssl_verify_depth 2;",
-            "proxy_ssl_verify_depth не поддерживается",
+            "proxy_ssl_verify_depth: есть в nginx, у нас пока нет",
         ),
         (
             "proxy_ssl_password_file pass.txt;",
-            "proxy_ssl_password_file не поддерживается",
+            "proxy_ssl_password_file: есть в nginx, у нас пока нет",
         ),
         (
             "proxy_ssl_conf_command Options x;",
-            "proxy_ssl_conf_command не поддерживается",
+            "proxy_ssl_conf_command: есть в nginx, у нас пока нет",
         ),
         (
             "proxy_ssl_certificate_cache max=1;",
-            "proxy_ssl_certificate_cache не поддерживается",
+            "proxy_ssl_certificate_cache: есть в nginx, у нас пока нет",
         ),
         (
             "proxy_ssl_key_log keys.log;",
-            "proxy_ssl_key_log не поддерживается",
+            "proxy_ssl_key_log: есть в nginx, у нас пока нет",
         ),
-        ("proxy_ssl_alpn smtp;", "proxy_ssl_alpn не поддерживается"),
+        (
+            "proxy_ssl_alpn smtp;",
+            "proxy_ssl_alpn: есть в nginx, у нас пока нет",
+        ),
         (
             "proxy_ssl_trusted_certificate $file;",
             "proxy_ssl_trusted_certificate",
@@ -4526,7 +4532,10 @@ fn mail_auth_http_header_and_pass_cert_reject_invalid_duplicates_and_contexts() 
     for (body, expected) in invalid {
         let error = load_err(&format!("{prefix}{body} }} }}\n"));
         assert!(error.contains(expected), "{body} -> {error}");
-        assert!(!error.contains("ещё не принимается"), "{body} -> {error}");
+        assert!(
+            !error.contains("есть в nginx, у нас пока нет"),
+            "{body} -> {error}"
+        );
     }
 
     for text in [
@@ -4537,7 +4546,10 @@ fn mail_auth_http_header_and_pass_cert_reject_invalid_duplicates_and_contexts() 
     ] {
         let error = load_err(&format!("{text}\n"));
         assert!(error.contains("auth_http"), "{text} -> {error}");
-        assert!(!error.contains("ещё не принимается"), "{text} -> {error}");
+        assert!(
+            !error.contains("есть в nginx, у нас пока нет"),
+            "{text} -> {error}"
+        );
     }
 }
 
@@ -4992,20 +5004,34 @@ fn mail_resolver_rejects_invalid_duplicates_and_wrong_contexts() {
         );
         let error = load_err(&at_mail);
         assert!(error.contains(expected), "mail {body} -> {error}");
-        assert!(
-            !error.contains("ещё не принимается"),
-            "mail {body} -> {error}"
-        );
+        if expected == "status_zone" {
+            assert!(
+                error.contains("есть в nginx, у нас пока нет"),
+                "mail {body} -> {error}"
+            );
+        } else {
+            assert!(
+                !error.contains("есть в nginx, у нас пока нет"),
+                "mail {body} -> {error}"
+            );
+        }
 
         let at_server = format!(
             "events {{ worker_connections 8; }} mail {{ auth_http http://127.0.0.1:9/a; server {{ listen 127.0.0.1:9; protocol imap; {body} }} }}\n"
         );
         let error = load_err(&at_server);
         assert!(error.contains(expected), "server {body} -> {error}");
-        assert!(
-            !error.contains("ещё не принимается"),
-            "server {body} -> {error}"
-        );
+        if expected == "status_zone" {
+            assert!(
+                error.contains("есть в nginx, у нас пока нет"),
+                "server {body} -> {error}"
+            );
+        } else {
+            assert!(
+                !error.contains("есть в nginx, у нас пока нет"),
+                "server {body} -> {error}"
+            );
+        }
     }
 
     for text in [

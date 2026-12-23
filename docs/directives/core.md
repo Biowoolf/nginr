@@ -22,7 +22,7 @@
 |---|---|---|
 | `worker_connections` | число | потолок одновременных соединений, от 1 до 1 048 576; по умолчанию 512 |
 
-Директивы `daemon`, `pid`, `user`, `master_process` и несколько процессов не принимаются. Процесс один.
+Директивы `daemon`, `pid`, `user`, `master_process` и несколько процессов есть в nginx, у нас пока нет. Процесс один.
 
 ## Блоки HTTP
 
@@ -116,4 +116,4 @@
 | `server_names_hash_max_size` | `http` | число |
 | `server_names_hash_bucket_size` | `http` | число |
 
-`aio` и `directio` не принимаются.
+`aio` и `directio` есть в nginx, у нас пока нет.

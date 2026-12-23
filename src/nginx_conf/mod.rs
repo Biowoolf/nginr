@@ -808,7 +808,9 @@ fn apply_access_log_with(
         None
     } else {
         if args[0].contains('$') {
-            return Err(placed.invalid("access_log: переменные в пути ещё не принимаются"));
+            return Err(
+                placed.invalid("access_log: переменные в пути есть в nginx, у нас пока нет")
+            );
         }
         Some(Path::new(&args[0]))
     };
@@ -1676,7 +1678,7 @@ fn parse_issuer(
                 }
                 let value = one_string(args, &placed)?;
                 if value == "off" {
-                    return Err(placed.invalid("state_path off ещё не принимается"));
+                    return Err(placed.invalid("state_path off есть в nginx, у нас пока нет"));
                 }
                 state = Some(config_file(base, &value, &placed, name)?);
             }
@@ -1697,7 +1699,9 @@ fn parse_issuer(
                     "tls-alpn-01" | "tls-alpn" => crate::acme::ChallengeKind::TlsAlpn01,
                     "dns-01" | "dns" => crate::acme::ChallengeKind::Dns01,
                     _ => {
-                        return Err(placed.invalid("challenge: эта проверка ещё не принимается"));
+                        return Err(
+                            placed.invalid("challenge: эта проверка есть в nginx, у нас пока нет")
+                        );
                     }
                 };
             }
@@ -1719,7 +1723,9 @@ fn parse_issuer(
                 if value == "ecdsa:256" {
                     account_key = Some(None);
                 } else if value.starts_with("ecdsa:") || value.starts_with("rsa:") {
-                    return Err(placed.invalid("account_key: этот ключ ещё не принимается"));
+                    return Err(
+                        placed.invalid("account_key: этот ключ есть в nginx, у нас пока нет")
+                    );
                 } else {
                     account_key = Some(Some(config_file(base, &value, &placed, name)?));
                 }
@@ -1733,7 +1739,7 @@ fn parse_issuer(
             Stmt::Dir { name, args, .. } if name == "common_name_in_csr" => {
                 let value = one_string(args, &placed)?;
                 if value != "off" {
-                    return Err(placed.invalid("common_name_in_csr ещё не принимается"));
+                    return Err(placed.invalid("common_name_in_csr есть в nginx, у нас пока нет"));
                 }
             }
             Stmt::Dir { name, .. }
@@ -1745,7 +1751,7 @@ fn parse_issuer(
                         | "ssl_trusted_certificate"
                 ) =>
             {
-                return Err(placed.invalid(format!("{name} ещё не принимается")));
+                return Err(placed.invalid(format!("{name} есть в nginx, у нас пока нет")));
             }
             other => return Err(reject(other)),
         }
@@ -1782,7 +1788,9 @@ fn parse_acme_certificate(
     for arg in &args[1..] {
         if let Some(alg) = arg.strip_prefix("key=") {
             if alg != "ecdsa:256" {
-                return Err(placed.invalid("acme_certificate: этот ключ ещё не принимается"));
+                return Err(
+                    placed.invalid("acme_certificate: этот ключ есть в nginx, у нас пока нет")
+                );
             }
             continue;
         }
@@ -3633,7 +3641,7 @@ mod tests {
     fn rejects_if_unknown_directive_and_backref() {
         let broken = text_config("http { server { if ($hostname) { return 200; } } }").unwrap_err();
         assert!(
-            broken.to_string().contains("ещё не принимается"),
+            broken.to_string().contains("есть в nginx, у нас пока нет"),
             "{broken}"
         );
         let unknown = text_config(
@@ -3646,6 +3654,19 @@ mod tests {
                 .contains("неизвестная директива client_body_in_file_only"),
             "{unknown}"
         );
+        assert!(
+            !unknown.to_string().contains("есть в nginx, у нас пока нет"),
+            "{unknown}"
+        );
+        let missing = text_config("http { server { listen 127.0.0.1:9; root t; http3_hq on; } }")
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("http3_hq"), "{missing}");
+        assert!(
+            missing.contains("есть в nginx, у нас пока нет"),
+            "{missing}"
+        );
+        assert!(missing.contains(':'), "{missing}");
         let backref =
             text_config("http { server { listen 127.0.0.1:9; root t; location ~ '(a)\\1' { } } }")
                 .unwrap_err();
@@ -3837,7 +3858,7 @@ mod tests {
             text_config("http { server { listen 127.0.0.1:9; root t; gzip_proxied expired; } }")
                 .unwrap_err();
         assert!(
-            proxied.to_string().contains("ещё не принимается"),
+            proxied.to_string().contains("есть в nginx, у нас пока нет"),
             "{proxied}"
         );
         let variable = text_config(
@@ -4448,7 +4469,10 @@ mod tests {
     fn stage7_rejects_unfinished_directives_and_keeps_zones_small() {
         let unix = text_config("http { server { listen 127.0.0.1:9; root t; allow unix:; } }")
             .unwrap_err();
-        assert!(unix.to_string().contains("ещё не принимается"), "{unix}");
+        assert!(
+            unix.to_string().contains("есть в nginx, у нас пока нет"),
+            "{unix}"
+        );
         let protocol = text_config(
             "http { server { listen 127.0.0.1:9; root t; real_ip_header proxy_protocol; } }",
         )
@@ -4682,23 +4706,23 @@ mod tests {
             ),
             (
                 "http { server { listen 127.0.0.1:9; root $uri; } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { server { listen 127.0.0.1:9 ssl; ssl_certificate $host; ssl_certificate_key k; } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { server { listen 127.0.0.1:9; if ($hostname = x) { return 200 x; } } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; location / { if ($uri = /) { root /elsewhere; } } } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; location / { if ($uri = /) { proxy_pass http://127.0.0.1:9; } } } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { image_filter_buffer 8k; server { listen 127.0.0.1:9; root t; } }",
@@ -5068,15 +5092,15 @@ mod tests {
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; http2_push /app.js; } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; http2_push_preload on; } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; http2_max_concurrent_pushes 8; } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; http2_body_preread_size 16k; } }",
@@ -5156,7 +5180,7 @@ mod tests {
             ),
             (
                 "http { server { listen 127.0.0.1:9; root t; proxy_protocol on; } }",
-                "ещё не принимается",
+                "есть в nginx, у нас пока нет",
             ),
         ];
         for (text, needle) in cases {
@@ -5195,8 +5219,10 @@ mod tests {
         ];
         for text in cases {
             let err = text_config(text).unwrap_err();
+            let message = err.to_string();
             assert!(
-                err.to_string().contains("ещё не принимается"),
+                message.contains("есть в nginx, у нас пока нет")
+                    || message.contains("ещё не принимается"),
                 "{text} -> {err}"
             );
         }
@@ -8738,10 +8764,10 @@ mod tests {
             ("ssl_ecdh_curve auto:X25519;", "auto"),
             ("ssl_verify_client optional_no_ca;", "optional_no_ca"),
             ("ssl_verify_client maybe;", "ssl_verify_client"),
-            ("ssl_dhparam dh.pem;", "ssl_dhparam не поддерживается"),
-            ("ssl_verify_depth 1;", "ssl_verify_depth не поддерживается"),
-            ("ssl_session_ticket_key ticket.key;", "ssl_session_ticket_key не поддерживается"),
-            ("ssl_conf_command Options;", "ssl_conf_command не поддерживается"),
+            ("ssl_dhparam dh.pem;", "ssl_dhparam: есть в nginx, у нас пока нет"),
+            ("ssl_verify_depth 1;", "ssl_verify_depth: есть в nginx, у нас пока нет"),
+            ("ssl_session_ticket_key ticket.key;", "ssl_session_ticket_key: есть в nginx, у нас пока нет"),
+            ("ssl_conf_command Options;", "ssl_conf_command: есть в nginx, у нас пока нет"),
             ("ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256; ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384;", "повторяется"),
             ("ssl_session_cache builtin:10 shared:SSL:1m;", "ssl_session_cache"),
             ("ssl_session_cache shared:SSL;", "shared:name:size"),
@@ -10346,22 +10372,25 @@ mod tests {
             ("if (! $uri) { return 200; }", "условие"),
             ("if () { return 200; }", "пустое условие"),
             ("if $uri = /x { return 200; }", "скобках"),
-            ("if ($hostname) { return 200; }", "ещё не принимается"),
+            (
+                "if ($hostname) { return 200; }",
+                "есть в nginx, у нас пока нет",
+            ),
             (
                 "if ($uri) { add_header X-A 1; }",
-                "директива add_header ещё не принимается",
+                "директива add_header есть в nginx, у нас пока нет",
             ),
             (
                 "if ($uri) { root /elsewhere; }",
-                "директива root ещё не принимается",
+                "директива root есть в nginx, у нас пока нет",
             ),
             (
                 "if ($uri) { proxy_pass http://127.0.0.1:9; }",
-                "директива proxy_pass ещё не принимается",
+                "директива proxy_pass есть в nginx, у нас пока нет",
             ),
             (
                 "if ($uri) { if ($arg_a) { return 200; } }",
-                "директива if ещё не принимается",
+                "директива if есть в nginx, у нас пока нет",
             ),
         ];
         for (text, needle) in cases {
@@ -10794,7 +10823,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
                 assert!(
-                    error.contains("ещё не принимается"),
+                    error.contains("есть в nginx, у нас пока нет"),
                     "{family} {flags}: {error}"
                 );
             }
@@ -10869,7 +10898,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("ещё не принимается"), "{error}");
+        assert!(error.contains("есть в nginx, у нас пока нет"), "{error}");
     }
 
     #[test]
@@ -11257,7 +11286,10 @@ mod tests {
             let error = config_with_location(&format!("location /a {{ {pass} {directive} }}"))
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("ещё не принимается"), "{directive}: {error}");
+            assert!(
+                error.contains("есть в nginx, у нас пока нет"),
+                "{directive}: {error}"
+            );
         }
     }
 

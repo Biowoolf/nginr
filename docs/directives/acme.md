@@ -19,7 +19,7 @@
 | `ssl_verify` | только `on` | проверка сертификата сервера ACME; выключить нельзя |
 | `common_name_in_csr` | только `off` | иное значение не принимается |
 
-Не принимаются: `external_account_key`, `profile`, `preferred_chain`, `ssl_trusted_certificate` внутри issuer.
+Есть в nginx, у нас пока нет: `external_account_key`, `profile`, `preferred_chain`, `ssl_trusted_certificate` внутри issuer.
 
 ## Остальные директивы
 

@@ -138,7 +138,7 @@ fn memcached_ignore_headers_stays_unready() {
         "",
         "memcached_ignore_headers Set-Cookie;\nmemcached_pass 127.0.0.1:9;",
     ));
-    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+    assert!(rejected.contains("есть в nginx, у нас пока нет"), "{rejected}");
     assert!(rejected.contains("memcached_ignore_headers"), "{rejected}");
 }
 

@@ -64,4 +64,4 @@
 | `ssi_types` | MIME | типы SSI |
 | `ssi_value_length` | размер | потолок значения SSI |
 
-Другие `ssi_*` не принимаются. SSI исполняет `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. `add_before_body` и `add_after_body` с переменными не принимаются.
+Другие `ssi_*` есть в nginx, у нас пока нет. SSI исполняет `echo`, `set`, `if`/`elif`/`else`/`endif`, `config`, `block`/`endblock` и `include file`/`virtual`. `add_before_body` и `add_after_body` с переменными не принимаются.

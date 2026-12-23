@@ -349,19 +349,19 @@ pub(super) fn apply_grpc(
         }
         "grpc_ssl_verify_depth" => {
             return Err(placed.invalid(
-                "grpc_ssl_verify_depth не поддерживается: rustls не настраивает глубину проверки цепочки",
+                "grpc_ssl_verify_depth: есть в nginx, у нас пока нет: rustls не настраивает глубину проверки цепочки",
             ));
         }
         "grpc_ssl_password_file" => {
             return Err(placed.invalid(
-                "grpc_ssl_password_file не поддерживается: зашифрованные ключи rustls/ring не читает",
+                "grpc_ssl_password_file: есть в nginx, у нас пока нет: зашифрованные ключи rustls/ring не читает",
             ));
         }
         "grpc_allow_upstream"
         | "grpc_bind_dynamic"
         | "grpc_request_dynamic"
         | "grpc_ssl_key_log" => {
-            return Err(placed.invalid(format!("{name} ещё не принимается")));
+            return Err(placed.invalid(format!("{name} есть в nginx, у нас пока нет")));
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
@@ -393,7 +393,7 @@ pub(super) fn parse_grpc_next(
             "error" => draft.next_error = true,
             "timeout" => draft.next_timeout = true,
             "non_idempotent" => draft.next_non_idempotent = true,
-            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+            _ => return Err(placed.invalid(format!("{arg} есть в nginx, у нас пока нет"))),
         }
     }
     Ok(())
@@ -402,7 +402,7 @@ pub(super) fn parse_grpc_next(
 pub(super) fn parse_grpc_pass(args: &[String], placed: &Placed) -> Result<ParsedGrpc, ConfigError> {
     let raw = one_string(args, placed)?;
     if raw.contains('$') {
-        return Err(placed.invalid("переменные в grpc_pass ещё не принимается"));
+        return Err(placed.invalid("переменные в grpc_pass есть в nginx, у нас пока нет"));
     }
     let (tls, rest) = if let Some(rest) = raw.strip_prefix("grpcs://") {
         (true, rest)

@@ -2943,7 +2943,7 @@ fn http3_hq_rejected_and_stream_buffer_unknown() {
     .unwrap();
     let err = crate::config::load(&hq).unwrap_err().to_string();
     assert!(err.contains("http3_hq"), "{err}");
-    assert!(err.contains("ещё не принимается"), "{err}");
+    assert!(err.contains("есть в nginx, у нас пока нет"), "{err}");
 
     let unknown = dir.path().join("buf.conf");
     std::fs::write(
@@ -3957,7 +3957,25 @@ async fn reload_rejects_broken_config_and_keeps_old_door() {
     .unwrap();
     let err = server.reload_path(&path).await.unwrap_err();
     let message = err.to_string();
-    assert!(!message.is_empty(), "{message}");
+    assert!(message.contains("nginx.conf"), "{message}");
+    assert!(message.contains(':'), "{message}");
+
+    std::fs::write(
+        &path,
+        format!(
+            "events {{ worker_connections 16; }} http {{ server {{ listen 127.0.0.1:0; root {}; http3_hq on; }} }}",
+            slash(&root)
+        ),
+    )
+    .unwrap();
+    let err = server.reload_path(&path).await.unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("http3_hq"), "{message}");
+    assert!(
+        message.contains("есть в nginx, у нас пока нет"),
+        "{message}"
+    );
+    assert!(message.contains("nginx.conf"), "{message}");
 
     let response = raw(
         addr,

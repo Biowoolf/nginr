@@ -916,9 +916,8 @@ pub(super) fn apply_proxy(
             }
             let text = one_string(args, placed)?;
             if text.contains('$') {
-                return Err(
-                    placed.invalid("proxy_limit_rate: переменные в rate ещё не принимаются")
-                );
+                return Err(placed
+                    .invalid("proxy_limit_rate: переменные в rate есть в nginx, у нас пока нет"));
             }
             let rate = parse_size(&text)
                 .map_err(|_| placed.invalid(format!("proxy_limit_rate: не размер ({text})")))?;
@@ -1047,9 +1046,9 @@ pub(super) fn apply_proxy(
             }
             let text = one_string(args, placed)?;
             if text.contains('$') {
-                return Err(
-                    placed.invalid("proxy_cache_max_range_offset: переменные ещё не принимаются")
-                );
+                return Err(placed.invalid(
+                    "proxy_cache_max_range_offset: переменные есть в nginx, у нас пока нет",
+                ));
             }
             let offset = parse_size(&text).map_err(|_| {
                 placed.invalid(format!("proxy_cache_max_range_offset: не размер ({text})"))
@@ -1100,7 +1099,7 @@ pub(super) fn apply_proxy(
             draft.resolver_timeout_here = true;
         }
         "proxy_cache_purge" | "proxy_store" | "proxy_store_access" => {
-            return Err(placed.invalid(format!("{name} ещё не принимается")));
+            return Err(placed.invalid(format!("{name} есть в nginx, у нас пока нет")));
         }
         "proxy_ssl_server_name" => {
             ssl_once(draft, name, placed)?;
@@ -1160,7 +1159,7 @@ pub(super) fn apply_proxy(
         | "proxy_ssl_conf_command"
         | "proxy_ssl_certificate_cache"
         | "proxy_ssl_key_log" => {
-            return Err(placed.invalid(format!("{name} не поддерживается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
@@ -1572,7 +1571,7 @@ pub(super) fn parse_app_cache_methods(
                     list.push(arg.clone());
                 }
             }
-            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+            _ => return Err(placed.invalid(format!("{arg} есть в nginx, у нас пока нет"))),
         }
     }
     Ok(())
@@ -1598,7 +1597,7 @@ pub(super) fn parse_cache_methods(
                     list.push(arg.clone());
                 }
             }
-            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+            _ => return Err(placed.invalid(format!("{arg} есть в nginx, у нас пока нет"))),
         }
     }
     Ok(())
@@ -1663,7 +1662,7 @@ pub(super) fn parse_app_cache_stale(
             "off" => off = true,
             "error" | "timeout" | "invalid_header" | "updating" | "http_500" | "http_502"
             | "http_503" | "http_504" | "http_403" | "http_404" | "http_429" => {}
-            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+            _ => return Err(placed.invalid(format!("{arg} есть в nginx, у нас пока нет"))),
         }
     }
     if off || draft.cache_stale_off_local {
@@ -1731,7 +1730,7 @@ pub(super) fn parse_cache_stale(
             "off" => off = true,
             "error" | "timeout" | "invalid_header" | "updating" | "http_500" | "http_502"
             | "http_503" | "http_504" | "http_403" | "http_404" | "http_429" => {}
-            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+            _ => return Err(placed.invalid(format!("{arg} есть в nginx, у нас пока нет"))),
         }
     }
     if off || draft.stale_off_here {
@@ -1783,7 +1782,7 @@ pub(super) fn parse_mirror(
         return Ok(());
     }
     if value.contains('$') {
-        return Err(placed.invalid("mirror ещё не принимается"));
+        return Err(placed.invalid("mirror есть в nginx, у нас пока нет"));
     }
     let path = value.split('?').next().unwrap_or("");
     if !path.starts_with('/')
@@ -1949,7 +1948,7 @@ pub(super) fn parse_cache_path(
                 return Err(placed.invalid("levels повторяется"));
             }
             levels = parse_levels(rest)
-                .map_err(|_| placed.invalid(format!("{arg} ещё не принимается")))?;
+                .map_err(|_| placed.invalid(format!("{arg} есть в nginx, у нас пока нет")))?;
         } else if let Some(rest) = arg.strip_prefix("use_temp_path=") {
             if temp_seen {
                 return Err(placed.invalid("use_temp_path повторяется"));
@@ -1963,7 +1962,7 @@ pub(super) fn parse_cache_path(
                 return Err(placed.invalid("use_temp_path: on или off"));
             }
         } else {
-            return Err(placed.invalid(format!("{arg} ещё не принимается")));
+            return Err(placed.invalid(format!("{arg} есть в nginx, у нас пока нет")));
         }
     }
     let name = zone_name_text.ok_or_else(|| placed.invalid(format!("{directive}: keys_zone")))?;
@@ -2191,9 +2190,9 @@ pub(super) fn header_val(
                 return Ok(HeaderVal::Http(rest.replace('_', "-")));
             }
             if other.contains('$') {
-                return Err(
-                    placed.invalid(format!("{directive}: эта переменная ещё не принимается"))
-                );
+                return Err(placed.invalid(format!(
+                    "{directive}: эта переменная есть в nginx, у нас пока нет"
+                )));
             }
             Ok(HeaderVal::Literal(other.to_string()))
         }
@@ -2681,7 +2680,7 @@ pub(super) fn parse_hash(args: &[String], placed: &Placed) -> Result<Balance, Co
             }
             HashKey::Arg(name.to_string())
         }
-        Some(_) => return Err(placed.invalid("hash: эта переменная ещё не принимается")),
+        Some(_) => return Err(placed.invalid("hash: эта переменная есть в nginx, у нас пока нет")),
         None => return Err(placed.invalid("hash: ключ")),
     };
     let consistent = match args.get(1).map(String::as_str) {
@@ -2726,7 +2725,7 @@ pub(super) fn parse_sticky(args: &[String], placed: &Placed) -> Result<Sticky, C
         return Err(placed.invalid("sticky"));
     };
     if kind == "learn" {
-        return Err(placed.invalid("sticky learn ещё не принимаются"));
+        return Err(placed.invalid("sticky learn: есть в nginx, у нас пока нет"));
     }
     if kind == "route" {
         return parse_sticky_route(args, placed);
@@ -2830,7 +2829,7 @@ pub(super) fn parse_sticky_route(args: &[String], placed: &Placed) -> Result<Sti
             }
         }
         other if other.starts_with('$') => {
-            return Err(placed.invalid("sticky route: эта переменная ещё не принимается"));
+            return Err(placed.invalid("sticky route: эта переменная есть в nginx, у нас пока нет"));
         }
         _ => return Err(placed.invalid("sticky route")),
     };
@@ -2951,7 +2950,7 @@ pub(super) fn parse_proxy_pass(
 ) -> Result<ParsedPass, ConfigError> {
     let raw = one_string(args, placed)?;
     if raw.contains('$') {
-        return Err(placed.invalid("переменные в proxy_pass ещё не принимаются"));
+        return Err(placed.invalid("переменные в proxy_pass есть в nginx, у нас пока нет"));
     }
     let (tls, rest) = if let Some(rest) = raw.strip_prefix("https://") {
         (true, rest)
@@ -3154,7 +3153,9 @@ pub(super) fn parse_resolver(
                     };
                 }
                 "status_zone" => {
-                    return Err(placed.invalid("resolver: status_zone не поддерживается"));
+                    return Err(
+                        placed.invalid("resolver: status_zone: есть в nginx, у нас пока нет")
+                    );
                 }
                 _ => {
                     return Err(placed.invalid(format!("resolver: неизвестный параметр ({key})")));

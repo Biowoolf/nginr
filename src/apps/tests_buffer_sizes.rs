@@ -171,7 +171,7 @@ fn app_buffer_sizes_are_family_isolated_and_stock_names_load() {
             &format!("location /a {{ fastcgi_pass 127.0.0.1:9; {name} }}"),
         ));
         assert!(
-            unknown.contains("неизвестная директива") || unknown.contains("ещё не принимается"),
+            unknown.contains("неизвестная директива") || unknown.contains("есть в nginx, у нас пока нет"),
             "{name}: {unknown}"
         );
     }
@@ -182,7 +182,7 @@ fn app_buffer_sizes_are_family_isolated_and_stock_names_load() {
         "location /a { memcached_pass 127.0.0.1:9; memcached_buffer_size 4k; }",
     ));
     assert!(
-        memcached.contains("ещё не принимается") || memcached.contains("неизвестная"),
+        memcached.contains("есть в nginx, у нас пока нет") || memcached.contains("неизвестная"),
         "{memcached}"
     );
 }

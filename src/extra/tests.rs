@@ -2085,7 +2085,7 @@ fn not_yet_accepted_directive_fails_load() {
         "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { root /tmp; mp4_limit_rate 1; } } }\n",
     );
     assert!(mp4.contains("mp4_limit_rate"), "{mp4}");
-    assert!(mp4.contains("ещё не принимается"), "{mp4}");
+    assert!(mp4.contains("есть в nginx, у нас пока нет"), "{mp4}");
 }
 
 #[test]
@@ -2333,7 +2333,7 @@ fn mp4_rate_and_buffer_directives_are_still_unknown_or_unready() {
         "events { worker_connections 8; } http { server { listen 127.0.0.1:9; location / { mp4_limit_rate on; } } }\n",
     );
     assert!(rate.contains("mp4_limit_rate"), "{rate}");
-    assert!(rate.contains("ещё не принимается"), "{rate}");
+    assert!(rate.contains("есть в nginx, у нас пока нет"), "{rate}");
     let unknown = load_err(
         "events { worker_connections 8; } http { mp4_buffer_size 512k; server { listen 127.0.0.1:9; root /tmp; } }\n",
     );

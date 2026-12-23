@@ -65,4 +65,4 @@
 | `proxy_ssl_ciphers` | список TLS1.2 | набор шифров |
 | `proxy_ssl_alpn` | протоколы | ALPN к апстриму |
 
-Не принимаются в `stream`: `resolver`, `resolver_timeout`, `geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`, `proxy_bind_dynamic`, `proxy_session_drop`, `proxy_ssl_verify_depth`, `proxy_ssl_password_file`, `proxy_ssl_conf_command`, `proxy_ssl_certificate_cache`, `proxy_ssl_key_log`. `proxy_ssl` с `proxy_pass unix:` не принимается.
+Есть в nginx, у нас пока нет в `stream`: `resolver`, `resolver_timeout`, `geoip_org`, `geoip_proxy`, `geoip_proxy_recursive`, `proxy_bind_dynamic`, `proxy_session_drop`, `proxy_ssl_verify_depth`, `proxy_ssl_password_file`, `proxy_ssl_conf_command`, `proxy_ssl_certificate_cache`, `proxy_ssl_key_log`. `proxy_ssl` с `proxy_pass unix:` не принимается.

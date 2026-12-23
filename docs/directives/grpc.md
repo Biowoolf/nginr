@@ -29,6 +29,6 @@
 | `grpc_ssl_crl` | путь | список отзыва |
 | `grpc_ssl_session_reuse` | `on` \| `off` | повтор TLS-сессии |
 
-Не принимаются: `grpc_ssl_verify_depth`, `grpc_ssl_password_file`, `grpc_allow_upstream`, `grpc_bind_dynamic`, `grpc_request_dynamic`, `grpc_ssl_key_log`.
+Есть в nginx, у нас пока нет: `grpc_ssl_verify_depth`, `grpc_ssl_password_file`, `grpc_allow_upstream`, `grpc_bind_dynamic`, `grpc_request_dynamic`, `grpc_ssl_key_log`.
 
 `grpc_ssl_ciphers` принимает одно двоеточийное значение из точных TLS1.2-имён. Выражения OpenSSL (`HIGH`, `DEFAULT`, `!`) не принимаются. Имена DHE пропускаются с предупреждением.

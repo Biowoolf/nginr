@@ -102,7 +102,7 @@ fn memcached_request_buffering_stays_unready() {
         "",
         "memcached_request_buffering on;\nmemcached_pass 127.0.0.1:9;",
     ));
-    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+    assert!(rejected.contains("есть в nginx, у нас пока нет"), "{rejected}");
     assert!(rejected.contains("memcached_request_buffering"), "{rejected}");
 }
 

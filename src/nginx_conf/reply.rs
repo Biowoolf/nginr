@@ -291,7 +291,7 @@ pub(super) fn apply_body(
         }
         "ssi" => draft.ssi = Some(on_off(args, placed, name)?),
         name if name.starts_with("ssi_") => {
-            return Err(placed.invalid(format!("{name} ещё не принимается")));
+            return Err(placed.invalid(format!("{name} есть в nginx, у нас пока нет")));
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
@@ -463,7 +463,7 @@ pub(super) fn set_body_uri(
 
 pub(super) fn local_body_uri(name: &str, raw: &str, placed: &Placed) -> Result<(), ConfigError> {
     if raw.contains('$') {
-        return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
     }
     if !raw.starts_with('/') || raw.contains("://") {
         return Err(placed.invalid(format!("{name}: локальный URI")));
@@ -1095,7 +1095,7 @@ pub(super) fn apply_reply(
             draft.gzip_proxied = Some(match value.as_str() {
                 "off" => false,
                 "any" => true,
-                _ => return Err(placed.invalid("gzip_proxied: ещё не принимается")),
+                _ => return Err(placed.invalid("gzip_proxied: есть в nginx, у нас пока нет")),
             });
         }
         "gzip_disable" => {
@@ -1461,7 +1461,7 @@ pub(super) fn parse_add_field(
     let name = &args[0];
     let value = &args[1];
     if name.contains('$') {
-        return Err(placed.invalid(format!("{kind}: ещё не принимается")));
+        return Err(placed.invalid(format!("{kind}: есть в nginx, у нас пока нет")));
     }
     if name.bytes().any(bad_header_byte) || value.bytes().any(bad_header_byte) {
         return Err(placed.invalid(format!("{kind}: перевод строки")));

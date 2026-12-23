@@ -124,17 +124,19 @@ pub(super) fn apply_http2(
         }
         "http2_push" => {
             if one_string(args, placed)? != "off" {
-                return Err(placed.invalid("http2_push: ещё не принимается"));
+                return Err(placed.invalid("http2_push: есть в nginx, у нас пока нет"));
             }
         }
         "http2_push_preload" => {
             if on_off(args, placed, name)? {
-                return Err(placed.invalid("http2_push_preload: ещё не принимается"));
+                return Err(placed.invalid("http2_push_preload: есть в nginx, у нас пока нет"));
             }
         }
         "http2_max_concurrent_pushes" => {
             if one_u32(args, placed)? != 0 {
-                return Err(placed.invalid("http2_max_concurrent_pushes: ещё не принимается"));
+                return Err(
+                    placed.invalid("http2_max_concurrent_pushes: есть в nginx, у нас пока нет")
+                );
             }
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
@@ -203,7 +205,7 @@ pub(super) fn apply_http3(
                 Some(check_duration(name, value).map_err(|err| placed.wrap(err))?);
         }
         "http3_hq" | "quic_retry" | "quic_host_key" | "quic_active_connection_id_limit" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }

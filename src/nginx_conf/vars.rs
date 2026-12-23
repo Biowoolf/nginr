@@ -91,7 +91,7 @@ pub(super) fn claim_var(
 
 pub(super) fn reject_var_path(value: &str, placed: &Placed, name: &str) -> Result<(), ConfigError> {
     if value.contains('$') {
-        Err(placed.invalid(format!("{name}: ещё не принимается")))
+        Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")))
     } else {
         Ok(())
     }
@@ -118,7 +118,7 @@ pub(super) fn parse_script_dir(
             Ok(Op::Break)
         }
         "return" => Ok(Op::Return(parse_return(args, placed, known)?)),
-        _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
+        _ => Err(placed.invalid(format!("{name} есть в nginx, у нас пока нет"))),
     }
 }
 
@@ -250,7 +250,7 @@ pub(super) fn parse_if(
                     Stmt::Dir { name, .. } | Stmt::Block { name, .. } => name.as_str(),
                 };
                 return Err(placed.invalid(format!(
-                    "if: директива {name} ещё не принимается (разрешены set, rewrite, return, break)"
+                    "if: директива {name} есть в nginx, у нас пока нет (разрешены set, rewrite, return, break)"
                 )));
             }
         }
@@ -305,7 +305,7 @@ pub(super) fn cond_variable(
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         || !vars::var_known(name, known)
     {
-        return Err(placed.invalid("if: эта переменная ещё не принимается"));
+        return Err(placed.invalid("if: эта переменная есть в nginx, у нас пока нет"));
     }
     Ok(name.to_string())
 }
@@ -656,13 +656,13 @@ pub(super) fn parse_geo(
             continue;
         }
         if name == "proxy_recursive" {
-            return Err(placed.invalid("geo: proxy_recursive ещё не принимается"));
+            return Err(placed.invalid("geo: proxy_recursive есть в nginx, у нас пока нет"));
         }
         if name == "proxy" {
-            return Err(placed.invalid("geo: proxy ещё не принимается"));
+            return Err(placed.invalid("geo: proxy есть в nginx, у нас пока нет"));
         }
         if name == "delete" {
-            return Err(placed.invalid("geo: delete ещё не принимается"));
+            return Err(placed.invalid("geo: delete есть в nginx, у нас пока нет"));
         }
         if name == "include" {
             // Парсер раскрывает include до вызова parse_geo; ветка остаётся
@@ -817,7 +817,7 @@ pub(super) fn parse_split(
     for stmt in body {
         let placed = place_of(stmt);
         let Stmt::Dir { name, args, .. } = stmt else {
-            return Err(placed.invalid("split_clients ещё не принимается"));
+            return Err(placed.invalid("split_clients есть в nginx, у нас пока нет"));
         };
         if starred {
             return Err(placed.invalid("split_clients: *"));
@@ -870,10 +870,10 @@ pub(super) fn source_var(
     scope: VarScope,
 ) -> Result<String, ConfigError> {
     let Some(name) = raw.strip_prefix('$') else {
-        return Err(placed.invalid("источник: ещё не принимается"));
+        return Err(placed.invalid("источник: есть в nginx, у нас пока нет"));
     };
     if !scope.known(name, known) || name.is_empty() {
-        return Err(placed.invalid(format!("${name}: ещё не принимается")));
+        return Err(placed.invalid(format!("${name}: есть в nginx, у нас пока нет")));
     }
     Ok(name.to_string())
 }

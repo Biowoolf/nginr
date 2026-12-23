@@ -346,7 +346,7 @@ pub(super) fn apply_extra(
     }
     if !at_http && http_only_extra(name) {
         if extra_unready(name) {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         return Err(placed.invalid(format!("директива {name} не в этом блоке")));
     }
@@ -517,7 +517,7 @@ pub(super) fn apply_extra(
             draft.userid_service = Some(value);
         }
         "userid_flags" | "userid_mark" | "userid_p3p" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         "dav_methods" => draft.dav = Some(parse_dav_methods(args, placed)?),
         "dav_access" => {
@@ -545,7 +545,7 @@ pub(super) fn apply_extra(
         }
         "mp4_start_key_frame" => draft.mp4_key_frame = Some(on_off(args, placed, name)?),
         "mp4_limit_rate" | "mp4_limit_rate_after" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         "image_filter" => draft.image = Some(parse_image_filter(args, placed)?),
         "image_filter_jpeg_quality" => {
@@ -1619,7 +1619,7 @@ pub(super) fn parse_userid_mode(
         "on" => Ok(UseridMode::On),
         "off" => Ok(UseridMode::Off),
         "log" => Ok(UseridMode::Log),
-        "v1" => Err(placed.invalid("userid: ещё не принимается")),
+        "v1" => Err(placed.invalid("userid: есть в nginx, у нас пока нет")),
         _ => Err(placed.invalid("userid: on, off или log")),
     }
 }

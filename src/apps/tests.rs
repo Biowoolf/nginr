@@ -2546,7 +2546,10 @@ fn rejected_directive_names_itself_and_buffer_stays_unknown() {
     let base = "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { ";
     let tail = " } } }";
     let rejected = load_err(&format!("{base}scgi_cache_purge on;{tail}"));
-    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+    assert!(
+        rejected.contains("есть в nginx, у нас пока нет"),
+        "{rejected}"
+    );
     assert!(rejected.contains("scgi_cache_purge"), "{rejected}");
     let accepted_size = load_err(&format!(
         "{base}fastcgi_pass 127.0.0.1:9; fastcgi_buffer_size 4k;{tail}"
@@ -2562,16 +2565,17 @@ fn rejected_directive_names_itself_and_buffer_stays_unknown() {
     assert!(uwsgi_sock.is_empty(), "{uwsgi_sock}");
     let memcached_sock = load_err(&format!("{base}memcached_socket_sndbuf 4k;{tail}"));
     assert!(
-        memcached_sock.contains("ещё не принимается") || memcached_sock.contains("неизвестная"),
+        memcached_sock.contains("есть в nginx, у нас пока нет")
+            || memcached_sock.contains("неизвестная"),
         "{memcached_sock}"
     );
     let variable = load_err(&format!("{base}fastcgi_pass $host;{tail}"));
     assert!(
-        variable.contains("переменные в fastcgi_pass ещё не принимается"),
+        variable.contains("переменные в fastcgi_pass есть в nginx, у нас пока нет"),
         "{variable}"
     );
     let unix = load_err(&format!("{base}memcached_pass unix:/tmp/app.sock;{tail}"));
-    assert!(unix.contains("ещё не принимается"), "{unix}");
+    assert!(unix.contains("есть в nginx, у нас пока нет"), "{unix}");
     let both = load_err(&format!(
         "{base}proxy_pass http://127.0.0.1:9; uwsgi_pass 127.0.0.1:9;{tail}"
     ));
@@ -2583,7 +2587,7 @@ fn rejected_directive_names_itself_and_buffer_stays_unknown() {
     let timeout = load_err(&format!("{base}memcached_read_timeout 0;{tail}"));
     assert!(timeout.contains("memcached_read_timeout"), "{timeout}");
     let next = load_err(&format!("{base}fastcgi_next_upstream http_500;{tail}"));
-    assert!(next.contains("ещё не принимается"), "{next}");
+    assert!(next.contains("есть в nginx, у нас пока нет"), "{next}");
     assert!(next.contains("http_500"), "{next}");
 }
 
@@ -3665,7 +3669,7 @@ fn fastcgi_pass_unix_socket_is_parsed_and_validated_cross_platform() {
         assert!(err.contains("unix:/путь"), "{directive}: {err}");
     }
     let err = load_err(&conf("", "memcached_pass unix:/tmp/app.sock;"));
-    assert!(err.contains("ещё не принимается"), "{err}");
+    assert!(err.contains("есть в nginx, у нас пока нет"), "{err}");
 }
 
 #[test]
@@ -6754,7 +6758,7 @@ fn scgi_uwsgi_cache_purge_and_memcached_still_unready() {
         };
         let rejected = load_err(&conf("", &format!("{directive}\n{pass}")));
         assert!(
-            rejected.contains("ещё не принимается"),
+            rejected.contains("есть в nginx, у нас пока нет"),
             "{directive}: {rejected}"
         );
     }
@@ -7445,7 +7449,10 @@ fn fastcgi_cache_use_stale_unknown_term_fails() {
     let rejected = load_err(
         "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_use_stale bogus; fastcgi_pass 127.0.0.1:9; } } }",
     );
-    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+    assert!(
+        rejected.contains("есть в nginx, у нас пока нет"),
+        "{rejected}"
+    );
 }
 
 #[test]
@@ -7482,7 +7489,10 @@ fn app_cache_use_stale_unknown_term_fails(family: &str, pass: &str) {
     let rejected = load_err(&format!(
         "events {{ worker_connections 8; }} http {{ server {{ listen 127.0.0.1:0; location / {{ {family}_cache_use_stale bogus; {pass} 127.0.0.1:9; }} }} }}"
     ));
-    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+    assert!(
+        rejected.contains("есть в nginx, у нас пока нет"),
+        "{rejected}"
+    );
 }
 
 fn app_cache_use_stale_without_args_fails(family: &str, pass: &str) {
@@ -7636,7 +7646,10 @@ fn fastcgi_cache_purge_still_unready() {
     let rejected = load_err(
         "events { worker_connections 8; } http { server { listen 127.0.0.1:0; location / { fastcgi_cache_purge on; fastcgi_pass 127.0.0.1:9; } } }",
     );
-    assert!(rejected.contains("ещё не принимается"), "{rejected}");
+    assert!(
+        rejected.contains("есть в nginx, у нас пока нет"),
+        "{rejected}"
+    );
 }
 
 async fn cache_door_then_502() -> Door {
@@ -8658,7 +8671,7 @@ fn scgi_uwsgi_cache_purge_still_unready() {
         };
         let rejected = load_err(&conf("", &format!("{directive}\n{pass}")));
         assert!(
-            rejected.contains("ещё не принимается"),
+            rejected.contains("есть в nginx, у нас пока нет"),
             "{directive}: {rejected}"
         );
     }

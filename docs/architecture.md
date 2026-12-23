@@ -59,7 +59,9 @@ flowchart TD
 flowchart TD
   text["текст конфигурации и include"] --> name{"имя известно"}
   name -->|нет| unknown["неизвестная директива, выход 1"]
-  name -->|да| block{"блок подходит"}
+  name -->|да| impl{"директива nginx есть у nginr"}
+  impl -->|нет| missing["есть в nginx, у нас пока нет, выход 1"]
+  impl -->|да| block{"блок подходит"}
   block -->|нет| misplaced["директива не в этом блоке"]
   block -->|да| draft["черновик http, server, location"]
   draft --> ready{"значение допустимо"}

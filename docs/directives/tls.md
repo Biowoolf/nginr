@@ -30,7 +30,7 @@
 - `ECDHE-RSA-AES256-GCM-SHA384`
 - `ECDHE-RSA-CHACHA20-POLY1305`
 
-Имена DHE пропускаются с предупреждением. `ssl_verify_client optional_no_ca` не принимается.
+Имена DHE пропускаются с предупреждением. `ssl_verify_client optional_no_ca` есть в nginx, у нас пока нет.
 
 ## Сессии
 
@@ -56,7 +56,7 @@
 
 Провал stapling оставляет staple пустым и не мешает HTTPS. Провал клиентского OCSP закрывает рукопожатие.
 
-## Не принимаются
+## Есть в nginx, у нас пока нет
 
 | Директива | Почему |
 |---|---|
@@ -65,4 +65,4 @@
 | `ssl_session_ticket_key` | внешний ключ билета недоступен |
 | `ssl_password_file` | зашифрованный ключ не читается |
 | `ssl_conf_command` | команды OpenSSL не применяются |
-| `ssl_certificate_compression` | в `mail` не поддерживается |
+| `ssl_certificate_compression` | в `mail` нет |

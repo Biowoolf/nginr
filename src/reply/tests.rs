@@ -465,7 +465,7 @@ fn unsupported_charsets_and_other_body_directives_do_not_start() {
         ("charset_map koi8-r utf-8;", "charset_map"),
         ("sub_filter a $nope;", "$nope"),
         ("add_before_body http://127.0.0.1/a;", "локальный URI"),
-        ("add_before_body $uri;", "ещё не принимается"),
+        ("add_before_body $uri;", "есть в nginx, у нас пока нет"),
     ];
     for (directive, needle) in cases {
         let err = load_location(dir.path(), directive)
@@ -473,7 +473,8 @@ fn unsupported_charsets_and_other_body_directives_do_not_start() {
             .to_string();
         assert!(err.contains(needle), "{directive} -> {err}");
         assert!(
-            err.contains("ещё не принимается")
+            err.contains("есть в nginx, у нас пока нет")
+                || err.contains("ещё не принимается")
                 || err.contains("локальный URI")
                 || err.contains("не поддерживается")
                 || err.contains("нужен блок"),

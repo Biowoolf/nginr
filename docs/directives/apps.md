@@ -99,4 +99,4 @@
 | `memcached_bind` | адрес или `off` | локальный адрес; `transparent` не принимается |
 | `memcached_socket_keepalive` | `on` \| `off` | `SO_KEEPALIVE` |
 
-`memcached_buffering` не принимается.
+`memcached_buffering` есть в nginx, у нас пока нет. `*_cache_purge` есть в nginx, у нас пока нет.

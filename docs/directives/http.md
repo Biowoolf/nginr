@@ -37,9 +37,9 @@
 | `http2_chunk_size` | `http`, `server` | размер | размер кадра DATA, до 1 МиБ |
 | `http2_idle_timeout` | `http`, `server` | время | простой соединения |
 | `http2_recv_timeout` | `http`, `server` | время | срок чтения кадра |
-| `http2_push` | `http`, `server` | только `off` | server push не принимается |
-| `http2_push_preload` | `http`, `server` | только `off` | preload push не принимается |
-| `http2_max_concurrent_pushes` | `http`, `server` | только `0` | push не принимается |
+| `http2_push` | `http`, `server` | только `off` | server push есть в nginx, у нас пока нет |
+| `http2_push_preload` | `http`, `server` | только `off` | preload push есть в nginx, у нас пока нет |
+| `http2_max_concurrent_pushes` | `http`, `server` | только `0` | push есть в nginx, у нас пока нет |
 
 ## HTTP/3
 
@@ -50,9 +50,9 @@ HTTP/3 включается вместе: `listen ... quic`, `ssl` и `http3 on`
 | `http3` | `http`, `server` | `on` \| `off` | HTTP/3 на QUIC-listen |
 | `http3_max_concurrent_streams` | `http`, `server` | `1..65535` | потолок потоков; по умолчанию 128 |
 | `quic_handshake_timeout` | `http`, `server` | время | срок рукопожатия; по умолчанию 10 с |
-| `http3_hq` | — | — | не принимается |
-| `quic_retry` | — | — | не принимается |
-| `quic_host_key` | — | — | не принимается |
-| `quic_active_connection_id_limit` | — | — | не принимается |
+| `http3_hq` | — | — | есть в nginx, у нас пока нет |
+| `quic_retry` | — | — | есть в nginx, у нас пока нет |
+| `quic_host_key` | — | — | есть в nginx, у нас пока нет |
+| `quic_active_connection_id_limit` | — | — | есть в nginx, у нас пока нет |
 
 По HTTP/3 отдаются файл, `proxy_pass`, `grpc_pass` и pass приложений. `CONNECT` на `location` с `proxy_pass` открывает туннель.

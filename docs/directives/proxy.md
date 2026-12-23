@@ -42,7 +42,7 @@
 | `service=имя` | SRV вместе с `resolve` |
 | `route=значение` | маршрут для `sticky route` |
 
-В группе один способ выбора. `sticky cookie имя [expires=время] [domain=...] [path=...] [httponly] [secure] [samesite=strict\|lax\|none]` ставит `Set-Cookie`. `expires` от 1 с до 366 дней. `sticky route` выбирает сервер с тем же `route=`. `sticky learn` не принимается.
+В группе один способ выбора. `sticky cookie имя [expires=время] [domain=...] [path=...] [httponly] [secure] [samesite=strict\|lax\|none]` ставит `Set-Cookie`. `expires` от 1 с до 366 дней. `sticky route` выбирает сервер с тем же `route=`. `sticky learn` есть в nginx, у нас пока нет.
 
 ## Запрос к апстриму
 
@@ -118,7 +118,7 @@
 | `proxy_cache_convert_head` | то же | `on` \| `off` | преобразовать HEAD |
 | `proxy_cache_max_range_offset` | то же | число | предел смещения диапазона |
 
-`proxy_cache_purge`, `proxy_store` и `proxy_store_access` не принимаются.
+`proxy_cache_purge`, `proxy_store` и `proxy_store_access` есть в nginx, у нас пока нет.
 
 Параметры `proxy_cache_path`: `levels=` (до трёх уровней `1` или `2`), `keys_zone=имя:размер`, `inactive=` (по умолчанию 600 с), `max_size=`, `min_free=`, `use_temp_path=on|off`, `loader_files=`, `loader_sleep=`, `loader_threshold=`, `manager_files=`, `manager_sleep=`, `manager_threshold=`. Та же зона обслуживает кэш FastCGI, SCGI и uWSGI.
 
@@ -143,7 +143,7 @@
 | `proxy_ssl_certificate_key` | путь | ключ клиентского сертификата |
 | `proxy_ssl_session_reuse` | `on` \| `off` | повтор TLS-сессии |
 
-`proxy_ssl_verify off` пишет предупреждение. `proxy_ssl_verify_depth`, `proxy_ssl_ciphers`, `proxy_ssl_crl`, `proxy_ssl_password_file`, `proxy_ssl_conf_command`, `proxy_ssl_certificate_cache` и `proxy_ssl_key_log` в HTTP не принимаются.
+`proxy_ssl_verify off` пишет предупреждение. `proxy_ssl_verify_depth`, `proxy_ssl_ciphers`, `proxy_ssl_crl`, `proxy_ssl_password_file`, `proxy_ssl_conf_command`, `proxy_ssl_certificate_cache` и `proxy_ssl_key_log` в HTTP есть в nginx, у нас пока нет.
 
 ## DNS
 
@@ -152,4 +152,4 @@
 | `resolver` | `http`, `server`, `location`, HTTP `upstream`, `mail` | адреса, `valid=`, `ipv6=on\|off` или `off` | DNS во время работы |
 | `resolver_timeout` | те же | время | срок запроса; по умолчанию 30 с |
 
-`resolver ... status_zone=` не принимается. В `stream` `resolver` не принимается.
+`resolver ... status_zone=` есть в nginx, у нас пока нет. В `stream` `resolver` есть в nginx, у нас пока нет.

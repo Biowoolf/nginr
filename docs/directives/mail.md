@@ -38,7 +38,7 @@
 
 ## TLS
 
-Серверный набор — как в [tls.md](tls.md), без stapling и OCSP. `ssl_certificate_compression` не принимается.
+Серверный набор — как в [tls.md](tls.md), без stapling и OCSP. `ssl_certificate_compression` есть в nginx, у нас пока нет.
 
 К ящику:
 

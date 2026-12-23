@@ -128,7 +128,7 @@ fn app_socket_opts_are_family_isolated_and_memcached_stays_unready() {
             &format!("location /a {{ memcached_pass 127.0.0.1:9; {name} }}"),
         ));
         assert!(
-            unready.contains("ещё не принимается") || unready.contains("неизвестная"),
+            unready.contains("есть в nginx, у нас пока нет") || unready.contains("неизвестная"),
             "{name}: {unready}"
         );
     }

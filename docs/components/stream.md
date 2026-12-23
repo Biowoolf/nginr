@@ -28,7 +28,7 @@ TCP склеивается в обе стороны. На принятом TCP �
 
 `access_log` в `stream` требует явный формат, если журнал не `off`. Встроенного `combined` у потока нет.
 
-`geoip_country` и `geoip_city` читают локальный MMDB. `geoip_org` в `stream` не принимается.
+`geoip_country` и `geoip_city` читают локальный MMDB. `geoip_org` в `stream` есть в nginx, у нас пока нет.
 
 `listen unix:` и `proxy_pass unix:` на Unix открывают сокет. На Windows конфигурация принимается, обращение во время работы даёт ошибку соединения.
 

@@ -1571,7 +1571,7 @@ fn parses_defaults_and_rejects_the_rest() {
         2
     );
     let rejected = [
-        ("grpc_pass grpc://$host;", "ещё не принимается"),
+        ("grpc_pass grpc://$host;", "есть в nginx, у нас пока нет"),
         (
             "grpc_pass grpc://127.0.0.1:1; proxy_pass http://127.0.0.1:1;",
             "вместе",
@@ -1586,7 +1586,7 @@ fn parses_defaults_and_rejects_the_rest() {
         ),
         (
             "grpc_next_upstream http_500; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "есть в nginx, у нас пока нет",
         ),
         (
             "grpc_ssl_protocols TLSv1; grpc_pass grpcs://127.0.0.1:1;",
@@ -1614,19 +1614,19 @@ fn parses_defaults_and_rejects_the_rest() {
         ),
         (
             "grpc_allow_upstream 127.0.0.1; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "есть в nginx, у нас пока нет",
         ),
         (
             "grpc_bind_dynamic on; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "есть в nginx, у нас пока нет",
         ),
         (
             "grpc_request_dynamic on; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "есть в nginx, у нас пока нет",
         ),
         (
             "grpc_ssl_key_log a; grpc_pass grpc://127.0.0.1:1;",
-            "ещё не принимается",
+            "есть в nginx, у нас пока нет",
         ),
         (
             "grpc_pass grpcs://127.0.0.1:1;",

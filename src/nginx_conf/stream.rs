@@ -238,7 +238,7 @@ pub(super) fn apply_stream(
     known: &HashSet<String>,
 ) -> Result<(), ConfigError> {
     if stream_unready(name) {
-        return Err(placed.invalid(format!("{name}: ещё не принимается")));
+        return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
     }
     if is_ssl_directive(name) {
         return apply_ssl(name, args, placed, base, &mut draft.ssl);
@@ -546,7 +546,7 @@ pub(super) fn apply_stream_proxy_tls(
         | "proxy_ssl_conf_command"
         | "proxy_ssl_certificate_cache"
         | "proxy_ssl_key_log" => {
-            return Err(placed.invalid(format!("{name} не поддерживается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
@@ -623,7 +623,7 @@ pub(super) fn unready_stmt(stmt: &Stmt) -> Option<ConfigError> {
         Stmt::Dir { name, .. } | Stmt::Block { name, .. } => name.as_str(),
     };
     if stream_unready(name) {
-        Some(place_of(stmt).invalid(format!("{name}: ещё не принимается")))
+        Some(place_of(stmt).invalid(format!("{name}: есть в nginx, у нас пока нет")))
     } else {
         None
     }
@@ -1000,7 +1000,7 @@ pub(super) fn parse_stream_listen(
         }
     }
     if udp && proxy_protocol {
-        return Err(placed.invalid("proxy_protocol: ещё не принимается"));
+        return Err(placed.invalid("proxy_protocol: есть в nginx, у нас пока нет"));
     }
     if udp && ssl {
         return Err(placed.invalid("listen: ssl несовместим с udp"));

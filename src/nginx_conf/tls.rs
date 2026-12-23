@@ -351,20 +351,21 @@ pub(super) fn apply_ssl(
     match name {
         "ssl_session_ticket_key" => {
             return Err(placed.invalid(
-                "ssl_session_ticket_key не поддерживается: ring Ticketer не принимает внешний ключ, общий ключ между процессами/перезапусками недостижим",
+                "ssl_session_ticket_key: есть в nginx, у нас пока нет: ring Ticketer не принимает внешний ключ, общий ключ между процессами/перезапусками недостижим",
             ));
         }
         "ssl_dhparam" => {
-            return Err(placed
-                .invalid("ssl_dhparam не поддерживается: DHE/DH-параметров нет в ring provider"));
+            return Err(placed.invalid(
+                "ssl_dhparam: есть в nginx, у нас пока нет: DHE/DH-параметров нет в ring provider",
+            ));
         }
         "ssl_verify_depth" => {
             return Err(placed.invalid(
-                "ssl_verify_depth не поддерживается: webpki не даёт числового ограничения глубины цепочки",
+                "ssl_verify_depth: есть в nginx, у нас пока нет: webpki не даёт числового ограничения глубины цепочки",
             ));
         }
         "ssl_conf_command" | "ssl_password_file" => {
-            return Err(placed.invalid(format!("{name} не поддерживается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         _ => {}
     }
@@ -452,7 +453,7 @@ pub(super) fn apply_ssl(
                 "optional" => crate::tls::ClientVerify::Optional,
                 "optional_no_ca" => {
                     return Err(placed.invalid(
-                        "ssl_verify_client optional_no_ca не поддерживается: нужен отдельный verifier недоверенной цепочки и канал $ssl_client_* в приложение",
+                        "ssl_verify_client optional_no_ca: есть в nginx, у нас пока нет: нужен отдельный verifier недоверенной цепочки и канал $ssl_client_* в приложение",
                     ));
                 }
                 _ => return Err(placed.invalid("ssl_verify_client")),
@@ -489,6 +490,8 @@ pub(super) fn apply_ssl(
             let value = on_off(args, placed, name)?;
             set_ssl_once(&mut draft.sessions.tickets, value, placed, name)
         }
-        _ => Err(placed.invalid(format!("ssl-директива {name} не поддерживается"))),
+        _ => Err(placed.invalid(format!(
+            "ssl-директива {name}: есть в nginx, у нас пока нет"
+        ))),
     }
 }

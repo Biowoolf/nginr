@@ -823,7 +823,7 @@ pub(super) fn apply_app(
             *local = true;
             Ok(())
         }
-        _ => Err(placed.invalid(format!("{name} ещё не принимается"))),
+        _ => Err(placed.invalid(format!("{name} есть в nginx, у нас пока нет"))),
     }
 }
 
@@ -1006,7 +1006,7 @@ pub(super) fn parse_app_next(
             "invalid_header" if !memcached => draft.next_invalid_header = !draft.next_off,
             "invalid_response" if memcached => draft.next_invalid_response = !draft.next_off,
             "not_found" if memcached => draft.next_not_found = !draft.next_off,
-            _ => return Err(placed.invalid(format!("{arg} ещё не принимается"))),
+            _ => return Err(placed.invalid(format!("{arg} есть в nginx, у нас пока нет"))),
         }
     }
     Ok(())
@@ -1076,7 +1076,7 @@ pub(super) fn parse_app_pass(
 ) -> Result<ParsedApp, ConfigError> {
     let raw = one_string(args, placed)?;
     if raw.contains('$') {
-        return Err(placed.invalid(format!("переменные в {name} ещё не принимается")));
+        return Err(placed.invalid(format!("переменные в {name} есть в nginx, у нас пока нет")));
     }
     let (directive, kind) = match name {
         "fastcgi_pass" => ("fastcgi_pass", crate::apps::Kind::Fastcgi),
@@ -1090,7 +1090,7 @@ pub(super) fn parse_app_pass(
         // (ngx_http_{fastcgi,scgi,uwsgi}_module, like nginx); memcached
         // сохраняет прежний отказ.
         if kind == crate::apps::Kind::Memcached {
-            return Err(placed.invalid(format!("{name}: unix ещё не принимается")));
+            return Err(placed.invalid(format!("{name}: unix есть в nginx, у нас пока нет")));
         }
         if path.is_empty()
             || !path.starts_with('/')

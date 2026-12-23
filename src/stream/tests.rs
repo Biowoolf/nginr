@@ -2187,7 +2187,7 @@ fn stream_tls_config_errors_are_explicit() {
         ),
         (
             format!("{base}ssl_password_file \"{ca_path}\"; proxy_pass 127.0.0.1:9; }}"),
-            "не поддерживается",
+            "есть в nginx, у нас пока нет",
         ),
         (
             format!("{base}ssl_certificate \"$cert\"; proxy_pass 127.0.0.1:9; }}"),
@@ -4477,17 +4477,20 @@ fn stream_geoip_org_fails_load() {
         "geoip_org org.mmdb;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
     ));
     assert!(err.contains("geoip_org"), "{err}");
-    assert!(err.contains("ещё не принимается"), "{err}");
+    assert!(err.contains("есть в nginx, у нас пока нет"), "{err}");
     let proxy = load_err(&stream_conf(
         "geoip_proxy 127.0.0.1;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
     ));
     assert!(proxy.contains("geoip_proxy"), "{proxy}");
-    assert!(proxy.contains("ещё не принимается"), "{proxy}");
+    assert!(proxy.contains("есть в nginx, у нас пока нет"), "{proxy}");
     let recursive = load_err(&stream_conf(
         "geoip_proxy_recursive on;\nserver { listen 127.0.0.1:9; proxy_pass 127.0.0.1:9; }\n",
     ));
     assert!(recursive.contains("geoip_proxy_recursive"), "{recursive}");
-    assert!(recursive.contains("ещё не принимается"), "{recursive}");
+    assert!(
+        recursive.contains("есть в nginx, у нас пока нет"),
+        "{recursive}"
+    );
 }
 
 #[test]

@@ -350,7 +350,7 @@ pub(super) fn apply_access(
             draft.auth_request = Some(if value == "off" {
                 AuthChoice::Off
             } else if value.contains('$') {
-                return Err(placed.invalid("auth_request: ещё не принимается"));
+                return Err(placed.invalid("auth_request: есть в nginx, у нас пока нет"));
             } else if !value.starts_with('/')
                 || value
                     .bytes()
@@ -370,7 +370,7 @@ pub(super) fn apply_access(
             draft.auth_request_sets.push(set);
         }
         "proxy_protocol" => {
-            return Err(placed.invalid(format!("{name}: ещё не принимается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         "real_ip_header" => {
             let value = one_string(args, placed)?;
@@ -439,7 +439,7 @@ pub(super) fn push_rule(
 ) -> Result<(), ConfigError> {
     let text = one_string(args, placed)?;
     if text.starts_with("unix:") {
-        return Err(placed.invalid("unix: ещё не принимается"));
+        return Err(placed.invalid("unix: есть в nginx, у нас пока нет"));
     }
     let target = if text == "all" {
         AccessTarget::All
@@ -463,7 +463,7 @@ pub(super) fn push_trusted(
 ) -> Result<(), ConfigError> {
     let text = one_string(args, placed)?;
     if text.starts_with("unix:") {
-        return Err(placed.invalid("unix: ещё не принимается"));
+        return Err(placed.invalid("unix: есть в nginx, у нас пока нет"));
     }
     let net = access::parse_net(&text).map_err(|_| placed.invalid("set_real_ip_from: адрес"))?;
     if !draft.trusted_here {
@@ -524,7 +524,7 @@ pub(super) fn push_req(
         } else if arg == "nodelay" {
             nodelay = true;
         } else {
-            return Err(placed.invalid("limit_req: ещё не принимается"));
+            return Err(placed.invalid("limit_req: есть в nginx, у нас пока нет"));
         }
     }
     let Some(name) = name else {
@@ -598,7 +598,7 @@ pub(super) fn conn_zone(
     known: &HashSet<String>,
 ) -> Result<(vars::Template, String, u64), ConfigError> {
     if args.len() != 2 {
-        return Err(placed.invalid("limit_conn_zone: ещё не принимается"));
+        return Err(placed.invalid("limit_conn_zone: есть в nginx, у нас пока нет"));
     }
     let key = zone_key(&args[0], placed, known)?;
     let (name, size) = zone_spec(&args[1], placed)?;
@@ -611,7 +611,7 @@ pub(super) fn req_zone(
     known: &HashSet<String>,
 ) -> Result<(vars::Template, String, u64, i64), ConfigError> {
     if args.len() != 3 {
-        return Err(placed.invalid("limit_req_zone: ещё не принимается"));
+        return Err(placed.invalid("limit_req_zone: есть в nginx, у нас пока нет"));
     }
     let key = zone_key(&args[0], placed, known)?;
     let (name, size) = zone_spec(&args[1], placed)?;

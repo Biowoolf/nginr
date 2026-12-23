@@ -277,7 +277,7 @@ pub(super) fn apply_mail_ssl(
     draft: &mut SslDraft,
 ) -> Result<(), ConfigError> {
     if name == "ssl_certificate_compression" {
-        return Err(placed.invalid("ssl_certificate_compression не поддерживается"));
+        return Err(placed.invalid("ssl_certificate_compression: есть в nginx, у нас пока нет"));
     }
     apply_ssl(name, args, placed, base, draft)
 }
@@ -373,7 +373,7 @@ pub(super) fn apply_mail_proxy_tls(
         | "proxy_ssl_certificate_cache"
         | "proxy_ssl_key_log"
         | "proxy_ssl_alpn" => {
-            return Err(placed.invalid(format!("{name} не поддерживается")));
+            return Err(placed.invalid(format!("{name}: есть в nginx, у нас пока нет")));
         }
         _ => return Err(placed.invalid(format!("директива {name} не в этом блоке"))),
     }
@@ -720,13 +720,13 @@ pub(super) fn parse_starttls(args: &[String], placed: &Placed) -> Result<StartTl
 pub(super) fn parse_auth_http(args: &[String], placed: &Placed) -> Result<MailAuth, ConfigError> {
     let raw = one_string(args, placed)?;
     if raw.contains('$') {
-        return Err(placed.invalid("auth_http: ещё не принимается"));
+        return Err(placed.invalid("auth_http: есть в nginx, у нас пока нет"));
     }
     let Some((scheme, rest)) = raw.split_once("://") else {
         return Err(placed.invalid("auth_http: http://адрес"));
     };
     if scheme.eq_ignore_ascii_case("https") {
-        return Err(placed.invalid("auth_http: ещё не принимается"));
+        return Err(placed.invalid("auth_http: есть в nginx, у нас пока нет"));
     }
     if !scheme.eq_ignore_ascii_case("http") {
         return Err(placed.invalid("auth_http: http://адрес"));
@@ -963,7 +963,7 @@ pub(super) fn parse_mail_listen(
         return Err(placed.invalid("listen без адреса"));
     };
     if spec.starts_with("unix:") {
-        return Err(placed.invalid("unix: ещё не принимается"));
+        return Err(placed.invalid("unix: есть в nginx, у нас пока нет"));
     }
     let mut ssl = false;
     let mut proxy_protocol = false;
