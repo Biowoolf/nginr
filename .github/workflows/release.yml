@@ -240,6 +240,15 @@ jobs:
             --gpg-home "$GNUPGHOME" \
             --key-id "$key_id" \
             --require-sign
+          sudo apt-get install -y --no-install-recommends wget
+          mkdir -p "$RUNNER_TEMP/live-pages"
+          wget -r -np -nH --cut-dirs=1 -P "$RUNNER_TEMP/live-pages" https://biowoolf.github.io/nginr/ || true
+          if [ -d "$RUNNER_TEMP/live-pages/bench" ]; then
+            cp -a "$RUNNER_TEMP/live-pages/bench" "$RUNNER_TEMP/nginr-pages/bench"
+          fi
+          if [ -f "$RUNNER_TEMP/live-pages/coverage.json" ]; then
+            cp "$RUNNER_TEMP/live-pages/coverage.json" "$RUNNER_TEMP/nginr-pages/coverage.json"
+          fi
       - uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/nginr-pages

@@ -1,0 +1,119 @@
+name: External stand
+
+# Внешние сценарии: корректность, два апстрима, сравнение с nginx, Caddy и HAProxy.
+# На время разработки прогон разрешён на ветке external-tests, вручную и на pull request.
+# На теге окно нагрузки длиннее. GitHub Pages этот workflow не публикует.
+
+"on":
+  push:
+    branches: [external-tests]
+    tags:
+      - "v*.*.*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe, load или all"
+        type: choice
+        default: probe
+        options:
+          - probe
+          - load
+          - all
+      users:
+        description: "Пользователи Locust (1..200)"
+        default: "10"
+      seconds:
+        description: "Окно нагрузки в секундах (5..120)"
+        default: "8"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: external-stand-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+jobs:
+  stand:
+    name: Docker compare and balancing
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: "1"
+      NGINR_BENCH_IMAGE: nginr-bench:external
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements-ci.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r .github/requirements-ci.txt
+      - name: Check comparison configs
+        run: python scripts/compare_backends.py check
+      - name: Choose load window
+        id: window
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "mode=all" >> "$GITHUB_OUTPUT"
+            echo "users=50" >> "$GITHUB_OUTPUT"
+            echo "seconds=30" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mode=${{ github.event.inputs.mode }}" >> "$GITHUB_OUTPUT"
+            echo "users=${{ github.event.inputs.users }}" >> "$GITHUB_OUTPUT"
+            echo "seconds=${{ github.event.inputs.seconds }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=probe" >> "$GITHUB_OUTPUT"
+            echo "users=10" >> "$GITHUB_OUTPUT"
+            echo "seconds=8" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run external stand
+        run: |
+          python scripts/external_stand.py \
+            --mode "${{ steps.window.outputs.mode }}" \
+            --users "${{ steps.window.outputs.users }}" \
+            --seconds "${{ steps.window.outputs.seconds }}" \
+            --scenarios http,reply,proxy,proxy_pooled,grpc,apps,tls,access,vars,extra,acme,stream,mail,lb,lb_iphash,lb_weight,lb_least,reload,h2,h3 \
+            --out tmp/external
+      - name: Upload stand artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: external-stand-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tmp/external/
+          if-no-files-found: warn
+          retention-days: 30
+
+  php-fpm:
+    name: PHP-FPM smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      NGINR_BENCH_IMAGE: nginr-bench:external
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build bench image
+        run: docker build -f docker/bench/Dockerfile -t nginr-bench:external .
+      - name: PHP-FPM smoke
+        run: python tests/php_fpm/smoke.py
+
+  package-install:
+    name: Package install smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      NGINR_BENCH_IMAGE: nginr-bench:external
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build bench image
+        run: docker build -f docker/bench/Dockerfile -t nginr-bench:external .
+      - name: Install deb and rpm
+        run: python scripts/package_smoke.py

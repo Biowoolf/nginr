@@ -1,5 +1,7 @@
 # nginr
 
+[![coverage](https://img.shields.io/endpoint?url=https://biowoolf.github.io/nginr/coverage.json)](docs/testing.md)
+
 `nginr` — веб-сервер и обратный прокси на Rust. Конфигурация пишется текстом: директивы, блоки и `include`. Процесс читает один файл конфигурации, при необходимости подключает `include` и слушает адреса из `listen`.
 
 Сервер принимает HTTP/1.1, HTTP/2 и HTTP/3, отдаёт статику, проксирует HTTP, HTTPS, gRPC, FastCGI, SCGI, uwsgi и memcached, кэширует ответы, обслуживает поток TCP/UDP и почтовые протоколы IMAP, POP3 и SMTP. Неизвестная директива останавливает запуск: процесс не пропускает неподдерживаемую настройку молча.
@@ -259,6 +261,7 @@ http {
 - [docs/nginx-compat.md](docs/nginx-compat.md) — сравнение функций с nginx
 - [packaging/README.md](packaging/README.md) — пакеты, архивы, подпись
 - [packaging/oci/README.md](packaging/oci/README.md) — OCI-образ
+- [docs/testing.md](docs/testing.md) — слои тестов, покрытие и внешний стенд
 - [CONTRIBUTING.md](CONTRIBUTING.md) — проверки перед изменением
 - [SECURITY.md](SECURITY.md) — сообщение об уязвимости
 - [CHANGELOG.md](CHANGELOG.md) — история изменений

@@ -1,0 +1,12 @@
+{
+	auto_https off
+	admin off
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+:8080 {
+	tls /compare/pki/cert.pem /compare/pki/key.pem
+	respond "h3-ok"
+}

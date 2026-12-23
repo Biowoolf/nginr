@@ -1,0 +1,8 @@
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	reverse_proxy UPSTREAM_HOST:19080
+}

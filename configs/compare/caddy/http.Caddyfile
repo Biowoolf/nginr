@@ -1,0 +1,9 @@
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	root * /compare/www
+	file_server
+}

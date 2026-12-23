@@ -1,0 +1,10 @@
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	reverse_proxy backend-a:8080 backend-b:8080 {
+		lb_policy least_conn
+	}
+}

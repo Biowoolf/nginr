@@ -8,7 +8,10 @@
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\php_fpm\smoke.ps1
+python tests/php_fpm/smoke.py
 ```
+
+На Linux CI используется `tests/php_fpm/smoke.py` и образ `nginr-bench:external`.
 
 Скрипт по умолчанию использует `nginr-bench:php-fpm-p1` и `php:8.3-fpm`, порт `18090`. Образ должен содержать бинарник из рабочего дерева: пересоберите `target/release/nginr` в Linux и положите его в `/src/target/release/nginr` поверх базы `nginr-bench:iter35` (или передайте другой свежий образ через `-NginrImage`). Переопределение образа PHP/порта — `-PhpImage`, `-Port`; `-Keep` оставляет контейнеры.
 
