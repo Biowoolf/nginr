@@ -1,0 +1,98 @@
+name: Pages stand
+
+# Проверка GitHub Pages на ветке разработки: бейдж покрытия и история стенда.
+# apt/rpm с текущего сайта сохраняются. Релизные ключи этот workflow не читает.
+
+"on":
+  push:
+    branches: [external-tests]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-stand-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build stand Pages tree
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      NGINR_BENCH_IMAGE: nginr-bench:external
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: llvm-tools-preview
+          cache: false
+          rustflags: ""
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements-ci.txt
+      - name: Install tools
+        run: |
+          python -m pip install -r .github/requirements-ci.txt
+          cargo install cargo-llvm-cov --locked
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wget
+      - name: Measure coverage
+        run: |
+          cargo llvm-cov --locked --workspace --json --output-path llvm-cov.json
+          python scripts/coverage_badge.py --llvm-json llvm-cov.json --out coverage.json
+      - name: Run external stand
+        run: |
+          python scripts/external_stand.py \
+            --mode probe \
+            --out tmp/external
+      - name: Assemble Pages tree
+        run: |
+          python scripts/pages_stand.py \
+            --fetch-live \
+            --coverage coverage.json \
+            --report tmp/external/history.json \
+            --out "$RUNNER_TEMP/nginr-pages"
+      - name: Check preserved packages
+        run: |
+          test -f "$RUNNER_TEMP/nginr-pages/index.html"
+          test -f "$RUNNER_TEMP/nginr-pages/coverage.json"
+          test -f "$RUNNER_TEMP/nginr-pages/bench/index.html"
+          if curl -fsI https://biowoolf.github.io/nginr/apt/stable/Release >/dev/null; then
+            test -f "$RUNNER_TEMP/nginr-pages/apt/stable/Release"
+          fi
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name != 'pull_request'
+        with:
+          path: ${{ runner.temp }}/nginr-pages
+      - name: Upload Pages tree
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pages-stand-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nginr-pages
+          if-no-files-found: warn
+          retention-days: 14
+
+  deploy:
+    name: Deploy stand Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Deploy Pages
+        id: deploy
+        uses: actions/deploy-pages@v5

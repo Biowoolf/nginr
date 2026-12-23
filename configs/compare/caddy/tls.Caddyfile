@@ -1,0 +1,9 @@
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	tls /compare/pki/cert.pem /compare/pki/key.pem
+	respond "tls-ok"
+}

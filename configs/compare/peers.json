@@ -1,0 +1,5 @@
+{
+  "nginx": "nginx:stable",
+  "caddy": "caddy:2.10.2",
+  "haproxy": "haproxy:3.0.12"
+}

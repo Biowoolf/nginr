@@ -2,3 +2,4 @@
 # .github/workflows/nightly-bench.yml. Версии — как в рабочем окружении.
 locust==2.48.0
 h2==4.4.1
+aioquic==1.2.0
