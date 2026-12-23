@@ -121,6 +121,19 @@ pub struct AuthEndpoint {
     pub(crate) cursor: AtomicUsize,
 }
 
+impl Clone for AuthEndpoint {
+    fn clone(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            port: self.port,
+            name: self.name.clone(),
+            static_addrs: self.static_addrs.clone(),
+            resolver: self.resolver.clone(),
+            cursor: AtomicUsize::new(self.cursor.load(std::sync::atomic::Ordering::Relaxed)),
+        }
+    }
+}
+
 impl AuthEndpoint {
     pub(crate) fn literal(host: String, port: u16, ip: IpAddr) -> Self {
         Self {
@@ -166,6 +179,7 @@ impl AuthEndpoint {
     }
 }
 
+#[derive(Clone)]
 pub struct Session {
     pub protocol: Protocol,
     pub auth: AuthEndpoint,
@@ -179,6 +193,8 @@ pub struct Session {
     pub max_errors: u32,
     pub starttls: StartTls,
     pub tls: Option<Arc<ServerConfig>>,
+    /// Тот же профиль, что собрал `tls`. Reload переносит отсюда session cache.
+    pub tls_setup: Option<crate::tls::TlsSetup>,
     /// Для TLS-профиля включена проверка клиентского сертификата.
     pub client_auth: bool,
     /// Клиентский TLS до почтового backend (`proxy_ssl on`). Без него после
@@ -253,8 +269,10 @@ pub struct Runtime {
     pub doors: Vec<Door>,
 }
 
+#[derive(Clone)]
 pub struct Bound {
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
+    listen: SocketAddr,
     session: Arc<Session>,
     implicit_tls: bool,
     proxy_protocol: bool,
@@ -291,8 +309,33 @@ impl Drop for Busy {
 }
 
 pub async fn bind_doors(runtime: &Runtime) -> Result<Vec<Bound>, BindFail> {
+    bind_doors_reusing(runtime, &[]).await
+}
+
+pub async fn bind_doors_reusing(runtime: &Runtime, old: &[Bound]) -> Result<Vec<Bound>, BindFail> {
+    let mut used = vec![false; old.len()];
     let mut doors = Vec::with_capacity(runtime.doors.len());
     for door in &runtime.doors {
+        if let Some(index) = old.iter().enumerate().find_map(|(index, bound)| {
+            if used[index] {
+                return None;
+            }
+            let same = bound.listen == door.listen
+                || (door.listen.port() == 0
+                    && bound.listen.port() == 0
+                    && bound.listen.ip() == door.listen.ip());
+            same.then_some(index)
+        }) {
+            used[index] = true;
+            doors.push(Bound {
+                listener: Arc::clone(&old[index].listener),
+                listen: door.listen,
+                session: Arc::clone(&door.session),
+                implicit_tls: door.implicit_tls,
+                proxy_protocol: door.proxy_protocol,
+            });
+            continue;
+        }
         let listener = TcpListener::bind(door.listen)
             .await
             .map_err(|source| BindFail::Inet {
@@ -300,7 +343,8 @@ pub async fn bind_doors(runtime: &Runtime) -> Result<Vec<Bound>, BindFail> {
                 source,
             })?;
         doors.push(Bound {
-            listener,
+            listener: Arc::new(listener),
+            listen: door.listen,
             session: Arc::clone(&door.session),
             implicit_tls: door.implicit_tls,
             proxy_protocol: door.proxy_protocol,
@@ -313,23 +357,32 @@ impl Bound {
     pub fn inet_addr(&self) -> Option<SocketAddr> {
         self.listener.local_addr().ok()
     }
+
+    pub fn apply_incoming(&self, incoming: &mut Incoming) {
+        incoming.session = Arc::clone(&self.session);
+        incoming.implicit_tls = self.implicit_tls;
+        incoming.proxy_protocol = self.proxy_protocol;
+    }
 }
 
-pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
+pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<(usize, Incoming)> {
     let mut waits = Vec::new();
-    for door in doors {
+    for (index, door) in doors.iter().enumerate() {
         let session = Arc::clone(&door.session);
         waits.push(
             async move {
                 let (socket, peer) = door.listener.accept().await?;
                 crate::http::disable_nagle(&socket);
-                Ok(Incoming {
-                    socket,
-                    peer,
-                    session,
-                    implicit_tls: door.implicit_tls,
-                    proxy_protocol: door.proxy_protocol,
-                })
+                Ok((
+                    index,
+                    Incoming {
+                        socket,
+                        peer,
+                        session,
+                        implicit_tls: door.implicit_tls,
+                        proxy_protocol: door.proxy_protocol,
+                    },
+                ))
             }
             .boxed(),
         );

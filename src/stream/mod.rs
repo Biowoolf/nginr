@@ -148,16 +148,19 @@ pub struct Meta {
     pub handshake_timeout: Duration,
 }
 
+#[derive(Clone)]
 enum Listener {
-    Tcp(TcpListener),
+    Tcp(Arc<TcpListener>),
     Udp(Arc<UdpSocket>),
     #[cfg(unix)]
-    Unix(tokio::net::UnixListener),
+    Unix(Arc<tokio::net::UnixListener>),
 }
 
+#[derive(Clone)]
 pub struct Bound {
     listener: Listener,
     meta: Meta,
+    bind: BindAddr,
 }
 
 pub enum BindFail {
@@ -210,24 +213,118 @@ impl Bound {
             Listener::Unix(_) => None,
         }
     }
+
+    pub fn bind_addr(&self) -> &BindAddr {
+        &self.bind
+    }
+
+    pub fn apply_incoming(&self, incoming: &mut Incoming) {
+        match incoming {
+            Incoming::Tcp { meta, .. } => *meta = self.meta.clone(),
+            #[cfg(unix)]
+            Incoming::Unix { meta, .. } => *meta = self.meta.clone(),
+        }
+    }
 }
 
 pub async fn bind_doors(runtime: &Runtime) -> Result<Vec<Bound>, BindFail> {
+    bind_doors_reusing(runtime, &[]).await
+}
+
+pub async fn bind_doors_reusing(runtime: &Runtime, old: &[Bound]) -> Result<Vec<Bound>, BindFail> {
+    bind_doors_reusing_retired(runtime, old, &[]).await
+}
+
+pub async fn bind_doors_reusing_retired(
+    runtime: &Runtime,
+    old: &[Bound],
+    retired: &[Bound],
+) -> Result<Vec<Bound>, BindFail> {
+    let mut pool = old.to_vec();
+    pool.extend(retired.iter().cloned());
+    let mut used = vec![false; pool.len()];
     let mut doors = Vec::with_capacity(runtime.specs.len());
     for spec in &runtime.specs {
-        doors.push(bind_one(spec).await?);
+        doors.push(bind_one_reusing(spec, &pool, &mut used).await?);
     }
     Ok(doors)
 }
 
-async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
-    let meta = Meta {
+async fn bind_one_reusing(
+    spec: &Spec,
+    old: &[Bound],
+    used: &mut [bool],
+) -> Result<Bound, BindFail> {
+    if let Some(index) = old.iter().enumerate().find_map(|(index, door)| {
+        if used[index] {
+            return None;
+        }
+        (same_stream_bind(&door.bind, &spec.bind) || same_resolved_udp(door, &spec.bind))
+            .then_some(index)
+    }) {
+        used[index] = true;
+        return Ok(Bound {
+            listener: old[index].listener.clone(),
+            meta: stream_meta(spec),
+            bind: spec.bind.clone(),
+        });
+    }
+    bind_one(spec).await
+}
+
+fn same_resolved_udp(door: &Bound, new: &BindAddr) -> bool {
+    match (door.inet_addr(), new) {
+        (
+            Some(bound),
+            BindAddr::Inet {
+                addr: new_addr,
+                udp: true,
+            },
+        ) => {
+            matches!(door.bind_addr(), BindAddr::Inet { udp: true, .. })
+                && new_addr.port() != 0
+                && bound == *new_addr
+        }
+        _ => false,
+    }
+}
+
+fn same_stream_bind(old: &BindAddr, new: &BindAddr) -> bool {
+    match (old, new) {
+        (
+            BindAddr::Inet {
+                addr: old_addr,
+                udp: old_udp,
+            },
+            BindAddr::Inet {
+                addr: new_addr,
+                udp: new_udp,
+            },
+        ) => {
+            old_udp == new_udp
+                && (old_addr == new_addr
+                    || (new_addr.port() == 0
+                        && old_addr.port() == 0
+                        && old_addr.ip() == new_addr.ip()))
+        }
+        #[cfg(unix)]
+        (BindAddr::Unix(old_path), BindAddr::Unix(new_path)) => old_path == new_path,
+        _ => false,
+    }
+}
+
+fn stream_meta(spec: &Spec) -> Meta {
+    Meta {
         proxy_protocol: spec.proxy_protocol,
         preread: spec.preread,
         seats: Arc::new(spec.seats.clone()),
         tls: spec.tls.clone(),
         handshake_timeout: spec.handshake_timeout,
-    };
+    }
+}
+
+async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
+    let meta = stream_meta(spec);
     let listener = match &spec.bind {
         BindAddr::Inet { addr, udp: false } => {
             let listener = TcpListener::bind(*addr)
@@ -236,7 +333,7 @@ async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
                     addr: *addr,
                     source,
                 })?;
-            Listener::Tcp(listener)
+            Listener::Tcp(Arc::new(listener))
         }
         BindAddr::Inet { addr, udp: true } => {
             let socket = UdpSocket::bind(*addr)
@@ -249,12 +346,16 @@ async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
         }
         BindAddr::Unix(path) => bind_unix_listener(path)?,
     };
-    Ok(Bound { listener, meta })
+    Ok(Bound {
+        listener,
+        meta,
+        bind: spec.bind.clone(),
+    })
 }
 
 #[cfg(unix)]
 fn bind_unix_listener(path: &std::path::Path) -> Result<Listener, BindFail> {
-    Ok(Listener::Unix(bind_unix(path)?))
+    Ok(Listener::Unix(Arc::new(bind_unix(path)?)))
 }
 
 #[cfg(not(unix))]
@@ -283,9 +384,9 @@ fn bind_unix(path: &std::path::Path) -> Result<tokio::net::UnixListener, BindFai
     })
 }
 
-pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
+pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<(usize, Incoming)> {
     let mut waits = Vec::new();
-    for door in doors {
+    for (index, door) in doors.iter().enumerate() {
         match &door.listener {
             Listener::Tcp(listener) => {
                 let meta = door.meta.clone();
@@ -293,7 +394,7 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
                     async move {
                         let (socket, peer) = listener.accept().await?;
                         crate::http::disable_nagle(&socket);
-                        Ok(Incoming::Tcp { socket, peer, meta })
+                        Ok((index, Incoming::Tcp { socket, peer, meta }))
                     }
                     .boxed(),
                 );
@@ -306,7 +407,7 @@ pub async fn accept_conn(doors: &[Bound]) -> std::io::Result<Incoming> {
                     async move {
                         let (socket, _) = listener.accept().await?;
                         let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-                        Ok(Incoming::Unix { socket, peer, meta })
+                        Ok((index, Incoming::Unix { socket, peer, meta }))
                     }
                     .boxed(),
                 );

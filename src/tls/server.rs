@@ -63,6 +63,39 @@ impl CertSlots {
             .and_then(|key| key.ocsp.clone())
     }
 
+    /// Байты сертификатов текущей личности. Reload сравнивает их, чтобы решить,
+    /// можно ли оставить прежний session cache и ticketer.
+    pub(crate) fn identity_ders(&self) -> Vec<Vec<u8>> {
+        let mut ders = Vec::new();
+        if let Some(fallback) = self
+            .fallback
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+        {
+            for cert in &fallback.cert {
+                ders.push(cert.as_ref().to_vec());
+            }
+        }
+        let keys = self.keys.lock().unwrap_or_else(|err| err.into_inner());
+        let mut named: Vec<_> = keys.values().cloned().collect();
+        named.sort_by(|left, right| {
+            left.cert
+                .first()
+                .map(|cert| cert.as_ref())
+                .cmp(&right.cert.first().map(|cert| cert.as_ref()))
+        });
+        for key in named {
+            for cert in &key.cert {
+                let bytes = cert.as_ref().to_vec();
+                if !ders.contains(&bytes) {
+                    ders.push(bytes);
+                }
+            }
+        }
+        ders
+    }
+
     pub(crate) fn current_key(&self, names: &[String]) -> Option<Arc<CertifiedKey>> {
         let keys = self.keys.lock().unwrap_or_else(|err| err.into_inner());
         for name in names {
@@ -151,6 +184,7 @@ pub(super) fn finish(slots: Arc<CertSlots>, request: TlsRequest) -> Result<TlsSe
         session_storage,
         ticketer,
         send_tls13_tickets,
+        sessions: request.sessions.clone(),
         ignore_client_order,
         warnings,
         acme_tls_alpn: request.acme_tls_alpn && request.alpn.is_none(),

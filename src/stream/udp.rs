@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 
 use super::variables::{
     apply_sets, emit_access_log, resolve_dynamic_pass, StreamVars, UpstreamAttempt,
@@ -17,12 +18,16 @@ pub(super) struct UdpReport {
     datagrams: u64,
 }
 
-pub async fn run_udp(
+/// Живой UDP worker: reload обновляет `meta`, не сбрасывая bindings.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_udp_live(
     socket: Arc<UdpSocket>,
-    meta: Meta,
+    meta: Arc<std::sync::Mutex<Meta>>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
     active: Arc<AtomicUsize>,
+    retired: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 ) {
     run_udp_with_span(
         trace::start_root("stream.udp.worker", 0),
@@ -31,44 +36,59 @@ pub async fn run_udp(
         slots,
         shutdown,
         active,
+        retired,
+        wake,
     )
     .await;
+}
+
+fn snapshot_meta(meta: &std::sync::Mutex<Meta>) -> Meta {
+    meta.lock().unwrap_or_else(|err| err.into_inner()).clone()
 }
 
 /// Общий жизненный цикл спана. В тестах `run_udp` по-прежнему зовёт
 /// `start_root` (no-op без глобальной трассировки); тест передаёт capture-спан
 /// из `build_test_root`, чтобы увидеть настоящий `finish_with`.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_udp_with_span(
     span: trace::Span,
     socket: Arc<UdpSocket>,
-    meta: Meta,
+    meta: Arc<std::sync::Mutex<Meta>>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
     active: Arc<AtomicUsize>,
+    retired: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 ) {
-    run_udp_recorded(span, socket, meta, slots, shutdown, active).await;
+    run_udp_recorded(span, socket, meta, slots, shutdown, active, retired, wake).await;
 }
 
 #[cfg(not(test))]
+#[allow(clippy::too_many_arguments)]
 async fn run_udp_with_span(
     span: trace::Span,
     socket: Arc<UdpSocket>,
-    meta: Meta,
+    meta: Arc<std::sync::Mutex<Meta>>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
     active: Arc<AtomicUsize>,
+    retired: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 ) {
-    run_udp_recorded(span, socket, meta, slots, shutdown, active).await;
+    run_udp_recorded(span, socket, meta, slots, shutdown, active, retired, wake).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_udp_recorded(
     mut span: trace::Span,
     socket: Arc<UdpSocket>,
-    meta: Meta,
+    meta: Arc<std::sync::Mutex<Meta>>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
     active: Arc<AtomicUsize>,
+    retired: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 ) {
     if span.is_recording() {
         span.set_bool("background", true);
@@ -80,7 +100,7 @@ async fn run_udp_recorded(
     let context = span.context();
     let result = trace::in_context(
         context,
-        run_udp_worker(socket, meta, slots, shutdown, active),
+        run_udp_worker(socket, meta, slots, shutdown, active, retired, wake),
     )
     .await;
     if span.is_recording() {
@@ -122,12 +142,15 @@ impl UdpOutcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_udp_worker(
     socket: Arc<UdpSocket>,
-    meta: Meta,
+    meta: Arc<std::sync::Mutex<Meta>>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
     active: Arc<AtomicUsize>,
+    retired: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 ) -> UdpReport {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     let mut bytes_tx = 0u64;
@@ -138,32 +161,76 @@ pub(super) async fn run_udp_worker(
     // следующий приём из сокета задерживается на её размер / rate. Держим общий
     // для направлений момент, раньше которого нельзя читать следующую
     // датаграмму клиента.
-    let (upload_rate, download_rate) = meta
-        .seats
-        .iter()
-        .find(|seat| seat.default)
-        .or_else(|| meta.seats.first())
-        .map(|seat| (seat.virt.upload_rate, seat.virt.download_rate))
-        .unwrap_or((0, 0));
     let mut upload_ready = tokio::time::Instant::now();
     let mut download_ready = tokio::time::Instant::now();
     // Сокет апстрима живёт, пока клиент (IP и порт) шлёт датаграммы в пределах
     // proxy_requests и proxy_responses не заставляет его закрыть.
     let mut bindings: HashMap<SocketAddr, UdpBinding> = HashMap::new();
     loop {
+        if retired.load(Ordering::SeqCst) {
+            let current = snapshot_meta(&meta);
+            if !current.seats.is_empty() {
+                let idle = select_seat(&current.seats, None).virt.session_timeout;
+                prune_idle_bindings(&mut bindings, idle);
+            }
+            if bindings.is_empty() {
+                return UdpReport {
+                    end: End::complete(),
+                    bytes_tx,
+                    bytes_rx,
+                    datagrams,
+                };
+            }
+        }
+        let current = snapshot_meta(&meta);
+        let (upload_rate, download_rate) = current
+            .seats
+            .iter()
+            .find(|seat| seat.default)
+            .or_else(|| current.seats.first())
+            .map(|seat| (seat.virt.upload_rate, seat.virt.download_rate))
+            .unwrap_or((0, 0));
         if upload_rate > 0 || download_rate > 0 {
             let gate = upload_ready.max(download_ready);
+            let woke = wake.notified();
+            tokio::pin!(woke);
             tokio::select! {
                 () = shutdown.cancelled() => {
                     return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
                 }
+                () = &mut woke => continue,
                 () = tokio::time::sleep_until(gate) => {}
             }
         }
+        let woke = wake.notified();
+        tokio::pin!(woke);
+        let idle_deadline = if retired.load(Ordering::SeqCst) && !bindings.is_empty() {
+            let idle = current
+                .seats
+                .iter()
+                .find(|seat| seat.default)
+                .or_else(|| current.seats.first())
+                .map(|seat| seat.virt.session_timeout)
+                .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
+            bindings
+                .values()
+                .map(|binding| binding.last_activity + idle)
+                .min()
+        } else {
+            None
+        };
         let received = tokio::select! {
             () = shutdown.cancelled() => {
                 return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
             }
+            () = &mut woke => continue,
+            () = async {
+                if let Some(deadline) = idle_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => continue,
             result = socket.recv_from(&mut buf) => result,
         };
         let Ok((n, peer)) = received else {
@@ -193,17 +260,21 @@ pub(super) async fn run_udp_worker(
             };
         };
         let _busy = Busy::enter(&active);
-        if !meta.seats.is_empty() {
-            let idle = select_seat(&meta.seats, None).virt.session_timeout;
+        if retired.load(Ordering::SeqCst) && !bindings.contains_key(&peer) {
+            continue;
+        }
+        let current = snapshot_meta(&meta);
+        if !current.seats.is_empty() {
+            let idle = select_seat(&current.seats, None).virt.session_timeout;
             prune_idle_bindings(&mut bindings, idle);
         }
         let started = Instant::now();
         let mut outcome =
-            forward_udp(&socket, peer, &payload, &meta, &shutdown, &mut bindings).await;
+            forward_udp(&socket, peer, &payload, &current, &shutdown, &mut bindings).await;
         let finished = Instant::now();
         emit_access_log(
             outcome.vars.take().map(|vars| (vars, outcome.logs.take())),
-            &meta,
+            &current,
             peer,
             local,
             None,

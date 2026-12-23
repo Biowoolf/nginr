@@ -45,7 +45,7 @@
 
 ## Сервис пакета
 
-Unit запускает `/usr/sbin/nginr /etc/nginr/nginr.conf` от пользователя `nginr`. Перед стартом выполняется `nginr --test`. Сигнала reload нет: после правки конфигурации нужен `systemctl restart nginr`.
+Unit запускает `/usr/sbin/nginr /etc/nginr/nginr.conf` от пользователя `nginr`. Перед стартом выполняется `nginr --test`. После правки конфигурации: `systemctl reload nginr`. Unit посылает SIGHUP, процесс перечитывает тот же файл и оставляет живые клиентские сессии открытыми.
 
 Пакет сам сервис не включает и не запускает. Включение:
 

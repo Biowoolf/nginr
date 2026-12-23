@@ -872,7 +872,14 @@ async fn trace_udp_worker_span_finishes_complete_without_payload() {
     let active = Arc::new(AtomicUsize::new(0));
     let (span, capture) = crate::trace::build_test_root("stream.udp.worker", 0, None, true, 0, 64);
     let worker = tokio::spawn(run_udp_with_span(
-        span, socket, meta, slots, shutdown, active,
+        span,
+        socket,
+        Arc::new(Mutex::new(meta)),
+        slots,
+        shutdown,
+        active,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
     ));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let payload = b"password=UDP-CANARY-TOKEN";

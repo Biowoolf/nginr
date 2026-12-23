@@ -1021,7 +1021,7 @@ pub(super) fn finish_mail_session(
         .ssl
         .verify_client
         .unwrap_or(crate::tls::ClientVerify::Off);
-    let tls = if implicit_tls || starttls != StartTls::Off {
+    let (tls, tls_setup) = if implicit_tls || starttls != StartTls::Off {
         let cert = draft
             .ssl
             .certificate
@@ -1063,9 +1063,9 @@ pub(super) fn finish_mail_session(
         for warning in &setup.warnings {
             limits.warnings.insert(warning.clone());
         }
-        Some(setup.config)
+        (Some(Arc::clone(&setup.config)), Some(setup))
     } else {
-        None
+        (None, None)
     };
     if draft.proxy_tls.certificate.is_some() != draft.proxy_tls.key.is_some() {
         return Err(placed
@@ -1121,6 +1121,7 @@ pub(super) fn finish_mail_session(
         max_errors: draft.max_errors.unwrap_or(5),
         starttls,
         tls,
+        tls_setup,
         client_auth: verify_client != crate::tls::ClientVerify::Off,
         proxy_tls,
         proxy_protocol_out: draft.proxy_protocol.unwrap_or(false),

@@ -22,4 +22,4 @@ pub mod trace;
 mod vars;
 
 pub use config::{load, Config, ConfigError};
-pub use server::{ServeError, Server};
+pub use server::{ReloadError, ServeError, Server};

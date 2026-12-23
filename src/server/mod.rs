@@ -2,10 +2,14 @@
 //! HTTP/1, HTTP/2 и HTTP/3 поверх TCP/TLS/QUIC, почта и потоковый прокси.
 
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::config::Config;
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{load, Config, ConfigError};
 use crate::extra;
 
 #[cfg(test)]
@@ -16,6 +20,7 @@ mod dispatch;
 mod listener;
 pub(crate) mod proxy_protocol;
 mod quic;
+mod reload;
 mod serve;
 mod shutdown;
 mod tcp;
@@ -40,12 +45,55 @@ pub enum ServeError {
     },
 }
 
-pub struct Server {
+#[derive(Debug, thiserror::Error)]
+pub enum ReloadError {
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+    #[error("{0}")]
+    Bind(#[from] ServeError),
+}
+
+struct Inner {
     doors: Vec<listener::Door>,
     streams: Vec<crate::stream::Bound>,
     mails: Vec<crate::mail::Bound>,
     config: Config,
+    bg: CancellationToken,
+    serve_stop: Option<CancellationToken>,
+    slots: Option<Arc<tokio::sync::Semaphore>>,
+    runtime: Vec<tokio::task::JoinHandle<()>>,
+    retired_quic: Vec<quinn::Endpoint>,
+    retired_udp: Vec<crate::stream::Bound>,
+    udp: Vec<UdpWorker>,
+    stopping: bool,
+}
+
+struct UdpWorker {
+    socket: Arc<tokio::net::UdpSocket>,
+    meta: Arc<Mutex<crate::stream::Meta>>,
+    retired: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    doors: Vec<listener::Door>,
+    streams: Vec<crate::stream::Bound>,
+    mails: Vec<crate::mail::Bound>,
+    config: Config,
+    bg: CancellationToken,
+}
+
+#[derive(Clone)]
+pub struct Server {
+    inner: Arc<Mutex<Inner>>,
     live: Arc<extra::Live>,
+    reload: watch::Sender<u64>,
+    applied: watch::Sender<u64>,
+    reload_gate: Arc<AsyncMutex<()>>,
+    stopping: Arc<AtomicBool>,
+    stopping_wake: Arc<Notify>,
 }
 
 impl Server {
@@ -99,33 +147,68 @@ impl Server {
                 source: std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "нет listen"),
             });
         }
+        let (reload, _) = watch::channel(0);
+        let (applied, _) = watch::channel(0);
         Ok(Self {
-            doors,
-            streams,
-            mails,
-            config,
+            inner: Arc::new(Mutex::new(Inner {
+                doors,
+                streams,
+                mails,
+                config,
+                bg: CancellationToken::new(),
+                serve_stop: None,
+                slots: None,
+                runtime: Vec::new(),
+                retired_quic: Vec::new(),
+                retired_udp: Vec::new(),
+                udp: Vec::new(),
+                stopping: false,
+            })),
             live: extra::Live::new(),
+            reload,
+            applied,
+            reload_gate: Arc::new(AsyncMutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            stopping_wake: Arc::new(Notify::new()),
         })
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let inner = self.lock();
+        Snapshot {
+            doors: inner.doors.clone(),
+            streams: inner.streams.clone(),
+            mails: inner.mails.clone(),
+            config: inner.config.clone(),
+            bg: inner.bg.clone(),
+        }
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
-        if let Some(door) = self.doors.first() {
+        let inner = self.lock();
+        if let Some(door) = inner.doors.first() {
             return door.local_addr;
         }
-        if let Some(addr) = self.streams.iter().find_map(|door| door.inet_addr()) {
+        if let Some(addr) = inner.streams.iter().find_map(|door| door.inet_addr()) {
             return addr;
         }
-        self.mails
+        inner
+            .mails
             .iter()
             .find_map(|door| door.inet_addr())
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)))
     }
 
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
-        if !self.doors.is_empty() {
-            return self.doors.iter().map(|door| door.local_addr).collect();
+        let inner = self.lock();
+        if !inner.doors.is_empty() {
+            return inner.doors.iter().map(|door| door.local_addr).collect();
         }
-        let streams: Vec<SocketAddr> = self
+        let streams: Vec<SocketAddr> = inner
             .streams
             .iter()
             .filter_map(|door| door.inet_addr())
@@ -133,7 +216,8 @@ impl Server {
         if !streams.is_empty() {
             return streams;
         }
-        self.mails
+        inner
+            .mails
             .iter()
             .filter_map(|door| door.inet_addr())
             .collect()
@@ -143,6 +227,275 @@ impl Server {
         self.live.active.load(Ordering::SeqCst)
     }
 
+    /// Перечитывает конфигурацию. Живые клиентские соединения не закрываются.
+    /// Ошибка оставляет прежние двери и прежний конфиг.
+    pub async fn reload(&self, config: Config) -> Result<(), ReloadError> {
+        let _gate = self.reload_gate.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(ReloadError::Bind(ServeError::Bind {
+                addr: self.local_addr(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "сервер останавливается",
+                ),
+            }));
+        }
+        let current = self.snapshot();
+        self.release_finished_udp();
+        let (retired_quic, retired_udp) = {
+            let mut retired_quic = {
+                let inner = self.lock();
+                inner.retired_quic.clone()
+            };
+            listener::close_idle_retired_quic(&mut retired_quic).await;
+            let retired_udp = {
+                let mut inner = self.lock();
+                inner.retired_quic = retired_quic.clone();
+                inner.retired_udp.clone()
+            };
+            (retired_quic, retired_udp)
+        };
+        let prepared = reload::prepare(
+            config,
+            &current.doors,
+            &current.streams,
+            &current.mails,
+            &current.config,
+            &retired_quic,
+            &retired_udp,
+        )
+        .await?;
+        {
+            let mut inner = self.lock();
+            if inner.stopping {
+                return Err(ReloadError::Bind(ServeError::Bind {
+                    addr: inner
+                        .doors
+                        .first()
+                        .map(|door| door.local_addr)
+                        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "сервер останавливается",
+                    ),
+                }));
+            }
+            inner.bg.cancel();
+            let retired = listener::retire_quic(&inner.doors, &prepared.doors);
+            inner.retired_quic.extend(retired);
+            inner.doors = prepared.doors;
+            inner.streams = prepared.streams;
+            inner.mails = prepared.mails;
+            inner.config = prepared.config;
+            listener::apply_pending_quic(&mut inner.doors);
+            let live_quic: Vec<SocketAddr> = inner
+                .doors
+                .iter()
+                .filter_map(|door| {
+                    door.quic
+                        .as_ref()
+                        .and_then(|quic| quic.endpoint.local_addr().ok())
+                })
+                .collect();
+            inner.retired_quic.retain(|endpoint| {
+                endpoint
+                    .local_addr()
+                    .ok()
+                    .is_none_or(|addr| !live_quic.contains(&addr))
+            });
+            if let Some(stop) = inner.serve_stop.as_ref() {
+                inner.bg = stop.child_token();
+            }
+        }
+        {
+            let mut retired_quic = self.lock().retired_quic.clone();
+            listener::close_idle_retired_quic(&mut retired_quic).await;
+            self.lock().retired_quic = retired_quic;
+        }
+        let (serve_stop, slots) = {
+            let inner = self.lock();
+            (inner.serve_stop.clone(), inner.slots.clone())
+        };
+        if let (Some(stop), Some(slots)) = (serve_stop.as_ref(), slots) {
+            let next = self.snapshot();
+            let mut tasks = tokio::task::JoinSet::new();
+            background::spawn_runtime(&mut tasks, &next.config, &next.bg).await;
+            self.refresh_udp_workers(&current.streams, &next.streams, &slots, stop);
+            // JoinSet нельзя дропать: drop abort'ит ещё живые фоновые задачи.
+            // Сторож держит набор до отмены bg этой генерации.
+            let bg = next.bg.clone();
+            self.lock().runtime.push(tokio::spawn(async move {
+                bg.cancelled().await;
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }));
+        }
+        let next = self.reload.borrow().wrapping_add(1);
+        let _ = self.reload.send(next);
+        if serve_stop.is_some() {
+            let mut applied = self.applied.subscribe();
+            loop {
+                if *applied.borrow() >= next || self.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let stopped = self.stopping_wake.notified();
+                tokio::pin!(stopped);
+                if *applied.borrow() >= next || self.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    changed = applied.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = &mut stopped => break,
+                }
+            }
+        }
+        tracing::info!("конфигурация перечитана");
+        Ok(())
+    }
+
+    pub async fn reload_path(&self, path: &Path) -> Result<(), ReloadError> {
+        let config = load(path)?;
+        self.reload(config).await
+    }
+
+    fn release_finished_udp(&self) {
+        let mut inner = self.lock();
+        inner.udp.retain(|worker| !worker.handle.is_finished());
+        let held: Vec<_> = inner
+            .udp
+            .iter()
+            .map(|worker| Arc::clone(&worker.socket))
+            .chain(inner.streams.iter().filter_map(|door| door.udp()))
+            .collect();
+        inner.retired_udp.retain(|door| {
+            door.udp()
+                .is_some_and(|socket| held.iter().any(|live| Arc::ptr_eq(live, &socket)))
+        });
+    }
+
+    fn spawn_udp_workers(&self, slots: &Arc<tokio::sync::Semaphore>, shutdown: &CancellationToken) {
+        if !self.lock().udp.is_empty() {
+            let current = self.snapshot();
+            self.refresh_udp_workers(&current.streams, &current.streams, slots, shutdown);
+            return;
+        }
+        let streams = self.snapshot().streams;
+        let mut workers = Vec::new();
+        for door in &streams {
+            let Some(socket) = door.udp() else {
+                continue;
+            };
+            workers.push(spawn_udp_worker(
+                socket,
+                door.meta(),
+                Arc::clone(slots),
+                shutdown.clone(),
+                Arc::clone(&self.live.active),
+            ));
+        }
+        self.lock().udp = workers;
+    }
+
+    fn refresh_udp_workers(
+        &self,
+        previous: &[crate::stream::Bound],
+        streams: &[crate::stream::Bound],
+        slots: &Arc<tokio::sync::Semaphore>,
+        shutdown: &CancellationToken,
+    ) {
+        let mut inner = self.lock();
+        inner.udp.retain(|worker| !worker.handle.is_finished());
+        for door in streams {
+            let Some(socket) = door.udp() else {
+                continue;
+            };
+            if let Some(worker) = inner.udp.iter().find(|worker| {
+                Arc::ptr_eq(&worker.socket, &socket)
+                    || worker.socket.local_addr().ok() == socket.local_addr().ok()
+            }) {
+                worker.retired.store(false, Ordering::SeqCst);
+                worker.wake.notify_one();
+                *worker.meta.lock().unwrap_or_else(|err| err.into_inner()) = door.meta();
+                continue;
+            }
+            inner.udp.push(spawn_udp_worker(
+                socket,
+                door.meta(),
+                Arc::clone(slots),
+                shutdown.clone(),
+                Arc::clone(&self.live.active),
+            ));
+        }
+        let live_sockets: Vec<_> = streams.iter().filter_map(|door| door.udp()).collect();
+        for worker in &inner.udp {
+            if !live_sockets
+                .iter()
+                .any(|socket| Arc::ptr_eq(socket, &worker.socket))
+            {
+                worker.retired.store(true, Ordering::SeqCst);
+                worker.wake.notify_one();
+            }
+        }
+        let previous_retired = inner.retired_udp.clone();
+        inner.retired_udp = inner
+            .udp
+            .iter()
+            .filter(|worker| worker.retired.load(Ordering::SeqCst) && !worker.handle.is_finished())
+            .filter_map(|worker| {
+                previous
+                    .iter()
+                    .chain(streams.iter())
+                    .chain(previous_retired.iter())
+                    .find(|door| {
+                        door.udp()
+                            .is_some_and(|socket| Arc::ptr_eq(&socket, &worker.socket))
+                    })
+                    .cloned()
+            })
+            .collect();
+    }
+}
+
+fn spawn_udp_worker(
+    socket: Arc<tokio::net::UdpSocket>,
+    meta: crate::stream::Meta,
+    slots: Arc<tokio::sync::Semaphore>,
+    shutdown: CancellationToken,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+) -> UdpWorker {
+    let meta = Arc::new(Mutex::new(meta));
+    let worker_meta = Arc::clone(&meta);
+    let worker_socket = Arc::clone(&socket);
+    let retired = Arc::new(AtomicBool::new(false));
+    let worker_retired = Arc::clone(&retired);
+    let wake = Arc::new(Notify::new());
+    let worker_wake = Arc::clone(&wake);
+    let handle = tokio::spawn(async move {
+        crate::stream::run_udp_live(
+            worker_socket,
+            worker_meta,
+            slots,
+            shutdown,
+            active,
+            worker_retired,
+            worker_wake,
+        )
+        .await;
+    });
+    UdpWorker {
+        socket,
+        meta,
+        retired,
+        wake,
+        handle,
+    }
+}
+
+impl Server {
     #[cfg(test)]
     fn share_active(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.live.active)
