@@ -344,6 +344,7 @@ def assemble(
 
 
 def copy_stand_artifacts(src_root: Path, dest_root: Path) -> None:
+    dest_root.mkdir(parents=True, exist_ok=True)
     for name in ("bench", "coverage", "coverage.json", "stand.json"):
         src = src_root / name
         dest = dest_root / name
@@ -361,7 +362,19 @@ def main() -> int:
     parser.add_argument("--coverage", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--keep-stand", type=Path, help="уже собранное дерево Pages, откуда взять bench и coverage")
+    parser.add_argument(
+        "--copy-stand-from",
+        type=Path,
+        help="скачанное дерево Pages: заменить bench, coverage и бейджи, не пересобирая apt/rpm",
+    )
     args = parser.parse_args()
+    if args.copy_stand_from is not None:
+        if not args.copy_stand_from.is_dir():
+            print(f"нет каталога {args.copy_stand_from}", file=sys.stderr)
+            return 1
+        copy_stand_artifacts(args.copy_stand_from, args.out)
+        print(args.out)
+        return 0
     live_dir = args.live_dir
     require_packages = False
     fetched = None

@@ -172,6 +172,11 @@ class GithubWorkflowSecretTests(unittest.TestCase):
         self.assertNotIn("rpmsign createrepo-c", workflow)
         self.assertIn("gh release upload", workflow)
         self.assertIn("--clobber", workflow)
+        self.assertIn("gh release edit", workflow)
+        self.assertIn("--draft=false", workflow)
+        self.assertIn("--copy-stand-from", workflow)
+        self.assertNotIn('cp -a "$RUNNER_TEMP/live-pages/bench"', workflow)
+        self.assertNotIn('cp -a "$RUNNER_TEMP/live-pages/coverage"', workflow)
 
     def test_pages_helper_never_prints_secret_values(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")

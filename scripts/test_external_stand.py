@@ -144,6 +144,57 @@ class PagesStandTests(unittest.TestCase):
             with self.assertRaises(pages_stand.PagesError):
                 pages_stand.assemble(out, None, None, None, True)
 
+    def test_copy_stand_replaces_existing_stub_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / "live"
+            dest = root / "pages"
+            (live / "bench").mkdir(parents=True)
+            (live / "coverage").mkdir(parents=True)
+            (dest / "bench").mkdir(parents=True)
+            (dest / "coverage").mkdir(parents=True)
+            (live / "bench" / "index.html").write_text("live-bench", encoding="utf-8")
+            (live / "coverage" / "index.html").write_text("live-coverage", encoding="utf-8")
+            (live / "coverage.json").write_text('{"message":"70.0%"}\n', encoding="utf-8")
+            (live / "stand.json").write_text('{"message":"1/1"}\n', encoding="utf-8")
+            (dest / "bench" / "index.html").write_text("stub-bench", encoding="utf-8")
+            (dest / "coverage" / "index.html").write_text("stub-coverage", encoding="utf-8")
+            pages_stand.copy_stand_artifacts(live, dest)
+            self.assertEqual(
+                (dest / "bench" / "index.html").read_text(encoding="utf-8"),
+                "live-bench",
+            )
+            self.assertEqual(
+                (dest / "coverage" / "index.html").read_text(encoding="utf-8"),
+                "live-coverage",
+            )
+            self.assertFalse((dest / "bench" / "bench").exists())
+            self.assertFalse((dest / "coverage" / "coverage").exists())
+            self.assertEqual(
+                (dest / "coverage.json").read_text(encoding="utf-8"),
+                '{"message":"70.0%"}\n',
+            )
+            self.assertEqual(
+                (dest / "stand.json").read_text(encoding="utf-8"),
+                '{"message":"1/1"}\n',
+            )
+
+    def test_replaced_stand_pages_keep_docs_stylesheet_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "pages"
+            live = root / "live"
+            pages_stand.pages_docs.write_site(dest, ROOT)
+            live.mkdir()
+            pages_stand.copy_tree(dest / "bench", live / "bench")
+            pages_stand.copy_tree(dest / "coverage", live / "coverage")
+            (dest / "bench" / "index.html").write_text("stale-stub", encoding="utf-8")
+            pages_stand.copy_stand_artifacts(live, dest)
+            pages_stand.pages_docs.write_site(dest, ROOT)
+            self.assertFalse((dest / "bench" / "bench").exists())
+            self.assertFalse((dest / "coverage" / "coverage").exists())
+            self.assertEqual(pages_stand.pages_docs.check_html_links(dest), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,6 +211,7 @@ jobs:
           else
             gh release create "$tag" "${assets[@]}" --title "$tag" --generate-notes
           fi
+          gh release edit "$tag" --draft=false
       - name: Build signed apt and rpm repositories
         env:
           NGINR_GPG_PRIVATE_KEY: ${{ secrets.NGINR_GPG_PRIVATE_KEY }}
@@ -248,18 +249,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends wget
           mkdir -p "$RUNNER_TEMP/live-pages"
           wget -r -np -nH --cut-dirs=1 -P "$RUNNER_TEMP/live-pages" https://biowoolf.github.io/nginr/ || true
-          if [ -d "$RUNNER_TEMP/live-pages/bench" ]; then
-            cp -a "$RUNNER_TEMP/live-pages/bench" "$RUNNER_TEMP/nginr-pages/bench"
-          fi
-          if [ -d "$RUNNER_TEMP/live-pages/coverage" ]; then
-            cp -a "$RUNNER_TEMP/live-pages/coverage" "$RUNNER_TEMP/nginr-pages/coverage"
-          fi
-          if [ -f "$RUNNER_TEMP/live-pages/coverage.json" ]; then
-            cp "$RUNNER_TEMP/live-pages/coverage.json" "$RUNNER_TEMP/nginr-pages/coverage.json"
-          fi
-          if [ -f "$RUNNER_TEMP/live-pages/stand.json" ]; then
-            cp "$RUNNER_TEMP/live-pages/stand.json" "$RUNNER_TEMP/nginr-pages/stand.json"
-          fi
+          python3 scripts/pages_stand.py \
+            --out "$RUNNER_TEMP/nginr-pages" \
+            --copy-stand-from "$RUNNER_TEMP/live-pages"
           python3 scripts/pages_docs.py --out "$RUNNER_TEMP/nginr-pages"
           test -f "$RUNNER_TEMP/nginr-pages/index.html"
           test -f "$RUNNER_TEMP/nginr-pages/packages/index.html"
