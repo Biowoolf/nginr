@@ -21,9 +21,47 @@ mod xslt;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::vars::Template;
+
+fn cpu_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        Semaphore::new(n.max(1))
+    })
+}
+
+/// Не больше одного CPU-преобразования на поток. Ждёт свободный слот.
+pub(crate) async fn cpu_permit() -> SemaphorePermit<'static> {
+    cpu_slots()
+        .acquire()
+        .await
+        .unwrap_or_else(|_| unreachable!("семафор CPU не закрывается"))
+}
+
+fn auth_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        Semaphore::new(n.saturating_mul(4).max(1))
+    })
+}
+
+/// Одновременных подзапросов `auth_request` не больше четырёх на поток.
+pub(crate) async fn auth_permit() -> SemaphorePermit<'static> {
+    auth_slots()
+        .acquire()
+        .await
+        .unwrap_or_else(|_| unreachable!("семафор auth_request не закрывается"))
+}
 
 /// Счётчики приёма. `active` — тот же атом, что читает `Server::active`.
 pub struct Live {

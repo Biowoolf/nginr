@@ -14,8 +14,8 @@ use tokio::sync::watch;
 use crate::http::RespBody;
 use crate::proxy::{
     accel_buffering_override, cache_upstream_headers, header_cache_ttl, hit_response,
-    revalidation_header_allowed, valid_ttl, wait_cache_lock, CacheFillLock, CacheLockWait,
-    CacheStatus, CachedHit,
+    revalidation_header_allowed, stamp_vary, valid_ttl, wait_cache_lock, CacheFillLock,
+    CacheLockWait, CacheStatus, CachedHit,
 };
 use crate::vars::Template;
 
@@ -82,9 +82,20 @@ pub(super) fn note_use(app: &App, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) async fn lookup(app: &App, key: &str, method: &Method) -> Option<CachedHit> {
+pub(super) async fn lookup(
+    app: &App,
+    key: &str,
+    method: &Method,
+    request: &HeaderMap,
+) -> Option<CachedHit> {
     let zone = app.cache.as_ref()?;
-    zone.lookup_hit(key, method != Method::HEAD).await
+    zone.lookup_hit_matching(
+        key,
+        method != Method::HEAD,
+        request,
+        app.ignore_headers & crate::proxy::IGNORE_VARY != 0,
+    )
+    .await
 }
 
 pub(super) fn fresh_response(hit: CachedHit, method: &Method) -> Response<RespBody> {
@@ -276,6 +287,7 @@ pub(super) async fn store_buffered(
     mut response: Response<RespBody>,
     save: bool,
     cache_status: CacheStatus,
+    request: &HeaderMap,
 ) -> Response<RespBody> {
     mark_status(&mut response, cache_status);
     let busy = busy_handle(&response);
@@ -343,12 +355,16 @@ pub(super) async fn store_buffered(
         }
         return response;
     };
+    let mut stored = response.headers().clone();
+    if app.ignore_headers & crate::proxy::IGNORE_VARY == 0 {
+        stamp_vary(&mut stored, request);
+    }
     if let Some(handle) = busy {
         handle.arm(BusyCacheState::Save {
             app: Box::new(app.clone()),
             key: key.to_string(),
             status: status.as_u16(),
-            headers: response.headers().clone(),
+            headers: stored,
             ttl,
         });
         return response;
@@ -362,7 +378,7 @@ pub(super) async fn store_buffered(
             return rebuilt;
         }
     };
-    zone.store_hit(key, status.as_u16(), &parts.headers, bytes.as_ref(), ttl)
+    zone.store_hit(key, status.as_u16(), &stored, bytes.as_ref(), ttl)
         .await;
     let mut rebuilt = Response::from_parts(parts, full_body(bytes));
     rebuilt.extensions_mut().insert(cache_status);
@@ -378,6 +394,7 @@ pub(super) async fn revalidated_response(
     mut hit: CachedHit,
     not_modified: &HeaderMap,
     save: bool,
+    request: &HeaderMap,
 ) -> Response<RespBody> {
     for (name, value) in not_modified.iter() {
         if name == header::CONTENT_LENGTH || name == header::CONTENT_ENCODING {
@@ -390,7 +407,7 @@ pub(super) async fn revalidated_response(
         hit.headers.append(name.clone(), value.clone());
     }
     let stored_body = if method == Method::HEAD && hit.body.is_empty() {
-        match lookup(app, key, &Method::GET).await {
+        match lookup(app, key, &Method::GET, request).await {
             Some(full) => full.body,
             None => Bytes::new(),
         }
@@ -401,7 +418,11 @@ pub(super) async fn revalidated_response(
         .or_else(|| valid_ttl(&app.cache_valid, hit.status));
     if save {
         if let (Some(zone), Some(ttl)) = (app.cache.as_ref(), ttl) {
-            zone.store_hit(key, hit.status, &hit.headers, stored_body.as_ref(), ttl)
+            let mut stored = hit.headers.clone();
+            if app.ignore_headers & crate::proxy::IGNORE_VARY == 0 {
+                stamp_vary(&mut stored, request);
+            }
+            zone.store_hit(key, hit.status, &stored, stored_body.as_ref(), ttl)
                 .await;
         }
     }

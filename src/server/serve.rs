@@ -159,7 +159,8 @@ impl Server {
                         .await;
                     });
                 }
-                Accepted::Tcp(Err(source)) if source.kind() == std::io::ErrorKind::Interrupted => {
+                Accepted::Tcp(Err(source)) if accept_continues(&source) => {
+                    accept_pause(&source).await;
                     continue;
                 }
                 Accepted::Tcp(Err(source)) => return Err(ServeError::Accept { source }),
@@ -197,7 +198,10 @@ impl Server {
                             .await;
                         });
                     }
-                    Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(source) if accept_continues(&source) => {
+                        accept_pause(&source).await;
+                        continue;
+                    }
                     Err(source) => return Err(ServeError::Accept { source }),
                 },
                 Accepted::Stream(result) => match *result {
@@ -215,7 +219,10 @@ impl Server {
                         }
                         dispatch::spawn_stream(&mut tasks, incoming, permit, &shutdown, &self.live);
                     }
-                    Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(source) if accept_continues(&source) => {
+                        accept_pause(&source).await;
+                        continue;
+                    }
                     Err(source) => return Err(ServeError::Accept { source }),
                 },
                 Accepted::Mail(result) => match *result {
@@ -231,7 +238,10 @@ impl Server {
                         }
                         dispatch::spawn_mail(&mut tasks, incoming, permit, &shutdown, &self.live);
                     }
-                    Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(source) if accept_continues(&source) => {
+                        accept_pause(&source).await;
+                        continue;
+                    }
                     Err(source) => return Err(ServeError::Accept { source }),
                 },
             }
@@ -267,5 +277,58 @@ impl Server {
         current.config.flush_access_logs();
         tracing::info!("остановлен");
         Ok(())
+    }
+}
+
+/// Временные и ресурсные ошибки `accept` не останавливают процесс.
+/// Соединение, которое клиент уже закрыл, тоже пропускается.
+fn accept_continues(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::OutOfMemory
+    ) || resource_pressure(err.raw_os_error())
+}
+
+fn resource_pressure(code: Option<i32>) -> bool {
+    match code {
+        #[cfg(unix)]
+        Some(24 | 23 | 105) => true, // EMFILE, ENFILE, ENOBUFS
+        #[cfg(windows)]
+        Some(10024 | 10055) => true, // WSAEMFILE, WSAENOBUFS
+        _ => false,
+    }
+}
+
+async fn accept_pause(err: &std::io::Error) {
+    if resource_pressure(err.raw_os_error()) || err.kind() == std::io::ErrorKind::OutOfMemory {
+        tracing::warn!(%err, "приём соединения отложен");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::{accept_continues, resource_pressure};
+
+    #[test]
+    fn transient_accept_errors_do_not_stop_the_server() {
+        assert!(accept_continues(&std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "int"
+        )));
+        assert!(accept_continues(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "aborted"
+        )));
+        assert!(!accept_continues(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bad"
+        )));
+        assert!(resource_pressure(Some(24)) || resource_pressure(Some(10024)));
     }
 }

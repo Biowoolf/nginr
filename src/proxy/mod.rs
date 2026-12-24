@@ -12,8 +12,8 @@ mod upstream;
 pub use buffer::ProxyBuffers;
 pub(crate) use cache::{
     accel_buffering_override, acquire_cache_refresh, cache_methods, cache_upstream_headers,
-    default_cache_key, header_cache_ttl, hit_response, revalidation_header_allowed, valid_ttl,
-    wait_cache_lock, CacheFillLock, CacheLockWait, CacheStats, CacheStatus, CachedHit,
+    default_cache_key, header_cache_ttl, hit_response, revalidation_header_allowed, stamp_vary,
+    valid_ttl, wait_cache_lock, CacheFillLock, CacheLockWait, CacheStats, CacheStatus, CachedHit,
 };
 pub use cache::{CacheTime, CacheZone};
 pub(crate) use protocol::PassUpstreamTrailers;
@@ -321,6 +321,8 @@ pub struct Ctx {
     /// (наследуются http → server → location).
     pub client_body: ClientBody,
     pub cache_key: Option<String>,
+    /// Заголовки клиентского запроса. Нужны, чтобы HIT кэша совпал с `Vary`.
+    pub request_headers: HeaderMap,
     pub mirror_hop: bool,
     pub slice: u64,
     /// Условие `proxy_cache_bypass` уже вычислено по request-time
@@ -787,7 +789,15 @@ async fn drive_inner(
         // успела стать свежей — просто возвращаем её, а если исчезла —
         // заполняем заново как холодный промах.
         if let (Some(zone), Some(key)) = (proxy.cache.as_ref(), ctx.cache_key.as_deref()) {
-            if let Some(found) = zone.lookup(key, input.method != Method::HEAD).await {
+            if let Some(found) = zone
+                .lookup_matching(
+                    key,
+                    input.method != Method::HEAD,
+                    &ctx.request_headers,
+                    proxy.ignore_headers & IGNORE_VARY != 0,
+                )
+                .await
+            {
                 if found.fresh {
                     *cache_status = Some(CacheStatus::Hit);
                     return response_from_cache(found, &input.method);
@@ -1607,6 +1617,7 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         max_header: ctx.max_header,
         client_body: ctx.client_body.clone(),
         cache_key: dest.cache_key.clone(),
+        request_headers: ctx.request_headers.clone(),
         cache_bypass: dest.cache_bypass,
         cache_no_cache: dest.cache_no_cache,
         mirror_hop: true,

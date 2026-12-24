@@ -748,7 +748,7 @@ async fn forward_ready(
             // оно уже владеет слотом ключа. Свежая запись — HIT, исчезнувшая
             // заполняется как холодный промах, просроченная обновляется.
             cache_save = true;
-            if let Some(hit) = cache::lookup(app, key, &method).await {
+            if let Some(hit) = cache::lookup(app, key, &method, &headers).await {
                 if hit.fresh {
                     req.bind(
                         "upstream_cache_status",
@@ -760,7 +760,7 @@ async fn forward_ready(
             }
         } else {
             let uses = cache::note_use(app, key);
-            if let Some(hit) = cache::lookup(app, key, &method).await {
+            if let Some(hit) = cache::lookup(app, key, &method, &headers).await {
                 if hit.fresh {
                     req.bind(
                         "upstream_cache_status",
@@ -954,6 +954,7 @@ async fn forward_ready(
                             hit,
                             response.headers(),
                             cache_save,
+                            &headers,
                         )
                         .await;
                         drop(cache_fill);
@@ -965,6 +966,7 @@ async fn forward_ready(
                     req,
                     cache_key.as_deref(),
                     &method,
+                    &headers,
                     response,
                     cache_save,
                     fill_status,
@@ -1025,11 +1027,13 @@ async fn forward_ready(
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_cache(
     app: &App,
     req: &mut vars::Req<'_>,
     cache_key: Option<&str>,
     method: &Method,
+    request: &HeaderMap,
     response: Response<RespBody>,
     save: bool,
     status: crate::proxy::CacheStatus,
@@ -1039,7 +1043,7 @@ async fn finish_cache(
         return response;
     };
     req.bind("upstream_cache_status", status.as_str().to_string());
-    cache::store_buffered(app, key, method, response, save, status).await
+    cache::store_buffered(app, key, method, response, save, status, request).await
 }
 
 /// Отвязанное фоновое обновление просроченной записи. Задача не зависит от

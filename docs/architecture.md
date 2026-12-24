@@ -114,7 +114,7 @@ flowchart TD
 | `Server::serve` | принимает соединения и ведёт ACME |
 | `Server::reload` | применяет новую конфигурацию и оставляет живые клиентские сессии |
 | `Server::reload_path` | читает тот же файл конфигурации и вызывает `reload` |
-| `Server::local_addrs` | все адреса |
+| `Server::local_addrs` | адреса HTTP, stream и mail вместе |
 | `Server::active` | число занятых соединений |
 
 ### Запрос

@@ -13037,4 +13037,20 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn mutated_config_text_does_not_panic() {
+        let seeds = [
+            "events { worker_connections 8; } http { server { listen 127.0.0.1:9; root .; } }",
+            "http { server { listen 127.0.0.1:9; location / { return 200 \"ok\"; } } }",
+            "stream { server { listen 127.0.0.1:9; return \"x\"; } }",
+        ];
+        let junk = ["", "{", "}", ";", "listen", "\0", "\"", "include x;"];
+        for seed in seeds {
+            for extra in junk {
+                let text = format!("{seed}{extra}");
+                let _ = text_config(&text);
+            }
+        }
+    }
 }

@@ -947,7 +947,14 @@ pub(super) async fn lookup_cache_counted(
         return (None, 0);
     }
     let uses = zone.note_use(key);
-    let found = zone.lookup(key, method != Method::HEAD).await;
+    let found = zone
+        .lookup_matching(
+            key,
+            method != Method::HEAD,
+            &ctx.request_headers,
+            proxy.ignore_headers & IGNORE_VARY != 0,
+        )
+        .await;
     let outcome = match &found {
         None => "miss",
         Some(found) if !found.fresh => "stale",
@@ -1084,6 +1091,7 @@ pub(super) fn cache_response(
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
+    strip_vary_snapshot(response.headers_mut());
     if !response.headers().contains_key(header::CONTENT_LENGTH) {
         if let Ok(value) = HeaderValue::from_str(&body_len.to_string()) {
             response.headers_mut().insert(header::CONTENT_LENGTH, value);
@@ -1186,7 +1194,15 @@ pub(super) async fn revalidated_response(
     // только что заменяется новым store).
     let stored_body = if method == Method::HEAD {
         match (proxy.cache.as_ref(), ctx.cache_key.as_deref()) {
-            (Some(zone), Some(key)) => match zone.lookup(key, true).await {
+            (Some(zone), Some(key)) => match zone
+                .lookup_matching(
+                    key,
+                    true,
+                    &ctx.request_headers,
+                    proxy.ignore_headers & IGNORE_VARY != 0,
+                )
+                .await
+            {
                 Some(full) => match full.body {
                     FoundBody::Bytes(bytes) => bytes,
                     FoundBody::File(mut reader) => {
@@ -1213,8 +1229,13 @@ pub(super) async fn revalidated_response(
         {
             let extra = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
             let fresh = now_ms().saturating_add(extra);
-            if let Some(entry) = encode_entry(status, fresh, &headers, &stored_body) {
-                let _ = zone.store_encoded(key, Bytes::from(entry)).await;
+            let mut stored_headers = headers.clone();
+            if proxy.ignore_headers & IGNORE_VARY == 0 {
+                stamp_vary(&mut stored_headers, &ctx.request_headers);
+            }
+            if let Some(entry) = encode_entry(status, fresh, &stored_headers, &stored_body) {
+                let store_key = zone.publish_key(key, &stored_headers).await;
+                let _ = zone.store_encoded(&store_key, Bytes::from(entry)).await;
             }
         }
     }
@@ -1270,11 +1291,15 @@ pub(super) fn cache_plan(
         Ok(None) => fresh_for(proxy, status.as_u16())?,
         Err(()) => return None,
     };
+    let mut stored = headers.clone();
+    if proxy.ignore_headers & IGNORE_VARY == 0 {
+        stamp_vary(&mut stored, &ctx.request_headers);
+    }
     Some(CachePlan {
         zone: Arc::clone(proxy.cache.as_ref()?),
         key: ctx.cache_key.clone()?,
         ttl,
-        headers: headers.clone(),
+        headers: stored,
         status: status.as_u16(),
     })
 }
@@ -1336,6 +1361,95 @@ pub(super) fn fresh_for(proxy: &Proxy, status: u16) -> Option<Duration> {
     } else {
         None
     }
+}
+
+pub(crate) const VARY_SNAPSHOT: &str = "x-nginr-cache-vary";
+
+/// Запомнить значения заголовков из `Vary`, чтобы HIT отдавался тому же варианту.
+pub(crate) fn stamp_vary(headers: &mut HeaderMap, request: &HeaderMap) {
+    let Some(snapshot) = vary_snapshot(headers, request) else {
+        return;
+    };
+    if let Ok(value) = HeaderValue::from_str(&snapshot) {
+        headers.insert(VARY_SNAPSHOT, value);
+    }
+}
+
+pub(crate) fn vary_allows(stored: &HeaderMap, request: &HeaderMap) -> bool {
+    let Some(vary) = stored.get(header::VARY) else {
+        return true;
+    };
+    let Ok(text) = vary.to_str() else {
+        return false;
+    };
+    if text.split(',').any(|part| part.trim() == "*") {
+        return false;
+    }
+    let Some(saved) = stored
+        .get(VARY_SNAPSHOT)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    vary_snapshot(stored, request).as_deref() == Some(saved)
+}
+
+pub(crate) fn cache_variant_key(key: &str, headers: &HeaderMap) -> String {
+    match headers
+        .get(VARY_SNAPSHOT)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(snapshot) if !snapshot.is_empty() => format!("{key}\u{0}{snapshot}"),
+        _ => key.to_string(),
+    }
+}
+
+pub(crate) fn strip_vary_snapshot(headers: &mut HeaderMap) {
+    headers.remove(VARY_SNAPSHOT);
+}
+
+fn vary_snapshot(stored: &HeaderMap, request: &HeaderMap) -> Option<String> {
+    let vary = stored.get(header::VARY)?.to_str().ok()?;
+    if vary.split(',').any(|part| part.trim() == "*") {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for name in vary.split(',') {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let value = request
+            .get(name.as_str())
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        parts.push(format!("{name}={}", vary_token(value)));
+    }
+    parts.sort();
+    Some(parts.join("|"))
+}
+
+fn vary_token(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'/'
+            | b'*'
+            | b' '
+            | b','
+            | b';'
+            | b'=' => out.push(*byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// Заголовки кэшируемости ответа как в `ngx_http_upstream_process_headers`:
@@ -2836,12 +2950,61 @@ impl CacheZone {
         found
     }
 
-    /// Свежая или просроченная запись для потребителей вне модуля proxy
-    /// (FastCGI-кэш). Тело файла собирается в память: приложения кэшируют
-    /// только буферизованный ответ.
-    pub(crate) async fn lookup_hit(&self, key: &str, want_body: bool) -> Option<CachedHit> {
-        let found = self.lookup(key, want_body).await?;
+    /// HIT только если сохранённый `Vary` совпадает с заголовками запроса.
+    /// Другой вариант того же ключа лежит под ключом с снимком `Vary`.
+    pub(super) async fn lookup_matching(
+        &self,
+        key: &str,
+        want_body: bool,
+        request: &HeaderMap,
+        ignore_vary: bool,
+    ) -> Option<Found> {
+        let found = self.lookup(key, want_body).await;
+        if ignore_vary {
+            return found;
+        }
+        match found {
+            Some(found) if vary_allows(&found.headers, request) => Some(found),
+            Some(found) if found.headers.contains_key(header::VARY) => {
+                let mut probe = HeaderMap::new();
+                if let Some(vary) = found.headers.get(header::VARY) {
+                    probe.insert(header::VARY, vary.clone());
+                }
+                stamp_vary(&mut probe, request);
+                let variant = cache_variant_key(key, &probe);
+                let other = self.lookup(&variant, want_body).await?;
+                vary_allows(&other.headers, request).then_some(other)
+            }
+            Some(_) => None,
+            None => None,
+        }
+    }
+
+    pub(crate) async fn lookup_hit_matching(
+        &self,
+        key: &str,
+        want_body: bool,
+        request: &HeaderMap,
+        ignore_vary: bool,
+    ) -> Option<CachedHit> {
+        let found = self
+            .lookup_matching(key, want_body, request, ignore_vary)
+            .await?;
         found_to_cached_hit(found).await
+    }
+
+    /// Первый вариант остаётся на основном ключе. Другой снимок `Vary`
+    /// пишется рядом и не затирает уже отданный ответ.
+    pub(crate) async fn publish_key(&self, key: &str, headers: &HeaderMap) -> String {
+        let Some(snapshot) = headers.get(VARY_SNAPSHOT) else {
+            return key.to_string();
+        };
+        match self.lookup(key, false).await {
+            Some(found) if found.headers.get(VARY_SNAPSHOT) != Some(snapshot) => {
+                cache_variant_key(key, headers)
+            }
+            _ => key.to_string(),
+        }
     }
 
     pub(super) async fn lookup_inner(&self, key: &str, want_body: bool) -> Option<Found> {
@@ -2977,7 +3140,8 @@ impl CacheZone {
         let Some(entry) = encode_entry(status, fresh_until, headers, body) else {
             return;
         };
-        self.store_encoded(key, Bytes::from(entry)).await;
+        let store_key = self.publish_key(key, headers).await;
+        self.store_encoded(&store_key, Bytes::from(entry)).await;
     }
 
     pub(super) async fn store_encoded_result(

@@ -4655,3 +4655,58 @@ async fn sendfile_http1_serves_the_same_bytes_and_https_h2_h3_still_read() {
     assert_eq!(body, b"SENDFILE-BODY");
     h3.stop().await;
 }
+
+#[tokio::test]
+async fn local_addrs_lists_http_and_stream_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(
+        &path,
+        "events { worker_connections 16; } http { server { listen 127.0.0.1:0; return 200 \"ok\"; } } stream { server { listen 127.0.0.1:0; return \"tcp\"; } }",
+    )
+    .unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addrs = server.local_addrs();
+    assert_eq!(addrs.len(), 2, "{addrs:?}");
+    assert_ne!(addrs[0], addrs[1]);
+}
+
+#[tokio::test]
+async fn shutdown_under_concurrent_requests_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(
+        &path,
+        "events { worker_connections 64; } http { server { listen 127.0.0.1:0; root \".\"; location / { return 200 \"ok\"; } } }",
+    )
+    .unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let serve = tokio::spawn(async move { server.serve(token).await.unwrap() });
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        tasks.push(tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let _ = client
+                .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .await;
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf).await;
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let started = Instant::now();
+    shutdown.cancel();
+    timeout(Duration::from_secs(5), serve)
+        .await
+        .expect("остановка уложилась в срок")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    for task in tasks {
+        let _ = task.await;
+    }
+}

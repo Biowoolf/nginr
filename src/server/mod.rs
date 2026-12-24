@@ -222,22 +222,11 @@ impl Server {
 
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         let inner = self.lock();
-        if !inner.doors.is_empty() {
-            return inner.doors.iter().map(|door| door.local_addr).collect();
-        }
-        let streams: Vec<SocketAddr> = inner
-            .streams
-            .iter()
-            .filter_map(|door| door.inet_addr())
-            .collect();
-        if !streams.is_empty() {
-            return streams;
-        }
-        inner
-            .mails
-            .iter()
-            .filter_map(|door| door.inet_addr())
-            .collect()
+        let mut addrs = Vec::new();
+        addrs.extend(inner.doors.iter().map(|door| door.local_addr));
+        addrs.extend(inner.streams.iter().filter_map(|door| door.inet_addr()));
+        addrs.extend(inner.mails.iter().filter_map(|door| door.inet_addr()));
+        addrs
     }
 
     pub fn active(&self) -> usize {

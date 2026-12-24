@@ -26,7 +26,7 @@
 
 `flv` с `start=` отдаёт префикс FLV и хвост файла с этого байта. `mp4` с `start=` ищет `moov` сначала в `mp4_buffer_size` и при необходимости расширяет окно до `mp4_max_buffer_size`, затем отдаёт хвост с запрошенного времени. `mp4_limit_rate` ограничивает скорость этого ответа после `mp4_limit_rate_after` байт.
 
-`image_filter` принимает `off`, `test`, `size`, `rotate`, `resize` и `crop`. `test` и `size` читают заголовок JPEG, PNG, GIF или WebP. Поворот, размер и обрезка сохраняют исходный формат. Качество JPEG задаёт `image_filter_jpeg_quality`, WebP — `image_filter_webp_quality`.
+Одновременно выполняется не больше `image_filter` и XSLT, чем потоков у процесса. Подзапросов `auth_request` одновременно не больше четырёх на поток. Лишние ждут свободный слот. `image_filter` принимает `off`, `test`, `size`, `rotate`, `resize` и `crop`. `test` и `size` читают заголовок JPEG, PNG, GIF или WebP. Поворот, размер и обрезка сохраняют исходный формат. Качество JPEG задаёт `image_filter_jpeg_quality`, WebP — `image_filter_webp_quality`.
 
 `xslt_stylesheet` применяет стили по порядку. Внешняя сущность, сеть и стиль вне каталога дают 500. `xml_entities` подключает локальный DTD. `xslt_last_modified off` очищает Last-Modified и ETag преобразованного ответа.
 

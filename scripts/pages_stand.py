@@ -218,16 +218,28 @@ def rps_chart(report: dict[str, object] | None) -> str | None:
             points.append((str(row.get("scenario")), str(peer), float(load["rps"])))
     if not points:
         return None
-    peak = max(value for _, _, value in points) or 1.0
+
+    def family(scenario: str) -> str:
+        if scenario in {"stream", "mail"}:
+            return scenario
+        if scenario in {"h2", "h3"}:
+            return "h2/h3"
+        return "http"
+
+    peaks: dict[str, float] = {}
+    for scenario, _, value in points:
+        key = family(scenario)
+        peaks[key] = max(peaks.get(key, 0.0), value)
     height = 56 + len(points) * 24
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{height}" role="img">',
         "<title>RPS сравнения</title>",
         f'<rect width="720" height="{height}" fill="#f6f8fa"/>',
-        '<text x="24" y="32" font-size="20" fill="#24292f">RPS последнего прогона</text>',
+        '<text x="24" y="32" font-size="20" fill="#24292f">RPS последнего прогона, шкала внутри семейства</text>',
     ]
     for index, (scenario, peer, value) in enumerate(points):
         y = 52 + index * 24
+        peak = peaks.get(family(scenario), 1.0) or 1.0
         width = 360.0 * value / peak
         parts.append(
             f'<text x="24" y="{y + 14}" font-size="13" fill="#24292f">{svg_escape(scenario)} {svg_escape(peer)}</text>'
