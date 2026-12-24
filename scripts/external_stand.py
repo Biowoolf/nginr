@@ -14,6 +14,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -22,6 +23,7 @@ from pathlib import Path
 import h2.config
 import h2.connection
 import h2.events
+import h2.exceptions
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(__file__).resolve().parent
@@ -259,55 +261,79 @@ def probe_http(port: int, scenario: str) -> dict[str, object]:
     return last
 
 
-def h2_exchange(port: int) -> tuple[int, bytes]:
-    context = ssl.create_default_context(cafile=str(COMPARE / "pki" / "cert.pem"))
-    context.set_alpn_protocols(["h2"])
-    try:
+VERSION_STREAMS = 4
+
+
+class H2Conn:
+    def __init__(self, port: int) -> None:
+        context = ssl.create_default_context(cafile=str(COMPARE / "pki" / "cert.pem"))
+        context.set_alpn_protocols(["h2"])
         raw = socket.create_connection(("127.0.0.1", port), 8)
-        sock = context.wrap_socket(raw, server_hostname="localhost")
-    except (OSError, ssl.SSLError):
-        return 0, b""
-    sock.settimeout(8)
-    config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
-    client = h2.connection.H2Connection(config=config)
-    client.initiate_connection()
-    client.send_headers(
-        1,
-        [
-            (":method", "GET"),
-            (":scheme", "https"),
-            (":authority", f"localhost:{port}"),
-            (":path", "/"),
-        ],
-        end_stream=True,
-    )
-    sock.sendall(client.data_to_send())
-    status = 0
-    body = b""
-    ended = False
-    deadline = time.time() + 8
-    try:
-        while not ended and time.time() < deadline:
-            data = sock.recv(65535)
+        self.sock = context.wrap_socket(raw, server_hostname="localhost")
+        self.sock.settimeout(8)
+        config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+        self.client = h2.connection.H2Connection(config=config)
+        self.client.initiate_connection()
+        self.sock.sendall(self.client.data_to_send())
+        self.next_stream = 1
+
+    def get_many(self, count: int) -> list[tuple[int, bytes]]:
+        pending: dict[int, dict[str, object]] = {}
+        for _ in range(max(count, 1)):
+            stream_id = self.next_stream
+            self.next_stream += 2
+            self.client.send_headers(
+                stream_id,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"localhost:{self.sock.getpeername()[1]}"),
+                    (":path", "/"),
+                ],
+                end_stream=True,
+            )
+            pending[stream_id] = {"status": 0, "body": b"", "ended": False}
+        self.sock.sendall(self.client.data_to_send())
+        deadline = time.time() + 8
+        while not all(bool(item["ended"]) for item in pending.values()) and time.time() < deadline:
+            data = self.sock.recv(65535)
             if not data:
                 break
-            for event in client.receive_data(data):
+            for event in self.client.receive_data(data):
+                stream_id = getattr(event, "stream_id", None)
+                slot = pending.get(stream_id) if isinstance(stream_id, int) else None
+                if slot is None:
+                    continue
                 if isinstance(event, h2.events.ResponseReceived):
                     headers = dict(event.headers)
-                    status = int(headers.get(":status") or headers.get(b":status") or 0)
+                    slot["status"] = int(headers.get(":status") or headers.get(b":status") or 0)
                 elif isinstance(event, h2.events.DataReceived):
-                    body += event.data
-                    client.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    slot["body"] = bytes(slot["body"]) + event.data
+                    self.client.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
-                    ended = True
-            outbound = client.data_to_send()
+                    slot["ended"] = True
+            outbound = self.client.data_to_send()
             if outbound:
-                sock.sendall(outbound)
-    except (OSError, ssl.SSLError):
+                self.sock.sendall(outbound)
+        if not all(bool(item["ended"]) for item in pending.values()):
+            raise OSError("h2 stream did not finish")
+        return [(int(pending[stream_id]["status"]), bytes(pending[stream_id]["body"])) for stream_id in pending]
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def h2_exchange(port: int) -> tuple[int, bytes]:
+    conn: H2Conn | None = None
+    try:
+        conn = H2Conn(port)
+        results = conn.get_many(1)
+        return results[0] if results else (0, b"")
+    except (OSError, ssl.SSLError, h2.exceptions.ProtocolError):
         return 0, b""
     finally:
-        sock.close()
-    return status, body
+        if conn is not None:
+            conn.close()
 
 
 def probe_h2(port: int) -> dict[str, object]:
@@ -713,24 +739,96 @@ def run_compare(args: argparse.Namespace, run_dir: Path, bench: Path, upstream_h
     return rows
 
 
-def timed_probe(probe, port: int, seconds: int) -> dict[str, object]:
-    deadline = time.time() + max(seconds, 1)
+def _p95_ms(samples: list[float]) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    index = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+    return ordered[index]
+
+
+def version_load(name: str, port: int, users: int, seconds: int) -> dict[str, object]:
+    expected = EXTRA_BODIES[name]
+    lock = threading.Lock()
     ok = 0
     fail = 0
+    samples: list[float] = []
     started = time.time()
-    while time.time() < deadline:
-        result = probe(port)
-        if result["match"]:
-            ok += 1
-        else:
-            fail += 1
+    deadline = started + max(seconds, 1)
+
+    def note(results: list[tuple[int, bytes]], elapsed_ms: float) -> None:
+        nonlocal ok, fail
+        with lock:
+            for status, body in results:
+                samples.append(elapsed_ms)
+                if status == 200 and body == expected:
+                    ok += 1
+                else:
+                    fail += 1
+
+    def h2_worker() -> None:
+        conn: H2Conn | None = None
+        while time.time() < deadline:
+            began = time.perf_counter()
+            results: list[tuple[int, bytes]] | None = None
+            for _ in range(2):
+                try:
+                    if conn is None:
+                        conn = H2Conn(port)
+                    results = conn.get_many(VERSION_STREAMS)
+                    break
+                except (OSError, ssl.SSLError, h2.exceptions.ProtocolError):
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        conn = None
+            if results is None:
+                note([(0, b"")] * VERSION_STREAMS, (time.perf_counter() - began) * 1000.0)
+                continue
+            note(results, (time.perf_counter() - began) * 1000.0)
+        if conn is not None:
+            conn.close()
+
+    def h3_worker() -> None:
+        from h3_client import h3_load
+
+        while time.time() < deadline:
+            remain = max(1, int(deadline - time.time()))
+            local_ok, local_fail, local_samples = h3_load(
+                "127.0.0.1",
+                port,
+                "/",
+                COMPARE / "pki" / "cert.pem",
+                remain,
+                VERSION_STREAMS,
+                expected,
+            )
+            with lock:
+                nonlocal ok, fail
+                ok += local_ok
+                fail += local_fail
+                samples.extend(local_samples)
+            if local_ok == 0:
+                time.sleep(0.05)
+
+    worker = h3_worker if name == "h3" else h2_worker
+    threads = [threading.Thread(target=worker) for _ in range(max(users, 1))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
     elapsed = max(time.time() - started, 0.001)
     total = ok + fail
     return {
         "requests": total,
         "failures": fail,
         "rps": ok / elapsed,
+        "p95_ms": _p95_ms(samples),
         "error_rate": (fail / total) if total else 1.0,
+        "keepalive": True,
+        "streams": VERSION_STREAMS,
     }
 
 
@@ -754,7 +852,7 @@ def run_http_version(args: argparse.Namespace, bench: Path, name: str) -> dict[s
         result = probe(port)
         item: dict[str, object] = {"probe": result}
         if args.mode in {"load", "all"}:
-            item["load"] = timed_probe(probe, port, args.seconds)
+            item["load"] = version_load(name, port, args.users, args.seconds)
         peers[peer] = item
         match = match and bool(result["match"])
     docker("rm", "-f", "nginr-ext-nginx", "nginr-ext-nginr", "nginr-ext-caddy", check=False)
@@ -847,12 +945,12 @@ def run_lb(
         sample = samples[name]
         peer: dict[str, object] = {"sample": sample}
         peer_ok = bool(sample["match"])
+        if args.mode in {"load", "all"} and scenario == "lb":
+            peer["load"] = locust_load("lb", port, args.users, args.seconds, run_dir / f"lb-{name}")
         if scenario == "lb":
             failover = lb_failover(port)
             peer["failover"] = failover
             peer_ok = peer_ok and bool(failover["match"])
-        if args.mode in {"load", "all"} and scenario == "lb":
-            peer["load"] = locust_load("lb", port, args.users, args.seconds, run_dir / f"lb-{name}")
         peers[name] = peer
         match = match and peer_ok
         print(scenario, name, "MATCH" if peer_ok else "DIFF", sample["seen"])

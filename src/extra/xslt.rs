@@ -84,6 +84,7 @@ async fn transform_xml_blocking_inner(
     entities: Option<String>,
 ) -> Result<Result<XsltOut, XsltFail>, tokio::task::JoinError> {
     let parent = trace::current();
+    let _permit = crate::extra::cpu_permit().await;
     tokio::task::spawn_blocking(move || {
         transform_xml_observed(
             &sheet_dir,

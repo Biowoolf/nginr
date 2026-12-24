@@ -267,3 +267,91 @@ async fn cache_revalidate_without_validators_stays_plain() {
     mock.stop().await;
 }
 
+#[tokio::test]
+async fn cache_isolates_query_and_vary_and_skips_authorization() {
+    let mock = Mock::run(|mut socket, hits| async move {
+        let Some((head, _)) = read_message(&mut socket).await else {
+            return;
+        };
+        hits.lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(head.clone());
+        let gzip = head.to_ascii_lowercase().contains("accept-encoding: gzip");
+        let body = if gzip { "gzip-body" } else { "plain-body" };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nVary: Accept-Encoding\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    })
+    .await;
+    let (dir, cache) = cache_root("cache");
+    let running = Running::boot(&conf(
+        &format!("proxy_cache_path {cache} keys_zone=one:1m;"),
+        &format!("proxy_cache one;\nproxy_pass http://{};", mock.addr),
+    ))
+    .await;
+    let plain = ask(
+        running.addr,
+        "GET /item?x=1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(plain.ends_with("plain-body"), "{plain}");
+    assert!(
+        !plain.to_ascii_lowercase().contains("x-nginr-cache-vary"),
+        "{plain}"
+    );
+    let plain_again = ask(
+        running.addr,
+        "GET /item?x=1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(plain_again.ends_with("plain-body"), "{plain_again}");
+    let gzip = ask(
+        running.addr,
+        "GET /item?x=1 HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(gzip.ends_with("gzip-body"), "{gzip}");
+    let gzip_again = ask(
+        running.addr,
+        "GET /item?x=1 HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(gzip_again.ends_with("gzip-body"), "{gzip_again}");
+    let plain_third = ask(
+        running.addr,
+        "GET /item?x=1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(plain_third.ends_with("plain-body"), "{plain_third}");
+    let other_query = ask(
+        running.addr,
+        "GET /item?x=2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(other_query.ends_with("plain-body"), "{other_query}");
+    let _ = ask(
+        running.addr,
+        "GET /auth HTTP/1.1\r\nHost: a\r\nAuthorization: one\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let _ = ask(
+        running.addr,
+        "GET /auth HTTP/1.1\r\nHost: a\r\nAuthorization: two\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let hits = mock
+        .hits
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let count = |prefix: &str| hits.iter().filter(|item| item.starts_with(prefix)).count();
+    assert_eq!(count("GET /item?x=1"), 2, "{hits:?}");
+    assert_eq!(count("GET /item?x=2"), 1, "{hits:?}");
+    assert_eq!(count("GET /auth"), 2, "{hits:?}");
+    let _ = dir;
+    running.stop().await;
+    mock.stop().await;
+}
+

@@ -69,6 +69,42 @@ class ConfigPairTests(unittest.TestCase):
         )
         self.assertIn("http2 on;", left)
 
+    def test_h2_load_keeps_connection_and_several_streams(self) -> None:
+        import inspect
+
+        source = inspect.getsource(external_stand.run_http_version)
+        self.assertIn("version_load", source)
+        self.assertNotIn("timed_probe", source)
+        self.assertGreaterEqual(external_stand.VERSION_STREAMS, 2)
+        load = inspect.getsource(external_stand.version_load)
+        self.assertIn("H2Conn", load)
+        self.assertIn("h3_load", load)
+        self.assertIn("keepalive", load)
+
+    def test_rps_chart_scales_within_scenario_families(self) -> None:
+        svg = pages_stand.rps_chart(
+            {
+                "rows": [
+                    {
+                        "scenario": "http",
+                        "peers": {"nginx": {"load": {"rps": 2000}}, "nginr": {"load": {"rps": 1900}}},
+                    },
+                    {
+                        "scenario": "stream",
+                        "peers": {"nginx": {"load": {"rps": 33000}}, "nginr": {"load": {"rps": 32000}}},
+                    },
+                    {
+                        "scenario": "h2",
+                        "peers": {"nginx": {"load": {"rps": 470}}, "nginr": {"load": {"rps": 450}}},
+                    },
+                ]
+            }
+        )
+        self.assertIsNotNone(svg)
+        assert svg is not None
+        self.assertIn("шкала внутри семейства", svg)
+        self.assertIn('width="360.0"', svg)
+
     def test_default_scenarios_cover_compare_and_lb(self) -> None:
         names = external_stand.DEFAULT_SCENARIOS.split(",")
         self.assertEqual(names[: len(external_stand.ORDER)], list(external_stand.ORDER))

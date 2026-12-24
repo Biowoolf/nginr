@@ -59,6 +59,7 @@ pub(crate) async fn filter_image_blocking(
     encode: ImageEncode,
 ) -> Result<Result<ImageOut, ImageFail>, tokio::task::JoinError> {
     let parent = trace::current();
+    let _permit = crate::extra::cpu_permit().await;
     tokio::task::spawn_blocking(move || {
         filter_image_observed(&bytes, mode, encode, parent.as_ref())
     })

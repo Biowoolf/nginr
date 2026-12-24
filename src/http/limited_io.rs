@@ -18,6 +18,8 @@ pub(super) struct LimitedIo<S> {
     pub(super) seen_epoch: u64,
     pub(super) idle_phase: bool,
     pub(super) scan_headers: bool,
+    /// Сырой блок заголовков HTTP/1, пока не встречен `\r\n\r\n`.
+    pub(super) head: Vec<u8>,
 }
 
 impl<S> LimitedIo<S> {
@@ -48,6 +50,7 @@ impl<S> LimitedIo<S> {
             seen_epoch: 0,
             idle_phase: false,
             scan_headers,
+            head: Vec::new(),
         }
     }
 
@@ -58,6 +61,7 @@ impl<S> LimitedIo<S> {
             self.headers_done = false;
             self.headers_seen = 0;
             self.tail_len = 0;
+            self.head.clear();
             self.read_deadline = None;
             self.read_sleep = None;
             self.idle_phase = true;
@@ -116,6 +120,7 @@ impl<S> LimitedIo<S> {
     }
 
     pub(super) fn observe_headers(&mut self, new_bytes: &[u8]) -> bool {
+        self.head.extend_from_slice(new_bytes);
         let mut window = Vec::with_capacity(self.tail_len + new_bytes.len());
         window.extend_from_slice(&self.tail[..self.tail_len]);
         window.extend_from_slice(new_bytes);
@@ -124,6 +129,11 @@ impl<S> LimitedIo<S> {
             self.headers_seen += new_header;
             self.headers_done = true;
             self.tail_len = 0;
+            if request_head_rejected(&self.head) {
+                self.head.clear();
+                return true;
+            }
+            self.head.clear();
         } else {
             self.headers_seen += new_bytes.len();
             let keep = window.len().min(3);
@@ -132,6 +142,40 @@ impl<S> LimitedIo<S> {
         }
         self.headers_seen > self.header_limit
     }
+}
+
+/// HTTP/1 с двумя `Host`, двумя `Content-Length` или с `Content-Length`
+/// вместе с `Transfer-Encoding` hyper сейчас принимает. Такой запрос
+/// закрывается до разбора, как у nginx.
+fn request_head_rejected(head: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let mut lines = text.split("\r\n");
+    let _ = lines.next();
+    let mut hosts = 0u8;
+    let mut lengths = 0u8;
+    let mut encodings = 0u8;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return true;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return true;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("host") {
+            hosts = hosts.saturating_add(1);
+        } else if name.eq_ignore_ascii_case("content-length") {
+            lengths = lengths.saturating_add(1);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            encodings = encodings.saturating_add(1);
+        }
+    }
+    hosts > 1 || lengths > 1 || (lengths > 0 && encodings > 0)
 }
 
 impl<S> AsyncRead for LimitedIo<S>
@@ -175,7 +219,7 @@ where
                         buf.set_filled(before);
                         return Poll::Ready(Err(io::Error::new(
                             ErrorKind::InvalidData,
-                            "заголовок больше лимита",
+                            "заголовок отвергнут",
                         )));
                     }
                 }

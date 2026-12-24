@@ -92,6 +92,15 @@ pub(super) async fn handle_inner(
     let header_core = select_site(sites, host_name(request.headers()).as_deref())
         .map(|site| site.reply.core.clone())
         .unwrap_or_default();
+    let ambiguous_request = request.headers().get_all(header::HOST).iter().count() > 1
+        || request
+            .headers()
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .count()
+            > 1
+        || (request.headers().contains_key(header::CONTENT_LENGTH)
+            && request.headers().contains_key(header::TRANSFER_ENCODING));
     let invalid_headers = sanitize_headers(request.headers_mut(), &header_core);
     let headers = request.headers().clone();
     let ask = Ask {
@@ -141,7 +150,7 @@ pub(super) async fn handle_inner(
         limits.record_error("limit");
     }
     limits.finish();
-    let routed = if field_limited {
+    let routed = if ambiguous_request || field_limited {
         drop(request);
         Routed {
             response: text_response(StatusCode::BAD_REQUEST),

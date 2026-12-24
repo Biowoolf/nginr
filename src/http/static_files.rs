@@ -228,11 +228,16 @@ pub(super) async fn open_mapped_inner(
         Ok(path) => path,
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
+    let resolve = trace::start_child("static.resolve", trace::SpanKind::Internal);
     let resolved = match resolve_under_checked(&reply.core, &base, &candidate).await {
         Ok(Some((path, file_type))) => Some((path, file_type)),
         Ok(None) => None,
-        Err(status) => return error_response(files, status, head, reply, headers).await,
+        Err(status) => {
+            resolve.finish();
+            return error_response(files, status, head, reply, headers).await;
+        }
     };
+    resolve.finish();
     let is_dir = resolved
         .as_ref()
         .map(|(_, file_type)| file_type.is_dir())
@@ -263,15 +268,15 @@ pub(super) async fn open_mapped_inner(
         return error_response(files, StatusCode::NOT_FOUND, head, reply, headers).await;
     }
     let file = resolved.expect("is_file").0;
-    if let Some(response) = media_response(&file, spec, query, head).await {
+    if let Some(response) = media_response(&base, &reply.core, &file, spec, query, head).await {
         return response;
     }
     if spec.image != extra::ImageFilter::Off {
-        return filtered_file(&file, spec, head, max_body).await;
+        return filtered_file(&base, &reply.core, &file, spec, head, max_body).await;
     }
     let content_kind = content_type(&file, &reply.types);
     if !spec.xslt.is_empty() && type_matches(content_kind, &spec.xslt_types) {
-        return transformed_file(&file, spec, xslt, head, max_body, reply, headers).await;
+        return transformed_file(&base, &file, spec, xslt, head, max_body, reply, headers).await;
     }
     file_response(&base, file, head, StatusCode::OK, reply, headers).await
 }
@@ -694,12 +699,14 @@ pub(super) async fn error_response(
 }
 
 pub(super) async fn filtered_file(
+    base: &Path,
+    core: &HttpCore,
     path: &Path,
     spec: &extra::Extra,
     head: bool,
     max_body: u64,
 ) -> Response<RespBody> {
-    let bytes = match read_capped(path, max_body).await {
+    let bytes = match read_capped_under(core, base, path, max_body).await {
         Ok(bytes) => bytes,
         Err(status) => return text_response(status),
     };
@@ -721,7 +728,9 @@ pub(super) async fn filtered_file(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn transformed_file(
+    base: &Path,
     path: &Path,
     spec: &extra::Extra,
     params: &[(String, String)],
@@ -766,7 +775,7 @@ pub(super) async fn transformed_file(
         set_static_validators(headers, reply, StatusCode::OK, modified, len);
         return response;
     }
-    let doc = match read_capped(path, max_body).await {
+    let doc = match read_capped_under(&reply.core, base, path, max_body).await {
         Ok(bytes) => bytes,
         Err(status) => return text_response(status),
     };
@@ -964,6 +973,16 @@ pub(super) fn type_matches(header_value: &str, types: &[String]) -> bool {
 
 pub(super) const STYLESHEET_CAP: u64 = 1024 * 1024;
 
+pub(super) async fn read_capped_under(
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+    max_body: u64,
+) -> Result<Vec<u8>, StatusCode> {
+    let mut file = open_under(core, base, path).await?;
+    read_open_capped(&mut file, max_body).await
+}
+
 pub(super) async fn read_capped(path: &Path, max_body: u64) -> Result<Vec<u8>, StatusCode> {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
@@ -972,6 +991,13 @@ pub(super) async fn read_capped(path: &Path, max_body: u64) -> Result<Vec<u8>, S
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
+    read_open_capped(&mut file, max_body).await
+}
+
+async fn read_open_capped(
+    file: &mut tokio::fs::File,
+    max_body: u64,
+) -> Result<Vec<u8>, StatusCode> {
     let len = match file.metadata().await {
         Ok(meta) => meta.len(),
         Err(err) => {
@@ -1246,6 +1272,114 @@ pub(super) fn empty_gif_response(
     response
 }
 
+/// Открыть уже проверенный путь и убедиться, что дескриптор указывает на тот же
+/// объект под корнем. Проверка до `open` оставляет окно: между ними файл можно
+/// заменить ссылкой наружу.
+pub(super) async fn open_under(
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+) -> Result<tokio::fs::File, StatusCode> {
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(StatusCode::NOT_FOUND),
+        Err(err) => {
+            tracing::error!(%err, "файл не открыт");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let verify = trace::start_child("static.verify", trace::SpanKind::Internal);
+    let checked = verify_opened(&file, core, base, path).await;
+    verify.finish();
+    match checked {
+        Ok(()) => Ok(file),
+        Err(status) => Err(status),
+    }
+}
+
+async fn verify_opened(
+    file: &tokio::fs::File,
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+) -> Result<(), StatusCode> {
+    let opened = file.metadata().await.map_err(|err| {
+        tracing::error!(%err, "файл не открыт");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if !opened.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let real = match tokio::fs::canonicalize(path).await {
+        Ok(real) => real,
+        Err(_) => return Err(StatusCode::NOT_FOUND),
+    };
+    if !path_starts_with(&real, base) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let checked = match tokio::fs::File::open(&real).await {
+        Ok(checked) => checked,
+        Err(_) => return Err(StatusCode::NOT_FOUND),
+    };
+    let checked_meta = checked
+        .metadata()
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !checked_meta.is_file() || !same_opened(file, &checked, &opened, &checked_meta).await {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if core.disable_symlinks == DisableSymlinks::Off {
+        return Ok(());
+    }
+    let rooted = if path.starts_with(base) {
+        path.to_path_buf()
+    } else {
+        real
+    };
+    match resolve_under_checked(core, base, &rooted).await? {
+        Some((_, kind)) if kind.is_file() => Ok(()),
+        Some(_) => Err(StatusCode::NOT_FOUND),
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+async fn same_opened(
+    opened_file: &tokio::fs::File,
+    checked_file: &tokio::fs::File,
+    opened_meta: &std::fs::Metadata,
+    checked_meta: &std::fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = (opened_file, checked_file);
+        use std::os::unix::fs::MetadataExt;
+        opened_meta.dev() == checked_meta.dev() && opened_meta.ino() == checked_meta.ino()
+    }
+    #[cfg(windows)]
+    {
+        let _ = (opened_meta, checked_meta);
+        let Ok(opened_std) = opened_file.try_clone().await else {
+            return false;
+        };
+        let Ok(checked_std) = checked_file.try_clone().await else {
+            return false;
+        };
+        match (
+            same_file::Handle::from_file(opened_std.into_std().await),
+            same_file::Handle::from_file(checked_std.into_std().await),
+        ) {
+            (Ok(opened), Ok(checked)) => opened == checked,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (opened_file, checked_file);
+        opened_meta.len() == checked_meta.len()
+            && opened_meta.modified().ok() == checked_meta.modified().ok()
+    }
+}
+
 pub(super) async fn file_response(
     base: &Path,
     path: PathBuf,
@@ -1254,12 +1388,9 @@ pub(super) async fn file_response(
     reply: &Reply,
     request_headers: &HeaderMap,
 ) -> Response<RespBody> {
-    let file = match tokio::fs::File::open(&path).await {
+    let file = match open_under(&reply.core, base, &path).await {
         Ok(file) => file,
-        Err(err) => {
-            tracing::error!(%err, "файл не открыт");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
-        }
+        Err(status) => return text_response(status),
     };
     let meta = match file.metadata().await {
         Ok(meta) => meta,
@@ -1302,7 +1433,7 @@ pub(super) async fn file_response(
             unsatisfiable(len)
         }
         Ranges::One { start, end } => {
-            let mut response = ranged_file(file, &path, head, start, end, len, reply).await;
+            let mut response = ranged_file(file, base, &path, head, start, end, len, reply).await;
             set_static_validators(
                 response.headers_mut(),
                 reply,
@@ -1313,7 +1444,7 @@ pub(super) async fn file_response(
             attach_static_stream(stream, response, Some((start, end)), false)
         }
         Ranges::Absent | Ranges::Ignore => {
-            let mut response = stream_file(file, &path, head, status, len, reply).await;
+            let mut response = stream_file(file, base, &path, head, status, len, reply).await;
             set_static_validators(response.headers_mut(), reply, status, modified, len);
             attach_static_stream(stream, response, None, false)
         }
@@ -1343,7 +1474,7 @@ pub(super) async fn static_gzip(
         .await
         .ok()
         .flatten()?;
-    let file = tokio::fs::File::open(&real).await.ok()?;
+    let file = open_under(&reply.core, base, &real).await.ok()?;
     let meta = file.metadata().await.ok()?;
     let len = meta.len();
     let modified = file_mtime(&meta);
@@ -1352,7 +1483,7 @@ pub(super) async fn static_gzip(
         if status == StatusCode::OK && is_not_modified(reply, request_headers, modified, len) {
             not_modified_response(reply, modified, len)
         } else {
-            let mut response = stream_file(file, path, head, status, len, reply).await;
+            let mut response = stream_file(file, base, path, head, status, len, reply).await;
             response.headers_mut().insert(
                 header::CONTENT_ENCODING,
                 header::HeaderValue::from_static("gzip"),
@@ -1369,6 +1500,7 @@ pub(super) async fn static_gzip(
 
 pub(super) async fn stream_file(
     file: tokio::fs::File,
+    base: &Path,
     path: &Path,
     head: bool,
     status: StatusCode,
@@ -1378,7 +1510,14 @@ pub(super) async fn stream_file(
     let content_type = content_type(path, &reply.types);
     if super::sendfile::eligible(reply, head, len) {
         let response = file_headers(empty_body(), status, content_type, len, None);
-        return super::sendfile::attach(response, path, 0, len, reply.core.sendfile_max_chunk);
+        return super::sendfile::attach(
+            response,
+            base,
+            path,
+            0,
+            len,
+            reply.core.sendfile_max_chunk,
+        );
     }
     let body = match ready_body(file, len, head).await {
         Ok(body) => body,
@@ -1419,8 +1558,10 @@ pub(super) async fn cached_root(path: &Path) -> Result<PathBuf, ()> {
         .clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn ranged_file(
     mut file: tokio::fs::File,
+    base: &Path,
     path: &Path,
     head: bool,
     start: u64,
@@ -1445,6 +1586,7 @@ pub(super) async fn ranged_file(
         );
         return super::sendfile::attach(
             response,
+            base,
             path,
             start,
             count,

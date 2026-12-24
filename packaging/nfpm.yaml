@@ -6,7 +6,7 @@
 name: "nginr"
 arch: "${NGINR_ARCH}"          # Go arch: amd64 or arm64
 platform: "linux"
-version: "${NGINR_VERSION}"    # upstream version from Cargo.toml, e.g. 0.2.0
+version: "${NGINR_VERSION}"    # upstream version from Cargo.toml, e.g. 0.2.1
 release: "${NGINR_RELEASE}"    # package revision, e.g. 1
 version_schema: "semver"
 

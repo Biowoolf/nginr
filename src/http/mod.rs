@@ -450,6 +450,191 @@ mod tests {
         assert_eq!(bytes, b"INSIDE");
     }
 
+    #[tokio::test]
+    async fn opened_file_stays_inside_root_after_path_check() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"SECRET").unwrap();
+        std::fs::write(root.path().join("inside.txt"), b"INSIDE").unwrap();
+        let base = tokio::fs::canonicalize(root.path()).await.unwrap();
+        let core = HttpCore::default();
+        let mut inside = open_under(&core, &base, &base.join("inside.txt"))
+            .await
+            .expect("файл внутри корня");
+        let mut body = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut inside, &mut body)
+            .await
+            .unwrap();
+        assert_eq!(body, b"INSIDE");
+        let leak = root.path().join("leak.txt");
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.path().join("secret.txt"), &leak).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(outside.path().join("secret.txt"), &leak).is_ok()
+            }
+        };
+        if linked {
+            let opened = open_under(&core, &base, &leak).await;
+            assert!(opened.is_err(), "ссылка наружу не должна открыться");
+        }
+    }
+
+    #[tokio::test]
+    async fn http1_rejects_ambiguous_length_and_duplicate_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            "events { worker_connections 16; } http { server { listen 127.0.0.1:0; root \".\"; location / { return 200 \"ok\"; } } }",
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let both = raw_http1(
+            addr,
+            "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(
+            both.is_empty() || both.starts_with("HTTP/1.1 400"),
+            "Content-Length вместе с Transfer-Encoding: {both}"
+        );
+        let hosts = raw_http1(
+            addr,
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            hosts.is_empty() || hosts.starts_with("HTTP/1.1 400"),
+            "два Host: {hosts}"
+        );
+        let ok = raw_http1(
+            addr,
+            "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutated_http1_heads_do_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            "events { worker_connections 16; } http { server { listen 127.0.0.1:0; root \".\"; location / { return 200 \"ok\"; } } }",
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let seeds = [
+            "GET / HTTP/1.1\r\nHost: t\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ];
+        let junk = [
+            "Host: x\r\n",
+            "Content-Length: 1\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "X-Foo: bar\r\n",
+            " folded\r\n",
+        ];
+        for seed in seeds {
+            let _ = raw_http1(addr, seed).await;
+            for extra in junk {
+                let mutated = seed.replacen("\r\n\r\n", &format!("\r\n{extra}\r\n"), 1);
+                let _ = raw_http1(addr, &mutated).await;
+            }
+        }
+        let ok = raw_http1(
+            addr,
+            "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http2_rejects_transfer_encoding_and_duplicate_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            "events { worker_connections 16; } http { server { listen 127.0.0.1:0 http2; root \".\"; location / { return 200 \"ok\"; } } }",
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config.clone()).await;
+        let encoding = h2_try(addr, &[("transfer-encoding", "chunked")]).await;
+        assert!(
+            encoding.is_err()
+                || encoding
+                    .as_ref()
+                    .is_ok_and(|status| status.is_client_error()),
+            "HTTP/2 Transfer-Encoding: {encoding:?}"
+        );
+        let hosts = h2_try(addr, &[("host", "a"), ("host", "b")]).await;
+        assert!(
+            hosts.is_err() || hosts.as_ref().is_ok_and(|status| *status != StatusCode::OK),
+            "HTTP/2 два Host: {hosts:?}"
+        );
+        shutdown.cancel();
+        serve.await.unwrap();
+
+        let (status, _, _) =
+            h3_call_headers(&config, Method::GET, "/", &[("host", "a"), ("host", "b")]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = h3_call_headers(
+            &config,
+            Method::GET,
+            "/",
+            &[("transfer-encoding", "chunked")],
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+    }
+
+    async fn h2_try(addr: SocketAddr, extra: &[(&str, &str)]) -> Result<StatusCode, String> {
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|err| err.to_string())?;
+        let (mut client, conn) = h2::client::handshake(tcp)
+            .await
+            .map_err(|err| err.to_string())?;
+        tokio::spawn(conn);
+        let mut builder = Request::builder().method(Method::GET).uri("/");
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(()).map_err(|err| err.to_string())?;
+        let (response, _send) = client
+            .send_request(request, true)
+            .map_err(|err| err.to_string())?;
+        let response = tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .map_err(|err| err.to_string())?
+            .map_err(|err| err.to_string())?;
+        Ok(response.status())
+    }
+
+    async fn raw_http1(addr: SocketAddr, request: &str) -> String {
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(3), read_response(&mut client))
+            .await
+            .unwrap_or(Ok(Vec::new()))
+            .unwrap_or_default();
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
     #[test]
     fn nul_and_broken_percent_are_rejected() {
         assert!(matches!(
@@ -464,6 +649,22 @@ mod tests {
             join_request(Path::new("jail"), "/%zz"),
             Err(StatusCode::BAD_REQUEST)
         ));
+    }
+
+    #[test]
+    fn mutated_percent_decode_does_not_panic() {
+        let seeds = ["/", "/a", "/%2e%2e/x", "/%00", "/%%", "/%zz", "/a%2", "/%"];
+        let junk = ["", "%", "%2", "%zz", "\0", "..", "%2e%2e", "\\", "?"];
+        for seed in seeds {
+            let _ = percent_decode(seed);
+            for extra in junk {
+                let _ = percent_decode(&format!("{seed}{extra}"));
+                if !seed.is_empty() {
+                    let cut = seed.len() / 2;
+                    let _ = percent_decode(&format!("{}{extra}{}", &seed[..cut], &seed[cut..]));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1989,15 +2190,20 @@ mod tests {
             }
         }
         let spans = trace_spans(&trace_capture);
-        assert_eq!(spans.len(), 2);
+        assert_eq!(spans.len(), 3);
         let root_span = spans
             .iter()
             .find(|span| span.name == "http.request")
+            .unwrap();
+        let verify_span = spans
+            .iter()
+            .find(|span| span.name == "static.verify")
             .unwrap();
         let stream_span = spans
             .iter()
             .find(|span| span.name == "static.stream")
             .unwrap();
+        assert_eq!(verify_span.parent_span_id, Some(root_span.span_id));
         assert_eq!(stream_span.parent_span_id, Some(root_span.span_id));
         assert_eq!(stream_span.outcome, "complete");
         assert_eq!(trace_i64(stream_span, "bytes_sent"), Some(5));

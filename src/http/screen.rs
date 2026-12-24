@@ -520,11 +520,14 @@ pub(super) async fn satisfy(
         Check::Off
     } else if let Some(uri) = &access.auth_request {
         let mut auth = trace::start_child("access.auth_request", trace::SpanKind::Client);
-        let result = trace::in_context(
-            auth.context(),
-            Box::pin(auth_sub(uri, peer, headers, gate, req.as_deref())),
-        )
-        .await;
+        let result = {
+            let _permit = crate::extra::auth_permit().await;
+            trace::in_context(
+                auth.context(),
+                Box::pin(auth_sub(uri, peer, headers, gate, req.as_deref())),
+            )
+            .await
+        };
         let status = result.status;
         // nginx вычисляет auth_request_set после завершения подзапроса, но до
         // проверки его статуса: поэтому 2xx/401/403 и даже ошибки upstream
@@ -789,7 +792,7 @@ pub(super) async fn auth_sub(
         Box::pin(crate::proxy::forward_empty(
             Method::GET,
             uri,
-            headers,
+            headers.clone(),
             &location.kind,
             proxy,
             crate::proxy::Ctx {
@@ -798,6 +801,7 @@ pub(super) async fn auth_sub(
                 max_header: gate.max_header,
                 client_body: location.reply.client_body.clone(),
                 cache_key: None,
+                request_headers: headers.clone(),
                 mirror_hop: true,
                 slice: location.reply.slice,
                 cache_bypass: false,

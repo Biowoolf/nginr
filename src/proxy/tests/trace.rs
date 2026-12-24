@@ -55,6 +55,7 @@ fn direct_ctx(cache_key: Option<&str>) -> Ctx {
         max_header: 64 * 1024,
         client_body: crate::config::ClientBody::default(),
         cache_key: cache_key.map(str::to_string),
+        request_headers: HeaderMap::new(),
         mirror_hop: false,
         slice: 0,
         cache_bypass: false,

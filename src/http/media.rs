@@ -9,11 +9,15 @@ use hyper::body::Frame;
 use hyper::{Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 
+use crate::config::HttpCore;
 use crate::extra;
 
+use super::static_files::open_under;
 use super::{empty_body, file_headers, read_body, text_response, RespBody};
 
 pub(super) async fn media_response(
+    base: &Path,
+    core: &HttpCore,
     path: &Path,
     spec: &extra::Extra,
     query: Option<&str>,
@@ -24,9 +28,11 @@ pub(super) async fn media_response(
     }
     let start = query.and_then(extra::query_start)?;
     if spec.flv {
-        return Some(flv_at(path, start, head).await);
+        return Some(flv_at(base, core, path, start, head).await);
     }
     let mut response = mp4_at(
+        base,
+        core,
         path,
         start,
         spec.mp4_key_frame,
@@ -47,16 +53,19 @@ fn apply_mp4_rate(response: Response<RespBody>, spec: &extra::Extra) -> Response
     crate::reply::limit_rate_body(response, spec.mp4_limit_rate, spec.mp4_limit_rate_after)
 }
 
-async fn flv_at(path: &Path, start: &str, head: bool) -> Response<RespBody> {
+async fn flv_at(
+    base: &Path,
+    core: &HttpCore,
+    path: &Path,
+    start: &str,
+    head: bool,
+) -> Response<RespBody> {
     let Ok(offset) = extra::parse_byte_offset(start) else {
         return text_response(StatusCode::BAD_REQUEST);
     };
-    let mut file = match tokio::fs::File::open(path).await {
+    let mut file = match open_under(core, base, path).await {
         Ok(file) => file,
-        Err(err) => {
-            tracing::error!(%err, "файл не открыт");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
-        }
+        Err(status) => return text_response(status),
     };
     let len = match file.metadata().await {
         Ok(meta) => meta.len(),
@@ -88,7 +97,10 @@ async fn flv_at(path: &Path, start: &str, head: bool) -> Response<RespBody> {
     file_headers(body, StatusCode::OK, "video/x-flv", total, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mp4_at(
+    base: &Path,
+    core: &HttpCore,
     path: &Path,
     start: &str,
     key_frame: bool,
@@ -99,12 +111,9 @@ async fn mp4_at(
     if !extra::valid_seconds(start) {
         return text_response(StatusCode::BAD_REQUEST);
     }
-    let mut file = match tokio::fs::File::open(path).await {
+    let mut file = match open_under(core, base, path).await {
         Ok(file) => file,
-        Err(err) => {
-            tracing::error!(%err, "файл не открыт");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
-        }
+        Err(status) => return text_response(status),
     };
     let len = match file.metadata().await {
         Ok(meta) => meta.len(),

@@ -45,6 +45,8 @@ impl BodyDone {
 #[derive(Clone)]
 pub(crate) struct SendPlan {
     pub path: PathBuf,
+    /// Корень, внутри которого должен остаться открытый файл.
+    pub base: PathBuf,
     pub offset: u64,
     pub len: u64,
     pub max_chunk: u64,
@@ -121,6 +123,7 @@ pub(crate) fn eligible(reply: &crate::config::Reply, head: bool, len: u64) -> bo
 
 pub(crate) fn attach(
     response: Response<RespBody>,
+    base: &Path,
     path: &Path,
     offset: u64,
     len: u64,
@@ -128,6 +131,7 @@ pub(crate) fn attach(
 ) -> Response<RespBody> {
     arm(SendPlan {
         path: path.to_path_buf(),
+        base: base.to_path_buf(),
         offset,
         len,
         max_chunk: max_chunk.max(1),
@@ -341,8 +345,32 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|at| at + 4)
 }
 
+fn canonical_under(path: &Path, base: &Path) -> bool {
+    fn plain(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let raw = path.as_os_str().to_string_lossy();
+            if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                if let Some(unc) = rest.strip_prefix(r"UNC\") {
+                    return PathBuf::from(format!(r"\\{unc}"));
+                }
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+    plain(path).starts_with(plain(base))
+}
+
 fn send_plan(sock: &std::net::TcpStream, plan: &SendPlan) -> io::Result<()> {
     let mut file = File::open(&plan.path)?;
+    let real = std::fs::canonicalize(&plan.path)?;
+    if !canonical_under(&real, &plan.base) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "файл вне корня",
+        ));
+    }
     let mut sent = 0u64;
     while sent < plan.len {
         let chunk = (plan.len - sent).min(plan.max_chunk) as usize;

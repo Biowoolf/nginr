@@ -241,7 +241,7 @@ pub(super) async fn finish_response(
         .and_then(|guard| sticky_cookie(&guard.group, guard.index));
     // Исходные заголовки нужны и после `strip_response`: `X-Accel-Expires`
     // скрыт дефолтным hide-списком, а кэшируемость от него зависит.
-    let plan = cache_plan(
+    let mut plan = cache_plan(
         proxy,
         ctx,
         method,
@@ -250,6 +250,9 @@ pub(super) async fn finish_response(
         response.headers(),
         cache_save,
     );
+    if let Some(plan) = plan.as_mut() {
+        plan.key = plan.zone.publish_key(&plan.key, &plan.headers).await;
+    }
     let accel_buffering = accel_buffering_override(response.headers(), proxy.ignore_headers);
     // nginx `proxy_limit_rate` only takes effect while responses from the
     // upstream are buffered. X-Accel-Buffering changes the effective mode
