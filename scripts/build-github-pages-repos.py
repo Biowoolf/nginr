@@ -43,16 +43,33 @@ def _load(name: str, filename: str):
     return module
 
 
-def package_release(name: str) -> int:
+def _package_match(name: str):
     match = _DEB_RE.fullmatch(name) or _RPM_RE.fullmatch(name)
     if match is None:
         raise PagesRepoError(f"unexpected package name: {name}")
-    return int(match.group("release"))
+    return match
 
 
-def suite_for_package(name: str, tag: str, version: str) -> str:
+def package_version(name: str) -> str:
+    return _package_match(name).group("version")
+
+
+def package_release(name: str) -> int:
+    return int(_package_match(name).group("release"))
+
+
+def suite_for_package(name: str, tag: str, version: str | None = None) -> str:
+    """Classify a package by its own tag and file name.
+
+    ``version`` is the current crate version. Historical tags keep their own
+    channel; the current version is checked separately by ``build_pages_repos``.
+    """
+    del version
     policy = _load("nginr_release_policy", "release_policy.py")
-    return policy.repo_suite(tag, version, package_release(name))
+    try:
+        return policy.repo_suite(tag, package_version(name), package_release(name))
+    except policy.PolicyError as exc:
+        raise PagesRepoError(str(exc)) from exc
 
 
 def _inside_repo(path: Path) -> bool:
@@ -128,10 +145,21 @@ def build_pages_repos(
     grouped: dict[str, dict[str, list[Path]]] = {
         suite: {"deb": [], "rpm": []} for suite in SUITES
     }
+    current_present = False
     for tag, package in collect_packages(assets):
-        suite = suite_for_package(package.name, tag, version)
+        suite = suite_for_package(package.name, tag)
+        try:
+            policy.check_tag(tag, version)
+        except policy.PolicyError:
+            pass
+        else:
+            current_present = True
         kind = "deb" if package.suffix == ".deb" else "rpm"
         grouped[suite][kind].append(package)
+    if not current_present:
+        raise PagesRepoError(
+            f"assets do not contain a release matching Cargo.toml version {version}"
+        )
 
     if require_sign and (gpg_home is None or not key_id):
         raise PagesRepoError("signing requires --gpg-home and --key-id")
