@@ -96,8 +96,8 @@ rpm -qlp dist/nginr-*.rpm
 Установка:
 
 ```sh
-sudo dpkg -i dist/nginr_0.2.0-1_amd64.deb
-# или: sudo rpm -Uvh dist/nginr-0.2.0-1.x86_64.rpm
+sudo dpkg -i dist/nginr_0.2.1-1_amd64.deb
+# или: sudo rpm -Uvh dist/nginr-0.2.1-1.x86_64.rpm
 ```
 
 На чистой Debian или Ubuntu после `dpkg -i` может понадобиться `sudo apt-get install -f`, если ещё нет `ca-certificates`.
@@ -132,7 +132,7 @@ Linux:
 
 ```sh
 python3 scripts/build-archives.py \
-    --binary target/release/nginr --version 0.2.0 \
+    --binary target/release/nginr --version 0.2.1 \
     --target x86_64-unknown-linux-gnu --out dist \
     --commit "$(git rev-parse HEAD)" \
     --commit-epoch "$(git show -s --format=%ct HEAD)"
@@ -142,7 +142,7 @@ Windows:
 
 ```powershell
 python scripts/build-archives.py `
-    --binary target\release\nginr.exe --version 0.2.0 `
+    --binary target\release\nginr.exe --version 0.2.1 `
     --target x86_64-pc-windows-msvc --out dist `
     --commit "$(git rev-parse HEAD)" `
     --commit-epoch "$(git show -s --format=%ct HEAD)"

@@ -7,7 +7,7 @@
 
 Сервер принимает HTTP/1.1, HTTP/2 и HTTP/3, отдаёт статику, проксирует HTTP, HTTPS, gRPC, FastCGI, SCGI, uwsgi и memcached, кэширует ответы, обслуживает поток TCP/UDP и почтовые протоколы IMAP, POP3 и SMTP. Неизвестная директива останавливает запуск: процесс не пропускает неподдерживаемую настройку молча.
 
-Версия в `Cargo.toml` — `0.2.0`. Лицензия MIT, copyright Andrew Volkomorov. Исходники: [GitHub](https://github.com/Biowoolf/nginr).
+Версия в `Cargo.toml` — `0.2.1`. Лицензия MIT, copyright Andrew Volkomorov. Исходники: [GitHub](https://github.com/Biowoolf/nginr).
 
 ## Содержание
 
@@ -159,8 +159,8 @@ curl.exe http://127.0.0.1:8080/
 Пакет ставит бинарник в `/usr/sbin/nginr`, конфигурацию в `/etc/nginr/nginr.conf`, документы по умолчанию в `/var/lib/nginr/www`. Сервис после установки сам не включается.
 
 ```bash
-sudo dpkg -i dist/nginr_0.2.0-1_amd64.deb
-# или: sudo rpm -Uvh dist/nginr-0.2.0-1.x86_64.rpm
+sudo dpkg -i dist/nginr_0.2.1-1_amd64.deb
+# или: sudo rpm -Uvh dist/nginr-0.2.1-1.x86_64.rpm
 sudo nginr --test /etc/nginr/nginr.conf
 sudo systemctl enable --now nginr
 sudo systemctl status nginr

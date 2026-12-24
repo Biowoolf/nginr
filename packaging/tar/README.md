@@ -11,21 +11,21 @@ stdlib (Python ≥ 3.11). Полное описание — в
 ```sh
 python3 scripts/build-archives.py \
     --binary target/release/nginr \
-    --version 0.2.0 \
+    --version 0.2.1 \
     --target x86_64-unknown-linux-gnu \
     --out dist \
     --commit "$(git rev-parse HEAD)" \
     --commit-epoch "$(git show -s --format=%ct HEAD)"
-tar -tzf dist/nginr-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+tar -tzf dist/nginr-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ## Пример для Windows (PowerShell)
 
 ```powershell
 python scripts/build-archives.py --binary target\release\nginr.exe `
-    --version 0.2.0 --target x86_64-pc-windows-msvc --out dist `
+    --version 0.2.1 --target x86_64-pc-windows-msvc --out dist `
     --commit-epoch (git show -s --format=%ct HEAD)
-Expand-Archive dist\nginr-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath dist\unpacked
+Expand-Archive dist\nginr-v0.2.1-x86_64-pc-windows-msvc.zip -DestinationPath dist\unpacked
 ```
 
 `--format tar.gz|zip` переопределяет формат, который по умолчанию выбирается по
