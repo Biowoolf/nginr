@@ -20,6 +20,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(__file__).resolve().parent
 LIVE = "https://biowoolf.github.io/nginr/"
+LIVE_STAND_FILES = (
+    "coverage.json",
+    "stand.json",
+    ".nojekyll",
+    "coverage/index.html",
+    "coverage/chart.svg",
+    "bench/index.html",
+    "bench/chart.svg",
+    "bench/rps.svg",
+    "bench/history.json",
+    "bench/latest.json",
+)
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -45,6 +57,27 @@ def live_has_packages(base: str = LIVE) -> bool:
     return url_ok(base + "apt/stable/Release") or url_ok(base + "rpm/stable/repodata/repomd.xml")
 
 
+def download_live_file(base: str, relative: str, dest: Path) -> bool:
+    url = base.rstrip("/") + "/" + relative.lstrip("/")
+    target = dest / relative
+    request = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            if not (200 <= response.status < 300):
+                return False
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(response.read())
+            return True
+    except urllib.error.URLError:
+        return False
+
+
+def fetch_live_stand_files(dest: Path, base: str = LIVE) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for relative in LIVE_STAND_FILES:
+        download_live_file(base, relative, dest)
+
+
 def fetch_live(dest: Path, base: str = LIVE) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     wget = shutil.which("wget")
@@ -67,6 +100,7 @@ def fetch_live(dest: Path, base: str = LIVE) -> None:
     )
     if completed.returncode != 0 and not (dest / "index.html").is_file():
         raise PagesError((completed.stderr or completed.stdout or "wget не скачал Pages")[-800:])
+    fetch_live_stand_files(dest, base)
 
 
 def copy_tree(src: Path, dest: Path) -> None:
@@ -253,6 +287,19 @@ def write_coverage_pages(out: Path, percent: float | None) -> None:
     )
 
 
+def format_metric(value: object) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"{value:.1f}"
+    text = str(value).strip()
+    return text or "—"
+
+
 def write_index(bench_dir: Path, rows: list[dict[str, object]], report: dict[str, object] | None) -> None:
     (bench_dir / "chart.svg").write_text(compare_chart(report), encoding="utf-8")
     rps = rps_chart(report)
@@ -276,9 +323,9 @@ def write_index(bench_dir: Path, rows: list[dict[str, object]], report: dict[str
             f"<td>{html.escape(str(row.get('tag') or 'ветка'))}</td>"
             f"<td>{html.escape(str(row.get('scenario')))}</td>"
             f"<td>{html.escape(str(row.get('peer')))}</td>"
-            f"<td>{row.get('rps') if row.get('rps') is not None else '—'}</td>"
-            f"<td>{row.get('p95_ms') if row.get('p95_ms') is not None else '—'}</td>"
-            f"<td>{row.get('errors') if row.get('errors') is not None else '—'}</td>"
+            f"<td>{html.escape(format_metric(row.get('rps')))}</td>"
+            f"<td>{html.escape(format_metric(row.get('p95_ms')))}</td>"
+            f"<td>{html.escape(format_metric(row.get('errors')))}</td>"
             "</tr>"
         )
     lines.append('</table><p><a href="../coverage/">Покрытие</a></p>')
@@ -307,35 +354,7 @@ def assemble(
                 shutil.copy2(item, target)
     if require_packages and not has_packages(out):
         raise PagesError("живой Pages содержит apt/rpm, а в дереве их нет")
-    if coverage is not None and coverage.is_file():
-        shutil.copy2(coverage, out / "coverage.json")
-    bench = out / "bench"
-    bench.mkdir(exist_ok=True)
-    rows: list[dict[str, object]] = []
-    payload: dict[str, object] | None = None
-    if report is not None and report.is_file():
-        loaded = read_json(report)
-        if isinstance(loaded, dict):
-            payload = loaded
-            rows = append_history(bench / "history.json", payload)
-            shutil.copy2(report, bench / "latest.json")
-    elif (bench / "history.json").is_file():
-        existing = read_json(bench / "history.json")
-        if isinstance(existing, list):
-            rows = existing
-        latest = read_json(bench / "latest.json")
-        if isinstance(latest, dict):
-            payload = latest
-    percent = coverage_percent(out / "coverage.json") if (out / "coverage.json").is_file() else None
-    write_coverage_pages(out, percent)
-    counts = stand_counts(payload)
-    if counts is not None:
-        matched, total = counts
-        (out / "stand.json").write_text(
-            json.dumps(coverage_badge.stand_payload(matched, total), ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-    write_index(bench, rows, payload)
+    apply_stand_to_tree(out, coverage, report)
     try:
         pages_docs.write_site(out)
     except pages_docs.PagesDocsError as err:
@@ -354,11 +373,52 @@ def copy_stand_artifacts(src_root: Path, dest_root: Path) -> None:
             shutil.copy2(src, dest)
 
 
+def apply_stand_to_tree(
+    out: Path,
+    coverage: Path | None,
+    report: Path | None,
+) -> None:
+    if coverage is not None and coverage.is_file():
+        shutil.copy2(coverage, out / "coverage.json")
+    bench = out / "bench"
+    bench.mkdir(exist_ok=True)
+    rows: list[dict[str, object]] = []
+    payload: dict[str, object] | None = None
+    if report is not None and report.is_file():
+        loaded = read_json(report)
+        if isinstance(loaded, dict):
+            payload = loaded
+            rows = append_history(bench / "history.json", payload)
+            shutil.copy2(report, bench / "latest.json")
+        else:
+            raise PagesError("отчёт стенда должен быть объектом JSON")
+    elif (bench / "history.json").is_file():
+        existing = read_json(bench / "history.json")
+        if isinstance(existing, list):
+            rows = existing
+        latest = read_json(bench / "latest.json")
+        if isinstance(latest, dict):
+            payload = latest
+    percent = coverage_percent(out / "coverage.json") if (out / "coverage.json").is_file() else None
+    write_coverage_pages(out, percent)
+    counts = stand_counts(payload)
+    if counts is not None:
+        matched, total = counts
+        (out / "stand.json").write_text(
+            json.dumps(coverage_badge.stand_payload(matched, total), ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    write_index(bench, rows, payload)
+    (out / ".nojekyll").write_text("", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--live-dir", type=Path)
     parser.add_argument("--fetch-live", action="store_true")
+    parser.add_argument("--download-live", action="store_true")
+    parser.add_argument("--apply-stand", action="store_true")
     parser.add_argument("--coverage", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--keep-stand", type=Path, help="уже собранное дерево Pages, откуда взять bench и coverage")
@@ -368,6 +428,24 @@ def main() -> int:
         help="скачанное дерево Pages: заменить bench, coverage и бейджи, не пересобирая apt/rpm",
     )
     args = parser.parse_args()
+    if args.download_live:
+        try:
+            fetch_live(args.out)
+        except PagesError as err:
+            print(err, file=sys.stderr)
+            return 1
+        print(args.out)
+        return 0
+    if args.apply_stand:
+        try:
+            if not args.out.is_dir():
+                raise PagesError(f"нет каталога {args.out}")
+            apply_stand_to_tree(args.out, args.coverage, args.report)
+        except PagesError as err:
+            print(err, file=sys.stderr)
+            return 1
+        print(args.out)
+        return 0
     if args.copy_stand_from is not None:
         if not args.copy_stand_from.is_dir():
             print(f"нет каталога {args.copy_stand_from}", file=sys.stderr)

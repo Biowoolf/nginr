@@ -50,8 +50,18 @@ jobs:
           python scripts/coverage_badge.py --llvm-json llvm-cov.json --out coverage.json
       - name: Run external stand
         run: |
+          mode=probe
+          users=10
+          seconds=8
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            mode=all
+            users=50
+            seconds=30
+          fi
           python scripts/external_stand.py \
-            --mode probe \
+            --mode "$mode" \
+            --users "$users" \
+            --seconds "$seconds" \
             --out tmp/external
       - name: Assemble Pages tree
         run: |
@@ -73,6 +83,11 @@ jobs:
           test -f "$RUNNER_TEMP/nginr-pages/coverage/chart.svg"
           test -f "$RUNNER_TEMP/nginr-pages/bench/index.html"
           test -f "$RUNNER_TEMP/nginr-pages/bench/chart.svg"
+          test -f "$RUNNER_TEMP/nginr-pages/bench/history.json"
+          test -f "$RUNNER_TEMP/nginr-pages/.nojekyll"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            test -f "$RUNNER_TEMP/nginr-pages/bench/rps.svg"
+          fi
           grep -q "Документация" "$RUNNER_TEMP/nginr-pages/index.html"
           grep -q "Пакеты" "$RUNNER_TEMP/nginr-pages/index.html"
           if curl -fsI https://biowoolf.github.io/nginr/apt/stable/Release >/dev/null; then
@@ -82,6 +97,7 @@ jobs:
         if: github.event_name != 'pull_request'
         with:
           path: ${{ runner.temp }}/nginr-pages
+          include-hidden-files: true
       - name: Upload Pages tree
         if: always()
         uses: actions/upload-artifact@v7

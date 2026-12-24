@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -13,6 +15,7 @@ ROOT = SCRIPTS.parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import collect_release_stand  # noqa: E402
 import coverage_badge  # noqa: E402
 import external_stand  # noqa: E402
 import pages_stand  # noqa: E402
@@ -194,6 +197,114 @@ class PagesStandTests(unittest.TestCase):
             self.assertFalse((dest / "bench" / "bench").exists())
             self.assertFalse((dest / "coverage" / "coverage").exists())
             self.assertEqual(pages_stand.pages_docs.check_html_links(dest), [])
+
+    def test_apply_stand_writes_load_numbers_and_keeps_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "pages"
+            (out / "apt" / "stable").mkdir(parents=True)
+            (out / "apt" / "stable" / "Release").write_text("ok", encoding="utf-8")
+            coverage = root / "coverage.json"
+            coverage.write_text(
+                '{"schemaVersion":1,"label":"coverage","message":"90.2%","color":"brightgreen"}\n',
+                encoding="utf-8",
+            )
+            report = root / "history.json"
+            report.write_text(
+                json.dumps(
+                    {
+                        "tag": "v0.2.0",
+                        "commit": "abc",
+                        "peers": {"nginx": "nginx:stable", "caddy": "caddy:2"},
+                        "rows": [
+                            {
+                                "scenario": "http",
+                                "match": True,
+                                "peers": {
+                                    "nginx": {"load": {"rps": 1427.7, "p95_ms": 30, "failures": 0}},
+                                    "nginr": {"load": {"rps": 1356.1, "p95_ms": 32, "failures": 0}},
+                                    "caddy": {"load": {"rps": 1424.6, "p95_ms": 30, "failures": 0}},
+                                },
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pages_stand.apply_stand_to_tree(out, coverage, report)
+            self.assertTrue((out / "apt" / "stable" / "Release").is_file())
+            bench = (out / "bench" / "index.html").read_text(encoding="utf-8")
+            self.assertIn("1427.7", bench)
+            self.assertIn("1356.1", bench)
+            self.assertIn("caddy", bench)
+            self.assertTrue((out / "bench" / "rps.svg").is_file())
+            stand = json.loads((out / "stand.json").read_text(encoding="utf-8"))
+            self.assertEqual(stand["message"], "1/1")
+            coverage_badge_payload = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+            self.assertEqual(coverage_badge_payload["message"], "90.2%")
+
+    def test_fetch_live_stand_files_downloads_unlinked_json(self) -> None:
+        files = {
+            "/coverage.json": b'{"message":"90.2%"}\n',
+            "/stand.json": b'{"message":"20/20"}\n',
+            "/bench/history.json": b"[]\n",
+            "/bench/latest.json": b"{}\n",
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                payload = files.get(self.path)
+                if payload is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp)
+                base = f"http://127.0.0.1:{server.server_address[1]}/"
+                pages_stand.fetch_live_stand_files(dest, base)
+                self.assertEqual((dest / "coverage.json").read_bytes(), files["/coverage.json"])
+                self.assertEqual((dest / "stand.json").read_bytes(), files["/stand.json"])
+                self.assertTrue((dest / "bench" / "history.json").is_file())
+                self.assertTrue((dest / "bench" / "latest.json").is_file())
+                self.assertFalse((dest / "bench" / "rps.svg").exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class CollectReleaseStandTests(unittest.TestCase):
+    def test_extract_named_file_from_artifact_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive_path = root / "artifact.zip"
+            with collect_release_stand.zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("history.json", '{"tag":"v0.2.0"}\n')
+            dest = root / "out" / "history.json"
+            with collect_release_stand.zipfile.ZipFile(archive_path) as archive:
+                collect_release_stand.extract_named_file(archive, "history.json", dest)
+            self.assertEqual(dest.read_text(encoding="utf-8"), '{"tag":"v0.2.0"}\n')
+
+    def test_resolve_coverage_prefers_live_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / "live"
+            live.mkdir()
+            (live / "coverage.json").write_text('{"message":"90.2%"}\n', encoding="utf-8")
+            dest = root / "coverage.json"
+            got = collect_release_stand.resolve_coverage(live, "Biowoolf/nginr", "token", "abc", dest)
+            self.assertEqual(got, dest)
+            self.assertEqual(dest.read_text(encoding="utf-8"), '{"message":"90.2%"}\n')
 
 
 if __name__ == "__main__":

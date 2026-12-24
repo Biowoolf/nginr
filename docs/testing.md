@@ -32,7 +32,7 @@ Linux-стенд гоняет тот же набор, что и `scripts/compare
 
 Сценарий `lb` поднимает два именованных апстрима `a` и `b`. Проверка: оба узла получают трафик, после остановки `a` отвечает только `b`. Отдельно проверяются `ip_hash`, веса `1:3` и `least_conn`. Сценарий `reload` держит keep-alive, новое соединение видит новый конфиг, битый файл оставляет старую дверь.
 
-На ветке `external-tests` workflow Pages stand заново измеряет покрытие, гоняет стенд и выкладывает документацию, `coverage.json`, `stand.json`, `coverage/` и `bench/` рядом с apt/rpm. Тот же прогон можно запустить вручную на `main`. Pull request собирает то же дерево без публикации. Корень сайта: [документация](https://biowoolf.github.io/nginr/). Пакеты: [packages](https://biowoolf.github.io/nginr/packages/). Живые бейджи и графики: [покрытие](https://biowoolf.github.io/nginr/coverage/) и [сравнение](https://biowoolf.github.io/nginr/bench/).
+На ветке `external-tests` workflow Pages stand заново измеряет покрытие, гоняет стенд с нагрузкой и выкладывает документацию, `coverage.json`, `stand.json`, `coverage/` и `bench/` рядом с apt/rpm. Тот же прогон можно запустить вручную на `main`. Pull request собирает то же дерево без публикации и без окна нагрузки. Корень сайта: [документация](https://biowoolf.github.io/nginr/). Пакеты: [packages](https://biowoolf.github.io/nginr/packages/). Живые бейджи и графики: [покрытие](https://biowoolf.github.io/nginr/coverage/) и [сравнение](https://biowoolf.github.io/nginr/bench/).
 
 На ветке и pull request стенд по умолчанию проверяет корректность (`--mode probe`). На теге `v*` включается нагрузка: 50 пользователей, 30 секунд. Ручной запуск задаёт режим сам.
 
@@ -51,4 +51,4 @@ PHP-FPM smoke поднимает настоящий PHP 8.3 и проверяе�
 
 ## Что стенд не публикует
 
-Workflow внешнего стенда сам не создаёт релиз. Историю, графики и бейджи выкладывает Pages stand. Следующий релиз сохраняет `bench/`, `coverage/`, `coverage.json` и `stand.json`, чтобы каталоги apt/rpm их не затёрли: живые каталоги заменяются целиком. Каталоги apt и rpm на Pages появятся после публикации релиза.
+Workflow внешнего стенда сам не создаёт релиз. Историю, графики и бейджи выкладывает Pages stand. Релиз забирает отчёт стенда того же тега и сохраняет `bench/`, `coverage/`, `coverage.json` и `stand.json`, чтобы каталоги apt/rpm их не затёрли: живые каталоги заменяются целиком. Каталоги apt и rpm на Pages появятся после публикации релиза.

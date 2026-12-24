@@ -175,8 +175,19 @@ class GithubWorkflowSecretTests(unittest.TestCase):
         self.assertIn("gh release edit", workflow)
         self.assertIn("--draft=false", workflow)
         self.assertIn("--copy-stand-from", workflow)
+        self.assertIn("--download-live", workflow)
+        self.assertIn("--apply-stand", workflow)
+        self.assertIn("collect_release_stand.py", workflow)
+        self.assertIn("--require-stand-run", workflow)
+        self.assertIn("include-hidden-files: true", workflow)
+        self.assertIn("actions: read", workflow)
         self.assertNotIn('cp -a "$RUNNER_TEMP/live-pages/bench"', workflow)
         self.assertNotIn('cp -a "$RUNNER_TEMP/live-pages/coverage"', workflow)
+        pages_stand = (ROOT / ".github" / "workflows" / "pages-stand.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("mode=all", pages_stand)
+        self.assertIn("include-hidden-files: true", pages_stand)
 
     def test_pages_helper_never_prints_secret_values(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")

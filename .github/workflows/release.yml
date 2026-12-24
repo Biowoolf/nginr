@@ -183,6 +183,7 @@ jobs:
       contents: write
       pages: write
       id-token: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -247,16 +248,39 @@ jobs:
             --key-id "$key_id" \
             --require-sign
           sudo apt-get install -y --no-install-recommends wget
-          mkdir -p "$RUNNER_TEMP/live-pages"
-          wget -r -np -nH --cut-dirs=1 -P "$RUNNER_TEMP/live-pages" https://biowoolf.github.io/nginr/ || true
+          mkdir -p "$RUNNER_TEMP/live-pages" "$RUNNER_TEMP/stand-inputs"
+          python3 scripts/pages_stand.py \
+            --out "$RUNNER_TEMP/live-pages" \
+            --download-live || true
+          require_stand=""
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            require_stand="--require-stand-run"
+          fi
+          python3 scripts/collect_release_stand.py \
+            --live "$RUNNER_TEMP/live-pages" \
+            --out "$RUNNER_TEMP/stand-inputs" \
+            $require_stand
           python3 scripts/pages_stand.py \
             --out "$RUNNER_TEMP/nginr-pages" \
             --copy-stand-from "$RUNNER_TEMP/live-pages"
+          python3 scripts/pages_stand.py \
+            --out "$RUNNER_TEMP/nginr-pages" \
+            --apply-stand \
+            --coverage "$RUNNER_TEMP/stand-inputs/coverage.json" \
+            --report "$RUNNER_TEMP/stand-inputs/history.json"
           python3 scripts/pages_docs.py --out "$RUNNER_TEMP/nginr-pages"
           test -f "$RUNNER_TEMP/nginr-pages/index.html"
           test -f "$RUNNER_TEMP/nginr-pages/packages/index.html"
           test -f "$RUNNER_TEMP/nginr-pages/docs/user.html"
+          test -f "$RUNNER_TEMP/nginr-pages/coverage.json"
+          test -f "$RUNNER_TEMP/nginr-pages/stand.json"
+          test -f "$RUNNER_TEMP/nginr-pages/coverage/chart.svg"
+          test -f "$RUNNER_TEMP/nginr-pages/bench/index.html"
+          test -f "$RUNNER_TEMP/nginr-pages/bench/chart.svg"
+          test -f "$RUNNER_TEMP/nginr-pages/bench/history.json"
+          test -f "$RUNNER_TEMP/nginr-pages/.nojekyll"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/nginr-pages
+          include-hidden-files: true
       - uses: actions/deploy-pages@v5

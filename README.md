@@ -266,6 +266,8 @@ http {
 
 ![График совпадения сценариев](https://biowoolf.github.io/nginr/bench/chart.svg)
 
+![График RPS сравнения](https://biowoolf.github.io/nginr/bench/rps.svg)
+
 ## Документация
 
 - [GitHub Pages](https://biowoolf.github.io/nginr/) — описание проекта и документация

@@ -435,6 +435,8 @@ def homepage_body(out: Path, root: Path, published: dict[Path, str]) -> str:
         charts.append('<p><img src="coverage/chart.svg" alt="График покрытия строк"></p>')
     if (out / "bench" / "chart.svg").is_file():
         charts.append('<p><img src="bench/chart.svg" alt="График совпадения сценариев"></p>')
+    if (out / "bench" / "rps.svg").is_file():
+        charts.append('<p><img src="bench/rps.svg" alt="График RPS сравнения"></p>')
     return (
         lead
         + '<p><a href="README.html">Полное описание проекта</a></p>\n'
