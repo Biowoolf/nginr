@@ -1,4 +1,4 @@
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -28,8 +28,32 @@ use super::{
 };
 
 pub(super) static ROOTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::RwLock<std::collections::HashMap<PathBuf, std::sync::Arc<PathBuf>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+#[cfg(unix)]
+static ROOT_DIRS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<PathBuf, std::sync::Arc<std::fs::File>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+#[derive(Clone, Copy)]
+struct OpenHints {
+    preread_candidate: bool,
+    sendfile_armed: bool,
+}
+
+fn open_hints(reply: &Reply, headers: &HeaderMap, head: bool) -> OpenHints {
+    OpenHints {
+        preread_candidate: !head
+            && headers.get(header::RANGE).is_none()
+            && !gzip_static_may_serve(reply, headers),
+        sendfile_armed: super::sendfile::eligible(reply, head, 1),
+    }
+}
+
+fn should_preread_hints(hints: OpenHints, len: u64) -> bool {
+    hints.preread_candidate && len > 0 && len <= SMALL_FILE && !hints.sendfile_armed
+}
 
 pub(super) fn mapped_path(
     base: &FileBase,
@@ -228,57 +252,69 @@ pub(super) async fn open_mapped_inner(
         Ok(path) => path,
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
-    let resolve = trace::start_child("static.resolve", trace::SpanKind::Internal);
-    let resolved = match resolve_under_checked(&reply.core, &base, &candidate).await {
-        Ok(Some((path, file_type))) => Some((path, file_type)),
-        Ok(None) => None,
-        Err(status) => {
-            resolve.finish();
-            return error_response(files, status, head, reply, headers).await;
-        }
+    let mapped = match map_static(
+        &reply.core,
+        &base,
+        &candidate,
+        !relative.ends_with('/'),
+        open_hints(reply, headers, head),
+        spec,
+        query,
+    )
+    .await
+    {
+        Ok(mapped) => mapped,
+        Err(status) => return error_response(files, status, head, reply, headers).await,
     };
-    resolve.finish();
-    let is_dir = resolved
-        .as_ref()
-        .map(|(_, file_type)| file_type.is_dir())
-        .unwrap_or(false);
-    if is_dir && spec.random_index {
-        return match extra::random_regular(&base, &candidate).await {
-            Ok(path) => file_response(&base, path, head, StatusCode::OK, reply, headers).await,
-            Err(status) => text_response(status),
-        };
-    }
-    if is_dir {
-        if spec.autoindex {
-            return match extra::autoindex(&base, &candidate, uri, query, spec).await {
-                Ok(page) => page_response(StatusCode::OK, page.content_type, page.body, head),
-                Err(status) => error_response(files, status, head, reply, headers).await,
-            };
+    match mapped {
+        MappedStatic::Missing => {
+            error_response(files, StatusCode::NOT_FOUND, head, reply, headers).await
         }
-        // Каталог существует, но index не найден (index-модуль вернул
-        // NGX_DECLINED): nginx отдаёт 403, если autoindex выключен.
-        return error_response(files, StatusCode::FORBIDDEN, head, reply, headers).await;
+        MappedStatic::Dir => {
+            if spec.random_index {
+                return match extra::random_regular(&base, &candidate).await {
+                    Ok(path) => {
+                        file_response(&base, path, head, StatusCode::OK, reply, headers).await
+                    }
+                    Err(status) => text_response(status),
+                };
+            }
+            if spec.autoindex {
+                return match extra::autoindex(&base, &candidate, uri, query, spec).await {
+                    Ok(page) => page_response(StatusCode::OK, page.content_type, page.body, head),
+                    Err(status) => error_response(files, status, head, reply, headers).await,
+                };
+            }
+            // Каталог существует, но index не найден (index-модуль вернул
+            // NGX_DECLINED): nginx отдаёт 403, если autoindex выключен.
+            error_response(files, StatusCode::FORBIDDEN, head, reply, headers).await
+        }
+        MappedStatic::File(opened) => {
+            if let Some(response) =
+                media_response(&base, &reply.core, &opened.path, spec, query, head).await
+            {
+                return response;
+            }
+            if spec.image != extra::ImageFilter::Off {
+                return filtered_file(&base, &reply.core, &opened.path, spec, head, max_body).await;
+            }
+            let content_kind = content_type(&opened.path, &reply.types);
+            if !spec.xslt.is_empty() && type_matches(content_kind, &spec.xslt_types) {
+                return transformed_file(
+                    &base,
+                    &opened.path,
+                    spec,
+                    xslt,
+                    head,
+                    max_body,
+                    reply,
+                    headers,
+                )
+                .await;
+            }
+            file_response_opened(&base, opened, head, StatusCode::OK, reply, headers).await
+        }
     }
-    let is_file = resolved
-        .as_ref()
-        .map(|(_, file_type)| file_type.is_file())
-        .unwrap_or(false);
-    if !is_file || relative.ends_with('/') {
-        // `/file/` (завершающий слеш у обычного файла) — не файл: ENOTDIR.
-        return error_response(files, StatusCode::NOT_FOUND, head, reply, headers).await;
-    }
-    let file = resolved.expect("is_file").0;
-    if let Some(response) = media_response(&base, &reply.core, &file, spec, query, head).await {
-        return response;
-    }
-    if spec.image != extra::ImageFilter::Off {
-        return filtered_file(&base, &reply.core, &file, spec, head, max_body).await;
-    }
-    let content_kind = content_type(&file, &reply.types);
-    if !spec.xslt.is_empty() && type_matches(content_kind, &spec.xslt_types) {
-        return transformed_file(&base, &file, spec, xslt, head, max_body, reply, headers).await;
-    }
-    file_response(&base, file, head, StatusCode::OK, reply, headers).await
 }
 
 pub(super) fn stamp_userid(
@@ -1272,6 +1308,62 @@ pub(super) fn empty_gif_response(
     response
 }
 
+struct OpenedReady {
+    path: PathBuf,
+    file: std::fs::File,
+    meta: std::fs::Metadata,
+    body: Option<Bytes>,
+}
+
+enum MappedStatic {
+    Missing,
+    Dir,
+    File(OpenedReady),
+}
+
+fn trace_child(parent: Option<&trace::TraceContext>, name: &'static str) -> trace::Span {
+    match parent {
+        Some(parent) => trace::start_child_with(parent, name, trace::SpanKind::Internal),
+        None => trace::start_child(name, trace::SpanKind::Internal),
+    }
+}
+
+async fn blocking_fs<T, F>(work: F) -> Result<T, StatusCode>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, StatusCode> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => {
+            tracing::error!(%err, "файловая задача");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+fn gzip_static_may_serve(reply: &Reply, headers: &HeaderMap) -> bool {
+    match reply.gzip_static {
+        GzipStatic::Off => false,
+        GzipStatic::On => reply::accepts_gzip(headers),
+        GzipStatic::Always => true,
+    }
+}
+
+fn read_small(file: &mut std::fs::File, len: u64) -> Result<Bytes, StatusCode> {
+    let size = usize::try_from(len).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        tracing::error!(%err, "файл не открыт");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let mut buf = vec![0u8; size];
+    file.read_exact(&mut buf).map_err(|err| {
+        tracing::error!(%err, "файл не открыт");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Bytes::from(buf))
+}
+
 /// Открыть уже проверенный путь и убедиться, что дескриптор указывает на тот же
 /// объект под корнем. Проверка до `open` оставляет окно: между ними файл можно
 /// заменить ссылкой наружу.
@@ -1280,93 +1372,284 @@ pub(super) async fn open_under(
     base: &Path,
     path: &Path,
 ) -> Result<tokio::fs::File, StatusCode> {
-    let file = match tokio::fs::File::open(path).await {
+    let opened = open_ready(
+        core,
+        base,
+        path,
+        OpenHints {
+            preread_candidate: false,
+            sendfile_armed: false,
+        },
+    )
+    .await?;
+    Ok(tokio::fs::File::from_std(opened.file))
+}
+
+async fn open_ready(
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+    hints: OpenHints,
+) -> Result<OpenedReady, StatusCode> {
+    let parent = trace::current();
+    let core = core.clone();
+    let base = base.to_path_buf();
+    let path = path.to_path_buf();
+    blocking_fs(move || {
+        let mut opened = open_verify_sync(parent.as_ref(), &core, &base, &path)?;
+        if !opened.meta.is_file() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if should_preread_hints(hints, opened.meta.len()) {
+            opened.body = Some(read_small(&mut opened.file, opened.meta.len())?);
+        }
+        Ok(opened)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn map_static(
+    core: &HttpCore,
+    base: &Path,
+    candidate: &Path,
+    allow_open: bool,
+    hints: OpenHints,
+    spec: &extra::Extra,
+    query: Option<&str>,
+) -> Result<MappedStatic, StatusCode> {
+    let parent = trace::current();
+    let core = core.clone();
+    let base = base.to_path_buf();
+    let candidate = candidate.to_path_buf();
+    let special = spec.flv
+        || spec.mp4
+        || spec.image != extra::ImageFilter::Off
+        || !spec.xslt.is_empty()
+        || query.and_then(extra::query_start).is_some();
+    blocking_fs(move || {
+        if core.disable_symlinks == DisableSymlinks::Off {
+            return map_static_open_sync(
+                parent.as_ref(),
+                &core,
+                &base,
+                &candidate,
+                allow_open,
+                hints,
+                special,
+            );
+        }
+        let resolve = trace_child(parent.as_ref(), "static.resolve");
+        let resolved = resolve_under_checked_sync(&core, &base, &candidate);
+        resolve.finish();
+        let (path, kind) = match resolved? {
+            Some(found) => found,
+            None => return Ok(MappedStatic::Missing),
+        };
+        if kind.is_dir() {
+            return Ok(MappedStatic::Dir);
+        }
+        if !kind.is_file() || !allow_open {
+            return Ok(MappedStatic::Missing);
+        }
+        let mut opened = open_verify_sync(parent.as_ref(), &core, &base, &path)?;
+        if !special && should_preread_hints(hints, opened.meta.len()) {
+            opened.body = Some(read_small(&mut opened.file, opened.meta.len())?);
+        }
+        Ok(MappedStatic::File(opened))
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_static_open_sync(
+    parent: Option<&trace::TraceContext>,
+    core: &HttpCore,
+    base: &Path,
+    candidate: &Path,
+    allow_open: bool,
+    hints: OpenHints,
+    special: bool,
+) -> Result<MappedStatic, StatusCode> {
+    if !candidate.starts_with(base) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut opened = match open_follow_sync(parent, core, base, candidate) {
+        Ok(opened) => opened,
+        Err(status) => {
+            // Windows не открывает каталог через `File::open`: тип берём с metadata.
+            if std::fs::metadata(candidate)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+            {
+                return Ok(MappedStatic::Dir);
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Ok(MappedStatic::Missing);
+            }
+            return Err(status);
+        }
+    };
+    if opened.meta.is_dir() {
+        return Ok(MappedStatic::Dir);
+    }
+    if !opened.meta.is_file() || !allow_open {
+        return Ok(MappedStatic::Missing);
+    }
+    if !special && should_preread_hints(hints, opened.meta.len()) {
+        opened.body = Some(read_small(&mut opened.file, opened.meta.len())?);
+    }
+    Ok(MappedStatic::File(opened))
+}
+
+fn open_file_sync(base: &Path, path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        if let Ok(relative) = path.strip_prefix(base) {
+            let relative = if relative.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                relative
+            };
+            let dir = root_dir_sync(base)?;
+            let fd = rustix::fs::openat(
+                dir.as_ref(),
+                relative,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            return Ok(std::fs::File::from(fd));
+        }
+    }
+    let _ = base;
+    std::fs::File::open(path)
+}
+
+#[cfg(unix)]
+fn root_dir_sync(base: &Path) -> io::Result<std::sync::Arc<std::fs::File>> {
+    {
+        let guard = ROOT_DIRS.read().unwrap_or_else(|err| err.into_inner());
+        if let Some(found) = guard.get(base) {
+            return Ok(std::sync::Arc::clone(found));
+        }
+    }
+    let fd = rustix::fs::open(
+        base,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let opened = std::sync::Arc::new(std::fs::File::from(fd));
+    let mut guard = ROOT_DIRS.write().unwrap_or_else(|err| err.into_inner());
+    Ok(std::sync::Arc::clone(
+        guard
+            .entry(base.to_path_buf())
+            .or_insert_with(|| std::sync::Arc::clone(&opened)),
+    ))
+}
+
+fn open_follow_sync(
+    parent: Option<&trace::TraceContext>,
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+) -> Result<OpenedReady, StatusCode> {
+    let file = match open_file_sync(base, path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Err(StatusCode::NOT_FOUND),
         Err(err) => {
+            if std::fs::metadata(path)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
             tracing::error!(%err, "файл не открыт");
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let verify = trace::start_child("static.verify", trace::SpanKind::Internal);
-    let checked = verify_opened(&file, core, base, path).await;
+    let verify = trace_child(parent, "static.verify");
+    let checked = verify_opened_sync(&file, core, base, path);
     verify.finish();
-    match checked {
-        Ok(()) => Ok(file),
-        Err(status) => Err(status),
-    }
+    let meta = checked?;
+    Ok(OpenedReady {
+        path: path.to_path_buf(),
+        file,
+        meta,
+        body: None,
+    })
 }
 
-async fn verify_opened(
-    file: &tokio::fs::File,
+fn open_verify_sync(
+    parent: Option<&trace::TraceContext>,
     core: &HttpCore,
     base: &Path,
     path: &Path,
-) -> Result<(), StatusCode> {
-    let opened = file.metadata().await.map_err(|err| {
+) -> Result<OpenedReady, StatusCode> {
+    open_follow_sync(parent, core, base, path)
+}
+
+fn verify_opened_sync(
+    file: &std::fs::File,
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+) -> Result<std::fs::Metadata, StatusCode> {
+    let opened = file.metadata().map_err(|err| {
         tracing::error!(%err, "файл не открыт");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    if core.disable_symlinks == DisableSymlinks::Off {
+        // Как nginx при default: open следует по symlink, тип берётся с fstat.
+        return Ok(opened);
+    }
     if !opened.is_file() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let real = match tokio::fs::canonicalize(path).await {
-        Ok(real) => real,
-        Err(_) => return Err(StatusCode::NOT_FOUND),
-    };
-    if !path_starts_with(&real, base) {
+    if !path_starts_with(path, base) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let checked = match tokio::fs::File::open(&real).await {
-        Ok(checked) => checked,
+    // `symlink_metadata` не следует по ссылке: если путь после `open`
+    // подменили symlink наружу, имя больше не обычный файл.
+    let checked_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(_) => return Err(StatusCode::NOT_FOUND),
     };
-    let checked_meta = checked
-        .metadata()
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    if !checked_meta.is_file() || !same_opened(file, &checked, &opened, &checked_meta).await {
+    if checked_meta.file_type().is_symlink()
+        || !checked_meta.is_file()
+        || !same_opened_sync(file, &opened, path, &checked_meta)
+    {
         return Err(StatusCode::NOT_FOUND);
     }
-    if core.disable_symlinks == DisableSymlinks::Off {
-        return Ok(());
-    }
-    let rooted = if path.starts_with(base) {
-        path.to_path_buf()
-    } else {
-        real
-    };
-    match resolve_under_checked(core, base, &rooted).await? {
-        Some((_, kind)) if kind.is_file() => Ok(()),
+    match resolve_under_checked_sync(core, base, path)? {
+        Some((_, kind)) if kind.is_file() => Ok(opened),
         Some(_) => Err(StatusCode::NOT_FOUND),
         None => Err(StatusCode::NOT_FOUND),
     }
 }
 
-async fn same_opened(
-    opened_file: &tokio::fs::File,
-    checked_file: &tokio::fs::File,
+fn same_opened_sync(
+    opened_file: &std::fs::File,
     opened_meta: &std::fs::Metadata,
+    path: &Path,
     checked_meta: &std::fs::Metadata,
 ) -> bool {
     #[cfg(unix)]
     {
-        let _ = (opened_file, checked_file);
+        let _ = (opened_file, path);
         use std::os::unix::fs::MetadataExt;
         opened_meta.dev() == checked_meta.dev() && opened_meta.ino() == checked_meta.ino()
     }
     #[cfg(windows)]
     {
         let _ = (opened_meta, checked_meta);
-        let Ok(opened_std) = opened_file.try_clone().await else {
-            return false;
-        };
-        let Ok(checked_std) = checked_file.try_clone().await else {
+        let Ok(opened_std) = opened_file.try_clone() else {
             return false;
         };
         match (
-            same_file::Handle::from_file(opened_std.into_std().await),
-            same_file::Handle::from_file(checked_std.into_std().await),
+            same_file::Handle::from_file(opened_std),
+            same_file::Handle::from_path(path),
         ) {
             (Ok(opened), Ok(checked)) => opened == checked,
             _ => false,
@@ -1374,7 +1657,7 @@ async fn same_opened(
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (opened_file, checked_file);
+        let _ = (opened_file, path);
         opened_meta.len() == checked_meta.len()
             && opened_meta.modified().ok() == checked_meta.modified().ok()
     }
@@ -1388,17 +1671,34 @@ pub(super) async fn file_response(
     reply: &Reply,
     request_headers: &HeaderMap,
 ) -> Response<RespBody> {
-    let file = match open_under(&reply.core, base, &path).await {
-        Ok(file) => file,
+    let opened = match open_ready(
+        &reply.core,
+        base,
+        &path,
+        open_hints(reply, request_headers, head),
+    )
+    .await
+    {
+        Ok(opened) => opened,
         Err(status) => return text_response(status),
     };
-    let meta = match file.metadata().await {
-        Ok(meta) => meta,
-        Err(err) => {
-            tracing::error!(%err, "файл не открыт");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
+    file_response_opened(base, opened, head, status, reply, request_headers).await
+}
+
+async fn file_response_opened(
+    base: &Path,
+    opened: OpenedReady,
+    head: bool,
+    status: StatusCode,
+    reply: &Reply,
+    request_headers: &HeaderMap,
+) -> Response<RespBody> {
+    let OpenedReady {
+        path,
+        file,
+        meta,
+        body,
+    } = opened;
     let len = meta.len();
     let modified = file_mtime(&meta);
     let mut stream = trace::start_child("static.stream", trace::SpanKind::Internal);
@@ -1408,6 +1708,68 @@ pub(super) async fn file_response(
     let range_text = request_headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
+    if let Some(bytes) = body {
+        if range_text.is_none() && reply.gzip_static == GzipStatic::Off {
+            if status == StatusCode::OK && is_not_modified(reply, request_headers, modified, len) {
+                let response = not_modified_response(reply, modified, len);
+                return attach_static_stream(stream, response, None, false);
+            }
+            let content_type = content_type(&path, &reply.types);
+            let payload = if head { empty_body() } else { empty_full(bytes) };
+            let mut response = file_headers(payload, status, content_type, len, None);
+            set_static_validators(response.headers_mut(), reply, status, modified, len);
+            return attach_static_stream(stream, response, None, false);
+        }
+        let file = tokio::fs::File::from_std(file);
+        return file_response_opened_rest(
+            base,
+            path,
+            file,
+            Some(bytes),
+            head,
+            status,
+            reply,
+            request_headers,
+            stream,
+            len,
+            modified,
+            range_text,
+        )
+        .await;
+    }
+    let file = tokio::fs::File::from_std(file);
+    file_response_opened_rest(
+        base,
+        path,
+        file,
+        None,
+        head,
+        status,
+        reply,
+        request_headers,
+        stream,
+        len,
+        modified,
+        range_text,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn file_response_opened_rest(
+    base: &Path,
+    path: PathBuf,
+    file: tokio::fs::File,
+    body: Option<Bytes>,
+    head: bool,
+    status: StatusCode,
+    reply: &Reply,
+    request_headers: &HeaderMap,
+    mut stream: trace::Span,
+    len: u64,
+    modified: i64,
+    range_text: Option<&str>,
+) -> Response<RespBody> {
     if range_text.is_none() {
         if let Some(response) = static_gzip(base, &path, head, status, reply, request_headers).await
         {
@@ -1444,7 +1806,13 @@ pub(super) async fn file_response(
             attach_static_stream(stream, response, Some((start, end)), false)
         }
         Ranges::Absent | Ranges::Ignore => {
-            let mut response = stream_file(file, base, &path, head, status, len, reply).await;
+            let mut response = if let Some(bytes) = body {
+                let content_type = content_type(&path, &reply.types);
+                let payload = if head { empty_body() } else { empty_full(bytes) };
+                file_headers(payload, status, content_type, len, None)
+            } else {
+                stream_file(file, base, &path, head, status, len, reply).await
+            };
             set_static_validators(response.headers_mut(), reply, status, modified, len);
             attach_static_stream(stream, response, None, false)
         }
@@ -1543,19 +1911,20 @@ pub(super) async fn ready_body(
     Ok(empty_full(Bytes::from(buf)))
 }
 
-pub(super) async fn cached_root(path: &Path) -> Result<PathBuf, ()> {
+pub(super) async fn cached_root(path: &Path) -> Result<std::sync::Arc<PathBuf>, ()> {
     {
-        let guard = ROOTS.lock().unwrap_or_else(|err| err.into_inner());
+        let guard = ROOTS.read().unwrap_or_else(|err| err.into_inner());
         if let Some(found) = guard.get(path) {
-            return Ok(found.clone());
+            return Ok(std::sync::Arc::clone(found));
         }
     }
     let real = tokio::fs::canonicalize(path).await.map_err(|_| ())?;
-    let mut guard = ROOTS.lock().unwrap_or_else(|err| err.into_inner());
-    Ok(guard
-        .entry(path.to_path_buf())
-        .or_insert_with(|| real.clone())
-        .clone())
+    let mut guard = ROOTS.write().unwrap_or_else(|err| err.into_inner());
+    Ok(std::sync::Arc::clone(
+        guard
+            .entry(path.to_path_buf())
+            .or_insert_with(|| std::sync::Arc::new(real)),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1777,22 +2146,40 @@ fn path_starts_with(path: &Path, prefix: &Path) -> bool {
 
 /// `from=` сравнивается с путём запроса, в котором последний компонент ещё
 /// не раскрыт. `canonicalize(from)` следует по самой ссылке и ломает префикс.
-async fn resolve_from_prefix(from: &Path) -> Option<PathBuf> {
+pub(super) async fn resolve_under_checked(
+    core: &HttpCore,
+    base: &Path,
+    candidate: &Path,
+) -> Result<Option<(PathBuf, std::fs::FileType)>, StatusCode> {
+    let core = core.clone();
+    let base = base.to_path_buf();
+    let candidate = candidate.to_path_buf();
+    blocking_fs(move || resolve_under_checked_sync(&core, &base, &candidate)).await
+}
+
+fn resolve_from_prefix_sync(from: &Path) -> Option<PathBuf> {
     if let (Some(parent), Some(name)) = (from.parent(), from.file_name()) {
-        if let Ok(real_parent) = tokio::fs::canonicalize(parent).await {
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
             return Some(real_parent.join(name));
         }
     }
-    tokio::fs::canonicalize(from).await.ok()
+    std::fs::canonicalize(from).ok()
 }
 
-pub(super) async fn resolve_under_checked(
+fn resolve_under_checked_sync(
     core: &HttpCore,
     base: &Path,
     candidate: &Path,
 ) -> Result<Option<(PathBuf, std::fs::FileType)>, StatusCode> {
     if !candidate.starts_with(base) {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if core.disable_symlinks == DisableSymlinks::Off {
+        return match std::fs::metadata(candidate) {
+            Ok(meta) => Ok(Some((candidate.to_path_buf(), meta.file_type()))),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Ok(None),
+        };
     }
     let relative = candidate
         .strip_prefix(base)
@@ -1804,7 +2191,7 @@ pub(super) async fn resolve_under_checked(
             if path_starts_with(candidate, from) {
                 Some(from.clone())
             } else {
-                match resolve_from_prefix(from).await {
+                match resolve_from_prefix_sync(from) {
                     Some(real) if path_starts_with(candidate, &real) => Some(real),
                     _ => None,
                 }
@@ -1825,7 +2212,7 @@ pub(super) async fn resolve_under_checked(
             .as_ref()
             .is_some_and(|start| path_starts_with(start, current.as_path()));
         let check = core.disable_symlinks != DisableSymlinks::Off && !skip;
-        match tokio::fs::symlink_metadata(&current).await {
+        match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if check {
                     match core.disable_symlinks {
@@ -1835,10 +2222,10 @@ pub(super) async fn resolve_under_checked(
                             {
                                 use std::os::unix::fs::MetadataExt;
                                 let link_uid = meta.uid();
-                                let Ok(real) = tokio::fs::canonicalize(&current).await else {
+                                let Ok(real) = std::fs::canonicalize(&current) else {
                                     return Ok(None);
                                 };
-                                let Ok(target) = tokio::fs::metadata(&real).await else {
+                                let Ok(target) = std::fs::metadata(&real) else {
                                     return Ok(None);
                                 };
                                 if link_uid != target.uid() {
@@ -1854,14 +2241,14 @@ pub(super) async fn resolve_under_checked(
                         DisableSymlinks::Off => {}
                     }
                 }
-                let real = match tokio::fs::canonicalize(&current).await {
+                let real = match std::fs::canonicalize(&current) {
                     Ok(real) => real,
                     Err(_) => return Ok(None),
                 };
                 if !path_starts_with(&real, base) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
-                let meta = match tokio::fs::symlink_metadata(&real).await {
+                let meta = match std::fs::symlink_metadata(&real) {
                     Ok(meta) => meta,
                     Err(_) => return Ok(None),
                 };
@@ -1876,7 +2263,7 @@ pub(super) async fn resolve_under_checked(
     if let Some(kind) = kind {
         return Ok(Some((current, kind)));
     }
-    match tokio::fs::symlink_metadata(&current).await {
+    match std::fs::symlink_metadata(&current) {
         Ok(meta) => Ok(Some((current, meta.file_type()))),
         Err(_) => Ok(None),
     }

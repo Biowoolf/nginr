@@ -31,13 +31,14 @@ impl Server {
                 inner.serve_stop = Some(shutdown.clone());
                 inner.slots = Some(Arc::clone(&slots));
                 inner.bg = bg.clone();
+                Self::republish(&mut inner);
             }
             self.spawn_udp_workers(&slots, &shutdown);
             let start_config = self.snapshot().config;
             background::spawn_metrics_and_runtime(
                 &mut tasks,
                 &self.live,
-                &start_config,
+                start_config.as_ref(),
                 &shutdown,
                 &bg,
             )
@@ -127,8 +128,8 @@ impl Server {
                         .iter()
                         .find(|door| door.local_addr == current.doors[index].local_addr)
                         .unwrap_or(&current.doors[index]);
-                    let config = live_now.config.clone();
-                    let sites = door.sites.clone();
+                    let config = Arc::clone(&live_now.config);
+                    let sites = Arc::clone(&door.sites);
                     let tls = door.tls.clone();
                     let http2 = door.http2.clone();
                     let alt_svc = door.alt_svc.clone();
@@ -173,8 +174,8 @@ impl Server {
                             .iter()
                             .find(|door| door.local_addr == current.doors[index].local_addr)
                             .unwrap_or(&current.doors[index]);
-                        let config = live_now.config.clone();
-                        let sites = door.sites.clone();
+                        let config = Arc::clone(&live_now.config);
+                        let sites = Arc::clone(&door.sites);
                         let tls = door.tls.clone();
                         self.live.accepted();
                         let live = Arc::clone(&self.live);

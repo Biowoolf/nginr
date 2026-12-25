@@ -15,8 +15,8 @@ use crate::extra;
 use crate::http;
 
 pub(super) struct TcpServe {
-    pub(super) config: Config,
-    pub(super) sites: Vec<Site>,
+    pub(super) config: Arc<Config>,
+    pub(super) sites: Arc<[Site]>,
     pub(super) tls: Option<TlsSetup>,
     pub(super) http2: Http2,
     pub(super) alt_svc: Option<hyper::header::HeaderValue>,
@@ -108,8 +108,8 @@ pub(super) async fn drive(
                             http::serve_h2(
                                 stream,
                                 peer,
-                                &config,
-                                &sites,
+                                config.as_ref(),
+                                sites.as_ref(),
                                 shutdown,
                                 http::Transport {
                                     https: true,
@@ -127,8 +127,8 @@ pub(super) async fn drive(
                             http::serve_connection(
                                 stream,
                                 peer,
-                                &config,
-                                &sites,
+                                config.as_ref(),
+                                sites.as_ref(),
                                 shutdown,
                                 http::Transport {
                                     https: true,
@@ -145,8 +145,8 @@ pub(super) async fn drive(
                             http::serve_connection(
                                 stream,
                                 peer,
-                                &config,
-                                &sites,
+                                config.as_ref(),
+                                sites.as_ref(),
                                 shutdown,
                                 http::Transport {
                                     https: true,
@@ -185,8 +185,8 @@ pub(super) async fn drive(
                     http::serve_h2(
                         io,
                         peer,
-                        &config,
-                        &sites,
+                        config.as_ref(),
+                        sites.as_ref(),
                         shutdown,
                         http::Transport {
                             https: false,
@@ -204,8 +204,8 @@ pub(super) async fn drive(
                     http::serve_connection(
                         io,
                         peer,
-                        &config,
-                        &sites,
+                        config.as_ref(),
+                        sites.as_ref(),
                         shutdown,
                         http::Transport {
                             https: false,
@@ -227,8 +227,8 @@ pub(super) async fn drive(
         http::serve_connection(
             stream,
             peer,
-            &config,
-            &sites,
+            config.as_ref(),
+            sites.as_ref(),
             shutdown,
             http::Transport {
                 https: false,

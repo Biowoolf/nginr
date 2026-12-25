@@ -755,7 +755,11 @@ pub(super) async fn route(
             );
         }
     }
-    let server_effect = vars::run_ops(&site.script, &mut req, site.rewrite_log);
+    let server_effect = if site.script.is_empty() {
+        Effect::Fallthrough
+    } else {
+        vars::run_ops(&site.script, &mut req, site.rewrite_log)
+    };
     if let Some(mut span) = server_rewrite.take() {
         if span.is_recording() {
             span.set_str("rewrite.effect", effect_kind(&server_effect).to_string());
@@ -859,7 +863,11 @@ pub(super) async fn route(
                     );
                 }
             }
-            let effect = vars::run_ops(&location.script, &mut req, location.rewrite_log);
+            let effect = if location.script.is_empty() {
+                Effect::Fallthrough
+            } else {
+                vars::run_ops(&location.script, &mut req, location.rewrite_log)
+            };
             if let Some(mut span) = rewrite.take() {
                 if span.is_recording() {
                     span.set_str("rewrite.effect", effect_kind(&effect).to_string());
@@ -969,11 +977,13 @@ pub(super) async fn route(
         let client_port = screened.client_port;
         let guard = std::mem::take(&mut held_guard);
         let location = &site.locations[index];
-        let cookie = ask
-            .headers
-            .get(hyper::header::COOKIE)
-            .and_then(|value| value.to_str().ok());
-        let _ = extra::userid_cookie(&location.extra.userid, https, cookie);
+        if location.extra.userid.mode != extra::UseridMode::Off {
+            let cookie = ask
+                .headers
+                .get(hyper::header::COOKIE)
+                .and_then(|value| value.to_str().ok());
+            let _ = extra::userid_cookie(&location.extra.userid, https, cookie);
+        }
         // Для proxy add_header со $upstream_cache_status вычисляется после
         // получения ответа upstream (request-time переменные уже раскрыты).
         let (mut reply, deferred_headers) = if location.proxy.is_some() {

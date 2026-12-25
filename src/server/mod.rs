@@ -66,6 +66,7 @@ struct Inner {
     retired_udp: Vec<crate::stream::Bound>,
     udp: Vec<UdpWorker>,
     stopping: bool,
+    published: Snapshot,
 }
 
 struct UdpWorker {
@@ -78,11 +79,21 @@ struct UdpWorker {
 
 #[derive(Clone)]
 struct Snapshot {
-    doors: Vec<listener::Door>,
-    streams: Vec<crate::stream::Bound>,
-    mails: Vec<crate::mail::Bound>,
-    config: Config,
+    doors: Arc<[listener::Door]>,
+    streams: Arc<[crate::stream::Bound]>,
+    mails: Arc<[crate::mail::Bound]>,
+    config: Arc<Config>,
     bg: CancellationToken,
+}
+
+fn publish_snapshot(inner: &Inner) -> Snapshot {
+    Snapshot {
+        doors: Arc::from(inner.doors.clone()),
+        streams: Arc::from(inner.streams.clone()),
+        mails: Arc::from(inner.mails.clone()),
+        config: Arc::new(inner.config.clone()),
+        bg: inner.bg.clone(),
+    }
 }
 
 #[derive(Clone)]
@@ -166,21 +177,31 @@ impl Server {
         }
         let (reload, _) = watch::channel(0);
         let (applied, _) = watch::channel(0);
-        Ok(Self {
-            inner: Arc::new(Mutex::new(Inner {
-                doors,
-                streams,
-                mails,
-                config,
+        let boot = config.clone();
+        let mut inner = Inner {
+            doors,
+            streams,
+            mails,
+            config,
+            bg: CancellationToken::new(),
+            serve_stop: None,
+            slots: None,
+            runtime: Vec::new(),
+            retired_quic: Vec::new(),
+            retired_udp: Vec::new(),
+            udp: Vec::new(),
+            stopping: false,
+            published: Snapshot {
+                doors: Arc::from([]),
+                streams: Arc::from([]),
+                mails: Arc::from([]),
+                config: Arc::new(boot),
                 bg: CancellationToken::new(),
-                serve_stop: None,
-                slots: None,
-                runtime: Vec::new(),
-                retired_quic: Vec::new(),
-                retired_udp: Vec::new(),
-                udp: Vec::new(),
-                stopping: false,
-            })),
+            },
+        };
+        inner.published = publish_snapshot(&inner);
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
             live: extra::Live::new(),
             reload,
             applied,
@@ -195,14 +216,11 @@ impl Server {
     }
 
     fn snapshot(&self) -> Snapshot {
-        let inner = self.lock();
-        Snapshot {
-            doors: inner.doors.clone(),
-            streams: inner.streams.clone(),
-            mails: inner.mails.clone(),
-            config: inner.config.clone(),
-            bg: inner.bg.clone(),
-        }
+        self.lock().published.clone()
+    }
+
+    fn republish(inner: &mut Inner) {
+        inner.published = publish_snapshot(inner);
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -312,6 +330,7 @@ impl Server {
             if let Some(stop) = inner.serve_stop.as_ref() {
                 inner.bg = stop.child_token();
             }
+            Self::republish(&mut inner);
         }
         {
             let mut retired_quic = self.lock().retired_quic.clone();
@@ -391,7 +410,7 @@ impl Server {
         }
         let streams = self.snapshot().streams;
         let mut workers = Vec::new();
-        for door in &streams {
+        for door in streams.iter() {
             let Some(socket) = door.udp() else {
                 continue;
             };

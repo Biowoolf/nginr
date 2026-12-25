@@ -200,6 +200,28 @@ pub(super) async fn screen_req_uncharged(
 /// Как `screen`, но `charge_limits = false` не списывает limit_conn/limit_req
 /// повторно: nginx учитывает их один раз на главный запрос, в том числе после
 /// внутреннего redirect.
+fn access_idle(access: &crate::access::Access) -> bool {
+    access.rules.is_empty()
+        && access.basic.is_none()
+        && access.auth_request.is_none()
+        && access.conn.is_empty()
+        && access.req.is_empty()
+}
+
+fn idle_screen(
+    access: &crate::access::Access,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+) -> Screened {
+    Screened {
+        client: access::client_ip(peer.ip(), &access.real_ip, headers),
+        client_port: access::client_port(peer, &access.real_ip),
+        guard: SlotGuard::default(),
+        stop: None,
+        challenge: Vec::new(),
+    }
+}
+
 pub(super) async fn screen_with(
     access: &crate::access::Access,
     peer: SocketAddr,
@@ -209,6 +231,24 @@ pub(super) async fn screen_with(
     req: Option<&mut vars::Req<'_>>,
     charge_limits: bool,
 ) -> Screened {
+    if access_idle(access) {
+        let mut span = trace::start_child("access.check", trace::SpanKind::Internal);
+        let screened = idle_screen(access, peer, headers);
+        if span.is_recording() {
+            span.set_str("decision", AccessDecision::Allow.as_str());
+            span.set_str("reason", AccessReason::None.as_str());
+            span.set_i64("wait_ms", 0);
+            span.set_str(
+                "access.satisfy",
+                match access.satisfy {
+                    Satisfy::All => "all",
+                    Satisfy::Any => "any",
+                },
+            );
+        }
+        span.finish();
+        return screened;
+    }
     let mut span = trace::start_child("access.check", trace::SpanKind::Internal);
     let context = span.context();
     let outcome = trace::in_context(

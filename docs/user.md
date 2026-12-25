@@ -316,7 +316,7 @@ mail {
 |---|---|---|
 | `listen` | `server` | адрес; флаги `ssl`, `http2`, `quic`, `proxy_protocol`, `backlog`, `ipv6only`, `reuseport`, `rcvbuf`, `sndbuf`, `so_keepalive`. Подробнее: [core.md](directives/core.md) |
 | `server_name` | `server` | имя хоста |
-| `root`, `alias` | `http`, `server`, `location` | каталог файлов; `..` и выход по симлинку отвергаются |
+| `root`, `alias` | `http`, `server`, `location` | каталог файлов; `..` отвергается. При `disable_symlinks off` symlink следуется, как в nginx |
 | `sendfile` | `http`, `server`, `location` | `on` отдаёт обычный файл по HTTP/1 без TLS кусками не больше `sendfile_max_chunk`. Подробнее: [core.md](directives/core.md) |
 | `index` | `http`, `server`, `location` | индексный файл |
 | `try_files` | `server`, `location` | поиск файла и запасной код или URI |

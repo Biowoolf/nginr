@@ -233,15 +233,17 @@ pub(super) fn bake_reply_with(
     }
     out.headers = headers;
     out.body.doc_uri = req.uri.clone();
-    let document_root = req.get("document_root");
-    out.body.set_ssi_request_snapshot(
-        req.uri.clone(),
-        req.args.clone(),
-        req.request_uri.clone(),
-        req.method.clone(),
-        document_root,
-        ssi_request_headers_snapshot(request_headers),
-    );
+    if out.body.ssi {
+        let document_root = req.get("document_root");
+        out.body.set_ssi_request_snapshot(
+            req.uri.clone(),
+            req.args.clone(),
+            req.request_uri.clone(),
+            req.method.clone(),
+            document_root,
+            ssi_request_headers_snapshot(request_headers),
+        );
+    }
     if !out.body.sub_filters.is_empty() {
         let mut baked = Vec::with_capacity(out.body.sub_filters.len());
         for pair in &out.body.sub_filters {
