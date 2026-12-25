@@ -442,12 +442,21 @@ mod tests {
             return;
         }
         let base = tokio::fs::canonicalize(root.path()).await.unwrap();
-        let outside_hit = existing_file(&base, &base.join("leak.txt")).await;
-        assert!(matches!(outside_hit, Err(StatusCode::BAD_REQUEST)));
+        // default disable_symlinks off: как nginx, цель вне корня читается.
+        let outside_hit = existing_file(&base, &base.join("leak.txt"))
+            .await
+            .unwrap()
+            .expect("symlink наружу при default");
+        let leaked = tokio::fs::read(&outside_hit).await.unwrap();
+        assert_eq!(leaked, b"SECRET");
         let inside = existing_file(&base, &base.join("alias.txt")).await.unwrap();
         let inside = inside.expect("файл внутри корня");
         let bytes = tokio::fs::read(&inside).await.unwrap();
         assert_eq!(bytes, b"INSIDE");
+        let mut strict = HttpCore::default();
+        strict.disable_symlinks = crate::config::DisableSymlinks::On;
+        let denied = existing_file_checked(&strict, &base, &base.join("leak.txt")).await;
+        assert!(matches!(denied, Err(StatusCode::FORBIDDEN)));
     }
 
     #[tokio::test]
@@ -478,8 +487,18 @@ mod tests {
             }
         };
         if linked {
-            let opened = open_under(&core, &base, &leak).await;
-            assert!(opened.is_err(), "ссылка наружу не должна открыться");
+            let mut opened = open_under(&core, &base, &leak)
+                .await
+                .expect("default следует symlink как nginx");
+            let mut leaked = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut opened, &mut leaked)
+                .await
+                .unwrap();
+            assert_eq!(leaked, b"SECRET");
+            let mut strict = HttpCore::default();
+            strict.disable_symlinks = crate::config::DisableSymlinks::On;
+            let denied = open_under(&strict, &base, &leak).await;
+            assert!(denied.is_err(), "при disable_symlinks on ссылка запрещена");
         }
     }
 
@@ -8055,10 +8074,13 @@ mod tests {
         let config = crate::config::load(&conf).unwrap();
         let (addr, shutdown, serve) = bind_conf_server(config).await;
 
-        // disable_symlinks off (default): ссылка внутри корня работает.
+        // disable_symlinks off (default): ссылка внутри корня и наружу работает.
         let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/inside.txt", "")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"REAL");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/leak.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"SECRET");
 
         let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/real.txt", "")).await;
         assert_eq!(status, StatusCode::OK);

@@ -43,13 +43,14 @@ impl Server {
                 inner.slots = Some(Arc::clone(&slots));
                 inner.slot_limit.store(limit, Ordering::SeqCst);
                 inner.bg = bg.clone();
+                Self::republish(&mut inner);
             }
             self.spawn_udp_workers(&slots, &shutdown);
             let start_config = self.snapshot().config;
             background::spawn_metrics_and_runtime(
                 &mut tasks,
                 &self.live,
-                &start_config,
+                start_config.as_ref(),
                 &shutdown,
                 &bg,
             )
