@@ -102,7 +102,7 @@ pub struct Site {
     /// Server-level extra-настройки (для rewrite-фазы до выбора location).
     pub extra: crate::extra::Extra,
     pub redirect: Option<crate::vars::ReturnTo>,
-    pub reply: Reply,
+    pub reply: Arc<Reply>,
     pub access: crate::access::Access,
     pub script: Vec<crate::vars::Op>,
     pub rewrite_log: bool,
@@ -115,7 +115,7 @@ pub struct Location {
     pub proxy: Option<crate::proxy::Proxy>,
     pub grpc: Option<crate::grpc::Grpc>,
     pub app: Option<crate::apps::App>,
-    pub reply: Reply,
+    pub reply: Arc<Reply>,
     pub access: crate::access::Access,
     pub script: Vec<crate::vars::Op>,
     pub rewrite_log: bool,

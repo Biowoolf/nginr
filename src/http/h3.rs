@@ -374,7 +374,9 @@ async fn answer_h3(
         tls_parent,
     );
     let context = root.context();
-    let error_log = reply_for(request.headers(), sites, request.uri().path()).error_log;
+    let error_log = reply_for(request.headers(), sites, request.uri().path())
+        .error_log
+        .clone();
     let (response, mut fields) = trace::in_context(
         context,
         crate::config::with_request_error_log(
@@ -425,12 +427,12 @@ pub(super) async fn answer_h3_inner(
         || (request.headers().contains_key(header::CONTENT_LENGTH)
             && request.headers().contains_key(header::TRANSFER_ENCODING));
     let invalid_headers = sanitize_headers(request.headers_mut(), &header_core);
-    let headers = request.headers().clone();
     let ask = Ask {
         method: method.clone(),
         uri: request.uri().clone(),
-        headers: headers.clone(),
+        headers: request.headers().clone(),
     };
+    let headers = &ask.headers;
     let mut limits = trace::start_child("http.limits", trace::SpanKind::Internal);
     if limits.is_recording() {
         limits.set_i64(
@@ -438,7 +440,7 @@ pub(super) async fn answer_h3_inner(
             i64::try_from(config.max_body_bytes).unwrap_or(i64::MAX),
         );
     }
-    let limited = check_limits(&headers, config.max_body_bytes).err();
+    let limited = check_limits(headers, config.max_body_bytes).err();
     if let Some(status) = limited {
         if limits.is_recording() {
             limits.set_i64("http.response.status_code", i64::from(status.as_u16()));
@@ -450,7 +452,7 @@ pub(super) async fn answer_h3_inner(
     let mut routed = if ambiguous_request || invalid_headers {
         Routed {
             response: text_response(StatusCode::BAD_REQUEST),
-            reply: reply_for(&headers, sites, &path),
+            reply: reply_for(headers, sites, &path),
             proxied: false,
             auth_vars: HashMap::new(),
             otel: None,
@@ -459,7 +461,7 @@ pub(super) async fn answer_h3_inner(
         match limited {
             Some(status) => Routed {
                 response: text_response(status),
-                reply: reply_for(&headers, sites, &path),
+                reply: reply_for(headers, sites, &path),
                 proxied: false,
                 auth_vars: HashMap::new(),
                 otel: None,
@@ -467,14 +469,14 @@ pub(super) async fn answer_h3_inner(
             None => match acme_challenge_lookup(&config.challenges, &method, &path) {
                 Some(body) => Routed {
                     response: challenge_response(&method, body),
-                    reply: reply_for(&headers, sites, &path),
+                    reply: reply_for(headers, sites, &path),
                     proxied: false,
                     auth_vars: HashMap::new(),
                     otel: None,
                 },
                 None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
                     response: text_response(StatusCode::NOT_FOUND),
-                    reply: reply_for(&headers, sites, &path),
+                    reply: reply_for(headers, sites, &path),
                     proxied: false,
                     auth_vars: HashMap::new(),
                     otel: None,
@@ -530,14 +532,14 @@ pub(super) async fn answer_h3_inner(
         &OutMeta {
             method: &method,
             version,
-            headers: &headers,
+            headers,
             proxied: routed.proxied,
         },
         &reply,
         config.max_response_body_bytes,
     )
     .await;
-    finalize_core_response(&mut response, &reply, &headers, true, local, sites);
+    finalize_core_response(&mut response, &reply, headers, true, local, sites);
     response = prepare_h1_trailers(response, &reply, &method, Version::HTTP_3).await;
     let status = response.status().as_u16();
     let static_stream = take_static_stream(&mut response);
@@ -560,7 +562,7 @@ pub(super) async fn answer_h3_inner(
             version,
             target: &target,
             path: &path,
-            headers: &headers,
+            headers,
             sent_headers: response.headers(),
             sites,
             http_vars: &config.http_vars,
@@ -574,7 +576,7 @@ pub(super) async fn answer_h3_inner(
         Noted {
             sites,
             http_vars: &config.http_vars,
-            headers: &headers,
+            headers,
             peer,
             local,
             request_id,

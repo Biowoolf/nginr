@@ -245,14 +245,15 @@ where
                 if this.idle_phase && buf.filled().len() > before {
                     this.idle_phase = false;
                 }
-                if this.scan_headers && !this.headers_done {
-                    if this.observe_headers(&buf.filled()[before..]) {
-                        buf.set_filled(before);
-                        return Poll::Ready(Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            "заголовок отвергнут",
-                        )));
-                    }
+                if this.scan_headers
+                    && !this.headers_done
+                    && this.observe_headers(&buf.filled()[before..])
+                {
+                    buf.set_filled(before);
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "заголовок отвергнут",
+                    )));
                 }
                 Poll::Ready(Ok(()))
             }

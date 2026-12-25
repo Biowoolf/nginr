@@ -2963,7 +2963,7 @@ fn finish_server(
             locations: Vec::new(),
             extra: server_extra,
             redirect: server.redirect,
-            reply: finish_reply(&server.reply, &server.body),
+            reply: Arc::new(finish_reply(&server.reply, &server.body)),
             access: finish_access(&server.access, zones)?,
             script,
             rewrite_log: server.rewrite_log,
@@ -2981,11 +2981,11 @@ fn finish_server(
         path: "/".to_string(),
         skip_regex: false,
     };
-    let server_reply = seal_reply(
+    let server_reply = Arc::new(seal_reply(
         finish_reply(&server.reply, &server.body),
         server_files.as_ref(),
         &root_kind,
-    );
+    ));
     let server_access = finish_access(&server.access, zones)?;
     let locations = if server.locations.is_empty() {
         let files = server_files
@@ -3000,7 +3000,7 @@ fn finish_server(
             proxy: None,
             grpc: None,
             app: None,
-            reply: server_reply.clone(),
+            reply: Arc::clone(&server_reply),
             access: server_access.clone(),
             script: Vec::new(),
             rewrite_log: server.rewrite_log,
@@ -3036,7 +3036,7 @@ fn finish_server(
                     proxy: None,
                     grpc: None,
                     app: None,
-                    reply: finish_reply(&location.reply, &location.body),
+                    reply: Arc::new(finish_reply(&location.reply, &location.body)),
                     access: finish_access(&location.access, zones)?,
                     script: location.script,
                     rewrite_log: location.rewrite_log,
@@ -3080,7 +3080,7 @@ fn finish_server(
                     proxy: Some(proxy),
                     grpc: None,
                     app: None,
-                    reply: finish_reply(&location.reply, &location.body),
+                    reply: Arc::new(finish_reply(&location.reply, &location.body)),
                     access: finish_access(&location.access, zones)?,
                     script: location.script,
                     rewrite_log: location.rewrite_log,
@@ -3122,7 +3122,7 @@ fn finish_server(
                     proxy: None,
                     grpc: Some(grpc),
                     app: None,
-                    reply: finish_reply(&location.reply, &location.body),
+                    reply: Arc::new(finish_reply(&location.reply, &location.body)),
                     access: finish_access(&location.access, zones)?,
                     script: location.script,
                     rewrite_log: location.rewrite_log,
@@ -3169,7 +3169,7 @@ fn finish_server(
                     proxy: None,
                     grpc: None,
                     app: Some(app),
-                    reply: finish_reply(&location.reply, &location.body),
+                    reply: Arc::new(finish_reply(&location.reply, &location.body)),
                     access: finish_access(&location.access, zones)?,
                     script: location.script,
                     rewrite_log: location.rewrite_log,
@@ -3198,11 +3198,11 @@ fn finish_server(
             )?;
             let files =
                 files.ok_or_else(|| ConfigError::Invalid("location без каталога".into()))?;
-            let reply = seal_reply(
+            let reply = Arc::new(seal_reply(
                 finish_reply(&location.reply, &location.body),
                 Some(&files),
                 &location.kind,
-            );
+            ));
             locations.push(Location {
                 kind: location.kind,
                 files: Some(files),

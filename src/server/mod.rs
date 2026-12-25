@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -67,7 +67,6 @@ struct Inner {
     retired_udp: Vec<crate::stream::Bound>,
     udp: Vec<UdpWorker>,
     stopping: bool,
-    published: Snapshot,
 }
 
 struct UdpWorker {
@@ -100,6 +99,7 @@ fn publish_snapshot(inner: &Inner) -> Snapshot {
 #[derive(Clone)]
 pub struct Server {
     inner: Arc<Mutex<Inner>>,
+    published: Arc<RwLock<Snapshot>>,
     live: Arc<extra::Live>,
     reload: watch::Sender<u64>,
     applied: watch::Sender<u64>,
@@ -181,7 +181,7 @@ impl Server {
         let (reload, _) = watch::channel(0);
         let (applied, _) = watch::channel(0);
         let boot = Arc::new(config);
-        let mut inner = Inner {
+        let inner = Inner {
             doors,
             streams,
             mails,
@@ -195,17 +195,11 @@ impl Server {
             retired_udp: Vec::new(),
             udp: Vec::new(),
             stopping: false,
-            published: Snapshot {
-                doors: Arc::from([]),
-                streams: Arc::from([]),
-                mails: Arc::from([]),
-                config: boot,
-                bg: CancellationToken::new(),
-            },
         };
-        inner.published = publish_snapshot(&inner);
+        let published = publish_snapshot(&inner);
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            published: Arc::new(RwLock::new(published)),
             live: extra::Live::new(),
             reload,
             applied,
@@ -220,11 +214,18 @@ impl Server {
     }
 
     fn snapshot(&self) -> Snapshot {
-        self.lock().published.clone()
+        self.published
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
-    fn republish(inner: &mut Inner) {
-        inner.published = publish_snapshot(inner);
+    fn republish(&self, inner: &Inner) {
+        let next = publish_snapshot(inner);
+        *self
+            .published
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = next;
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -334,7 +335,7 @@ impl Server {
             if let Some(stop) = inner.serve_stop.as_ref() {
                 inner.bg = stop.child_token();
             }
-            Self::republish(&mut inner);
+            self.republish(&inner);
         }
         {
             let mut retired_quic = self.lock().retired_quic.clone();

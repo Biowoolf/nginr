@@ -196,6 +196,7 @@ pub(crate) struct SendfileIo<IO> {
     headers_done: bool,
     file_sent: bool,
     kernel_sent: bool,
+    corked: bool,
 }
 
 impl<IO> SendfileIo<IO> {
@@ -210,6 +211,7 @@ impl<IO> SendfileIo<IO> {
             headers_done: false,
             file_sent: false,
             kernel_sent: false,
+            corked: false,
         }
     }
 
@@ -219,6 +221,27 @@ impl<IO> SendfileIo<IO> {
         self.headers_done = false;
         self.file_sent = false;
         self.kernel_sent = false;
+        self.uncork();
+    }
+
+    fn cork(&mut self) {
+        if self.corked {
+            return;
+        }
+        if let Some(sock) = self.sock.as_ref() {
+            set_tcp_cork(sock, true);
+            self.corked = true;
+        }
+    }
+
+    fn uncork(&mut self) {
+        if !self.corked {
+            return;
+        }
+        if let Some(sock) = self.sock.as_ref() {
+            set_tcp_cork(sock, false);
+        }
+        self.corked = false;
     }
 }
 
@@ -255,6 +278,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
         if self.sock.is_none() {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
+        self.cork();
         if self.headers_done && buf.starts_with(b"HTTP/") {
             self.reset_response();
         }
@@ -331,11 +355,24 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.uncork();
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.uncork();
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn set_tcp_cork(sock: &std::net::TcpStream, on: bool) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+    {
+        let _ = socket2::SockRef::from(sock).set_tcp_cork(on);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
+    {
+        let _ = (sock, on);
     }
 }
 

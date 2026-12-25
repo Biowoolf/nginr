@@ -1,6 +1,7 @@
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -249,13 +250,13 @@ pub(super) async fn open_mapped_inner(
         Err(()) => return error_response(files, StatusCode::NOT_FOUND, head, reply, headers).await,
     };
     let candidate = match join_decoded(&base, relative) {
-        Ok(path) => path,
+        Ok(path) => Arc::new(path),
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
     let mapped = match map_static(
         &reply.core,
-        &base,
-        &candidate,
+        Arc::clone(&base),
+        Arc::clone(&candidate),
         !relative.ends_with('/'),
         open_hints(reply, headers, head),
         spec,
@@ -1333,6 +1334,12 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, StatusCode> + Send + 'static,
 {
+    if tokio::runtime::Handle::try_current()
+        .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false)
+    {
+        return tokio::task::block_in_place(work);
+    }
     match tokio::task::spawn_blocking(work).await {
         Ok(result) => result,
         Err(err) => {
@@ -1393,7 +1400,7 @@ async fn open_ready(
 ) -> Result<OpenedReady, StatusCode> {
     let parent = trace::current();
     let core = core.clone();
-    let base = base.to_path_buf();
+    let base = Arc::new(base.to_path_buf());
     let path = path.to_path_buf();
     blocking_fs(move || {
         let mut opened = open_verify_sync(parent.as_ref(), &core, &base, &path)?;
@@ -1411,8 +1418,8 @@ async fn open_ready(
 #[allow(clippy::too_many_arguments)]
 async fn map_static(
     core: &HttpCore,
-    base: &Path,
-    candidate: &Path,
+    base: Arc<PathBuf>,
+    candidate: Arc<PathBuf>,
     allow_open: bool,
     hints: OpenHints,
     spec: &extra::Extra,
@@ -1420,8 +1427,6 @@ async fn map_static(
 ) -> Result<MappedStatic, StatusCode> {
     let parent = trace::current();
     let core = core.clone();
-    let base = base.to_path_buf();
-    let candidate = candidate.to_path_buf();
     let special = spec.flv
         || spec.mp4
         || spec.image != extra::ImageFilter::Off

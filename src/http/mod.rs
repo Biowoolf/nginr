@@ -338,7 +338,7 @@ mod tests {
             proxy: None,
             grpc: None,
             app: None,
-            reply: Reply::default(),
+            reply: Arc::new(Reply::default()),
             access: crate::access::Access::default(),
             script: Vec::new(),
             rewrite_log: false,
@@ -453,8 +453,10 @@ mod tests {
         let inside = inside.expect("файл внутри корня");
         let bytes = tokio::fs::read(&inside).await.unwrap();
         assert_eq!(bytes, b"INSIDE");
-        let mut strict = HttpCore::default();
-        strict.disable_symlinks = crate::config::DisableSymlinks::On;
+        let strict = HttpCore {
+            disable_symlinks: crate::config::DisableSymlinks::On,
+            ..HttpCore::default()
+        };
         let denied = existing_file_checked(&strict, &base, &base.join("leak.txt")).await;
         assert!(matches!(denied, Err(StatusCode::FORBIDDEN)));
     }
@@ -495,8 +497,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(leaked, b"SECRET");
-            let mut strict = HttpCore::default();
-            strict.disable_symlinks = crate::config::DisableSymlinks::On;
+            let strict = HttpCore {
+                disable_symlinks: crate::config::DisableSymlinks::On,
+                ..HttpCore::default()
+            };
             let denied = open_under(&strict, &base, &leak).await;
             assert!(denied.is_err(), "при disable_symlinks on ссылка запрещена");
         }
@@ -735,7 +739,7 @@ mod tests {
                 default: false,
                 extra: crate::extra::Extra::default(),
                 redirect: None,
-                reply: Reply::default(),
+                reply: Arc::new(Reply::default()),
                 access: crate::access::Access::default(),
                 script: Vec::new(),
                 rewrite_log: false,
@@ -752,7 +756,7 @@ mod tests {
                 default: true,
                 extra: crate::extra::Extra::default(),
                 redirect: None,
-                reply: Reply::default(),
+                reply: Arc::new(Reply::default()),
                 access: crate::access::Access::default(),
                 script: Vec::new(),
                 rewrite_log: false,

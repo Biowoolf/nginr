@@ -12,7 +12,7 @@ pub(super) struct Screened {
 
 pub(super) fn finish(
     response: Response<RespBody>,
-    reply: Reply,
+    reply: Arc<Reply>,
     proxied: bool,
     guard: SlotGuard,
     req: &vars::Req<'_>,
@@ -1029,7 +1029,7 @@ pub(super) async fn sub_file(
     .await
 }
 
-pub(super) fn plain(response: Response<RespBody>, reply: Reply, proxied: bool) -> Routed {
+pub(super) fn plain(response: Response<RespBody>, reply: Arc<Reply>, proxied: bool) -> Routed {
     Routed {
         response,
         reply,
