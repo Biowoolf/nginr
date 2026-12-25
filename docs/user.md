@@ -51,6 +51,7 @@ cargo run -- config.example.conf
 
 ```nginx
 worker_shutdown_timeout 30s;
+worker_processes 1;
 
 events {
     worker_connections 1024;
@@ -79,7 +80,8 @@ http {
 | Опция | Зачем нужна |
 |---|---|
 | `worker_shutdown_timeout` | сколько ждать закрытия соединений при остановке |
-| `worker_connections` | потолок одновременных соединений |
+| `worker_processes` | число циклов accept; `auto` — по числу ядер |
+| `worker_connections` | потолок соединений одного цикла accept |
 | `client_max_body_size` | наибольшее тело запроса; длиннее — 413 |
 | `large_client_header_buffers` | число и размер буферов большого заголовка |
 | `client_header_timeout`, `client_body_timeout`, `send_timeout` | сроки чтения заголовка, тела и отправки ответа |

@@ -21,7 +21,7 @@ pub async fn serve_h2<IO>(
     socket: IO,
     peer: SocketAddr,
     config: &Config,
-    sites: &[Site],
+    sites: Arc<[Site]>,
     shutdown: CancellationToken,
     transport: Transport,
     http2: &Http2,
@@ -37,7 +37,6 @@ pub async fn serve_h2<IO>(
     let chunk = http2.chunk_size;
     let max_requests = http2.max_requests;
     let h2_idle_ms = u64::try_from(http2.idle_timeout.as_millis()).unwrap_or(180_000);
-    let sites = sites.to_vec();
     let pace = Arc::new(Pace {
         epoch: AtomicU64::new(0),
         idle_ms: AtomicU64::new(h2_idle_ms),
@@ -64,7 +63,7 @@ pub async fn serve_h2<IO>(
     let local = transport.local;
     let connection_proxy = crate::server::proxy_protocol::current();
     let service = service_fn(move |request| {
-        let sites = sites.clone();
+        let sites = Arc::clone(&sites);
         let board = board.clone();
         let pace = Arc::clone(&pace);
         let requests = Arc::clone(&requests);

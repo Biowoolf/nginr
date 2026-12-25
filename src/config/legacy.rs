@@ -81,6 +81,7 @@ impl TryFrom<RawConfig> for Config {
         Ok(Self {
             listen,
             max_connections: in_range("max_connections", raw.max_connections, 1, MAX_CONNECTIONS)?,
+            worker_processes: 1,
             max_header_bytes: in_range(
                 "max_header_bytes",
                 raw.max_header_bytes,

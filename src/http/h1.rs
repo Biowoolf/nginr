@@ -17,7 +17,7 @@ pub async fn serve_connection<IO>(
     socket: IO,
     peer: SocketAddr,
     config: &Config,
-    sites: &[Site],
+    sites: Arc<[Site]>,
     shutdown: CancellationToken,
     transport: Transport,
     tls_parent: Option<trace::TraceContext>,
@@ -28,7 +28,6 @@ pub async fn serve_connection<IO>(
     let max_body = config.max_body_bytes;
     let max_response_body = config.max_response_body_bytes;
     let read_timeout = config.body_timeout;
-    let sites = sites.to_vec();
     let pace = Arc::new(Pace {
         epoch: AtomicU64::new(0),
         idle_ms: AtomicU64::new(75_000),
@@ -63,7 +62,7 @@ pub async fn serve_connection<IO>(
     let sendfile_done = transport.sendfile.done.clone();
     let sendfile_on = transport.sendfile.sock.is_some();
     let service = service_fn(move |request| {
-        let sites = sites.clone();
+        let sites = Arc::clone(&sites);
         let board = board.clone();
         let pace = Arc::clone(&pace);
         let requests = Arc::clone(&requests);

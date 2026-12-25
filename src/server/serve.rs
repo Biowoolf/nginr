@@ -1,24 +1,35 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::background;
 use super::dispatch;
-use super::listener::{accept_any, accept_quic, Accepted};
+use super::listener::{accept_any, accept_quic, door_listener, Accepted};
 use super::quic::{close_quic, close_retired_quic, drive_quic};
 use super::shutdown::{drain, ActiveGuard};
 use super::tcp::{drive, TcpServe};
 use super::{ServeError, Server};
 
+enum ReadyConn {
+    Tcp {
+        permit: tokio::sync::OwnedSemaphorePermit,
+        socket: TcpStream,
+        peer: std::net::SocketAddr,
+        local_addr: std::net::SocketAddr,
+    },
+    Fail(ServeError),
+}
+
 impl Server {
     pub async fn serve(&self, shutdown: CancellationToken) -> Result<(), ServeError> {
         let start_config = self.snapshot().config;
-        let slots = Arc::new(Semaphore::new(start_config.max_connections as usize));
+        let limit = start_config.connection_limit();
+        let slots = Arc::new(Semaphore::new(limit));
         let bg = shutdown.child_token();
         let mut tasks = JoinSet::new();
         {
@@ -30,6 +41,7 @@ impl Server {
                 let mut inner = self.lock();
                 inner.serve_stop = Some(shutdown.clone());
                 inner.slots = Some(Arc::clone(&slots));
+                inner.slot_limit.store(limit, Ordering::SeqCst);
                 inner.bg = bg.clone();
             }
             self.spawn_udp_workers(&slots, &shutdown);
@@ -43,47 +55,27 @@ impl Server {
             )
             .await;
         }
+        let workers = start_config.accept_workers();
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
+        let mut accept_workers = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let server = self.clone();
+            let slots = Arc::clone(&slots);
+            let shutdown = shutdown.clone();
+            let ready_tx = ready_tx.clone();
+            accept_workers.push(tokio::spawn(async move {
+                tcp_accept_worker(server, worker, slots, shutdown, ready_tx).await;
+            }));
+        }
+        drop(ready_tx);
         let mut reload = self.reload.subscribe();
         reload.borrow_and_update();
+        let mut serve_error = None;
         loop {
             let current = self.snapshot();
             let _ = self.applied.send(*reload.borrow());
             let stream_conn = current.streams.iter().any(|door| door.is_conn());
             let mail_conn = !current.mails.is_empty();
-            if current.doors.is_empty() && !stream_conn && !mail_conn {
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    changed = reload.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-            }
-            let permit = tokio::select! {
-                biased;
-                result = slots.clone().acquire_owned() => match result {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                },
-                () = shutdown.cancelled() => {
-                    close_quic(&current.doors);
-                    break;
-                },
-                changed = reload.changed() => {
-                    if changed.is_err() {
-                        close_quic(&current.doors);
-                        break;
-                    }
-                    continue;
-                },
-            };
-            let listeners: Vec<&TcpListener> = current
-                .doors
-                .iter()
-                .map(|door| door.listener.as_ref())
-                .collect();
             let quic_doors: Vec<(usize, &quinn::Endpoint, Duration)> = current
                 .doors
                 .iter()
@@ -94,9 +86,34 @@ impl Server {
                         .map(|quic| (index, &quic.endpoint, quic.handshake_timeout))
                 })
                 .collect();
+            if current.doors.is_empty() && !stream_conn && !mail_conn {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    changed = reload.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                }
+                continue;
+            }
             let accepted = tokio::select! {
                 biased;
-                result = accept_any(&listeners), if !listeners.is_empty() => Accepted::Tcp(result),
+                Some(ready) = ready_rx.recv() => {
+                    match ready {
+                        ReadyConn::Tcp { permit, socket, peer, local_addr } => {
+                            self.spawn_tcp(&mut tasks, permit, socket, peer, local_addr, &shutdown);
+                        }
+                        ReadyConn::Fail(error) => {
+                            serve_error = Some(error);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
                 result = accept_quic(&quic_doors), if !quic_doors.is_empty() => {
                     Accepted::Quic(Box::new(result))
                 },
@@ -118,52 +135,12 @@ impl Server {
                     continue;
                 },
             };
+            let permit = match slots.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => break,
+            };
             let live_now = self.snapshot();
             match accepted {
-                Accepted::Tcp(Ok((index, socket, peer))) => {
-                    tracing::debug!(%peer, "соединение");
-                    let door = live_now
-                        .doors
-                        .iter()
-                        .find(|door| door.local_addr == current.doors[index].local_addr)
-                        .unwrap_or(&current.doors[index]);
-                    let config = live_now.config.clone();
-                    let sites = door.sites.clone();
-                    let tls = door.tls.clone();
-                    let http2 = door.http2.clone();
-                    let alt_svc = door.alt_svc.clone();
-                    let proxy_protocol = door.proxy_protocol;
-                    let so_keepalive = door.so_keepalive;
-                    self.live.accepted();
-                    let live = Arc::clone(&self.live);
-                    let active = Arc::clone(&self.live.active);
-                    let child_stop = shutdown.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let _guard = ActiveGuard::enter(&active);
-                        drive(
-                            socket,
-                            peer,
-                            TcpServe {
-                                config,
-                                sites,
-                                tls,
-                                http2,
-                                alt_svc,
-                                proxy_protocol,
-                                so_keepalive,
-                            },
-                            child_stop,
-                            live,
-                        )
-                        .await;
-                    });
-                }
-                Accepted::Tcp(Err(source)) if accept_continues(&source) => {
-                    accept_pause(&source).await;
-                    continue;
-                }
-                Accepted::Tcp(Err(source)) => return Err(ServeError::Accept { source }),
                 Accepted::Quic(result) => match *result {
                     Ok((index, incoming, handshake_timeout)) => {
                         let peer = incoming.remote_address();
@@ -173,8 +150,8 @@ impl Server {
                             .iter()
                             .find(|door| door.local_addr == current.doors[index].local_addr)
                             .unwrap_or(&current.doors[index]);
-                        let config = live_now.config.clone();
-                        let sites = door.sites.clone();
+                        let config = Arc::clone(&live_now.config);
+                        let sites = Arc::clone(&door.sites);
                         let tls = door.tls.clone();
                         self.live.accepted();
                         let live = Arc::clone(&self.live);
@@ -202,7 +179,10 @@ impl Server {
                         accept_pause(&source).await;
                         continue;
                     }
-                    Err(source) => return Err(ServeError::Accept { source }),
+                    Err(source) => {
+                        serve_error = Some(ServeError::Accept { source });
+                        break;
+                    }
                 },
                 Accepted::Stream(result) => match *result {
                     Ok((index, mut incoming)) => {
@@ -223,7 +203,10 @@ impl Server {
                         accept_pause(&source).await;
                         continue;
                     }
-                    Err(source) => return Err(ServeError::Accept { source }),
+                    Err(source) => {
+                        serve_error = Some(ServeError::Accept { source });
+                        break;
+                    }
                 },
                 Accepted::Mail(result) => match *result {
                     Ok((index, mut incoming)) => {
@@ -242,11 +225,18 @@ impl Server {
                         accept_pause(&source).await;
                         continue;
                     }
-                    Err(source) => return Err(ServeError::Accept { source }),
+                    Err(source) => {
+                        serve_error = Some(ServeError::Accept { source });
+                        break;
+                    }
                 },
             }
         }
 
+        shutdown.cancel();
+        for worker in accept_workers {
+            let _ = worker.await;
+        }
         let _ = self.applied.send(*self.reload.borrow());
         self.stopping.store(true, Ordering::SeqCst);
         self.stopping_wake.notify_waiters();
@@ -276,8 +266,158 @@ impl Server {
         }
         current.config.flush_access_logs();
         tracing::info!("остановлен");
+        if let Some(error) = serve_error {
+            return Err(error);
+        }
         Ok(())
     }
+
+    fn spawn_tcp(
+        &self,
+        tasks: &mut JoinSet<()>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        socket: TcpStream,
+        peer: std::net::SocketAddr,
+        local_addr: std::net::SocketAddr,
+        shutdown: &CancellationToken,
+    ) {
+        let live_now = self.snapshot();
+        let door = live_now
+            .doors
+            .iter()
+            .find(|door| door.local_addr == local_addr)
+            .or_else(|| live_now.doors.first());
+        let Some(door) = door else {
+            return;
+        };
+        tracing::debug!(%peer, "соединение");
+        let config = Arc::clone(&live_now.config);
+        let sites = Arc::clone(&door.sites);
+        let tls = door.tls.clone();
+        let http2 = door.http2.clone();
+        let alt_svc = door.alt_svc.clone();
+        let proxy_protocol = door.proxy_protocol;
+        let so_keepalive = door.so_keepalive;
+        self.live.accepted();
+        let live = Arc::clone(&self.live);
+        let active = Arc::clone(&self.live.active);
+        let child_stop = shutdown.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let _guard = ActiveGuard::enter(&active);
+            drive(
+                socket,
+                peer,
+                TcpServe {
+                    config,
+                    sites,
+                    tls,
+                    http2,
+                    alt_svc,
+                    proxy_protocol,
+                    so_keepalive,
+                },
+                child_stop,
+                live,
+            )
+            .await;
+        });
+    }
+}
+
+async fn tcp_accept_worker(
+    server: Server,
+    worker: usize,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    ready_tx: mpsc::UnboundedSender<ReadyConn>,
+) {
+    let mut reload = server.reload.subscribe();
+    reload.borrow_and_update();
+    loop {
+        let current = server.snapshot();
+        if current.doors.is_empty() {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                changed = reload.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let listeners: Vec<&TcpListener> = current
+            .doors
+            .iter()
+            .map(|door| door_listener(door, worker))
+            .collect();
+        let accepted = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            changed = reload.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                continue;
+            }
+            result = accept_any(&listeners) => result,
+        };
+        match accepted {
+            Ok((index, socket, peer)) => {
+                let permit = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    permit = slots.clone().acquire_owned() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                };
+                let local_addr = current.doors[index].local_addr;
+                if ready_tx
+                    .send(ReadyConn::Tcp {
+                        permit,
+                        socket,
+                        peer,
+                        local_addr,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(source) if accept_continues(&source) => {
+                accept_pause(&source).await;
+            }
+            Err(source) => {
+                let _ = ready_tx.send(ReadyConn::Fail(ServeError::Accept { source }));
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn resize_slots(slots: &Arc<Semaphore>, limit: &AtomicUsize, next: usize) {
+    let prev = limit.load(Ordering::SeqCst);
+    if next == prev {
+        return;
+    }
+    if next > prev {
+        slots.add_permits(next - prev);
+        limit.store(next, Ordering::SeqCst);
+        return;
+    }
+    limit.store(next, Ordering::SeqCst);
+    let drop = prev - next;
+    let slots = Arc::clone(slots);
+    tokio::spawn(async move {
+        for _ in 0..drop {
+            match slots.acquire().await {
+                Ok(permit) => permit.forget(),
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 /// Временные и ресурсные ошибки `accept` не останавливают процесс.

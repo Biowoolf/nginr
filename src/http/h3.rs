@@ -229,8 +229,8 @@ where
 pub(crate) async fn serve_h3(
     connection: quinn::Connection,
     peer: SocketAddr,
-    config: &Config,
-    sites: &[Site],
+    config: Arc<Config>,
+    sites: Arc<[Site]>,
     shutdown: CancellationToken,
     live: Arc<extra::Live>,
     local: SocketAddr,
@@ -255,8 +255,8 @@ pub(crate) async fn serve_h3(
                 match next {
                     Ok(Some(resolver)) => {
                         phase.reading();
-                        let config = config.clone();
-                        let sites = sites.to_vec();
+                        let config = Arc::clone(&config);
+                        let sites = Arc::clone(&sites);
                         let live = Arc::clone(&live);
                         let tls_parent = tls_parent.clone();
                         tasks.spawn(async move {

@@ -44,7 +44,10 @@ pub use model::{
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// `worker_connections`: потолок соединений одного цикла accept.
     pub max_connections: u32,
+    /// `worker_processes`: число циклов accept. По умолчанию 1.
+    pub worker_processes: u32,
     pub max_header_bytes: u64,
     /// Предел размера входного тела клиента (`client_max_body_size`).
     pub max_body_bytes: u64,
@@ -92,6 +95,18 @@ pub struct Config {
     /// Глобальный (main/http) nginx-совместимый error_log. `None` — отдельного
     /// файла/ stderr-потока нет; tracing в stdout продолжает работать.
     pub error_log: Option<ErrorLog>,
+}
+
+impl Config {
+    /// Сколько соединений процесс принимает сразу: `worker_processes * worker_connections`.
+    pub fn connection_limit(&self) -> usize {
+        (self.worker_processes.max(1) as usize).saturating_mul(self.max_connections as usize)
+    }
+
+    /// Сколько циклов accept поднимать при старте.
+    pub fn accept_workers(&self) -> usize {
+        self.worker_processes.max(1) as usize
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

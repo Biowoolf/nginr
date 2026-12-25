@@ -121,10 +121,7 @@ impl<S> LimitedIo<S> {
 
     pub(super) fn observe_headers(&mut self, new_bytes: &[u8]) -> bool {
         self.head.extend_from_slice(new_bytes);
-        let mut window = Vec::with_capacity(self.tail_len + new_bytes.len());
-        window.extend_from_slice(&self.tail[..self.tail_len]);
-        window.extend_from_slice(new_bytes);
-        if let Some(at) = window.windows(4).position(|part| part == b"\r\n\r\n") {
+        if let Some(at) = header_end_at(self.tail, self.tail_len, new_bytes) {
             let new_header = (at + 4).saturating_sub(self.tail_len);
             self.headers_seen += new_header;
             self.headers_done = true;
@@ -136,12 +133,47 @@ impl<S> LimitedIo<S> {
             self.head.clear();
         } else {
             self.headers_seen += new_bytes.len();
-            let keep = window.len().min(3);
-            self.tail[..keep].copy_from_slice(&window[window.len() - keep..]);
-            self.tail_len = keep;
+            let mut kept = [0u8; 3];
+            let mut len = 0usize;
+            for byte in self.tail[..self.tail_len].iter().chain(new_bytes.iter()) {
+                if len < 3 {
+                    kept[len] = *byte;
+                    len += 1;
+                } else {
+                    kept[0] = kept[1];
+                    kept[1] = kept[2];
+                    kept[2] = *byte;
+                }
+            }
+            self.tail[..len].copy_from_slice(&kept[..len]);
+            self.tail_len = len;
         }
         self.headers_seen > self.header_limit
     }
+}
+
+/// Ищет `\r\n\r\n` на стыке хвоста прошлого чтения и новых байт.
+/// Возвращает индекс начала маркера в склейке `tail + new_bytes`.
+fn header_end_at(tail: [u8; 3], tail_len: usize, new_bytes: &[u8]) -> Option<usize> {
+    let mut window = [0u8; 4];
+    let mut filled = 0usize;
+    let mut seen = 0usize;
+    for byte in tail[..tail_len].iter().chain(new_bytes.iter()) {
+        if filled < 4 {
+            window[filled] = *byte;
+            filled += 1;
+        } else {
+            window[0] = window[1];
+            window[1] = window[2];
+            window[2] = window[3];
+            window[3] = *byte;
+        }
+        seen += 1;
+        if filled == 4 && window == *b"\r\n\r\n" {
+            return Some(seen - 4);
+        }
+    }
+    None
 }
 
 /// HTTP/1 с двумя `Host`, двумя `Content-Length` или с `Content-Length`
@@ -214,8 +246,7 @@ where
                     this.idle_phase = false;
                 }
                 if this.scan_headers && !this.headers_done {
-                    let new_bytes = buf.filled()[before..].to_vec();
-                    if this.observe_headers(&new_bytes) {
+                    if this.observe_headers(&buf.filled()[before..]) {
                         buf.set_filled(before);
                         return Poll::Ready(Err(io::Error::new(
                             ErrorKind::InvalidData,

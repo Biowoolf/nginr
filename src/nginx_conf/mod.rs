@@ -99,6 +99,7 @@ fn trace_env_active() -> bool {
 
 struct Limits {
     connections: Option<u32>,
+    workers: Option<u32>,
     header_small: Option<u64>,
     header_large: Option<u64>,
     body: Option<u64>,
@@ -380,6 +381,7 @@ impl SslDraft {
 fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
     let mut limits = Limits {
         connections: None,
+        workers: None,
         header_small: None,
         header_large: None,
         body: None,
@@ -406,6 +408,10 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
             Stmt::Dir { name, args, .. } if name == "worker_shutdown_timeout" => {
                 let value = one_time(&args, &placed)?;
                 Limits::set(&mut limits.shutdown_timeout, value, &placed, &name)?;
+            }
+            Stmt::Dir { name, args, .. } if name == "worker_processes" => {
+                let value = parse_worker_processes(&args, &placed)?;
+                Limits::set(&mut limits.workers, value, &placed, &name)?;
             }
             Stmt::Dir { name, args, .. } if name == "pid" => {
                 if limits.pid_file.is_some() {
@@ -586,6 +592,7 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
             1,
             MAX_CONNECTIONS,
         )?,
+        worker_processes: limits.workers.unwrap_or(1),
         max_header_bytes: in_range("заголовок", header, MIN_HEADER_BYTES, MAX_HEADER_BYTES)?,
         // nginx: `client_max_body_size 0` отключает проверку размера тела.
         // Внутри используем u64::MAX, чтобы все сравнения `len > max_body`
@@ -638,6 +645,21 @@ fn build(stmts: Vec<Stmt>, base: &Path) -> Result<Config, ConfigError> {
         warnings,
         error_log,
     })
+}
+
+const MAX_WORKER_PROCESSES: u32 = 1024;
+
+fn parse_worker_processes(args: &[String], placed: &Placed) -> Result<u32, ConfigError> {
+    let text = one_string(args, placed)?;
+    if text == "auto" {
+        let n = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        return Ok((n as u32).clamp(1, MAX_WORKER_PROCESSES));
+    }
+    let value = parse_u32(&text)
+        .map_err(|_| placed.invalid(format!("worker_processes: не число ({text})")))?;
+    in_range("worker_processes", value, 1, MAX_WORKER_PROCESSES).map_err(|err| placed.wrap(err))
 }
 
 fn parse_events(body: &[Stmt], limits: &mut Limits) -> Result<(), ConfigError> {
@@ -3675,6 +3697,7 @@ fn known_directive(name: &str) -> bool {
         name,
         "worker_shutdown_timeout"
             | "pid"
+            | "worker_processes"
             | "worker_connections"
             | "events"
             | "http"
@@ -3825,6 +3848,22 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(config.max_connections, 1024);
+        assert_eq!(config.worker_processes, 1);
+
+        let workers = text_config(
+            "worker_processes 2; events { worker_connections 8; } http { server { listen 127.0.0.1:9; root t; } }",
+        )
+        .unwrap();
+        assert_eq!(workers.worker_processes, 2);
+        assert_eq!(workers.connection_limit(), 16);
+        let auto =
+            text_config("worker_processes auto; http { server { listen 127.0.0.1:9; root t; } }")
+                .unwrap();
+        assert!(auto.worker_processes >= 1);
+        assert!(
+            text_config("worker_processes 0; http { server { listen 127.0.0.1:9; root t; } }",)
+                .is_err()
+        );
         assert_eq!(config.max_header_bytes, 8192);
         assert_eq!(config.max_body_bytes, 1024 * 1024);
         assert_eq!(config.shutdown_timeout, Duration::from_secs(30));

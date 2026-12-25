@@ -323,6 +323,30 @@ fn stream_meta(spec: &Spec) -> Meta {
     }
 }
 
+async fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    if addr.port() != 0 {
+        return UdpSocket::bind(addr).await;
+    }
+    let mut last = None;
+    for _ in 0..1024 {
+        let socket = UdpSocket::bind(addr).await?;
+        let local = socket.local_addr()?;
+        match std::net::TcpListener::bind(local) {
+            Ok(_) => return Ok(socket),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                last = Some(err);
+            }
+            Err(_) => return Ok(socket),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "нет свободного UDP-порта",
+        )
+    }))
+}
+
 async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
     let meta = stream_meta(spec);
     let listener = match &spec.bind {
@@ -336,12 +360,10 @@ async fn bind_one(spec: &Spec) -> Result<Bound, BindFail> {
             Listener::Tcp(Arc::new(listener))
         }
         BindAddr::Inet { addr, udp: true } => {
-            let socket = UdpSocket::bind(*addr)
-                .await
-                .map_err(|source| BindFail::Inet {
-                    addr: *addr,
-                    source,
-                })?;
+            let socket = bind_udp(*addr).await.map_err(|source| BindFail::Inet {
+                addr: *addr,
+                source,
+            })?;
             Listener::Udp(Arc::new(socket))
         }
         BindAddr::Unix(path) => bind_unix_listener(path)?,

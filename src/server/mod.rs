@@ -57,10 +57,11 @@ struct Inner {
     doors: Vec<listener::Door>,
     streams: Vec<crate::stream::Bound>,
     mails: Vec<crate::mail::Bound>,
-    config: Config,
+    config: Arc<Config>,
     bg: CancellationToken,
     serve_stop: Option<CancellationToken>,
     slots: Option<Arc<tokio::sync::Semaphore>>,
+    slot_limit: Arc<std::sync::atomic::AtomicUsize>,
     runtime: Vec<tokio::task::JoinHandle<()>>,
     retired_quic: Vec<quinn::Endpoint>,
     retired_udp: Vec<crate::stream::Bound>,
@@ -81,7 +82,7 @@ struct Snapshot {
     doors: Vec<listener::Door>,
     streams: Vec<crate::stream::Bound>,
     mails: Vec<crate::mail::Bound>,
-    config: Config,
+    config: Arc<Config>,
     bg: CancellationToken,
 }
 
@@ -115,6 +116,7 @@ impl Server {
                         rcvbuf: config.listen_rcvbuf,
                         sndbuf: config.listen_sndbuf,
                         so_keepalive: config.listen_so_keepalive,
+                        copies: config.accept_workers(),
                     },
                 )
                 .await?,
@@ -135,6 +137,7 @@ impl Server {
                             rcvbuf: extra.rcvbuf,
                             sndbuf: extra.sndbuf,
                             so_keepalive: extra.so_keepalive,
+                            copies: config.accept_workers(),
                         },
                     )
                     .await?,
@@ -171,10 +174,11 @@ impl Server {
                 doors,
                 streams,
                 mails,
-                config,
+                config: Arc::new(config),
                 bg: CancellationToken::new(),
                 serve_stop: None,
                 slots: None,
+                slot_limit: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 runtime: Vec::new(),
                 retired_quic: Vec::new(),
                 retired_udp: Vec::new(),
@@ -200,7 +204,7 @@ impl Server {
             doors: inner.doors.clone(),
             streams: inner.streams.clone(),
             mails: inner.mails.clone(),
-            config: inner.config.clone(),
+            config: Arc::clone(&inner.config),
             bg: inner.bg.clone(),
         }
     }
@@ -292,7 +296,7 @@ impl Server {
             inner.doors = prepared.doors;
             inner.streams = prepared.streams;
             inner.mails = prepared.mails;
-            inner.config = prepared.config;
+            inner.config = Arc::new(prepared.config);
             listener::apply_pending_quic(&mut inner.doors);
             let live_quic: Vec<SocketAddr> = inner
                 .doors
@@ -324,6 +328,8 @@ impl Server {
         };
         if let (Some(stop), Some(slots)) = (serve_stop.as_ref(), slots) {
             let next = self.snapshot();
+            let slot_limit = Arc::clone(&self.lock().slot_limit);
+            serve::resize_slots(&slots, &slot_limit, next.config.connection_limit());
             let mut tasks = tokio::task::JoinSet::new();
             background::spawn_runtime(&mut tasks, &next.config, &next.bg).await;
             self.refresh_udp_workers(&current.streams, &next.streams, &slots, stop);
