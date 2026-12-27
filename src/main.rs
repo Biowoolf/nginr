@@ -79,8 +79,12 @@ fn check_config(path: &Path) -> ExitCode {
 }
 
 fn run(path: PathBuf) -> ExitCode {
+    let blocking_threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_mul(4).clamp(8, 64))
+        .unwrap_or(32);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(blocking_threads)
         .build()
     {
         Ok(runtime) => runtime,

@@ -38,7 +38,9 @@ pub(super) async fn handle(request: Request<Incoming>, call: Call<'_>) -> Respon
         call.tls_parent.clone(),
     );
     let context = root.context();
-    let error_log = reply_for(request.headers(), call.sites, request.uri().path()).error_log;
+    let error_log = reply_for(request.headers(), call.sites, request.uri().path())
+        .error_log
+        .clone();
     let (response, mut fields) = extra::scope_uid(trace::in_context(
         context,
         crate::config::with_request_error_log(
@@ -102,12 +104,12 @@ pub(super) async fn handle_inner(
         || (request.headers().contains_key(header::CONTENT_LENGTH)
             && request.headers().contains_key(header::TRANSFER_ENCODING));
     let invalid_headers = sanitize_headers(request.headers_mut(), &header_core);
-    let headers = request.headers().clone();
     let ask = Ask {
         method: method.clone(),
         uri: request.uri().clone(),
-        headers: headers.clone(),
+        headers: request.headers().clone(),
     };
+    let headers = &ask.headers;
     let mut limits = trace::start_child("http.limits", trace::SpanKind::Internal);
     if limits.is_recording() {
         limits.set_i64(
@@ -154,7 +156,7 @@ pub(super) async fn handle_inner(
         drop(request);
         Routed {
             response: text_response(StatusCode::BAD_REQUEST),
-            reply: reply_for(&headers, sites, &path),
+            reply: reply_for(headers, sites, &path),
             proxied: false,
             auth_vars: HashMap::new(),
             otel: None,
@@ -162,7 +164,7 @@ pub(super) async fn handle_inner(
     } else if let Some(status) = status_limited {
         Routed {
             response: text_response(status),
-            reply: reply_for(&headers, sites, &path),
+            reply: reply_for(headers, sites, &path),
             proxied: false,
             auth_vars: HashMap::new(),
             otel: None,
@@ -171,7 +173,7 @@ pub(super) async fn handle_inner(
         drop(request);
         Routed {
             response: text_response(StatusCode::BAD_REQUEST),
-            reply: reply_for(&headers, sites, &path),
+            reply: reply_for(headers, sites, &path),
             proxied: false,
             auth_vars: HashMap::new(),
             otel: None,
@@ -181,14 +183,14 @@ pub(super) async fn handle_inner(
         let mut routed = match acme_challenge_lookup(challenges, &method, &path) {
             Some(body) => Routed {
                 response: challenge_response(&method, body),
-                reply: reply_for(&headers, sites, &path),
+                reply: reply_for(headers, sites, &path),
                 proxied: false,
                 auth_vars: HashMap::new(),
                 otel: None,
             },
             None if acme_on && path.starts_with("/.well-known/acme-challenge/") => Routed {
                 response: text_response(StatusCode::NOT_FOUND),
-                reply: reply_for(&headers, sites, &path),
+                reply: reply_for(headers, sites, &path),
                 proxied: false,
                 auth_vars: HashMap::new(),
                 otel: None,
@@ -268,14 +270,14 @@ pub(super) async fn handle_inner(
         &OutMeta {
             method: &method,
             version,
-            headers: &headers,
+            headers,
             proxied: routed.proxied,
         },
         &reply,
         max_response_body,
     )
     .await;
-    finalize_core_response(&mut response, &reply, &headers, https, local, sites);
+    finalize_core_response(&mut response, &reply, headers, https, local, sites);
     if let Some(value) = alt_svc {
         response
             .headers_mut()
@@ -285,7 +287,7 @@ pub(super) async fn handle_inner(
     if !reply.core.chunked_transfer_encoding && version == Version::HTTP_11 {
         response = disable_chunked_framing(response, &method).await;
     }
-    apply_connection(&mut response, &headers, version, &reply, request_number);
+    apply_connection(&mut response, headers, version, &reply, request_number);
     let idle_ms = if version == Version::HTTP_2 && h2_idle_ms > 0 {
         h2_idle_ms
     } else {
@@ -314,7 +316,7 @@ pub(super) async fn handle_inner(
             version,
             target: &target,
             path: &path,
-            headers: &headers,
+            headers,
             sent_headers: response.headers(),
             sites,
             http_vars,
@@ -328,7 +330,7 @@ pub(super) async fn handle_inner(
         Noted {
             sites,
             http_vars,
-            headers: &headers,
+            headers,
             peer,
             local,
             request_id,

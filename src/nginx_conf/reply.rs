@@ -637,6 +637,7 @@ pub(super) const CORE_IGNORE_INVALID_HEADERS: u32 = 1 << 10;
 pub(super) const CORE_CHUNKED_TRANSFER_ENCODING: u32 = 1 << 11;
 pub(super) const CORE_SENDFILE: u32 = 1 << 12;
 pub(super) const CORE_SENDFILE_MAX_CHUNK: u32 = 1 << 13;
+pub(super) const CORE_SMALL_FILE_CACHE_VALID: u32 = 1 << 14;
 
 /// `add_header_inherit on|off|merge` (nginx 1.29.3+).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,6 +664,8 @@ pub(super) struct ReplyDraft {
     pub(super) chunked_transfer_encoding: Option<bool>,
     pub(super) sendfile: Option<bool>,
     pub(super) sendfile_max_chunk: Option<u64>,
+    /// `None` наследуется; `Some(None)` — `off`; `Some(Some(окно))` — интервал сверки.
+    pub(super) small_file_cache_valid: Option<Option<Duration>>,
     /// Биты CORE_* для этого уровня (сбрасываются в child_reply).
     pub(super) core_set: u32,
     /// `client_body_buffer_size` / `client_body_temp_path`; `None` наследуется.
@@ -727,6 +730,7 @@ pub(super) fn fresh_reply() -> ReplyDraft {
         chunked_transfer_encoding: None,
         sendfile: None,
         sendfile_max_chunk: None,
+        small_file_cache_valid: None,
         core_set: 0,
         client_body_buffer_size: None,
         client_body_temp_path: None,
@@ -859,6 +863,9 @@ pub(super) fn finish_reply(draft: &ReplyDraft, body: &BodyDraft) -> Reply {
         chunked_transfer_encoding: draft.chunked_transfer_encoding.unwrap_or(true),
         sendfile: draft.sendfile.unwrap_or(false),
         sendfile_max_chunk: draft.sendfile_max_chunk.unwrap_or(2 * 1024 * 1024),
+        small_file_cache_valid: draft
+            .small_file_cache_valid
+            .unwrap_or(Some(Duration::from_millis(500))),
     };
     Reply {
         core,
@@ -944,6 +951,7 @@ pub(super) fn is_reply_directive(name: &str) -> bool {
             | "chunked_transfer_encoding"
             | "sendfile"
             | "sendfile_max_chunk"
+            | "small_file_cache_valid"
             | "client_body_buffer_size"
             | "client_body_temp_path"
     )
@@ -1133,6 +1141,26 @@ pub(super) fn apply_reply(
             }
             set_core_bit(draft, CORE_SENDFILE_MAX_CHUNK, placed, name)?;
             draft.sendfile_max_chunk = Some(value);
+        }
+        "small_file_cache_valid" => {
+            let [text] = args else {
+                return Err(placed.invalid("small_file_cache_valid: одно значение"));
+            };
+            let value = if text == "off" {
+                None
+            } else {
+                let parsed = parse_time(text).map_err(|_| {
+                    placed.invalid(format!("small_file_cache_valid: не время ({text})"))
+                })?;
+                if parsed.is_zero() {
+                    return Err(
+                        placed.invalid(format!("small_file_cache_valid: не время ({text})"))
+                    );
+                }
+                Some(parsed)
+            };
+            set_core_bit(draft, CORE_SMALL_FILE_CACHE_VALID, placed, name)?;
+            draft.small_file_cache_valid = Some(value);
         }
         "client_body_buffer_size" => {
             if draft.client_body_seen & 1 != 0 {

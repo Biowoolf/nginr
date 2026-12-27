@@ -15,9 +15,11 @@ use super::ServeError;
 pub(super) struct Door {
     pub(super) listen: SocketAddr,
     pub(super) listener: Arc<TcpListener>,
+    /// Дополнительные listen-сокеты того же адреса при `worker_processes` > 1.
+    pub(super) extra_listeners: Vec<Arc<TcpListener>>,
     pub(super) local_addr: SocketAddr,
     pub(super) tls: Option<TlsSetup>,
-    pub(super) sites: Vec<Site>,
+    pub(super) sites: Arc<[Site]>,
     pub(super) http2: Http2,
     pub(super) proxy_protocol: bool,
     pub(super) quic: Option<QuicDoor>,
@@ -27,7 +29,7 @@ pub(super) struct Door {
     pub(super) so_keepalive: Option<KeepAlive>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct ListenBind {
     pub(super) backlog: Option<u32>,
     pub(super) ipv6only: Option<bool>,
@@ -35,6 +37,22 @@ pub(super) struct ListenBind {
     pub(super) rcvbuf: Option<usize>,
     pub(super) sndbuf: Option<usize>,
     pub(super) so_keepalive: Option<KeepAlive>,
+    /// Сколько listen-сокетов открыть на этот адрес. 1 — обычный bind.
+    pub(super) copies: usize,
+}
+
+impl Default for ListenBind {
+    fn default() -> Self {
+        Self {
+            backlog: None,
+            ipv6only: None,
+            reuseport: false,
+            rcvbuf: None,
+            sndbuf: None,
+            so_keepalive: None,
+            copies: 1,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -44,7 +62,6 @@ pub(super) struct QuicDoor {
 }
 
 pub(super) enum Accepted {
-    Tcp(Result<(usize, TcpStream, SocketAddr), std::io::Error>),
     Quic(Box<Result<(usize, quinn::Incoming, Duration), std::io::Error>>),
     Stream(Box<std::io::Result<(usize, crate::stream::Incoming)>>),
     Mail(Box<std::io::Result<(usize, crate::mail::Incoming)>>),
@@ -74,12 +91,40 @@ pub(super) async fn bind_door(
     .await
 }
 
+async fn bind_extra_listeners(
+    addr: SocketAddr,
+    local_addr: SocketAddr,
+    bind: ListenBind,
+) -> Result<Vec<Arc<TcpListener>>, ServeError> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut extra_listeners = Vec::new();
+    #[cfg(unix)]
+    if bind.copies > 1 {
+        let extra_addr = SocketAddr::new(addr.ip(), local_addr.port());
+        let mut extra_bind = bind;
+        extra_bind.copies = 1;
+        extra_bind.reuseport = true;
+        for _ in 1..bind.copies {
+            let extra = bind_tcp(extra_addr, extra_bind)
+                .await
+                .map_err(|source| ServeError::Bind { addr, source })?;
+            extra_listeners.push(Arc::new(extra));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (addr, local_addr, bind);
+    }
+    Ok(extra_listeners)
+}
+
 async fn bind_tcp(addr: SocketAddr, bind: ListenBind) -> io::Result<TcpListener> {
     if bind.backlog.is_none()
         && bind.ipv6only.is_none()
         && !bind.reuseport
         && bind.rcvbuf.is_none()
         && bind.sndbuf.is_none()
+        && bind.copies <= 1
     {
         return TcpListener::bind(addr).await;
     }
@@ -189,6 +234,8 @@ pub(super) async fn bind_door_reusing(
     }
     // Порт 0 выбирает система. На Windows выбранный порт иногда запрещён для
     // UDP, хотя TCP уже открылся: HTTP/3 тогда берёт другую пару сокетов.
+    // Hyper-V резервирует непрерывные UDP-диапазоны в сотни портов, поэтому
+    // повтор порта 0 должен пережить такой блок.
     if addr.port() != 0 {
         let mut last = None;
         for _ in 0..8 {
@@ -215,7 +262,7 @@ pub(super) async fn bind_door_reusing(
         return Err(last.expect("повтор bind оставил ошибку"));
     }
     let mut last = None;
-    for _ in 0..8 {
+    for _ in 0..1024 {
         match bind_door_once(
             addr,
             tls.clone(),
@@ -254,16 +301,26 @@ async fn bind_door_once(
     bind: ListenBind,
     retired_quic: &[quinn::Endpoint],
 ) -> Result<Door, ServeError> {
+    let mut bind = bind;
+    if bind.copies == 0 {
+        bind.copies = 1;
+    }
+    #[cfg(unix)]
+    if bind.copies > 1 {
+        bind.reuseport = true;
+    }
     let listener = bind_tcp(addr, bind)
         .await
         .map_err(|source| ServeError::Bind { addr, source })?;
     let local_addr = listener
         .local_addr()
         .map_err(|source| ServeError::Bind { addr, source })?;
+    let extra_listeners = bind_extra_listeners(addr, local_addr, bind).await?;
     tracing::info!(%local_addr, "слушаю");
     finish_door(
         addr,
         Arc::new(listener),
+        extra_listeners,
         local_addr,
         tls,
         sites,
@@ -302,6 +359,7 @@ async fn reopen_door(
     finish_door(
         addr,
         Arc::clone(&old.listener),
+        old.extra_listeners.clone(),
         old.local_addr,
         tls,
         sites,
@@ -319,6 +377,7 @@ async fn reopen_door(
 async fn finish_door(
     listen: SocketAddr,
     listener: Arc<TcpListener>,
+    extra_listeners: Vec<Arc<TcpListener>>,
     local_addr: SocketAddr,
     tls: Option<TlsSetup>,
     sites: Vec<Site>,
@@ -366,9 +425,10 @@ async fn finish_door(
     Ok(Door {
         listen,
         listener,
+        extra_listeners,
         local_addr,
         tls,
-        sites,
+        sites: Arc::from(sites),
         http2,
         proxy_protocol,
         quic,
@@ -376,6 +436,18 @@ async fn finish_door(
         pending_quic,
         so_keepalive,
     })
+}
+
+pub(super) fn door_listener(door: &Door, worker: usize) -> &TcpListener {
+    if door.extra_listeners.is_empty() {
+        return door.listener.as_ref();
+    }
+    let slot = worker % (1 + door.extra_listeners.len());
+    if slot == 0 {
+        door.listener.as_ref()
+    } else {
+        door.extra_listeners[slot - 1].as_ref()
+    }
 }
 
 pub(super) async fn close_idle_retired_quic(endpoints: &mut Vec<quinn::Endpoint>) {

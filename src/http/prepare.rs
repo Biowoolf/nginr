@@ -183,21 +183,32 @@ pub(super) fn ssi_request_headers_snapshot(headers: &HeaderMap) -> Vec<(String, 
     out
 }
 
+fn bake_idle(reply: &Reply, extra_empty: bool) -> bool {
+    reply.headers.is_empty()
+        && reply.trailers.is_empty()
+        && extra_empty
+        && !reply.body.ssi
+        && reply.body.sub_filters.is_empty()
+}
+
 pub(super) fn bake_reply(
-    reply: &Reply,
+    reply: &Arc<Reply>,
     req: &mut vars::Req<'_>,
     request_headers: &HeaderMap,
-) -> Reply {
+) -> Arc<Reply> {
     bake_reply_with(reply, req, request_headers, false).0
 }
 
 pub(super) fn bake_reply_with(
-    reply: &Reply,
+    reply: &Arc<Reply>,
     req: &mut vars::Req<'_>,
     request_headers: &HeaderMap,
     defer_cache_status: bool,
-) -> (Reply, Vec<DeferredHeader>) {
-    let mut out = reply.clone();
+) -> (Arc<Reply>, Vec<DeferredHeader>) {
+    if !defer_cache_status && bake_idle(reply, req.extra.is_empty()) {
+        return (Arc::clone(reply), Vec::new());
+    }
+    let mut out = (**reply).clone();
     let mut headers = Vec::new();
     let mut deferred = Vec::new();
     let owned: Vec<AddHeader> = reply.headers.clone();
@@ -233,15 +244,17 @@ pub(super) fn bake_reply_with(
     }
     out.headers = headers;
     out.body.doc_uri = req.uri.clone();
-    let document_root = req.get("document_root");
-    out.body.set_ssi_request_snapshot(
-        req.uri.clone(),
-        req.args.clone(),
-        req.request_uri.clone(),
-        req.method.clone(),
-        document_root,
-        ssi_request_headers_snapshot(request_headers),
-    );
+    if out.body.ssi {
+        let document_root = req.get("document_root");
+        out.body.set_ssi_request_snapshot(
+            req.uri.clone(),
+            req.args.clone(),
+            req.request_uri.clone(),
+            req.method.clone(),
+            document_root,
+            ssi_request_headers_snapshot(request_headers),
+        );
+    }
     if !out.body.sub_filters.is_empty() {
         let mut baked = Vec::with_capacity(out.body.sub_filters.len());
         for pair in &out.body.sub_filters {
@@ -260,7 +273,7 @@ pub(super) fn bake_reply_with(
         }
         out.body.sub_filters = baked;
     }
-    (out, deferred)
+    (Arc::new(out), deferred)
 }
 
 pub(super) fn bake_or_defer(
@@ -297,10 +310,11 @@ pub(super) fn bake_or_defer(
 /// получения ответа proxy. Ошибка раскрытия/проверки значения — заголовок
 /// опускается (как и для обычного bake_header).
 pub(super) fn finish_deferred_headers(
-    reply: &mut Reply,
+    reply: &mut Arc<Reply>,
     deferred: &[DeferredHeader],
     req: &mut vars::Req<'_>,
 ) {
+    let reply = Arc::make_mut(reply);
     for item in deferred {
         let Some(slot) = reply.headers.get_mut(item.index) else {
             continue;

@@ -60,7 +60,7 @@ pub use http2_conn::serve_h2;
 pub(crate) use http3_conn::serve_h3;
 pub(crate) use prepare::select_location;
 use static_files::*;
-pub(crate) use static_files::{file_mtime, static_etag};
+pub(crate) use static_files::{file_mtime, forget_small_path, static_etag};
 
 pub(crate) type RespBody = BoxBody<Bytes, io::Error>;
 
@@ -338,7 +338,7 @@ mod tests {
             proxy: None,
             grpc: None,
             app: None,
-            reply: Reply::default(),
+            reply: Arc::new(Reply::default()),
             access: crate::access::Access::default(),
             script: Vec::new(),
             rewrite_log: false,
@@ -442,12 +442,23 @@ mod tests {
             return;
         }
         let base = tokio::fs::canonicalize(root.path()).await.unwrap();
-        let outside_hit = existing_file(&base, &base.join("leak.txt")).await;
-        assert!(matches!(outside_hit, Err(StatusCode::BAD_REQUEST)));
+        // default disable_symlinks off: как nginx, цель вне корня читается.
+        let outside_hit = existing_file(&base, &base.join("leak.txt"))
+            .await
+            .unwrap()
+            .expect("symlink наружу при default");
+        let leaked = tokio::fs::read(&outside_hit).await.unwrap();
+        assert_eq!(leaked, b"SECRET");
         let inside = existing_file(&base, &base.join("alias.txt")).await.unwrap();
         let inside = inside.expect("файл внутри корня");
         let bytes = tokio::fs::read(&inside).await.unwrap();
         assert_eq!(bytes, b"INSIDE");
+        let strict = HttpCore {
+            disable_symlinks: crate::config::DisableSymlinks::On,
+            ..HttpCore::default()
+        };
+        let denied = existing_file_checked(&strict, &base, &base.join("leak.txt")).await;
+        assert!(matches!(denied, Err(StatusCode::FORBIDDEN)));
     }
 
     #[tokio::test]
@@ -478,8 +489,20 @@ mod tests {
             }
         };
         if linked {
-            let opened = open_under(&core, &base, &leak).await;
-            assert!(opened.is_err(), "ссылка наружу не должна открыться");
+            let mut opened = open_under(&core, &base, &leak)
+                .await
+                .expect("default следует symlink как nginx");
+            let mut leaked = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut opened, &mut leaked)
+                .await
+                .unwrap();
+            assert_eq!(leaked, b"SECRET");
+            let strict = HttpCore {
+                disable_symlinks: crate::config::DisableSymlinks::On,
+                ..HttpCore::default()
+            };
+            let denied = open_under(&strict, &base, &leak).await;
+            assert!(denied.is_err(), "при disable_symlinks on ссылка запрещена");
         }
     }
 
@@ -716,7 +739,7 @@ mod tests {
                 default: false,
                 extra: crate::extra::Extra::default(),
                 redirect: None,
-                reply: Reply::default(),
+                reply: Arc::new(Reply::default()),
                 access: crate::access::Access::default(),
                 script: Vec::new(),
                 rewrite_log: false,
@@ -733,7 +756,7 @@ mod tests {
                 default: true,
                 extra: crate::extra::Extra::default(),
                 redirect: None,
-                reply: Reply::default(),
+                reply: Arc::new(Reply::default()),
                 access: crate::access::Access::default(),
                 script: Vec::new(),
                 rewrite_log: false,
@@ -1445,6 +1468,278 @@ mod tests {
             "HTTP/2 должен сохранять http2_chunk_size"
         );
         assert_eq!(frames.iter().map(Bytes::len).sum::<usize>(), len);
+    }
+
+    #[tokio::test]
+    async fn small_file_cache_serves_replaced_body_and_missing_after_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hot.txt");
+        std::fs::write(&file, b"OLD").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    small_file_cache_valid off;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let (status, headers, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"OLD");
+        let etag = headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(!etag.is_empty());
+        let (status, again, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"OLD");
+        assert_eq!(
+            again
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let (status, _, body) = h1_parsed(
+            addr,
+            &h1_request("GET", "/hot.txt", &format!("If-None-Match: {etag}\r\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        std::fs::write(&file, b"NEW-BODY").unwrap();
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"NEW-BODY");
+        std::fs::remove_file(&file).unwrap();
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_file_cache_keeps_disable_symlinks_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("real.txt"), b"REAL").unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"SECRET").unwrap();
+        let leak = root.join("leak.txt");
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(secret.as_path(), leak.as_path()).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&secret, &leak).is_ok()
+            }
+        };
+        if !linked {
+            return;
+        }
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    small_file_cache_valid off;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location /on/ {{ alias "{root_text}/"; disable_symlinks on; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/real.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"REAL");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/leak.txt", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.windows(6).any(|w| w == b"SECRET"));
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/real.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"REAL");
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_file_cache_default_window_refreshes_after_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hot.txt");
+        std::fs::write(&file, b"OLD").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        assert_eq!(
+            config.sites[0].reply.core.small_file_cache_valid,
+            Some(std::time::Duration::from_millis(500))
+        );
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"OLD");
+        std::fs::write(&file, b"NEW-BODY").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"NEW-BODY");
+        std::fs::remove_file(&file).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_file_cache_one_s_window_refreshes_after_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hot.txt");
+        std::fs::write(&file, b"OLD").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    small_file_cache_valid 1s;
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        assert_eq!(
+            config.sites[0].reply.core.small_file_cache_valid,
+            Some(std::time::Duration::from_secs(1))
+        );
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"OLD");
+        std::fs::write(&file, b"NEW-BODY").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"NEW-BODY");
+        std::fs::remove_file(&file).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let (status, _, _) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        shutdown.cancel();
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_file_cache_default_window_rejects_symlink_after_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hot.txt");
+        std::fs::write(&file, b"REAL").unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"SECRET").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        disable_symlinks on;
+                        location / {{ }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"REAL");
+        std::fs::remove_file(&file).unwrap();
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(secret.as_path(), file.as_path()).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&secret, &file).is_ok()
+            }
+        };
+        if !linked {
+            shutdown.cancel();
+            serve.await.unwrap();
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/hot.txt", "")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.windows(6).any(|w| w == b"SECRET"));
+        shutdown.cancel();
+        serve.await.unwrap();
     }
 
     #[tokio::test]
@@ -8055,10 +8350,13 @@ mod tests {
         let config = crate::config::load(&conf).unwrap();
         let (addr, shutdown, serve) = bind_conf_server(config).await;
 
-        // disable_symlinks off (default): ссылка внутри корня работает.
+        // disable_symlinks off (default): ссылка внутри корня и наружу работает.
         let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/inside.txt", "")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"REAL");
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/leak.txt", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"SECRET");
 
         let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/on/real.txt", "")).await;
         assert_eq!(status, StatusCode::OK);

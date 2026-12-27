@@ -1,6 +1,6 @@
 [package]
 name = "nginr"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -54,6 +54,11 @@ rustix = { version = "1.0.8", default-features = false, features = ["fs", "std"]
 same-file = "1.0.6"
 winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
 nginr-transmitfile = { path = "crates/nginr-transmitfile" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 [lints.rust]
 unsafe_code = "forbid"

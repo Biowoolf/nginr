@@ -19,6 +19,7 @@ fn config(max_connections: u32, read_timeout: Duration, shutdown_timeout: Durati
     Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         max_connections,
+        worker_processes: 1,
         max_header_bytes: 8192,
         max_body_bytes: 1024,
         max_response_body_bytes: 1024,
@@ -140,6 +141,30 @@ async fn does_not_accept_past_connection_cap() {
     serve.await.unwrap();
 }
 
+#[tokio::test]
+async fn worker_processes_multiplies_connection_cap() {
+    let mut cfg = config(1, Duration::from_secs(60), Duration::from_secs(2));
+    cfg.worker_processes = 2;
+    let server = Arc::new(Server::bind(cfg).await.unwrap());
+    let addr = server.local_addr();
+    let shutdown = CancellationToken::new();
+    let running = Arc::clone(&server);
+    let serve_shutdown = shutdown.clone();
+    let serve = tokio::spawn(async move { running.serve(serve_shutdown).await.unwrap() });
+
+    let first = TcpStream::connect(addr).await.unwrap();
+    let second = TcpStream::connect(addr).await.unwrap();
+    wait_until(|| server.active() == 2).await;
+    let _third = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.active(), 2);
+
+    drop(first);
+    drop(second);
+    shutdown.cancel();
+    serve.await.unwrap();
+}
+
 fn files_at(path: &std::path::Path, alias: bool) -> Files {
     Files {
         base: if alias {
@@ -200,7 +225,7 @@ where
         default: true,
         extra: crate::extra::Extra::default(),
         redirect: None,
-        reply: Reply::default(),
+        reply: Arc::new(Reply::default()),
         locations: vec![Location {
             kind: LocationKind::Prefix {
                 path: "/".to_string(),
@@ -210,7 +235,7 @@ where
             proxy: None,
             grpc: None,
             app: None,
-            reply: Reply::default(),
+            reply: Arc::new(Reply::default()),
             access: crate::access::Access::default(),
             script: Vec::new(),
             rewrite_log: false,
@@ -313,7 +338,7 @@ fn prefix_location(path: &str, dir: &std::path::Path, skip_regex: bool) -> Locat
         proxy: None,
         grpc: None,
         app: None,
-        reply: Reply::default(),
+        reply: Arc::new(Reply::default()),
         access: crate::access::Access::default(),
         script: Vec::new(),
         rewrite_log: false,
@@ -348,7 +373,7 @@ async fn request_hits_specific_location_and_default_server() {
             default: true,
             extra: crate::extra::Extra::default(),
             redirect: None,
-            reply: Reply::default(),
+            reply: Arc::new(Reply::default()),
             access: crate::access::Access::default(),
             script: Vec::new(),
             rewrite_log: false,
@@ -362,7 +387,7 @@ async fn request_hits_specific_location_and_default_server() {
                     proxy: None,
                     grpc: None,
                     app: None,
-                    reply: Reply::default(),
+                    reply: Arc::new(Reply::default()),
                     access: crate::access::Access::default(),
                     script: Vec::new(),
                     rewrite_log: false,
@@ -382,7 +407,7 @@ async fn request_hits_specific_location_and_default_server() {
                     proxy: None,
                     grpc: None,
                     app: None,
-                    reply: Reply::default(),
+                    reply: Arc::new(Reply::default()),
                     access: crate::access::Access::default(),
                     script: Vec::new(),
                     rewrite_log: false,
@@ -395,7 +420,7 @@ async fn request_hits_specific_location_and_default_server() {
             default: false,
             extra: crate::extra::Extra::default(),
             redirect: None,
-            reply: Reply::default(),
+            reply: Arc::new(Reply::default()),
             access: crate::access::Access::default(),
             script: Vec::new(),
             rewrite_log: false,
@@ -1946,6 +1971,34 @@ async fn limit_req_allows_delays_longer_than_one_second() {
     live.stop().await;
 }
 
+fn keep_trace_callsites_enabled() {
+    struct AlwaysOn;
+    impl tracing::Subscriber for AlwaysOn {
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(AlwaysOn);
+    });
+    tracing::callsite::rebuild_interest_cache();
+}
+
 #[tokio::test]
 async fn limit_req_dry_run_allows_counts_and_logs_once() {
     #[derive(Clone, Default)]
@@ -1981,8 +2034,10 @@ async fn limit_req_dry_run_allows_counts_and_logs_once() {
         fn enter(&self, _span: &tracing::span::Id) {}
         fn exit(&self, _span: &tracing::span::Id) {}
     }
+    keep_trace_callsites_enabled();
     let logs = Logs::default();
     let _guard = tracing::subscriber::set_default(logs.clone());
+    tracing::callsite::rebuild_interest_cache();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("index.html"), "OK").unwrap();
     let live = Live::boot(&format!(

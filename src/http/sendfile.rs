@@ -196,6 +196,7 @@ pub(crate) struct SendfileIo<IO> {
     headers_done: bool,
     file_sent: bool,
     kernel_sent: bool,
+    corked: bool,
 }
 
 impl<IO> SendfileIo<IO> {
@@ -210,6 +211,7 @@ impl<IO> SendfileIo<IO> {
             headers_done: false,
             file_sent: false,
             kernel_sent: false,
+            corked: false,
         }
     }
 
@@ -219,6 +221,27 @@ impl<IO> SendfileIo<IO> {
         self.headers_done = false;
         self.file_sent = false;
         self.kernel_sent = false;
+        self.uncork();
+    }
+
+    fn cork(&mut self) {
+        if self.corked {
+            return;
+        }
+        if let Some(sock) = self.sock.as_ref() {
+            set_tcp_cork(sock, true);
+            self.corked = true;
+        }
+    }
+
+    fn uncork(&mut self) {
+        if !self.corked {
+            return;
+        }
+        if let Some(sock) = self.sock.as_ref() {
+            set_tcp_cork(sock, false);
+        }
+        self.corked = false;
     }
 }
 
@@ -255,6 +278,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
         if self.sock.is_none() {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
+        self.cork();
         if self.headers_done && buf.starts_with(b"HTTP/") {
             self.reset_response();
         }
@@ -266,23 +290,26 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
                 }
             }
             let end = find_header_end(&self.headers).expect("конец заголовков");
-            let rest = self.headers[end..].to_vec();
-            self.headers.truncate(end);
-            while self.header_write < self.headers.len() {
-                let chunk = self.headers[self.header_write..].to_vec();
-                match Pin::new(&mut self.inner).poll_write(cx, &chunk) {
+            while self.header_write < end {
+                let start = self.header_write;
+                let SendfileIo {
+                    inner,
+                    headers,
+                    header_write,
+                    ..
+                } = &mut *self;
+                match Pin::new(inner).poll_write(cx, &headers[start..end]) {
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(io::Error::new(
                             ErrorKind::WriteZero,
                             "заголовки sendfile",
                         )));
                     }
-                    Poll::Ready(Ok(n)) => self.header_write += n,
+                    Poll::Ready(Ok(n)) => *header_write += n,
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            self.headers.clear();
             self.headers_done = true;
             if !self.file_sent {
                 if let (Some(sock), Some(plan)) = (self.sock.clone(), take_plan(&self.plan)) {
@@ -294,12 +321,17 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
                 }
                 self.file_sent = true;
             }
-            if !rest.is_empty() && !self.kernel_sent {
-                match Pin::new(&mut self.inner).poll_write(cx, &rest) {
+            if end < self.headers.len() && !self.kernel_sent {
+                let rest = {
+                    let SendfileIo { inner, headers, .. } = &mut *self;
+                    Pin::new(inner).poll_write(cx, &headers[end..])
+                };
+                match rest {
                     Poll::Ready(Ok(_)) => {}
                     other => return other,
                 }
             }
+            self.headers.clear();
             return Poll::Ready(Ok(buf.len()));
         }
         if !self.file_sent {
@@ -331,11 +363,24 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.uncork();
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.uncork();
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn set_tcp_cork(sock: &std::net::TcpStream, on: bool) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+    {
+        let _ = socket2::SockRef::from(sock).set_tcp_cork(on);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
+    {
+        let _ = (sock, on);
     }
 }
 

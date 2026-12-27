@@ -139,6 +139,7 @@ impl PendingPut {
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         replace_file(&self.temp, &self.dest).await?;
+        crate::http::forget_small_path(&self.dest);
         self.done = true;
         Ok(self.fresh)
     }
@@ -200,8 +201,9 @@ pub async fn delete_jailed(root: &Path, relative: &str, min_depth: u32) -> Resul
     }
     tokio::fs::remove_file(&src.real)
         .await
-        .map(|_| ())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    crate::http::forget_small_path(&src.real);
+    Ok(())
 }
 
 pub async fn mkcol_jailed(
@@ -245,6 +247,7 @@ pub async fn copy_jailed(root: &Path, from_rel: &str, dest_rel: &str) -> Result<
     }
     let fresh = tokio::fs::symlink_metadata(&spot.full).await.is_err();
     stream_copy(&src.real, &spot.parent, &spot.full).await?;
+    crate::http::forget_small_path(&spot.full);
     Ok(fresh)
 }
 
@@ -263,6 +266,8 @@ pub async fn move_jailed(root: &Path, from_rel: &str, dest_rel: &str) -> Result<
         tokio::fs::rename(&src.real, &spot.full)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        crate::http::forget_small_path(&src.real);
+        crate::http::forget_small_path(&spot.full);
         return Ok(true);
     }
     if path_is_dir(&spot.full).await? {
@@ -270,6 +275,8 @@ pub async fn move_jailed(root: &Path, from_rel: &str, dest_rel: &str) -> Result<
     }
     let fresh = tokio::fs::symlink_metadata(&spot.full).await.is_err();
     if fresh && tokio::fs::rename(&src.real, &spot.full).await.is_ok() {
+        crate::http::forget_small_path(&src.real);
+        crate::http::forget_small_path(&spot.full);
         return Ok(true);
     }
     stream_copy(&src.real, &spot.parent, &spot.full).await?;
@@ -278,6 +285,8 @@ pub async fn move_jailed(root: &Path, from_rel: &str, dest_rel: &str) -> Result<
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
+    crate::http::forget_small_path(&src.real);
+    crate::http::forget_small_path(&spot.full);
     Ok(fresh)
 }
 

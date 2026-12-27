@@ -236,7 +236,7 @@ pub struct Group {
     pub(super) balance: Balance,
     pub(super) sticky: Option<Sticky>,
     pub(super) inner: Mutex<Inner>,
-    pub(super) pool: Mutex<VecDeque<Idle>>,
+    pub(super) pool: Mutex<HashMap<PoolKey, VecDeque<Idle>>>,
     /// Idle-соединения FastCGI этого upstream-блока. Отдельно от HTTP-пула:
     /// протоколы и владельцы соединений не смешиваются.
     pub(crate) fcgi_pool: Mutex<VecDeque<crate::apps::pool::Idle>>,
@@ -376,7 +376,7 @@ impl Group {
                 last_n: vec![0; count],
                 rng: seed,
             }),
-            pool: Mutex::new(VecDeque::new()),
+            pool: Mutex::new(HashMap::new()),
             fcgi_pool: Mutex::new(VecDeque::new()),
         })
     }

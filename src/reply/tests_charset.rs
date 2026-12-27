@@ -254,7 +254,7 @@ fn charset_reply(
 /// проверяют и парсер `charset_map`, и перенос таблиц в BodyEdit.
 fn parsed_reply(http_directives: &str, location_directives: &str) -> Reply {
     let config = load_config(http_directives, "", location_directives, "").unwrap();
-    prefix(&config, "/a").reply.clone()
+    Reply::clone(&prefix(&config, "/a").reply)
 }
 
 fn page(body: &[u8], content_type: &str) -> Response<RespBody> {

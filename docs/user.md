@@ -51,6 +51,7 @@ cargo run -- config.example.conf
 
 ```nginx
 worker_shutdown_timeout 30s;
+worker_processes 1;
 
 events {
     worker_connections 1024;
@@ -79,7 +80,8 @@ http {
 | Опция | Зачем нужна |
 |---|---|
 | `worker_shutdown_timeout` | сколько ждать закрытия соединений при остановке |
-| `worker_connections` | потолок одновременных соединений |
+| `worker_processes` | число циклов accept; `auto` — по числу ядер |
+| `worker_connections` | потолок соединений одного цикла accept |
 | `client_max_body_size` | наибольшее тело запроса; длиннее — 413 |
 | `large_client_header_buffers` | число и размер буферов большого заголовка |
 | `client_header_timeout`, `client_body_timeout`, `send_timeout` | сроки чтения заголовка, тела и отправки ответа |
@@ -316,8 +318,9 @@ mail {
 |---|---|---|
 | `listen` | `server` | адрес; флаги `ssl`, `http2`, `quic`, `proxy_protocol`, `backlog`, `ipv6only`, `reuseport`, `rcvbuf`, `sndbuf`, `so_keepalive`. Подробнее: [core.md](directives/core.md) |
 | `server_name` | `server` | имя хоста |
-| `root`, `alias` | `http`, `server`, `location` | каталог файлов; `..` и выход по симлинку отвергаются |
+| `root`, `alias` | `http`, `server`, `location` | каталог файлов; `..` отвергается. При `disable_symlinks off` symlink следуется, как в nginx |
 | `sendfile` | `http`, `server`, `location` | `on` отдаёт обычный файл по HTTP/1 без TLS кусками не больше `sendfile_max_chunk`. Подробнее: [core.md](directives/core.md) |
+| `small_file_cache_valid` | `http`, `server`, `location` | окно сверки кэша мелкого файла; по умолчанию `500ms`, `off` сверяет каждый запрос. Подробнее: [core.md](directives/core.md) |
 | `index` | `http`, `server`, `location` | индексный файл |
 | `try_files` | `server`, `location` | поиск файла и запасной код или URI |
 | `location` | `server` | точное совпадение, префикс или регулярное выражение |
@@ -331,6 +334,8 @@ mail {
 | `resolver` | `http`, `server`, `location`, `upstream` | DNS для имён апстрима. Подробнее: [proxy.md](directives/proxy.md) |
 
 `types` и `default_type` задают MIME. `include mime.types;` допускается в `http`.
+
+Какие директивы меняют скорость и какие значения ставить на горячем пути — в [performance.md](performance.md).
 
 ## Журналы
 

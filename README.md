@@ -7,7 +7,7 @@
 
 Сервер принимает HTTP/1.1, HTTP/2 и HTTP/3, отдаёт статику, проксирует HTTP, HTTPS, gRPC, FastCGI, SCGI, uwsgi и memcached, кэширует ответы, обслуживает поток TCP/UDP и почтовые протоколы IMAP, POP3 и SMTP. Неизвестная директива останавливает запуск: процесс не пропускает неподдерживаемую настройку молча.
 
-Версия в `Cargo.toml` — `0.2.1`. Лицензия MIT, copyright Andrew Volkomorov. Исходники: [GitHub](https://github.com/Biowoolf/nginr).
+Версия в `Cargo.toml` — `0.2.2`. Лицензия MIT, copyright Andrew Volkomorov. Исходники: [GitHub](https://github.com/Biowoolf/nginr).
 
 ## Содержание
 
@@ -18,9 +18,10 @@
 5. [Запуск](#запуск)
 6. [Командная строка](#командная-строка)
 7. [Конфигурация](#конфигурация)
-8. [Тесты](#тесты)
-9. [Документация](#документация)
-10. [Лицензия](#лицензия)
+8. [Производительность](#производительность)
+9. [Тесты](#тесты)
+10. [Документация](#документация)
+11. [Лицензия](#лицензия)
 
 ## Продукт
 
@@ -159,8 +160,8 @@ curl.exe http://127.0.0.1:8080/
 Пакет ставит бинарник в `/usr/sbin/nginr`, конфигурацию в `/etc/nginr/nginr.conf`, документы по умолчанию в `/var/lib/nginr/www`. Сервис после установки сам не включается.
 
 ```bash
-sudo dpkg -i dist/nginr_0.2.1-1_amd64.deb
-# или: sudo rpm -Uvh dist/nginr-0.2.1-1.x86_64.rpm
+sudo dpkg -i dist/nginr_0.2.2-1_amd64.deb
+# или: sudo rpm -Uvh dist/nginr-0.2.2-1.x86_64.rpm
 sudo nginr --test /etc/nginr/nginr.conf
 sudo systemctl enable --now nginr
 sudo systemctl status nginr
@@ -215,6 +216,7 @@ nginr --version | -V          показать версию и commit сборк
 
 ```nginx
 worker_shutdown_timeout 30s;
+worker_processes 1;
 
 events {
     worker_connections 1024;
@@ -243,7 +245,8 @@ http {
 | Опция | Зачем нужна |
 |---|---|
 | `worker_shutdown_timeout` | сколько ждать закрытия соединений при остановке |
-| `worker_connections` | потолок одновременных соединений |
+| `worker_connections` | потолок соединений одного цикла accept |
+| `worker_processes` | число циклов accept; по умолчанию 1 |
 | `client_max_body_size` | наибольшее тело запроса |
 | `large_client_header_buffers` | буферы большого заголовка |
 | `client_header_timeout`, `client_body_timeout`, `send_timeout` | сроки чтения и отправки |
@@ -253,6 +256,63 @@ http {
 | `try_files` | какой файл искать |
 
 Тот же текст лежит в [`config.example.conf`](config.example.conf). Минимальный пример печатает `nginr --print-default-config`. Пакетный default: [`packaging/nginr.conf`](packaging/nginr.conf). Примеры HTTPS, прокси, FastCGI, потока и почты — в [docs/user.md](docs/user.md).
+
+## Производительность
+
+Сравнение с nginx снято 27 декабря 2026 на лабораторном стенде Proxmox. Это ориентир для этого стенда. Влияние директив и рекомендуемые значения — в [docs/performance.md](docs/performance.md).
+
+### Стенд
+
+| Узел | Роль | Ресурсы |
+|---|---|---|
+| `biowoolf-pve` | гипервизор Proxmox | 2× Intel Xeon Gold 6154, 72 потока, 376 ГиБ |
+| `load-gen`, CT 402, `10.77.40.11` | генератор Go, HTTP/1.1 | 16 ядер, 16 ГиБ |
+| `load-target`, CT 403, `10.77.40.12` | nginx и nginr в Docker, `--network host` | 8 ядер, 8 ГиБ |
+| `load-ui`, CT 401 | запуск сценариев | 2 ядра, 4 ГиБ |
+
+Сеть нагрузки: `10.77.40.0/24`. Цель слушает `0.0.0.0:8080`. У контейнеров `nofile=65535`. На цели `worker_connections` поднимается до 16384, `access_log` выключается. У nginx `worker_processes` равен числу ядер цели, то есть 8. У nginr в сравнительном конфиге `worker_processes` нет, поэтому остаётся один цикл accept. `sendfile` выключен.
+
+Участники: nginx `1.30.9` из образа `nginx:stable` и nginr `0.2.1` из текущего дерева. Нагрузка: 1000 пользователей, 10 с, keep-alive, если не сказано иное. Во всех строках ниже 0 ошибок.
+
+### Статика
+
+![Статика, keep-alive](docs/perf/rps-static.png)
+
+| Сценарий | nginx, запросов/с | nginr, запросов/с | nginx p95, мс | nginr p95, мс |
+|---|---:|---:|---:|---:|
+| `hello.txt` | 216695 | 159676 | 11 | 13 |
+| 1 КиБ | 195230 | 157983 | 11 | 14 |
+| 4 КиБ | 137143 | 126006 | 38 | 22 |
+| 64 КиБ | 34731 | 34524 | 101 | 104 |
+| 1 МиБ | 8807 | 8431 | 554 | 581 |
+| `hello.txt`, `Connection: close` | 62848 | 62553 | 27 | 27 |
+
+### Сценарии стенда
+
+![Сценарии стенда, keep-alive](docs/perf/rps-paths.png)
+
+| Сценарий | nginx, запросов/с | nginr, запросов/с | nginx p95, мс | nginr p95, мс |
+|---|---:|---:|---:|---:|
+| Range `bytes=0-3` | 196896 | 97122 | 11 | 23 |
+| TLS, `return 200` | 224871 | 217057 | 10 | 11 |
+| `allow` | 228346 | 206525 | 10 | 13 |
+| переменные | 227395 | 206151 | 10 | 13 |
+| прокси без пула | 5972 | 6074 | 179 | 171 |
+| прокси, `keepalive 32` | 29853 | 23453 | 35 | 49 |
+| FastCGI | 5938 | 5777 | 178 | 181 |
+| gRPC | 1395 | 3204 | 742 | 315 |
+
+### Окно кэша мелкого файла
+
+По умолчанию `small_file_cache_valid 500ms`. Для сравнения тот же прогон снят с `1s` и с `off`.
+
+![Окно сверки кэша мелкого файла](docs/perf/rps-cache.png)
+
+| Сценарий | nginx | nginr `500ms` | nginr `1s` | nginr `off` |
+|---|---:|---:|---:|---:|
+| `hello.txt` | 216695 | 159676 | 161946 | 147322 |
+| 1 КиБ | 195230 | 157983 | 155380 | 145194 |
+| 1 МиБ | 8807 | 8431 | 8537 | 8550 |
 
 ## Тесты
 

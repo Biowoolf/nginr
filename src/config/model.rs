@@ -102,7 +102,7 @@ pub struct Site {
     /// Server-level extra-настройки (для rewrite-фазы до выбора location).
     pub extra: crate::extra::Extra,
     pub redirect: Option<crate::vars::ReturnTo>,
-    pub reply: Reply,
+    pub reply: Arc<Reply>,
     pub access: crate::access::Access,
     pub script: Vec<crate::vars::Op>,
     pub rewrite_log: bool,
@@ -115,7 +115,7 @@ pub struct Location {
     pub proxy: Option<crate::proxy::Proxy>,
     pub grpc: Option<crate::grpc::Grpc>,
     pub app: Option<crate::apps::App>,
-    pub reply: Reply,
+    pub reply: Arc<Reply>,
     pub access: crate::access::Access,
     pub script: Vec<crate::vars::Op>,
     pub rewrite_log: bool,
@@ -264,6 +264,9 @@ pub struct HttpCore {
     /// `sendfile_max_chunk`. nginx default 2m; `0` в nginx снимал лимит до 1.21.4,
     /// у нас default 2m и `0` не принимается.
     pub sendfile_max_chunk: u64,
+    /// `small_file_cache_valid`: окно без повторной сверки мелкого файла.
+    /// `None` — `off`, сверка на каждый запрос. По умолчанию 500 мс.
+    pub small_file_cache_valid: Option<Duration>,
 }
 
 impl Default for HttpCore {
@@ -284,6 +287,7 @@ impl Default for HttpCore {
             chunked_transfer_encoding: true,
             sendfile: false,
             sendfile_max_chunk: 2 * 1024 * 1024,
+            small_file_cache_valid: Some(Duration::from_millis(500)),
         }
     }
 }

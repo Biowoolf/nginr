@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -57,10 +57,11 @@ struct Inner {
     doors: Vec<listener::Door>,
     streams: Vec<crate::stream::Bound>,
     mails: Vec<crate::mail::Bound>,
-    config: Config,
+    config: Arc<Config>,
     bg: CancellationToken,
     serve_stop: Option<CancellationToken>,
     slots: Option<Arc<tokio::sync::Semaphore>>,
+    slot_limit: Arc<std::sync::atomic::AtomicUsize>,
     runtime: Vec<tokio::task::JoinHandle<()>>,
     retired_quic: Vec<quinn::Endpoint>,
     retired_udp: Vec<crate::stream::Bound>,
@@ -78,16 +79,27 @@ struct UdpWorker {
 
 #[derive(Clone)]
 struct Snapshot {
-    doors: Vec<listener::Door>,
-    streams: Vec<crate::stream::Bound>,
-    mails: Vec<crate::mail::Bound>,
-    config: Config,
+    doors: Arc<[listener::Door]>,
+    streams: Arc<[crate::stream::Bound]>,
+    mails: Arc<[crate::mail::Bound]>,
+    config: Arc<Config>,
     bg: CancellationToken,
+}
+
+fn publish_snapshot(inner: &Inner) -> Snapshot {
+    Snapshot {
+        doors: Arc::from(inner.doors.clone()),
+        streams: Arc::from(inner.streams.clone()),
+        mails: Arc::from(inner.mails.clone()),
+        config: Arc::clone(&inner.config),
+        bg: inner.bg.clone(),
+    }
 }
 
 #[derive(Clone)]
 pub struct Server {
     inner: Arc<Mutex<Inner>>,
+    published: Arc<RwLock<Snapshot>>,
     live: Arc<extra::Live>,
     reload: watch::Sender<u64>,
     applied: watch::Sender<u64>,
@@ -115,6 +127,7 @@ impl Server {
                         rcvbuf: config.listen_rcvbuf,
                         sndbuf: config.listen_sndbuf,
                         so_keepalive: config.listen_so_keepalive,
+                        copies: config.accept_workers(),
                     },
                 )
                 .await?,
@@ -135,6 +148,7 @@ impl Server {
                             rcvbuf: extra.rcvbuf,
                             sndbuf: extra.sndbuf,
                             so_keepalive: extra.so_keepalive,
+                            copies: config.accept_workers(),
                         },
                     )
                     .await?,
@@ -166,21 +180,26 @@ impl Server {
         }
         let (reload, _) = watch::channel(0);
         let (applied, _) = watch::channel(0);
+        let boot = Arc::new(config);
+        let inner = Inner {
+            doors,
+            streams,
+            mails,
+            config: Arc::clone(&boot),
+            bg: CancellationToken::new(),
+            serve_stop: None,
+            slots: None,
+            slot_limit: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            runtime: Vec::new(),
+            retired_quic: Vec::new(),
+            retired_udp: Vec::new(),
+            udp: Vec::new(),
+            stopping: false,
+        };
+        let published = publish_snapshot(&inner);
         Ok(Self {
-            inner: Arc::new(Mutex::new(Inner {
-                doors,
-                streams,
-                mails,
-                config,
-                bg: CancellationToken::new(),
-                serve_stop: None,
-                slots: None,
-                runtime: Vec::new(),
-                retired_quic: Vec::new(),
-                retired_udp: Vec::new(),
-                udp: Vec::new(),
-                stopping: false,
-            })),
+            inner: Arc::new(Mutex::new(inner)),
+            published: Arc::new(RwLock::new(published)),
             live: extra::Live::new(),
             reload,
             applied,
@@ -195,14 +214,18 @@ impl Server {
     }
 
     fn snapshot(&self) -> Snapshot {
-        let inner = self.lock();
-        Snapshot {
-            doors: inner.doors.clone(),
-            streams: inner.streams.clone(),
-            mails: inner.mails.clone(),
-            config: inner.config.clone(),
-            bg: inner.bg.clone(),
-        }
+        self.published
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn republish(&self, inner: &Inner) {
+        let next = publish_snapshot(inner);
+        *self
+            .published
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = next;
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -292,7 +315,7 @@ impl Server {
             inner.doors = prepared.doors;
             inner.streams = prepared.streams;
             inner.mails = prepared.mails;
-            inner.config = prepared.config;
+            inner.config = Arc::new(prepared.config);
             listener::apply_pending_quic(&mut inner.doors);
             let live_quic: Vec<SocketAddr> = inner
                 .doors
@@ -312,6 +335,7 @@ impl Server {
             if let Some(stop) = inner.serve_stop.as_ref() {
                 inner.bg = stop.child_token();
             }
+            self.republish(&inner);
         }
         {
             let mut retired_quic = self.lock().retired_quic.clone();
@@ -324,6 +348,8 @@ impl Server {
         };
         if let (Some(stop), Some(slots)) = (serve_stop.as_ref(), slots) {
             let next = self.snapshot();
+            let slot_limit = Arc::clone(&self.lock().slot_limit);
+            serve::resize_slots(&slots, &slot_limit, next.config.connection_limit());
             let mut tasks = tokio::task::JoinSet::new();
             background::spawn_runtime(&mut tasks, &next.config, &next.bg).await;
             self.refresh_udp_workers(&current.streams, &next.streams, &slots, stop);
@@ -391,7 +417,7 @@ impl Server {
         }
         let streams = self.snapshot().streams;
         let mut workers = Vec::new();
-        for door in &streams {
+        for door in streams.iter() {
             let Some(socket) = door.udp() else {
                 continue;
             };

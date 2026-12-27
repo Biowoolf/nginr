@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) struct Routed {
     pub(super) response: Response<RespBody>,
-    pub(super) reply: Reply,
+    pub(super) reply: Arc<Reply>,
     pub(super) proxied: bool,
     /// Значения `auth_request_set` для access_log текущего запроса.
     pub(super) auth_vars: HashMap<String, String>,
@@ -11,13 +11,13 @@ pub(super) struct Routed {
     pub(super) otel: Option<otel::context::RequestState>,
 }
 
-pub(super) fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Reply {
+pub(super) fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Arc<Reply> {
     let host = host_name(headers);
     let Some(site) = select_site(sites, host.as_deref()) else {
-        return Reply::default();
+        return Arc::new(Reply::default());
     };
     let Ok(decoded) = percent_decode(path) else {
-        return site.reply.clone();
+        return Arc::clone(&site.reply);
     };
     let decoded = if site.reply.core.merge_slashes {
         collapse_slashes(&decoded)
@@ -25,8 +25,8 @@ pub(super) fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Repl
         decoded
     };
     select_location(&site.locations, &decoded)
-        .map(|location| location.reply.clone())
-        .unwrap_or_else(|| site.reply.clone())
+        .map(|location| Arc::clone(&location.reply))
+        .unwrap_or_else(|| Arc::clone(&site.reply))
 }
 
 /// Строка протокола для `$request`/строки запроса в CLF.
@@ -651,7 +651,7 @@ pub(super) async fn route(
     if sites.is_empty() {
         return plain(
             text_response(StatusCode::NOT_FOUND),
-            Reply::default(),
+            Arc::new(Reply::default()),
             false,
         );
     }
@@ -665,7 +665,7 @@ pub(super) async fn route(
         _ => {
             return plain(
                 text_response(StatusCode::BAD_REQUEST),
-                Reply::default(),
+                Arc::new(Reply::default()),
                 false,
             )
         }
@@ -678,7 +678,7 @@ pub(super) async fn route(
         site_span.finish();
         return plain(
             text_response(StatusCode::NOT_FOUND),
-            Reply::default(),
+            Arc::new(Reply::default()),
             false,
         );
     };
@@ -755,7 +755,11 @@ pub(super) async fn route(
             );
         }
     }
-    let server_effect = vars::run_ops(&site.script, &mut req, site.rewrite_log);
+    let server_effect = if site.script.is_empty() {
+        Effect::Fallthrough
+    } else {
+        vars::run_ops(&site.script, &mut req, site.rewrite_log)
+    };
     if let Some(mut span) = server_rewrite.take() {
         if span.is_recording() {
             span.set_str("rewrite.effect", effect_kind(&server_effect).to_string());
@@ -859,7 +863,11 @@ pub(super) async fn route(
                     );
                 }
             }
-            let effect = vars::run_ops(&location.script, &mut req, location.rewrite_log);
+            let effect = if location.script.is_empty() {
+                Effect::Fallthrough
+            } else {
+                vars::run_ops(&location.script, &mut req, location.rewrite_log)
+            };
             if let Some(mut span) = rewrite.take() {
                 if span.is_recording() {
                     span.set_str("rewrite.effect", effect_kind(&effect).to_string());
@@ -969,11 +977,13 @@ pub(super) async fn route(
         let client_port = screened.client_port;
         let guard = std::mem::take(&mut held_guard);
         let location = &site.locations[index];
-        let cookie = ask
-            .headers
-            .get(hyper::header::COOKIE)
-            .and_then(|value| value.to_str().ok());
-        let _ = extra::userid_cookie(&location.extra.userid, https, cookie);
+        if location.extra.userid.mode != extra::UseridMode::Off {
+            let cookie = ask
+                .headers
+                .get(hyper::header::COOKIE)
+                .and_then(|value| value.to_str().ok());
+            let _ = extra::userid_cookie(&location.extra.userid, https, cookie);
+        }
         // Для proxy add_header со $upstream_cache_status вычисляется после
         // получения ответа upstream (request-time переменные уже раскрыты).
         let (mut reply, deferred_headers) = if location.proxy.is_some() {

@@ -26,7 +26,7 @@ use http_body_util::BodyExt;
 use hyper::header::HeaderMap;
 use hyper::{Method, Response, Version};
 
-use crate::config::Reply;
+use crate::config::{Expires, Reply};
 use crate::http::RespBody;
 
 use self::body::edit_body;
@@ -47,12 +47,31 @@ pub(crate) struct OutMeta<'a> {
     pub proxied: bool,
 }
 
+fn polish_idle(reply: &Reply) -> bool {
+    reply.expires == Expires::Off
+        && reply.headers.is_empty()
+        && reply.trailers.is_empty()
+        && !reply.gzip.on
+        && !reply.gzip.gunzip
+        && reply.limit_rate == 0
+        && reply.body.sub_filters.is_empty()
+        && !reply.body.ssi
+        && !charset::configured(&reply.body)
+        && reply.body.before.is_none()
+        && reply.body.after.is_none()
+        && reply.body.before_template.is_none()
+        && reply.body.after_template.is_none()
+}
+
 pub(crate) async fn polish(
     mut response: Response<RespBody>,
     meta: &OutMeta<'_>,
     reply: &Reply,
     max_body: u64,
 ) -> Response<RespBody> {
+    if polish_idle(reply) {
+        return response;
+    }
     response = apply_expires(response, reply.expires);
     apply_add_headers(&mut response, &reply.headers);
     response = maybe_gunzip(response, meta, &reply.gzip, max_body).await;
