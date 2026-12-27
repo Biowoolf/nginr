@@ -290,23 +290,26 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
                 }
             }
             let end = find_header_end(&self.headers).expect("конец заголовков");
-            let rest = self.headers[end..].to_vec();
-            self.headers.truncate(end);
-            while self.header_write < self.headers.len() {
-                let chunk = self.headers[self.header_write..].to_vec();
-                match Pin::new(&mut self.inner).poll_write(cx, &chunk) {
+            while self.header_write < end {
+                let start = self.header_write;
+                let SendfileIo {
+                    inner,
+                    headers,
+                    header_write,
+                    ..
+                } = &mut *self;
+                match Pin::new(inner).poll_write(cx, &headers[start..end]) {
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(io::Error::new(
                             ErrorKind::WriteZero,
                             "заголовки sendfile",
                         )));
                     }
-                    Poll::Ready(Ok(n)) => self.header_write += n,
+                    Poll::Ready(Ok(n)) => *header_write += n,
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            self.headers.clear();
             self.headers_done = true;
             if !self.file_sent {
                 if let (Some(sock), Some(plan)) = (self.sock.clone(), take_plan(&self.plan)) {
@@ -318,12 +321,17 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SendfileIo<IO> {
                 }
                 self.file_sent = true;
             }
-            if !rest.is_empty() && !self.kernel_sent {
-                match Pin::new(&mut self.inner).poll_write(cx, &rest) {
+            if end < self.headers.len() && !self.kernel_sent {
+                let rest = {
+                    let SendfileIo { inner, headers, .. } = &mut *self;
+                    Pin::new(inner).poll_write(cx, &headers[end..])
+                };
+                match rest {
                     Poll::Ready(Ok(_)) => {}
                     other => return other,
                 }
             }
+            self.headers.clear();
             return Poll::Ready(Ok(buf.len()));
         }
         if !self.file_sent {

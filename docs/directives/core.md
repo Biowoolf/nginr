@@ -126,5 +126,8 @@
 |---|---|---|---|
 | `sendfile` | `http`, `server`, `location` | `on` \| `off` | ядерная отдача файла; по умолчанию `off` |
 | `sendfile_max_chunk` | те же | размер | потолок одного куска sendfile; по умолчанию 2 МиБ; `off` и `0` не принимаются |
+| `small_file_cache_valid` | `http`, `server`, `location` | время или `off` | окно сверки кэша мелкого файла; по умолчанию `500ms` |
 
-`sendfile on` отдаёт обычный файл по HTTP/1 без TLS через sendfile или TransmitFile кусками не больше `sendfile_max_chunk`. HTTPS, HTTP/2 и HTTP/3 читают файл как раньше. gzip, SSI, charset, `slice` и `limit_rate` тоже оставляют чтение файла. `aio` и `directio` есть в nginx, у нас пока нет.
+`sendfile on` отдаёт обычный файл длиннее 64 КиБ по HTTP/1 без TLS через sendfile или TransmitFile кусками не больше `sendfile_max_chunk`. Файл не длиннее 64 КиБ по-прежнему читается в буфер. HTTPS, HTTP/2 и HTTP/3 читают файл как раньше. gzip, SSI, charset, `slice` и `limit_rate` тоже оставляют чтение файла. `aio` и `directio` есть в nginx, у нас пока нет.
+
+`small_file_cache_valid` — директива nginr. Пока окно не истекло, попадание в кэш отдаёт сохранённые тело и заголовки без повторного `stat`. На это время внешняя замена, удаление и смена symlink могут остаться незамеченными. PUT, DELETE, COPY и MOVE сбрасывают запись сразу. `off` сверяет inode, mtime и режим `disable_symlinks` на каждый запрос. Для неизменяемой статики окно можно увеличить.

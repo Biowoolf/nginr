@@ -13049,6 +13049,46 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(chunk.contains("sendfile_max_chunk"), "{chunk}");
+        let default_valid =
+            text_config("events {} http { server { listen 127.0.0.1:9; root /tmp; } }").unwrap();
+        assert_eq!(
+            default_valid.sites[0].reply.core.small_file_cache_valid,
+            Some(std::time::Duration::from_millis(500))
+        );
+        let valid_off = text_config(
+            "events {} http { small_file_cache_valid off; server { listen 127.0.0.1:9; root /tmp; } }",
+        )
+        .unwrap();
+        assert_eq!(valid_off.sites[0].reply.core.small_file_cache_valid, None);
+        let valid_1s = text_config(
+            "events {} http { small_file_cache_valid 1s; server { listen 127.0.0.1:9; root /tmp; } }",
+        )
+        .unwrap();
+        assert_eq!(
+            valid_1s.sites[0].reply.core.small_file_cache_valid,
+            Some(std::time::Duration::from_secs(1))
+        );
+        let valid_custom = text_config(
+            "events {} http { small_file_cache_valid 2s; server { listen 127.0.0.1:9; root /tmp; location / { small_file_cache_valid 1s; } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            valid_custom.sites[0].reply.core.small_file_cache_valid,
+            Some(std::time::Duration::from_secs(2))
+        );
+        assert_eq!(
+            valid_custom.sites[0].locations[0]
+                .reply
+                .core
+                .small_file_cache_valid,
+            Some(std::time::Duration::from_secs(1))
+        );
+        let valid_bad = text_config(
+            "events {} http { small_file_cache_valid maybe; server { listen 127.0.0.1:9; } }",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(valid_bad.contains("small_file_cache_valid"), "{valid_bad}");
         let p3p = text_config(
             "events {} http { userid_p3p \"bad\r\nvalue\"; server { listen 127.0.0.1:9; } }",
         )

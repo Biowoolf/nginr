@@ -10,18 +10,19 @@
 2. [Справочник директив](directives/README.md) — синтаксис и параметры всех принимаемых директив
 3. [Техническое описание](architecture.md) — схемы запуска, запроса и разбора конфигурации
 4. [Модули](components/_index.md) — поведение каждого модуля
-5. [Сравнение с nginx](nginx-compat.md) — какие функции реализованы полностью, частично или не реализованы
-6. [План оставшихся компонентов](remaining-components-plan.md) — закрытые волны и то, что в очередь не входит
-7. [Сборка пакетов](../packaging/README.md) — deb, rpm, архивы и подпись
-8. [OCI-образ](../packaging/oci/README.md) — сборка и запуск контейнера
-9. [Архивы tar.gz и zip](../packaging/tar/README.md)
-10. [Локальные apt и rpm репозитории](../packaging/repo/README.md)
-11. [Политика выпуска](release-policy.md) — SemVer и теги
-12. [Сборка и публикация на GitHub](github-release.md)
-13. [Тесты](testing.md) — слои проверок, покрытие и внешний стенд
-14. [Участие в разработке](../CONTRIBUTING.md)
-15. [Политика безопасности](../SECURITY.md)
-16. [История изменений](../CHANGELOG.md)
+5. [Производительность](performance.md) — какие директивы влияют на скорость и какие значения ставить
+6. [Сравнение с nginx](nginx-compat.md) — какие функции реализованы полностью, частично или не реализованы
+7. [План оставшихся компонентов](remaining-components-plan.md) — закрытые волны и то, что в очередь не входит
+8. [Сборка пакетов](../packaging/README.md) — deb, rpm, архивы и подпись
+9. [OCI-образ](../packaging/oci/README.md) — сборка и запуск контейнера
+10. [Архивы tar.gz и zip](../packaging/tar/README.md)
+11. [Локальные apt и rpm репозитории](../packaging/repo/README.md)
+12. [Политика выпуска](release-policy.md) — SemVer и теги
+13. [Сборка и публикация на GitHub](github-release.md)
+14. [Тесты](testing.md) — слои проверок, покрытие и внешний стенд
+15. [Участие в разработке](../CONTRIBUTING.md)
+16. [Политика безопасности](../SECURITY.md)
+17. [История изменений](../CHANGELOG.md)
 
 ## Компоненты
 
@@ -63,6 +64,8 @@ cargo build --locked --release
 - Описание продукта, сборка и запуск: [README.md](../README.md)
 - Руководство: [user.md](user.md)
 - Справочник директив: [directives/README.md](directives/README.md)
+- Производительность: [performance.md](performance.md)
+- Сравнение со стендом: [README.md](../README.md#производительность)
 - История изменений: [CHANGELOG.md](../CHANGELOG.md)
 - Как участвовать: [CONTRIBUTING.md](../CONTRIBUTING.md)
 - Как сообщить об уязвимости: [SECURITY.md](../SECURITY.md)

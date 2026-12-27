@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::stream::Stream;
@@ -10,7 +11,7 @@ use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper::{header, HeaderMap, Response, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::io::ReaderStream;
 
 use crate::config::{
@@ -37,10 +38,68 @@ static ROOT_DIRS: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<PathBuf, std::sync::Arc<std::fs::File>>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
+/// Кэш мелких файлов: дескриптор, метаданные и уже прочитанное тело.
+/// `small_file_cache_valid off` сверяет inode, mtime и `disable_symlinks`
+/// на каждом попадании. Иначе сверка не чаще заданного окна, по умолчанию 500 мс.
+static SMALL_CACHE: std::sync::LazyLock<std::sync::RwLock<SmallCache>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(SmallCache::new()));
+
+const SMALL_CACHE_CAP: usize = 1024;
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct SmallKey {
+    base: PathBuf,
+    path: PathBuf,
+    mode: u8,
+    from: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct SmallStamp {
+    len: u64,
+    modified: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone)]
+struct ReadyHeaders {
+    content_type: header::HeaderValue,
+    content_length: header::HeaderValue,
+    last_modified: header::HeaderValue,
+    etag: Option<header::HeaderValue>,
+    etag_on: bool,
+}
+
+#[derive(Clone)]
+struct SmallHit {
+    file: Arc<std::fs::File>,
+    meta: std::fs::Metadata,
+    body: Bytes,
+    stamp: SmallStamp,
+    headers: ReadyHeaders,
+    checked_at: Instant,
+}
+
+struct SmallCache {
+    map: std::collections::HashMap<SmallKey, SmallHit>,
+}
+
+impl SmallCache {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct OpenHints {
     preread_candidate: bool,
-    sendfile_armed: bool,
 }
 
 fn open_hints(reply: &Reply, headers: &HeaderMap, head: bool) -> OpenHints {
@@ -48,12 +107,13 @@ fn open_hints(reply: &Reply, headers: &HeaderMap, head: bool) -> OpenHints {
         preread_candidate: !head
             && headers.get(header::RANGE).is_none()
             && !gzip_static_may_serve(reply, headers),
-        sendfile_armed: super::sendfile::eligible(reply, head, 1),
     }
 }
 
 fn should_preread_hints(hints: OpenHints, len: u64) -> bool {
-    hints.preread_candidate && len > 0 && len <= SMALL_FILE && !hints.sendfile_armed
+    // Мелкий файл отдаём из уже прочитанного буфера и при `sendfile on`:
+    // ядерный путь для 1 КиБ дороже одного чтения и ломает keep-alive RPS.
+    hints.preread_candidate && len > 0 && len <= SMALL_FILE
 }
 
 pub(super) fn mapped_path(
@@ -254,7 +314,7 @@ pub(super) async fn open_mapped_inner(
         Err(status) => return error_response(files, status, head, reply, headers).await,
     };
     let mapped = match map_static(
-        &reply.core,
+        reply,
         Arc::clone(&base),
         Arc::clone(&candidate),
         !relative.ends_with('/'),
@@ -313,7 +373,7 @@ pub(super) async fn open_mapped_inner(
                 )
                 .await;
             }
-            file_response_opened(&base, opened, head, StatusCode::OK, reply, headers).await
+            file_response_opened(&base, *opened, head, StatusCode::OK, reply, headers).await
         }
     }
 }
@@ -1311,15 +1371,16 @@ pub(super) fn empty_gif_response(
 
 struct OpenedReady {
     path: PathBuf,
-    file: std::fs::File,
+    file: Option<std::fs::File>,
     meta: std::fs::Metadata,
     body: Option<Bytes>,
+    ready_headers: Option<ReadyHeaders>,
 }
 
 enum MappedStatic {
     Missing,
     Dir,
-    File(OpenedReady),
+    File(Box<OpenedReady>),
 }
 
 fn trace_child(parent: Option<&trace::TraceContext>, name: &'static str) -> trace::Span {
@@ -1338,7 +1399,10 @@ where
         .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         .unwrap_or(false)
     {
-        return tokio::task::block_in_place(work);
+        // Короткий локальный syscall на worker дешевле, чем `block_in_place`:
+        // тот на каждый вызов отдаёт ядро через `spawn_blocking` и под нагрузкой
+        // раздувает пул до сотен потоков.
+        return work();
     }
     match tokio::task::spawn_blocking(work).await {
         Ok(result) => result,
@@ -1355,6 +1419,217 @@ fn gzip_static_may_serve(reply: &Reply, headers: &HeaderMap) -> bool {
         GzipStatic::On => reply::accepts_gzip(headers),
         GzipStatic::Always => true,
     }
+}
+
+fn small_mode(mode: DisableSymlinks) -> u8 {
+    match mode {
+        DisableSymlinks::Off => 0,
+        DisableSymlinks::On => 1,
+        DisableSymlinks::IfNotOwner => 2,
+    }
+}
+
+fn small_key(core: &HttpCore, base: &Path, path: &Path) -> SmallKey {
+    SmallKey {
+        base: base.to_path_buf(),
+        path: path.to_path_buf(),
+        mode: small_mode(core.disable_symlinks),
+        from: core.disable_symlinks_from.clone(),
+    }
+}
+
+fn small_stamp(meta: &std::fs::Metadata) -> SmallStamp {
+    SmallStamp {
+        len: meta.len(),
+        modified: file_mtime(meta),
+        #[cfg(unix)]
+        mtime_nsec: {
+            use std::os::unix::fs::MetadataExt;
+            meta.mtime_nsec()
+        },
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        },
+    }
+}
+
+fn stamp_matches(left: &SmallStamp, right: &SmallStamp) -> bool {
+    let same = left.len == right.len && left.modified == right.modified;
+    #[cfg(unix)]
+    {
+        same && left.mtime_nsec == right.mtime_nsec
+            && left.dev == right.dev
+            && left.ino == right.ino
+    }
+    #[cfg(not(unix))]
+    {
+        same
+    }
+}
+
+fn small_cache_hit(
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+    hints: OpenHints,
+    special: bool,
+) -> Option<OpenedReady> {
+    if special || !hints.preread_candidate {
+        return None;
+    }
+    let key = small_key(core, base, path);
+    let cached = {
+        let guard = SMALL_CACHE.read().unwrap_or_else(|err| err.into_inner());
+        guard.map.get(&key)?.clone()
+    };
+    if small_cache_within_valid(core, &cached) {
+        return Some(OpenedReady {
+            path: path.to_path_buf(),
+            file: None,
+            meta: cached.meta,
+            body: Some(cached.body),
+            ready_headers: Some(cached.headers),
+        });
+    }
+    if !small_cache_fresh(core, base, path, &cached) {
+        let mut guard = SMALL_CACHE.write().unwrap_or_else(|err| err.into_inner());
+        guard.map.remove(&key);
+        return None;
+    }
+    {
+        let mut guard = SMALL_CACHE.write().unwrap_or_else(|err| err.into_inner());
+        if let Some(entry) = guard.map.get_mut(&key) {
+            entry.checked_at = Instant::now();
+        }
+    }
+    Some(OpenedReady {
+        path: path.to_path_buf(),
+        file: None,
+        meta: cached.meta,
+        body: Some(cached.body),
+        ready_headers: Some(cached.headers),
+    })
+}
+
+pub(crate) fn forget_small_path(path: &Path) {
+    let mut guard = SMALL_CACHE.write().unwrap_or_else(|err| err.into_inner());
+    guard.map.retain(|key, _| key.path != path);
+}
+
+fn small_cache_within_valid(core: &HttpCore, cached: &SmallHit) -> bool {
+    core.small_file_cache_valid
+        .is_some_and(|valid| cached.checked_at.elapsed() < valid)
+}
+
+fn small_cache_fresh(core: &HttpCore, base: &Path, path: &Path, cached: &SmallHit) -> bool {
+    if core.disable_symlinks != DisableSymlinks::Off {
+        match resolve_under_checked_sync(core, base, path) {
+            Ok(Some((_, kind))) if kind.is_file() => {}
+            _ => return false,
+        }
+        let checked = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => return false,
+        };
+        if checked.file_type().is_symlink() || !checked.is_file() {
+            return false;
+        }
+        if !stamp_matches(&cached.stamp, &small_stamp(&checked)) {
+            return false;
+        }
+        return same_opened_sync(cached.file.as_ref(), &cached.meta, path, &checked);
+    }
+    let current = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return false,
+    };
+    if !current.is_file() {
+        return false;
+    }
+    if !stamp_matches(&cached.stamp, &small_stamp(&current)) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        same_opened_sync(cached.file.as_ref(), &cached.meta, path, &current)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn opened_file_mut(opened: &mut OpenedReady) -> Result<&mut std::fs::File, StatusCode> {
+    opened
+        .file
+        .as_mut()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn build_ready_headers(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    types: &crate::config::ContentTypes,
+    etag_on: bool,
+) -> ReadyHeaders {
+    let content_type = header::HeaderValue::from_str(content_type(path, types))
+        .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream"));
+    let content_length = header::HeaderValue::from_str(&meta.len().to_string())
+        .unwrap_or_else(|_| header::HeaderValue::from_static("0"));
+    let modified = file_mtime(meta);
+    let last_modified = header::HeaderValue::from_str(&reply::http_date(modified))
+        .unwrap_or_else(|_| header::HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"));
+    let etag = if etag_on {
+        header::HeaderValue::from_str(&static_etag(modified, meta.len())).ok()
+    } else {
+        None
+    };
+    ReadyHeaders {
+        content_type,
+        content_length,
+        last_modified,
+        etag,
+        etag_on,
+    }
+}
+
+fn small_cache_store(
+    core: &HttpCore,
+    base: &Path,
+    path: &Path,
+    opened: &OpenedReady,
+    types: &crate::config::ContentTypes,
+) {
+    let Some(body) = opened.body.as_ref() else {
+        return;
+    };
+    let Some(file) = opened.file.as_ref() else {
+        return;
+    };
+    let Ok(file) = file.try_clone() else {
+        return;
+    };
+    let key = small_key(core, base, path);
+    let hit = SmallHit {
+        file: Arc::new(file),
+        meta: opened.meta.clone(),
+        body: body.clone(),
+        stamp: small_stamp(&opened.meta),
+        headers: build_ready_headers(path, &opened.meta, types, core.etag),
+        checked_at: Instant::now(),
+    };
+    let mut guard = SMALL_CACHE.write().unwrap_or_else(|err| err.into_inner());
+    if guard.map.len() >= SMALL_CACHE_CAP && !guard.map.contains_key(&key) {
+        guard.map.clear();
+    }
+    guard.map.insert(key, hit);
 }
 
 fn read_small(file: &mut std::fs::File, len: u64) -> Result<Bytes, StatusCode> {
@@ -1381,43 +1656,75 @@ pub(super) async fn open_under(
 ) -> Result<tokio::fs::File, StatusCode> {
     let opened = open_ready(
         core,
+        &crate::config::ContentTypes::default(),
         base,
         path,
         OpenHints {
             preread_candidate: false,
-            sendfile_armed: false,
         },
     )
     .await?;
-    Ok(tokio::fs::File::from_std(opened.file))
+    let Some(file) = opened.file else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    Ok(tokio::fs::File::from_std(file))
 }
 
 async fn open_ready(
     core: &HttpCore,
+    types: &crate::config::ContentTypes,
     base: &Path,
     path: &Path,
     hints: OpenHints,
 ) -> Result<OpenedReady, StatusCode> {
     let parent = trace::current();
     let core = core.clone();
+    let types = types.clone();
     let base = Arc::new(base.to_path_buf());
     let path = path.to_path_buf();
     blocking_fs(move || {
+        if let Some(mut hit) = small_cache_hit(&core, &base, &path, hints, false) {
+            refresh_ready_headers(&mut hit, &types, core.etag);
+            return Ok(hit);
+        }
         let mut opened = open_verify_sync(parent.as_ref(), &core, &base, &path)?;
         if !opened.meta.is_file() {
             return Err(StatusCode::NOT_FOUND);
         }
         if should_preread_hints(hints, opened.meta.len()) {
-            opened.body = Some(read_small(&mut opened.file, opened.meta.len())?);
+            let len = opened.meta.len();
+            opened.body = Some(read_small(opened_file_mut(&mut opened)?, len)?);
+            opened.ready_headers =
+                Some(build_ready_headers(&path, &opened.meta, &types, core.etag));
+            small_cache_store(&core, &base, &path, &opened, &types);
         }
         Ok(opened)
     })
     .await
 }
 
+fn refresh_ready_headers(
+    opened: &mut OpenedReady,
+    types: &crate::config::ContentTypes,
+    etag_on: bool,
+) {
+    let stale = opened.ready_headers.as_ref().is_none_or(|headers| {
+        headers.etag_on != etag_on
+            || headers.content_type.as_bytes() != content_type(&opened.path, types).as_bytes()
+    });
+    if stale {
+        opened.ready_headers = Some(build_ready_headers(
+            &opened.path,
+            &opened.meta,
+            types,
+            etag_on,
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn map_static(
-    core: &HttpCore,
+    reply: &Reply,
     base: Arc<PathBuf>,
     candidate: Arc<PathBuf>,
     allow_open: bool,
@@ -1426,17 +1733,25 @@ async fn map_static(
     query: Option<&str>,
 ) -> Result<MappedStatic, StatusCode> {
     let parent = trace::current();
-    let core = core.clone();
+    let core = reply.core.clone();
+    let types = reply.types.clone();
     let special = spec.flv
         || spec.mp4
         || spec.image != extra::ImageFilter::Off
         || !spec.xslt.is_empty()
         || query.and_then(extra::query_start).is_some();
     blocking_fs(move || {
+        if allow_open {
+            if let Some(mut hit) = small_cache_hit(&core, &base, &candidate, hints, special) {
+                refresh_ready_headers(&mut hit, &types, core.etag);
+                return Ok(MappedStatic::File(Box::new(hit)));
+            }
+        }
         if core.disable_symlinks == DisableSymlinks::Off {
             return map_static_open_sync(
                 parent.as_ref(),
                 &core,
+                &types,
                 &base,
                 &candidate,
                 allow_open,
@@ -1459,9 +1774,17 @@ async fn map_static(
         }
         let mut opened = open_verify_sync(parent.as_ref(), &core, &base, &path)?;
         if !special && should_preread_hints(hints, opened.meta.len()) {
-            opened.body = Some(read_small(&mut opened.file, opened.meta.len())?);
+            let len = opened.meta.len();
+            opened.body = Some(read_small(opened_file_mut(&mut opened)?, len)?);
+            opened.ready_headers = Some(build_ready_headers(
+                &candidate,
+                &opened.meta,
+                &types,
+                core.etag,
+            ));
+            small_cache_store(&core, &base, &candidate, &opened, &types);
         }
-        Ok(MappedStatic::File(opened))
+        Ok(MappedStatic::File(Box::new(opened)))
     })
     .await
 }
@@ -1470,6 +1793,7 @@ async fn map_static(
 fn map_static_open_sync(
     parent: Option<&trace::TraceContext>,
     core: &HttpCore,
+    types: &crate::config::ContentTypes,
     base: &Path,
     candidate: &Path,
     allow_open: bool,
@@ -1502,9 +1826,17 @@ fn map_static_open_sync(
         return Ok(MappedStatic::Missing);
     }
     if !special && should_preread_hints(hints, opened.meta.len()) {
-        opened.body = Some(read_small(&mut opened.file, opened.meta.len())?);
+        let len = opened.meta.len();
+        opened.body = Some(read_small(opened_file_mut(&mut opened)?, len)?);
+        opened.ready_headers = Some(build_ready_headers(
+            candidate,
+            &opened.meta,
+            types,
+            core.etag,
+        ));
+        small_cache_store(core, base, candidate, &opened, types);
     }
-    Ok(MappedStatic::File(opened))
+    Ok(MappedStatic::File(Box::new(opened)))
 }
 
 fn open_file_sync(base: &Path, path: &Path) -> io::Result<std::fs::File> {
@@ -1580,9 +1912,10 @@ fn open_follow_sync(
     let meta = checked?;
     Ok(OpenedReady {
         path: path.to_path_buf(),
-        file,
+        file: Some(file),
         meta,
         body: None,
+        ready_headers: None,
     })
 }
 
@@ -1678,6 +2011,7 @@ pub(super) async fn file_response(
 ) -> Response<RespBody> {
     let opened = match open_ready(
         &reply.core,
+        &reply.types,
         base,
         &path,
         open_hints(reply, request_headers, head),
@@ -1703,6 +2037,7 @@ async fn file_response_opened(
         file,
         meta,
         body,
+        ready_headers,
     } = opened;
     let len = meta.len();
     let modified = file_mtime(&meta);
@@ -1719,17 +2054,24 @@ async fn file_response_opened(
                 let response = not_modified_response(reply, modified, len);
                 return attach_static_stream(stream, response, None, false);
             }
-            let content_type = content_type(&path, &reply.types);
             let payload = if head {
                 empty_body()
             } else {
                 empty_full(bytes)
             };
-            let mut response = file_headers(payload, status, content_type, len, None);
-            set_static_validators(response.headers_mut(), reply, status, modified, len);
+            let response = if let Some(ready) = ready_headers {
+                response_from_ready(payload, status, ready)
+            } else {
+                let content_type = content_type(&path, &reply.types);
+                let mut response = file_headers(payload, status, content_type, len, None);
+                set_static_validators(response.headers_mut(), reply, status, modified, len);
+                response
+            };
             return attach_static_stream(stream, response, None, false);
         }
-        let file = tokio::fs::File::from_std(file);
+        let Some(file) = file else {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+        };
         return file_response_opened_rest(
             base,
             path,
@@ -1746,7 +2088,9 @@ async fn file_response_opened(
         )
         .await;
     }
-    let file = tokio::fs::File::from_std(file);
+    let Some(file) = file else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     file_response_opened_rest(
         base,
         path,
@@ -1764,11 +2108,33 @@ async fn file_response_opened(
     .await
 }
 
+fn response_from_ready(
+    body: RespBody,
+    status: StatusCode,
+    ready: ReadyHeaders,
+) -> Response<RespBody> {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, ready.content_type);
+    headers.insert(header::CONTENT_LENGTH, ready.content_length);
+    if matches!(
+        status,
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        headers.insert(header::LAST_MODIFIED, ready.last_modified);
+    }
+    if let Some(etag) = ready.etag {
+        headers.insert(header::ETAG, etag);
+    }
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn file_response_opened_rest(
     base: &Path,
     path: PathBuf,
-    file: tokio::fs::File,
+    file: std::fs::File,
     body: Option<Bytes>,
     head: bool,
     status: StatusCode,
@@ -1856,7 +2222,8 @@ pub(super) async fn static_gzip(
         .ok()
         .flatten()?;
     let file = open_under(&reply.core, base, &real).await.ok()?;
-    let meta = file.metadata().await.ok()?;
+    let file = file.into_std().await;
+    let meta = file.metadata().ok()?;
     let len = meta.len();
     let modified = file_mtime(&meta);
     // gzip_static отдаёт `.gz`, поэтому Last-Modified/ETag — от него (nginx).
@@ -1880,7 +2247,7 @@ pub(super) async fn static_gzip(
 }
 
 pub(super) async fn stream_file(
-    file: tokio::fs::File,
+    file: std::fs::File,
     base: &Path,
     path: &Path,
     head: bool,
@@ -1908,7 +2275,7 @@ pub(super) async fn stream_file(
 }
 
 pub(super) async fn ready_body(
-    mut file: tokio::fs::File,
+    mut file: std::fs::File,
     len: u64,
     head: bool,
 ) -> Result<RespBody, ()> {
@@ -1916,11 +2283,11 @@ pub(super) async fn ready_body(
         return Ok(empty_body());
     }
     if len > SMALL_FILE {
-        return Ok(StreamBody::new(read_body(file).map_ok(Frame::data)).boxed());
+        return Ok(StreamBody::new(read_std_body(file).map_ok(Frame::data)).boxed());
     }
     let size = usize::try_from(len).map_err(|_| ())?;
     let mut buf = vec![0u8; size];
-    file.read_exact(&mut buf).await.map_err(|_| ())?;
+    file.read_exact(&mut buf).map_err(|_| ())?;
     Ok(empty_full(Bytes::from(buf)))
 }
 
@@ -1942,7 +2309,7 @@ pub(super) async fn cached_root(path: &Path) -> Result<std::sync::Arc<PathBuf>, 
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn ranged_file(
-    mut file: tokio::fs::File,
+    mut file: std::fs::File,
     base: &Path,
     path: &Path,
     head: bool,
@@ -1952,7 +2319,7 @@ pub(super) async fn ranged_file(
     reply: &Reply,
 ) -> Response<RespBody> {
     let count = end - start + 1;
-    if let Err(err) = file.seek(std::io::SeekFrom::Start(start)).await {
+    if let Err(err) = file.seek(SeekFrom::Start(start)) {
         tracing::error!(%err, "файл не открыт");
         return text_response(StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -1983,8 +2350,7 @@ pub(super) async fn ranged_file(
             Err(()) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
         }
     } else {
-        let limited = file.take(count);
-        StreamBody::new(read_body(limited).map_ok(Frame::data)).boxed()
+        StreamBody::new(read_std_body_limited(file, count).map_ok(Frame::data)).boxed()
     };
     let content_range = format!("bytes {start}-{end}/{total}");
     file_headers(
@@ -2079,6 +2445,87 @@ pub(super) fn read_body<R: AsyncRead + Unpin>(reader: R) -> FileChunks<R> {
     match H2_CHUNK.try_with(|chunk| *chunk) {
         Ok(chunk) if chunk > 0 => FileChunks::new(reader, chunk.max(STREAM_FILE_CHUNK), chunk),
         _ => FileChunks::new(reader, STREAM_FILE_CHUNK, STREAM_FILE_CHUNK),
+    }
+}
+
+fn stream_sizes() -> (usize, usize) {
+    match H2_CHUNK.try_with(|chunk| *chunk) {
+        Ok(chunk) if chunk > 0 => (chunk.max(STREAM_FILE_CHUNK), chunk),
+        _ => (STREAM_FILE_CHUNK, STREAM_FILE_CHUNK),
+    }
+}
+
+fn read_std_body(file: std::fs::File) -> StdFileChunks {
+    let (read_size, chunk) = stream_sizes();
+    StdFileChunks::new(file, read_size, chunk, None)
+}
+
+fn read_std_body_limited(file: std::fs::File, limit: u64) -> StdFileChunks {
+    let (read_size, chunk) = stream_sizes();
+    StdFileChunks::new(file, read_size, chunk, Some(limit))
+}
+
+/// Поток обычного файла без `tokio::fs`: чтение идёт синхронно порциями
+/// `read_size`, наружу уходят куски не больше `chunk`.
+struct StdFileChunks {
+    file: std::fs::File,
+    pending: Bytes,
+    read_size: usize,
+    chunk: usize,
+    left: Option<u64>,
+    done: bool,
+}
+
+impl StdFileChunks {
+    fn new(file: std::fs::File, read_size: usize, chunk: usize, left: Option<u64>) -> Self {
+        Self {
+            file,
+            pending: Bytes::new(),
+            read_size,
+            chunk,
+            left,
+            done: false,
+        }
+    }
+}
+
+impl Stream for StdFileChunks {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if !this.pending.is_empty() {
+                let n = this.chunk.min(this.pending.len());
+                return Poll::Ready(Some(Ok(this.pending.split_to(n))));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+            let mut want = this.read_size;
+            if let Some(left) = this.left {
+                if left == 0 {
+                    this.done = true;
+                    continue;
+                }
+                want = want.min(usize::try_from(left).unwrap_or(usize::MAX));
+            }
+            let mut buf = vec![0u8; want];
+            match this.file.read(&mut buf) {
+                Ok(0) => {
+                    this.done = true;
+                }
+                Ok(n) => {
+                    if let Some(left) = this.left.as_mut() {
+                        *left = left.saturating_sub(n as u64);
+                    }
+                    buf.truncate(n);
+                    this.pending = Bytes::from(buf);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => return Poll::Ready(Some(Err(err))),
+            }
+        }
     }
 }
 

@@ -320,6 +320,7 @@ mail {
 | `server_name` | `server` | имя хоста |
 | `root`, `alias` | `http`, `server`, `location` | каталог файлов; `..` отвергается. При `disable_symlinks off` symlink следуется, как в nginx |
 | `sendfile` | `http`, `server`, `location` | `on` отдаёт обычный файл по HTTP/1 без TLS кусками не больше `sendfile_max_chunk`. Подробнее: [core.md](directives/core.md) |
+| `small_file_cache_valid` | `http`, `server`, `location` | окно сверки кэша мелкого файла; по умолчанию `500ms`, `off` сверяет каждый запрос. Подробнее: [core.md](directives/core.md) |
 | `index` | `http`, `server`, `location` | индексный файл |
 | `try_files` | `server`, `location` | поиск файла и запасной код или URI |
 | `location` | `server` | точное совпадение, префикс или регулярное выражение |
@@ -333,6 +334,8 @@ mail {
 | `resolver` | `http`, `server`, `location`, `upstream` | DNS для имён апстрима. Подробнее: [proxy.md](directives/proxy.md) |
 
 `types` и `default_type` задают MIME. `include mime.types;` допускается в `http`.
+
+Какие директивы меняют скорость и какие значения ставить на горячем пути — в [performance.md](performance.md).
 
 ## Журналы
 

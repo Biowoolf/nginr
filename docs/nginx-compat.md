@@ -26,6 +26,7 @@
 | Функция | Статус | Что есть в `nginr` |
 |---|---|---|
 | `listen`, `server_name`, `location`, `root`, `alias`, `index`, `try_files` | частично | Виртуальные хосты, поиск файла, запасной код или URI. У HTTP `listen` принимаются `backlog`, `ipv6only`, `reuseport`, `rcvbuf`, `sndbuf` и `so_keepalive`. |
+| `small_file_cache_valid` | только nginr | Окно сверки кэша мелкого файла. По умолчанию `500ms`; `off` сверяет каждый запрос. В nginx такой директивы нет. |
 | Лимиты тела, заголовка, скорости и таймауты клиента | полностью | Превышение тела — 413. |
 | `error_page`, `return`, `rewrite`, `if` | частично | В теле `if` допустимы `set`, `rewrite`, `return` и `break`. |
 | HTTP/2 | частично | Включается `http2 on`. `http2_push` принимается только как `off`. |

@@ -267,7 +267,6 @@ impl std::fmt::Debug for Pooled {
 
 #[derive(Debug)]
 pub(super) struct Idle {
-    pub(super) key: PoolKey,
     pub(super) conn: Pooled,
     /// Момент возврата в idle-пул (граница `keepalive_timeout`).
     pub(super) since: Instant,
@@ -276,7 +275,7 @@ pub(super) struct Idle {
 /// Полный ключ переиспользуемого HTTP/1.1-соединения. TLS-профили с разным
 /// доверием, именем, SNI, версиями или клиентским сертификатом не смешиваются;
 /// plain HTTP и TLS на одном адресе — тоже.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct PoolKey {
     pub(super) addr: SocketAddr,
     pub(super) secure: bool,
@@ -297,14 +296,22 @@ impl Group {
         self.keepalive > 0
     }
 
-    fn purge_http_expired(&self, pool: &mut VecDeque<Idle>, now: Instant) {
-        pool.retain(|idle| {
-            let idle_alive = self.keepalive_timeout.is_zero()
-                || now.saturating_duration_since(idle.since) < self.keepalive_timeout;
-            let life_alive = now.saturating_duration_since(idle.conn.created) < self.keepalive_time;
-            let requests_left = idle.conn.requests < self.keepalive_requests;
-            idle_alive && life_alive && requests_left
+    fn purge_http_expired(&self, pool: &mut HashMap<PoolKey, VecDeque<Idle>>, now: Instant) {
+        pool.retain(|_, idle| {
+            idle.retain(|conn| {
+                let idle_alive = self.keepalive_timeout.is_zero()
+                    || now.saturating_duration_since(conn.since) < self.keepalive_timeout;
+                let life_alive =
+                    now.saturating_duration_since(conn.conn.created) < self.keepalive_time;
+                let requests_left = conn.conn.requests < self.keepalive_requests;
+                idle_alive && life_alive && requests_left
+            });
+            !idle.is_empty()
         });
+    }
+
+    fn idle_len(pool: &HashMap<PoolKey, VecDeque<Idle>>) -> usize {
+        pool.values().map(VecDeque::len).sum()
     }
 
     pub(super) fn acquire(&self, key: &PoolKey) -> Option<Pooled> {
@@ -313,14 +320,16 @@ impl Group {
         }
         let mut pool = lock(&self.pool);
         self.purge_http_expired(&mut pool, Instant::now());
-        while let Some(pos) = pool.iter().position(|idle| idle.key == *key) {
-            let Some(idle) = pool.remove(pos) else {
-                continue;
-            };
-            if !idle.conn.sender.is_closed() && idle.conn.sender.is_ready() {
-                return Some(idle.conn);
+        let idle = pool.get_mut(key)?;
+        while let Some(conn) = idle.pop_front() {
+            if !conn.conn.sender.is_closed() && conn.conn.sender.is_ready() {
+                if idle.is_empty() {
+                    pool.remove(key);
+                }
+                return Some(conn.conn);
             }
         }
+        pool.remove(key);
         None
     }
 
@@ -336,14 +345,12 @@ impl Group {
         }
         let mut pool = lock(&self.pool);
         self.purge_http_expired(&mut pool, now);
-        if pool.len() >= self.keepalive as usize {
+        if Self::idle_len(&pool) >= self.keepalive as usize {
             return false;
         }
-        pool.push_back(Idle {
-            key,
-            conn,
-            since: now,
-        });
+        pool.entry(key)
+            .or_default()
+            .push_back(Idle { conn, since: now });
         true
     }
 }
