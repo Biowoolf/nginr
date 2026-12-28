@@ -318,6 +318,71 @@ class PagesStandTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_fetch_live_packages_downloads_unlinked_repositories(self) -> None:
+        packages = (
+            "Package: nginr\n"
+            "Filename: nginr_0.2.2-1_amd64.deb\n"
+        )
+        release = (
+            "Suite: stable\n"
+            "SHA256:\n"
+            " 00 1 Packages\n"
+        )
+        primary = (
+            '<?xml version="1.0"?>\n'
+            '<metadata><package><location href="nginr-0.2.2-1.x86_64.rpm"/></package></metadata>\n'
+        )
+        repomd = (
+            '<?xml version="1.0"?>\n'
+            '<repomd><data type="primary"><location href="repodata/primary.xml"/></data></repomd>\n'
+        )
+        files = {
+            "/apt/stable/Release": release.encode(),
+            "/apt/stable/Packages": packages.encode(),
+            "/apt/stable/nginr_0.2.2-1_amd64.deb": b"deb",
+            "/rpm/stable/repodata/repomd.xml": repomd.encode(),
+            "/rpm/stable/repodata/primary.xml": primary.encode(),
+            "/rpm/stable/nginr-0.2.2-1.x86_64.rpm": b"rpm",
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                payload = files.get(self.path)
+                if payload is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp)
+                base = f"http://127.0.0.1:{server.server_address[1]}/"
+                pages_stand.fetch_live_packages(dest, base)
+                self.assertEqual(
+                    (dest / "apt" / "stable" / "nginr_0.2.2-1_amd64.deb").read_bytes(),
+                    b"deb",
+                )
+                self.assertEqual(
+                    (dest / "rpm" / "stable" / "nginr-0.2.2-1.x86_64.rpm").read_bytes(),
+                    b"rpm",
+                )
+                self.assertFalse((dest / "apt" / "rc").exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_package_path_rejects_parent_segments(self) -> None:
+        with self.assertRaises(pages_stand.PagesError):
+            pages_stand.safe_relative("../secret.deb")
+
 
 class CollectReleaseStandTests(unittest.TestCase):
     def test_extract_named_file_from_artifact_zip(self) -> None:

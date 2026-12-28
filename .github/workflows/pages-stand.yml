@@ -43,7 +43,7 @@ jobs:
           python -m pip install -r .github/requirements-ci.txt
           cargo install cargo-llvm-cov --locked
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends wget
+          sudo apt-get install -y --no-install-recommends wget zstd
       - name: Measure coverage
         run: |
           cargo llvm-cov --locked --workspace --json --output-path llvm-cov.json

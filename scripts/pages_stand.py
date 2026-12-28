@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gzip
 import html
 import json
 import shutil
@@ -15,11 +17,13 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(__file__).resolve().parent
 LIVE = "https://biowoolf.github.io/nginr/"
+PACKAGE_SUITES = ("stable", "rc", "security")
 LIVE_STAND_FILES = (
     "coverage.json",
     "stand.json",
@@ -101,6 +105,159 @@ def fetch_live(dest: Path, base: str = LIVE) -> None:
     if completed.returncode != 0 and not (dest / "index.html").is_file():
         raise PagesError((completed.stderr or completed.stdout or "wget не скачал Pages")[-800:])
     fetch_live_stand_files(dest, base)
+    fetch_live_packages(dest, base)
+
+
+def safe_relative(path: str) -> str:
+    text = path.strip().replace("\\", "/")
+    if not text or text.startswith("/") or ":" in text:
+        raise PagesError(f"недопустимый путь пакета: {path}")
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise PagesError(f"недопустимый путь пакета: {path}")
+    return "/".join(parts)
+
+
+def download_required(base: str, relative: str, dest: Path) -> None:
+    if not download_live_file(base, relative, dest):
+        raise PagesError(f"не удалось скачать {relative}")
+
+
+def download_optional(base: str, relative: str, dest: Path) -> bool:
+    return download_live_file(base, relative, dest)
+
+
+def decompress_zstd(data: bytes) -> bytes:
+    zstd = shutil.which("zstd")
+    if zstd is not None:
+        completed = subprocess.run(
+            [zstd, "-d", "-c", "-q"],
+            input=data,
+            capture_output=True,
+            check=False,
+        )
+        if completed.returncode == 0:
+            return completed.stdout
+        detail = completed.stderr.decode("utf-8", "replace") if completed.stderr else "zstd не разжал метаданные"
+        raise PagesError(detail[-800:])
+    for name in ("libzstd.so.1", "libzstd.so", "zstd", "libzstd.dll"):
+        try:
+            library = ctypes.CDLL(name)
+        except OSError:
+            continue
+        library.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
+        library.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        library.ZSTD_decompress.restype = ctypes.c_size_t
+        library.ZSTD_decompress.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        library.ZSTD_isError.restype = ctypes.c_uint
+        library.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        source = ctypes.create_string_buffer(data, len(data))
+        size = int(library.ZSTD_getFrameContentSize(source, len(data)))
+        if size <= 0 or size > 64 * 1024 * 1024:
+            raise PagesError("размер rpm primary неизвестен")
+        dest = ctypes.create_string_buffer(size)
+        written = int(library.ZSTD_decompress(dest, size, source, len(data)))
+        if library.ZSTD_isError(written):
+            raise PagesError("не удалось разжать rpm primary")
+        return dest.raw[:written]
+    raise PagesError("для чтения rpm primary нужен zstd")
+
+
+def decompress_metadata(data: bytes, name: str) -> bytes:
+    if name.endswith(".gz"):
+        return gzip.decompress(data)
+    if name.endswith(".zst"):
+        return decompress_zstd(data)
+    return data
+
+
+def release_files(text: str) -> list[str]:
+    names: list[str] = []
+    section = False
+    for line in text.splitlines():
+        if line.startswith("MD5Sum:") or line.startswith("SHA1:") or line.startswith("SHA256:"):
+            section = True
+            continue
+        if section:
+            if not line.startswith(" "):
+                section = False
+                continue
+            parts = line.split()
+            if len(parts) >= 3:
+                names.append(safe_relative(parts[-1]))
+    return names
+
+
+def package_filenames(text: str) -> list[str]:
+    names: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("Filename:"):
+            names.append(safe_relative(line.split(":", 1)[1]))
+    return names
+
+
+def rpm_locations(xml_text: str) -> list[str]:
+    root = ET.fromstring(xml_text)
+    names: list[str] = []
+    for node in root.iter():
+        if node.tag.endswith("location"):
+            href = node.attrib.get("href")
+            if href:
+                names.append(safe_relative(href))
+    return names
+
+
+def fetch_apt_suite(dest: Path, base: str, suite: str) -> None:
+    prefix = f"apt/{suite}"
+    if not download_optional(base, f"{prefix}/Release", dest):
+        return
+    for extra in ("Release.gpg", "InRelease"):
+        download_optional(base, f"{prefix}/{extra}", dest)
+    release = (dest / prefix / "Release").read_text(encoding="utf-8")
+    indexes = release_files(release)
+    if "Packages" not in indexes and "Packages.gz" not in indexes:
+        raise PagesError(f"{prefix}/Release не перечисляет Packages")
+    for name in indexes:
+        download_required(base, f"{prefix}/{name}", dest)
+    packages_path = dest / prefix / "Packages"
+    if packages_path.is_file():
+        packages_text = packages_path.read_text(encoding="utf-8")
+    else:
+        packages_text = gzip.decompress((dest / prefix / "Packages.gz").read_bytes()).decode("utf-8")
+    for name in package_filenames(packages_text):
+        download_required(base, f"{prefix}/{name}", dest)
+
+
+def fetch_rpm_suite(dest: Path, base: str, suite: str) -> None:
+    prefix = f"rpm/{suite}"
+    repomd_rel = f"{prefix}/repodata/repomd.xml"
+    if not download_optional(base, repomd_rel, dest):
+        return
+    download_optional(base, f"{prefix}/repodata/repomd.xml.asc", dest)
+    repomd = (dest / prefix / "repodata" / "repomd.xml").read_text(encoding="utf-8")
+    primary_name = None
+    for name in rpm_locations(repomd):
+        download_required(base, f"{prefix}/{name}", dest)
+        if name.endswith("primary.xml") or name.endswith("primary.xml.gz") or name.endswith("primary.xml.zst"):
+            primary_name = name
+    if primary_name is None:
+        raise PagesError(f"{repomd_rel} не указывает primary")
+    primary = decompress_metadata((dest / prefix / primary_name).read_bytes(), primary_name)
+    for name in rpm_locations(primary.decode("utf-8")):
+        download_required(base, f"{prefix}/{name}", dest)
+
+
+def fetch_live_packages(dest: Path, base: str = LIVE) -> None:
+    """Скачать apt/rpm: страница пакетов называет их только текстом, wget их не обходит."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for suite in PACKAGE_SUITES:
+        fetch_apt_suite(dest, base, suite)
+        fetch_rpm_suite(dest, base, suite)
 
 
 def copy_tree(src: Path, dest: Path) -> None:
