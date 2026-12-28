@@ -1662,8 +1662,8 @@ pub(super) fn parse_userid_mode(
         "on" => Ok(UseridMode::On),
         "off" => Ok(UseridMode::Off),
         "log" => Ok(UseridMode::Log),
-        "v1" => Err(placed.invalid("userid: есть в nginx, у нас пока нет")),
-        _ => Err(placed.invalid("userid: on, off или log")),
+        "v1" => Ok(UseridMode::V1),
+        _ => Err(placed.invalid("userid: on, v1, off или log")),
     }
 }
 

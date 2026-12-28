@@ -1,5 +1,9 @@
 //! Кука `userid` (`userid`, `userid_name`, `userid_path`, ...).
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use ring::rand::{SecureRandom, SystemRandom};
 
 use super::secure_link::base64url;
@@ -9,6 +13,10 @@ tokio::task_local! {
     static UID_SET: std::sync::Mutex<String>;
     static UID_COOKIE: std::sync::Mutex<Option<String>>;
 }
+
+/// Sequencer куки версии 1, как в nginx: старт 1, шаг `0x100`.
+static SEQUENCER_V1: AtomicU32 = AtomicU32::new(1);
+static START_VALUE: OnceLock<u32> = OnceLock::new();
 
 /// Выполнить обработчик с пустым `$uid_set`.
 pub async fn scope_uid<F, T>(fut: F) -> T
@@ -48,7 +56,7 @@ pub fn userid_cookie(userid: &Userid, https: bool, cookie_header: Option<&str>) 
     {
         return Some(ready);
     }
-    if userid.mode != UseridMode::On {
+    if !matches!(userid.mode, UseridMode::On | UseridMode::V1) {
         return None;
     }
     let existing = cookie_value(cookie_header, &userid.name);
@@ -57,6 +65,8 @@ pub fn userid_cookie(userid: &Userid, https: bool, cookie_header: Option<&str>) 
             return None;
         }
         remark(current, userid.mark)?
+    } else if userid.mode == UseridMode::V1 {
+        encode_v1(userid, userid.mark)
     } else {
         let mut bytes = [0u8; 16];
         if SystemRandom::new().fill(&mut bytes).is_err() {
@@ -114,6 +124,38 @@ fn encode_uid(bytes: &[u8; 16], mark: Option<char>) -> String {
         value = base64url(bytes);
     }
     value
+}
+
+/// Кука версии 1: четыре native-endian `uint32` — service, время, start value, sequencer.
+fn encode_v1(userid: &Userid, mark: Option<char>) -> String {
+    let service = userid.service.unwrap_or(0) as u32;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as u32)
+        .unwrap_or(0);
+    let seq = SEQUENCER_V1.fetch_add(0x100, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&service.to_ne_bytes());
+    bytes[4..8].copy_from_slice(&now.to_ne_bytes());
+    bytes[8..12].copy_from_slice(&start_value().to_ne_bytes());
+    bytes[12..16].copy_from_slice(&seq.to_ne_bytes());
+    let mut value = crate::access::base64_encode(&bytes);
+    if let Some(mark) = mark {
+        if let Some(pos) = value.find('=') {
+            value.replace_range(pos..pos + 1, &mark.to_string());
+        }
+    }
+    value
+}
+
+fn start_value() -> u32 {
+    *START_VALUE.get_or_init(|| {
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_micros())
+            .unwrap_or(0);
+        ((micros / 20) << 16) | std::process::id()
+    })
 }
 
 fn marked(value: &str, mark: Option<char>) -> bool {

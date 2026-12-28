@@ -33,7 +33,7 @@
 | HTTP/3 | полностью | `listen ... quic`, `ssl` и `http3 on` вместе. |
 | Каталог, случайный файл, `empty_gif`, браузер, Referer | полностью | `autoindex`, `random_index`, `valid_referers`. |
 | WebDAV | полностью | PUT, DELETE, MKCOL, COPY, MOVE, PROPFIND. Depth infinity — 403. |
-| `userid` | частично | `on`, `off`, `log`, `userid_flags`, `userid_mark` и `userid_p3p`. `$uid_got` и `$uid_set` раскрываются. `v1` есть в nginx, у нас пока нет. |
+| `userid` | частично | `on`, `v1`, `off`, `log`, `userid_flags`, `userid_mark` и `userid_p3p`. `$uid_got` и `$uid_set` раскрываются. `$uid_reset` и `userid_flags` `samesite=` есть в nginx, у нас пока нет. |
 | `stub_status` | полностью | Живые Active connections, accepts, handled, requests, Reading, Writing и Waiting. |
 | Переменные из JSON тела запроса | не реализовано | Поле JSON из тела не читается. |
 
