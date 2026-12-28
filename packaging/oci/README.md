@@ -53,7 +53,7 @@ sh scripts/build-oci.sh --tag nginr:dev --arch amd64
 commit="$(git rev-parse HEAD)"
 docker buildx build --load --platform linux/amd64 \
     --file Dockerfile.release \
-    --build-arg VERSION=0.2.2 \
+    --build-arg VERSION=0.2.3 \
     --build-arg NGINR_BUILD_COMMIT="$commit" \
     --tag nginr:dev .
 ```
@@ -63,7 +63,7 @@ docker buildx build --load --platform linux/amd64 \
 Сначала выполните `docker login`.
 
 ```sh
-sh scripts/build-oci.sh --tag "$REGISTRY/nginr:0.2.2" --version 0.2.2 \
+sh scripts/build-oci.sh --tag "$REGISTRY/nginr:0.2.3" --version 0.2.3 \
     --commit "$commit" --multiarch --push --attest
 ```
 
@@ -71,7 +71,7 @@ Windows:
 
 ```powershell
 $registry = "registry.example"
-$version = "0.2.2"
+$version = "0.2.3"
 $commit = (git rev-parse HEAD).Trim()
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-oci.ps1 `
     -ImageTag "$registry/nginr:$version" -Version $version -Commit $commit `
@@ -81,7 +81,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-oci.ps1 
 После публикации используйте digest индекса:
 
 ```sh
-docker buildx imagetools inspect "$REGISTRY/nginr:0.2.2"
+docker buildx imagetools inspect "$REGISTRY/nginr:0.2.3"
 docker pull "$REGISTRY/nginr@sha256:$DIGEST"
 docker run --rm "$REGISTRY/nginr@sha256:$DIGEST" --version
 ```
