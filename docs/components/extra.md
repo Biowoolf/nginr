@@ -20,7 +20,7 @@
 
 `secure_link_secret` проверяет MD5 пути в URI. Несовпадение — 403. Современные `secure_link` и `secure_link_md5` тоже принимаются.
 
-`userid on` ставит куку идентификации. Повтор с этой кукой её не заменяет. `userid log` куку не ставит. Без `userid_flags` кука всегда HttpOnly и Secure только на HTTPS. Заданный `userid_flags` ставит HttpOnly и Secure независимо от HTTPS; `off` снимает оба флага. `userid_mark` требует метку в значении и перевыпускает куку без неё. `userid_p3p` добавляет заголовок `P3P`, когда кука выдаётся. `$uid_got` читает куку запроса, `$uid_set` — только что выданное значение.
+`userid on` ставит куку идентификации версии 2. `userid v1` ставит куку версии 1 в формате nginx: `userid_service` или `0`, текущее время, start value процесса и sequencer. Повтор с этой кукой её не заменяет. `userid log` куку не ставит. Без `userid_flags` кука всегда HttpOnly и Secure только на HTTPS. Заданный `userid_flags` ставит HttpOnly и Secure независимо от HTTPS; `off` снимает оба флага. `userid_mark` требует метку в значении и перевыпускает куку без неё. `userid_p3p` добавляет заголовок `P3P`, когда кука выдаётся. `$uid_got` читает куку запроса, `$uid_set` — только что выданное значение.
 
 `dav_methods` включает PUT, DELETE, MKCOL, COPY, MOVE и PROPFIND. GET и HEAD остаются обычным файлом. `dav_access` задаёт права создаваемых файлов и каталогов. PROPFIND Depth 0 и 1 отдаёт живые свойства. Depth infinity — 403.
 

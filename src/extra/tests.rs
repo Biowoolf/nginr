@@ -2091,6 +2091,63 @@ async fn second_request_keeps_the_same_uid_cookie() {
     running.stop().await;
 }
 
+#[tokio::test]
+async fn userid_v1_sets_cookie_and_keeps_it_on_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    std::fs::create_dir(&root_dir).unwrap();
+    std::fs::write(root_dir.join("hello.txt"), "HELLO").unwrap();
+    let root = slash(&root_dir);
+    write_conf(
+        dir.path(),
+        &format!(
+            "server {{ listen 127.0.0.1:0; root \"{root}\"; location / {{ userid v1; userid_service 7; add_header X-Uid \"$uid_got|$uid_set\"; }} }}"
+        ),
+    );
+    let running = Running::boot(dir.path()).await;
+    let first = ask(running.addr, &get("/hello.txt", &[])).await;
+    let cookie = first
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap_or_else(|| panic!("нет куки: {first}"));
+    assert!(cookie.contains("uid="), "{cookie}");
+    let value = cookie
+        .split_once("uid=")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap()
+        .trim();
+    let words = decode_userid_v1(value);
+    assert_eq!(words[0], 7, "{value}");
+    let uid_header = first
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("x-uid:"))
+        .unwrap_or_else(|| panic!("нет X-Uid: {first}"));
+    assert!(uid_header.contains(&format!("uid={value}")), "{uid_header}");
+    let second = ask(
+        running.addr,
+        &get("/hello.txt", &[&format!("Cookie: uid={value}")]),
+    )
+    .await;
+    assert!(
+        !second
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("set-cookie:")),
+        "{second}"
+    );
+    let second_uid = second
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("x-uid:"))
+        .unwrap_or_else(|| panic!("нет X-Uid: {second}"));
+    assert!(
+        second_uid.contains(&format!("uid={value}|")),
+        "{second_uid}"
+    );
+    running.stop().await;
+}
+
 #[test]
 fn not_yet_accepted_directive_fails_load() {
     // Parser for `mp4_limit_rate` is owned by the parent. Prefer a successful
@@ -2184,6 +2241,71 @@ fn userid_cookie_flags_off_omits_httponly_and_secure() {
     let https = userid_cookie(&userid, true, None).expect("cookie");
     assert!(!cookie_attr(&https, "HttpOnly"), "{https}");
     assert!(!cookie_attr(&https, "Secure"), "{https}");
+}
+
+fn cookie_value_of(cookie: &str) -> &str {
+    cookie
+        .split_once('=')
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+}
+
+fn decode_userid_v1(value: &str) -> [u32; 4] {
+    let bytes = crate::access::base64_decode(value).expect(value);
+    assert_eq!(bytes.len(), 16, "{value}");
+    let mut words = [0u32; 4];
+    for (index, word) in words.iter_mut().enumerate() {
+        let start = index * 4;
+        *word = u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap());
+    }
+    words
+}
+
+#[test]
+fn userid_v1_is_accepted_and_sets_nginx_cookie() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    std::fs::write(
+        &path,
+        "events { worker_connections 8; } http { server { listen 127.0.0.1:9; root /tmp; location / { userid v1; userid_service 42; } } }\n",
+    )
+    .unwrap();
+    let config = crate::config::load(&path).expect("userid v1");
+    assert_eq!(
+        config.sites[0].locations[0].extra.userid.mode,
+        UseridMode::V1
+    );
+    assert_eq!(config.sites[0].locations[0].extra.userid.service, Some(42));
+
+    let userid = Userid {
+        mode: UseridMode::V1,
+        service: Some(42),
+        ..Userid::default()
+    };
+    let cookie = userid_cookie(&userid, false, None).expect("cookie");
+    let value = cookie_value_of(&cookie);
+    assert!(value.ends_with("=="), "{value}");
+    let words = decode_userid_v1(value);
+    assert_eq!(words[0], 42);
+    assert_ne!(words[3], 0);
+    assert_eq!(words[3] & 0xff, 1);
+    assert!(
+        userid_cookie(&userid, false, Some(&format!("uid={value}"))).is_none(),
+        "повтор с той же кукой не перевыпускает её"
+    );
+}
+
+#[test]
+fn userid_log_still_does_not_set_cookie() {
+    let userid = Userid {
+        mode: UseridMode::Log,
+        ..Userid::default()
+    };
+    assert!(userid_cookie(&userid, false, None).is_none());
 }
 
 #[test]

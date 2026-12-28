@@ -187,6 +187,8 @@ impl Referers {
 pub enum UseridMode {
     Off,
     On,
+    /// Кука версии 1 (`userid v1`): service, время, start value и sequencer.
+    V1,
     Log,
 }
 
