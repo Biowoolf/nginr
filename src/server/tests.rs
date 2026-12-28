@@ -693,6 +693,39 @@ async fn gzip_static_serves_sibling_and_keeps_dotdot_out() {
 }
 
 #[tokio::test]
+async fn gzip_static_sendfile_serves_compressed_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let plain = b"GZIP-STATIC-SENDFILE-BODY-0123456789";
+    let gz = {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(1));
+        encoder.write_all(plain).unwrap();
+        encoder.finish().unwrap()
+    };
+    std::fs::write(root.path().join("page.txt"), plain).unwrap();
+    std::fs::write(root.path().join("page.txt.gz"), &gz).unwrap();
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ sendfile on; server {{ listen 127.0.0.1:0; root {}; gzip_static on; }} }}",
+        slash(root.path())
+    ))
+    .await;
+    let encoded = raw(
+        live.addr,
+        b"GET /page.txt HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (head, body) = split_message(&encoded);
+    assert!(head.contains("200"), "{head}");
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    assert!(
+        head.contains(&format!("content-length: {}", gz.len())),
+        "{head}"
+    );
+    assert_eq!(body, gz);
+    live.stop().await;
+}
+
+#[tokio::test]
 async fn range_outside_file_is_416_and_one_range_is_206() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("off")).unwrap();
@@ -2706,6 +2739,99 @@ async fn http3_serves_file_and_tcp_keeps_working() {
 }
 
 #[tokio::test]
+async fn http3_send_timeout_cuts_a_slow_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let issued = issue();
+    let (cert, key) = write_pair(dir.path(), &issued);
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let size = 1024 * 1024;
+    std::fs::File::create(public.join("blob.bin"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let log = dir.path().join("access.log");
+    let root = slash(&public);
+    let log_text = slash(&log);
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 16; }} http {{ log_format h3 '$status|$body_bytes_sent'; server {{ listen 127.0.0.1:0 quic ssl; http3 on; send_timeout 1s; ssl_certificate \"{cert}\"; ssl_certificate_key \"{key}\"; root \"{root}\"; access_log \"{log_text}\" h3; }} }}"
+    ))
+    .await;
+    let mut client = h3_client(issued.der.clone(), None);
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(64 * 1024))
+        .receive_window(quinn::VarInt::from_u32(256 * 1024));
+    client.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(client);
+    let connection = timeout(
+        Duration::from_secs(3),
+        endpoint.connect(live.addr, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let request = hyper::Request::get("https://localhost/blob.bin")
+        .body(())
+        .unwrap();
+    let mut stream = timeout(Duration::from_secs(3), send.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    stream.finish().await.unwrap();
+    let response = timeout(Duration::from_secs(3), stream.recv_response())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+
+    let started = Instant::now();
+    let line = loop {
+        if let Ok(text) = std::fs::read_to_string(&log) {
+            if let Some(line) = text.lines().next() {
+                break line.to_string();
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "access_log не записан: задача не освободила ресурсы"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let fields: Vec<&str> = line.split('|').collect();
+    assert_eq!(fields.len(), 2, "{line}");
+    assert_eq!(fields[0], "200", "{line}");
+    let sent: u64 = fields[1].parse().expect("body_bytes_sent");
+    assert!(sent > 0, "{line}");
+    assert!(sent < size, "тело не оборвано: {sent} из {size}");
+
+    let mut reset = false;
+    loop {
+        match timeout(Duration::from_secs(3), stream.recv_data()).await {
+            Ok(Err(_)) => {
+                reset = true;
+                break;
+            }
+            Ok(Ok(Some(mut chunk))) => {
+                use bytes::Buf;
+                let remaining = chunk.remaining();
+                chunk.advance(remaining);
+            }
+            Ok(Ok(None)) | Err(_) => break,
+        }
+    }
+    assert!(reset, "поток не остановлен после send_timeout");
+    live.stop().await;
+}
+
+#[tokio::test]
 async fn http3_mtls_requires_a_trusted_client_certificate_like_tcp() {
     let dir = tempfile::tempdir().unwrap();
     let issued = issue();
@@ -4054,6 +4180,95 @@ async fn reload_rejects_broken_config_and_keeps_old_door() {
 }
 
 #[tokio::test]
+async fn reload_queued_tcp_uses_accepting_listener_and_closes_if_removed() {
+    let main_root = tempfile::tempdir().unwrap();
+    let extra_root = tempfile::tempdir().unwrap();
+    std::fs::write(main_root.path().join("index.html"), "MAIN").unwrap();
+    std::fs::write(extra_root.path().join("index.html"), "EXTRA").unwrap();
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main_port = first.local_addr().unwrap().port();
+    let extra_port = second.local_addr().unwrap().port();
+    drop(first);
+    drop(second);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nginx.conf");
+    let conf = |extra: Option<&str>| {
+        let extra_block = match extra {
+            Some(header) => format!(
+                "server {{ listen 127.0.0.1:{extra_port}; root {}; add_header X-Gen {header}; }} ",
+                slash(extra_root.path())
+            ),
+            None => String::new(),
+        };
+        format!(
+            "events {{ worker_connections 1; }} http {{ server {{ listen 127.0.0.1:{main_port}; root {}; add_header X-Gen main; }} {extra_block}}}",
+            slash(main_root.path())
+        )
+    };
+    std::fs::write(&path, conf(Some("old"))).unwrap();
+    let config = crate::config::load(&path).unwrap();
+    let server = Server::bind(config).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let serve_server = server.clone();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move { serve_server.serve(serve_shutdown).await.unwrap() });
+    let main_addr = SocketAddr::from(([127, 0, 0, 1], main_port));
+    let extra_addr = SocketAddr::from(([127, 0, 0, 1], extra_port));
+
+    let blocker = TcpStream::connect(main_addr).await.unwrap();
+    wait_until(|| server.active() == 1).await;
+    let mut queued = TcpStream::connect(extra_addr).await.unwrap();
+    queued
+        .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    std::fs::write(&path, conf(Some("new"))).unwrap();
+    server.reload_path(&path).await.unwrap();
+    drop(blocker);
+    let response = timeout(
+        Duration::from_secs(3),
+        crate::http::read_response(&mut queued),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(text.contains("x-gen: old"), "{text}");
+    assert!(!text.contains("x-gen: new"), "{text}");
+    drop(queued);
+    wait_until(|| server.active() == 0).await;
+
+    let blocker = TcpStream::connect(main_addr).await.unwrap();
+    wait_until(|| server.active() == 1).await;
+    let mut queued = TcpStream::connect(extra_addr).await.unwrap();
+    queued
+        .write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&path, conf(None)).unwrap();
+    server.reload_path(&path).await.unwrap();
+    drop(blocker);
+    let mut buf = [0u8; 64];
+    match timeout(Duration::from_secs(3), queued.read(&mut buf))
+        .await
+        .expect("соединение не закрыто")
+    {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!(
+            "ожидалось закрытие без ответа, получено {:?}",
+            String::from_utf8_lossy(&buf[..n])
+        ),
+    }
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn reload_keeps_stream_tcp_session_and_serves_new_proxy() {
     let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let first_up = first.local_addr().unwrap();
@@ -4709,6 +4924,31 @@ async fn sendfile_http1_serves_the_same_bytes_and_https_h2_h3_still_read() {
     assert_eq!(status, 200);
     assert_eq!(body, b"SENDFILE-BODY");
     h3.stop().await;
+}
+
+#[tokio::test]
+async fn sendfile_http1_body_starting_with_http_prefix_is_written_as_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let content = "HTTP/1.1 body-bytes-after-response-headers";
+    std::fs::write(public.join("body.txt"), content).unwrap();
+    let root = slash(&public);
+    let live = Live::boot(&format!(
+        "events {{ worker_connections 8; }} http {{ sendfile on; sendfile_max_chunk 4; server {{ listen 127.0.0.1:0; root \"{root}\"; }} }}"
+    ))
+    .await;
+    let plain = String::from_utf8_lossy(
+        &raw(
+            live.addr,
+            b"GET /body.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await,
+    )
+    .into_owned();
+    assert!(plain.starts_with("HTTP/1.1 200"), "{plain}");
+    assert!(plain.ends_with(content), "{plain}");
+    live.stop().await;
 }
 
 #[tokio::test]

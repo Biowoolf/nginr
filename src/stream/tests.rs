@@ -452,6 +452,54 @@ async fn udp_proxy_responses_two_drops_session_after_partial_reply() {
 }
 
 #[tokio::test]
+async fn udp_unanswered_client_does_not_block_another_client() {
+    let upstream = udp_upstream().await;
+    let up = upstream.local_addr().unwrap();
+    let stalled_seen = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::clone(&stalled_seen);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, peer)) = upstream.recv_from(&mut buf).await else {
+                break;
+            };
+            if buf[..n].starts_with(b"stall") {
+                seen.notify_one();
+                continue;
+            }
+            let _ = upstream.send_to(&buf[..n], peer).await;
+        }
+    });
+    let text = stream_conf(&format!(
+        "server {{ listen 127.0.0.1:0 udp; proxy_timeout 3s; proxy_pass {up}; }}"
+    ));
+    let running = Running::boot(&text).await;
+    let stalled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let responsive = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stalled.send_to(b"stall", running.addr).await.unwrap();
+    timeout(Duration::from_secs(1), stalled_seen.notified())
+        .await
+        .expect("апстрим не получил первую датаграмму");
+    let started = Instant::now();
+    responsive
+        .send_to(b"responsive", running.addr)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = timeout(Duration::from_secs(1), responsive.recv_from(&mut buf))
+        .await
+        .expect("второй клиент заблокирован молчащим апстримом первого")
+        .unwrap();
+    assert_eq!(&buf[..n], b"responsive");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "ответ второму клиенту задержан: {:?}",
+        started.elapsed()
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn accept_then_close_ends_client() {
     let upstream = Echo::tcp(false).await;
     let text = stream_conf(&format!(

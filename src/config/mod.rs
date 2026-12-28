@@ -127,57 +127,39 @@ pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
 }
 
 /// Create a private, uniquely named directory under the system temp directory.
-pub(crate) fn private_temp_dir(label: &str) -> std::path::PathBuf {
+pub(crate) fn private_temp_dir(label: &str) -> std::io::Result<std::path::PathBuf> {
+    private_temp_dir_in(&std::env::temp_dir(), label)
+}
+
+fn private_temp_dir_in(base: &Path, label: &str) -> std::io::Result<std::path::PathBuf> {
     use ring::rand::SecureRandom as _;
-    let base = std::env::temp_dir();
+    let rng = ring::rand::SystemRandom::new();
     for _ in 0..16 {
         let mut raw = [0u8; 16];
-        let suffix = if ring::rand::SystemRandom::new().fill(&mut raw).is_ok() {
+        rng.fill(&mut raw)
+            .map_err(|_| std::io::Error::other("random source unavailable"))?;
+        let suffix = {
             use std::fmt::Write as _;
             let mut text = String::with_capacity(raw.len() * 2);
             for byte in raw {
                 let _ = write!(&mut text, "{byte:02x}");
             }
             text
-        } else {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static FALLBACK: AtomicU64 = AtomicU64::new(0);
-            format!(
-                "{}-{}",
-                std::process::id(),
-                FALLBACK.fetch_add(1, Ordering::Relaxed)
-            )
         };
         let path = base.join(format!("nginr-{label}-temp-{suffix}"));
-        // mode() есть только на Unix, на Windows builder не изменяется.
-        #[allow(unused_mut)]
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        match builder.create(&path) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-                }
-                return path;
-            }
+        match create_private_dir(&path) {
+            Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return path,
+            Err(error) => return Err(error),
         }
     }
-    let path = base.join(format!(
-        "nginr-{label}-temp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("failed to create unique temp directory for {label}"),
+    ))
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
     // mode() есть только на Unix, на Windows builder не изменяется.
     #[allow(unused_mut)]
     let mut builder = std::fs::DirBuilder::new();
@@ -186,6 +168,14 @@ pub(crate) fn private_temp_dir(label: &str) -> std::path::PathBuf {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700);
     }
-    let _ = builder.create(&path);
-    path
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_dir(path);
+            return Err(error);
+        }
+    }
+    Ok(())
 }

@@ -511,10 +511,11 @@ impl CacheZone {
 
     /// Temp-каталог для записи: настроенный или дефолтный
     /// (`default_temp_path()`, уровни `[1, 2]`).
-    pub(super) fn temp_dir_config(&self) -> (PathBuf, Vec<usize>) {
-        lock(&self.temp_dir)
-            .clone()
-            .unwrap_or_else(|| (default_temp_path(), vec![1, 2]))
+    pub(super) fn temp_dir_config(&self) -> io::Result<(PathBuf, Vec<usize>)> {
+        match lock(&self.temp_dir).clone() {
+            Some(config) => Ok(config),
+            None => Ok((default_temp_path()?, vec![1, 2])),
+        }
     }
 
     /// Разбудить ожидающих lock: изменился состав заполняющих или в кэше
@@ -1376,22 +1377,19 @@ pub(crate) fn stamp_vary(headers: &mut HeaderMap, request: &HeaderMap) {
 }
 
 pub(crate) fn vary_allows(stored: &HeaderMap, request: &HeaderMap) -> bool {
-    let Some(vary) = stored.get(header::VARY) else {
+    if !stored.contains_key(header::VARY) {
         return true;
-    };
-    let Ok(text) = vary.to_str() else {
-        return false;
-    };
-    if text.split(',').any(|part| part.trim() == "*") {
-        return false;
     }
+    let Some(snapshot) = vary_snapshot(stored, request) else {
+        return false;
+    };
     let Some(saved) = stored
         .get(VARY_SNAPSHOT)
         .and_then(|value| value.to_str().ok())
     else {
         return false;
     };
-    vary_snapshot(stored, request).as_deref() == Some(saved)
+    snapshot == saved
 }
 
 pub(crate) fn cache_variant_key(key: &str, headers: &HeaderMap) -> String {
@@ -1408,17 +1406,32 @@ pub(crate) fn strip_vary_snapshot(headers: &mut HeaderMap) {
     headers.remove(VARY_SNAPSHOT);
 }
 
-fn vary_snapshot(stored: &HeaderMap, request: &HeaderMap) -> Option<String> {
-    let vary = stored.get(header::VARY)?.to_str().ok()?;
-    if vary.split(',').any(|part| part.trim() == "*") {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for name in vary.split(',') {
-        let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() {
-            continue;
+fn vary_names(stored: &HeaderMap) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut any = false;
+    for value in stored.get_all(header::VARY).iter() {
+        any = true;
+        let Ok(text) = value.to_str() else {
+            return None;
+        };
+        for part in text.split(',') {
+            let name = part.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if name == "*" {
+                return None;
+            }
+            names.push(name.to_ascii_lowercase());
         }
+    }
+    any.then_some(names)
+}
+
+fn vary_snapshot(stored: &HeaderMap, request: &HeaderMap) -> Option<String> {
+    let names = vary_names(stored)?;
+    let mut parts = Vec::new();
+    for name in names {
         let value = request
             .get(name.as_str())
             .and_then(|value| value.to_str().ok())
@@ -1767,7 +1780,7 @@ pub(super) async fn prepare_stream_store(setup: StreamSetup) -> io::Result<Strea
         let Some(name) = tmp.file_name() else {
             return Err(io::Error::other("имя tmp-файла не разобрано"));
         };
-        let (base, levels) = zone.temp_dir_config();
+        let (base, levels) = zone.temp_dir_config()?;
         temp_dir(&base, &levels, hash).await?.join(name)
     } else {
         tmp
@@ -2967,8 +2980,8 @@ impl CacheZone {
             Some(found) if vary_allows(&found.headers, request) => Some(found),
             Some(found) if found.headers.contains_key(header::VARY) => {
                 let mut probe = HeaderMap::new();
-                if let Some(vary) = found.headers.get(header::VARY) {
-                    probe.insert(header::VARY, vary.clone());
+                for vary in found.headers.get_all(header::VARY).iter() {
+                    probe.append(header::VARY, vary.clone());
                 }
                 stamp_vary(&mut probe, request);
                 let variant = cache_variant_key(key, &probe);
@@ -3212,7 +3225,7 @@ impl CacheZone {
         // use_temp_path=on: tmp пишется в temp-каталог (поведение nginx),
         // entry публикуется rename'ом в каталог кэша в конце записи.
         let tmp = if self.use_temp_path.load(Ordering::Relaxed) {
-            let (base, levels) = self.temp_dir_config();
+            let (base, levels) = self.temp_dir_config().map_err(|_| "io")?;
             temp_dir(&base, &levels, &hash)
                 .await
                 .map_err(|_| "io")?

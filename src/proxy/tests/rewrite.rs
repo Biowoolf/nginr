@@ -655,6 +655,45 @@ fn proxy_rewrite_config_validation_and_inheritance() {
 }
 
 #[tokio::test]
+async fn proxy_pass_uri_preserves_encoded_space_and_question_mark() {
+    for (path, expected) in [
+        ("/one/a%20b", "/two/a%20b"),
+        ("/one/a%3Fb", "/two/a%3Fb"),
+    ] {
+        let mock = Mock::serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            false,
+        )
+        .await;
+        let running = Running::boot(&conf_at(
+            "/one/",
+            "",
+            &format!("proxy_pass http://{}/two/;", mock.addr),
+        ))
+        .await;
+        let response = ask(
+            running.addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: frontend\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+        let head = mock
+            .hits
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .first()
+            .expect("upstream hit")
+            .clone();
+        assert!(
+            head.starts_with(&format!("GET {expected} HTTP/1.")),
+            "{path}: {head}"
+        );
+        running.stop().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn proxy_redirect_variables_use_request_scheme_host_and_server_port() {
     let mock = Mock::serve(
         b"HTTP/1.1 302 Found\r\nLocation: http://upstream.invalid/a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

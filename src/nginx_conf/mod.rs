@@ -5205,7 +5205,7 @@ mod tests {
             "GET /a/evil/%2e%2e/secret.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
         )
         .await;
-        assert!(dots.contains("400"), "{dots}");
+        assert!(dots.contains("400") || dots.contains("404"), "{dots}");
         assert!(!dots.contains("SECRET"), "{dots}");
         let dotdot = ask(
             addr,

@@ -1,5 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
+use std::sync::Weak;
+
+use tokio::task::JoinSet;
 
 use super::variables::{
     apply_sets, emit_access_log, resolve_dynamic_pass, StreamVars, UpstreamAttempt,
@@ -142,6 +145,169 @@ impl UdpOutcome {
     }
 }
 
+struct BindingState {
+    map: HashMap<SocketAddr, UdpBinding>,
+    inflight: HashSet<SocketAddr>,
+}
+
+impl BindingState {
+    fn is_empty(&self) -> bool {
+        self.map.is_empty() && self.inflight.is_empty()
+    }
+
+    fn contains(&self, peer: &SocketAddr) -> bool {
+        self.map.contains_key(peer) || self.inflight.contains(peer)
+    }
+
+    fn prune(&mut self, timeout: Duration) {
+        prune_idle_bindings(&mut self.map, timeout);
+    }
+
+    fn take(&mut self, peer: SocketAddr) -> Option<UdpBinding> {
+        let binding = self.map.remove(&peer);
+        self.inflight.insert(peer);
+        binding
+    }
+
+    fn insert(&mut self, peer: SocketAddr, binding: UdpBinding) {
+        self.inflight.remove(&peer);
+        if self.inflight.is_empty() {
+            insert_binding(&mut self.map, peer, binding);
+            return;
+        }
+        if !self.map.contains_key(&peer) && self.map.len() + self.inflight.len() >= MAX_UDP_BINDINGS
+        {
+            if let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, binding)| binding.last_activity)
+                .map(|(peer, _)| *peer)
+            {
+                self.map.remove(&oldest);
+            } else {
+                return;
+            }
+        }
+        self.map.insert(peer, binding);
+    }
+}
+
+pub(super) struct SharedBindings {
+    inner: std::sync::Mutex<BindingState>,
+}
+
+impl SharedBindings {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(BindingState {
+                map: HashMap::new(),
+                inflight: HashSet::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BindingState> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+struct BindingCheckout<'a> {
+    bindings: &'a SharedBindings,
+    peer: SocketAddr,
+    armed: bool,
+}
+
+impl Drop for BindingCheckout<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.bindings.lock().inflight.remove(&self.peer);
+        }
+    }
+}
+
+struct PeerGate {
+    lock: tokio::sync::Mutex<()>,
+}
+
+struct PeerGates {
+    map: std::sync::Mutex<HashMap<SocketAddr, Weak<PeerGate>>>,
+}
+
+impl PeerGates {
+    fn new() -> Self {
+        Self {
+            map: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn acquire(&self, peer: SocketAddr) -> Arc<PeerGate> {
+        let mut map = self.map.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(gate) = map.get(&peer).and_then(Weak::upgrade) {
+            return gate;
+        }
+        if map.len() >= MAX_UDP_BINDINGS {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let gate = Arc::new(PeerGate {
+            lock: tokio::sync::Mutex::new(()),
+        });
+        map.insert(peer, Arc::downgrade(&gate));
+        gate
+    }
+}
+
+struct UdpRates {
+    ready: std::sync::Mutex<(tokio::time::Instant, tokio::time::Instant)>,
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl UdpRates {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            ready: std::sync::Mutex::new((now, now)),
+            turn: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn gate(&self) -> (tokio::time::Instant, tokio::time::Instant) {
+        *self.ready.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn advance(&self, upload_rate: u64, download_rate: u64, tx: u64, rx: u64) {
+        let now = tokio::time::Instant::now();
+        let mut ready = self.ready.lock().unwrap_or_else(|err| err.into_inner());
+        if upload_rate > 0 && tx > 0 {
+            ready.0 = ready.0.max(now) + udp_delay(tx, upload_rate);
+        }
+        if download_rate > 0 && rx > 0 {
+            ready.1 = ready.1.max(now) + udp_delay(rx, download_rate);
+        }
+    }
+}
+
+fn udp_rates(meta: &Meta) -> (u64, u64) {
+    meta.seats
+        .iter()
+        .find(|seat| seat.default)
+        .or_else(|| meta.seats.first())
+        .map(|seat| (seat.virt.upload_rate, seat.virt.download_rate))
+        .unwrap_or((0, 0))
+}
+
+fn record_task_result(
+    joined: Result<Option<(u64, u64)>, tokio::task::JoinError>,
+    bytes_tx: &mut u64,
+    bytes_rx: &mut u64,
+    datagrams: &mut u64,
+) {
+    if let Ok(Some((tx, rx))) = joined {
+        *bytes_tx = bytes_tx.saturating_add(tx);
+        *bytes_rx = bytes_rx.saturating_add(rx);
+        *datagrams = datagrams.saturating_add(1);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_udp_worker(
     socket: Arc<UdpSocket>,
@@ -157,23 +323,24 @@ pub(super) async fn run_udp_worker(
     let mut bytes_rx = 0u64;
     let mut datagrams = 0u64;
     let local = socket.local_addr().ok();
-    // nginx применяет оба rate-лимита и к UDP: датаграмма не дробится, но
-    // следующий приём из сокета задерживается на её размер / rate. Держим общий
-    // для направлений момент, раньше которого нельзя читать следующую
-    // датаграмму клиента.
-    let mut upload_ready = tokio::time::Instant::now();
-    let mut download_ready = tokio::time::Instant::now();
     // Сокет апстрима живёт, пока клиент (IP и порт) шлёт датаграммы в пределах
     // proxy_requests и proxy_responses не заставляет его закрыть.
-    let mut bindings: HashMap<SocketAddr, UdpBinding> = HashMap::new();
-    loop {
+    let bindings = Arc::new(SharedBindings::new());
+    let peer_gates = PeerGates::new();
+    let rates = Arc::new(UdpRates::new());
+    let mut tasks = JoinSet::new();
+    'worker: loop {
         if retired.load(Ordering::SeqCst) {
             let current = snapshot_meta(&meta);
-            if !current.seats.is_empty() {
-                let idle = select_seat(&current.seats, None).virt.session_timeout;
-                prune_idle_bindings(&mut bindings, idle);
-            }
-            if bindings.is_empty() {
+            let done = {
+                let mut state = bindings.lock();
+                if !current.seats.is_empty() {
+                    let idle = select_seat(&current.seats, None).virt.session_timeout;
+                    state.prune(idle);
+                }
+                state.is_empty() && tasks.is_empty()
+            };
+            if done {
                 return UdpReport {
                     end: End::complete(),
                     bytes_tx,
@@ -183,47 +350,36 @@ pub(super) async fn run_udp_worker(
             }
         }
         let current = snapshot_meta(&meta);
-        let (upload_rate, download_rate) = current
-            .seats
-            .iter()
-            .find(|seat| seat.default)
-            .or_else(|| current.seats.first())
-            .map(|seat| (seat.virt.upload_rate, seat.virt.download_rate))
-            .unwrap_or((0, 0));
-        if upload_rate > 0 || download_rate > 0 {
-            let gate = upload_ready.max(download_ready);
-            let woke = wake.notified();
-            tokio::pin!(woke);
-            tokio::select! {
-                () = shutdown.cancelled() => {
-                    return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
-                }
-                () = &mut woke => continue,
-                () = tokio::time::sleep_until(gate) => {}
-            }
-        }
         let woke = wake.notified();
         tokio::pin!(woke);
-        let idle_deadline = if retired.load(Ordering::SeqCst) && !bindings.is_empty() {
-            let idle = current
-                .seats
-                .iter()
-                .find(|seat| seat.default)
-                .or_else(|| current.seats.first())
-                .map(|seat| seat.virt.session_timeout)
-                .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
-            bindings
-                .values()
-                .map(|binding| binding.last_activity + idle)
-                .min()
+        let idle_deadline = if retired.load(Ordering::SeqCst) {
+            let state = bindings.lock();
+            if state.map.is_empty() {
+                None
+            } else {
+                let idle = current
+                    .seats
+                    .iter()
+                    .find(|seat| seat.default)
+                    .or_else(|| current.seats.first())
+                    .map(|seat| seat.virt.session_timeout)
+                    .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
+                state
+                    .map
+                    .values()
+                    .map(|binding| binding.last_activity + idle)
+                    .min()
+            }
         } else {
             None
         };
         let received = tokio::select! {
-            () = shutdown.cancelled() => {
-                return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
-            }
+            () = shutdown.cancelled() => break 'worker,
             () = &mut woke => continue,
+            Some(joined) = tasks.join_next() => {
+                record_task_result(joined, &mut bytes_tx, &mut bytes_rx, &mut datagrams);
+                continue;
+            }
             () = async {
                 if let Some(deadline) = idle_deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -234,6 +390,7 @@ pub(super) async fn run_udp_worker(
             result = socket.recv_from(&mut buf) => result,
         };
         let Ok((n, peer)) = received else {
+            tasks.abort_all();
             return UdpReport {
                 end: End::error("io"),
                 bytes_tx,
@@ -245,13 +402,15 @@ pub(super) async fn run_udp_worker(
             continue;
         }
         let payload = buf[..n].to_vec();
+        // Ожидание здесь — это backpressure по лимиту соединений (`slots`), а
+        // не ожидание ответа апстрима: рабочий цикл не должен держать больше
+        // задач, чем разрешено пулом.
         let permit = tokio::select! {
-            () = shutdown.cancelled() => {
-                return UdpReport { end: End::complete(), bytes_tx, bytes_rx, datagrams }
-            }
+            () = shutdown.cancelled() => break 'worker,
             result = Arc::clone(&slots).acquire_owned() => result,
         };
-        let Ok(_permit) = permit else {
+        let Ok(permit) = permit else {
+            tasks.abort_all();
             return UdpReport {
                 end: End::aborted("cancel"),
                 bytes_tx,
@@ -259,45 +418,96 @@ pub(super) async fn run_udp_worker(
                 datagrams,
             };
         };
-        let _busy = Busy::enter(&active);
-        if retired.load(Ordering::SeqCst) && !bindings.contains_key(&peer) {
-            continue;
-        }
-        let current = snapshot_meta(&meta);
-        if !current.seats.is_empty() {
-            let idle = select_seat(&current.seats, None).virt.session_timeout;
-            prune_idle_bindings(&mut bindings, idle);
-        }
-        let started = Instant::now();
-        let mut outcome =
-            forward_udp(&socket, peer, &payload, &current, &shutdown, &mut bindings).await;
-        let finished = Instant::now();
-        emit_access_log(
-            outcome.vars.take().map(|vars| (vars, outcome.logs.take())),
-            &current,
-            peer,
-            local,
-            None,
-            "UDP",
-            outcome.status,
-            outcome.log_bytes_sent,
-            outcome.log_bytes_received,
-            std::mem::take(&mut outcome.attempts),
-            started,
-            finished,
-        );
-        let tx = outcome.rate_tx;
-        let rx = outcome.rate_rx;
-        let now = tokio::time::Instant::now();
-        if upload_rate > 0 && tx > 0 {
-            upload_ready = upload_ready.max(now) + udp_delay(tx, upload_rate);
-        }
-        if download_rate > 0 && rx > 0 {
-            download_ready = download_ready.max(now) + udp_delay(rx, download_rate);
-        }
-        bytes_tx = bytes_tx.saturating_add(tx);
-        bytes_rx = bytes_rx.saturating_add(rx);
-        datagrams = datagrams.saturating_add(1);
+        let peer_gate = peer_gates.acquire(peer);
+        let task_socket = Arc::clone(&socket);
+        let task_bindings = Arc::clone(&bindings);
+        let task_shutdown = shutdown.clone();
+        let task_active = Arc::clone(&active);
+        let task_retired = Arc::clone(&retired);
+        let task_rates = Arc::clone(&rates);
+        let task_meta = Arc::clone(&meta);
+        tasks.spawn(async move {
+            let _permit = permit;
+            let _busy = Busy::enter(&task_active);
+            let _peer = peer_gate.lock.lock().await;
+            if task_shutdown.is_cancelled() {
+                return None;
+            }
+            let retired_without_binding = {
+                let state = task_bindings.lock();
+                task_retired.load(Ordering::SeqCst) && !state.contains(&peer)
+            };
+            if retired_without_binding {
+                return None;
+            }
+            let current = snapshot_meta(&task_meta);
+            let (upload_rate, download_rate) = udp_rates(&current);
+            let rate_limited = upload_rate > 0 || download_rate > 0;
+            if rate_limited {
+                loop {
+                    let gate = {
+                        let _turn = tokio::select! {
+                            () = task_shutdown.cancelled() => return None,
+                            turn = task_rates.turn.lock() => turn,
+                        };
+                        let (upload_ready, download_ready) = task_rates.gate();
+                        upload_ready.max(download_ready)
+                    };
+                    if gate <= tokio::time::Instant::now() {
+                        break;
+                    }
+                    tokio::select! {
+                        () = task_shutdown.cancelled() => return None,
+                        () = tokio::time::sleep_until(gate) => {}
+                    }
+                }
+            }
+            if !current.seats.is_empty() {
+                let idle = select_seat(&current.seats, None).virt.session_timeout;
+                task_bindings.lock().prune(idle);
+            }
+            let started = Instant::now();
+            let mut outcome = forward_udp(
+                &task_socket,
+                peer,
+                &payload,
+                &current,
+                &task_shutdown,
+                &task_bindings,
+            )
+            .await;
+            let finished = Instant::now();
+            emit_access_log(
+                outcome.vars.take().map(|vars| (vars, outcome.logs.take())),
+                &current,
+                peer,
+                local,
+                None,
+                "UDP",
+                outcome.status,
+                outcome.log_bytes_sent,
+                outcome.log_bytes_received,
+                std::mem::take(&mut outcome.attempts),
+                started,
+                finished,
+            );
+            let tx = outcome.rate_tx;
+            let rx = outcome.rate_rx;
+            if rate_limited {
+                let _turn = task_rates.turn.lock().await;
+                task_rates.advance(upload_rate, download_rate, tx, rx);
+            }
+            Some((tx, rx))
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        record_task_result(joined, &mut bytes_tx, &mut bytes_rx, &mut datagrams);
+    }
+    UdpReport {
+        end: End::complete(),
+        bytes_tx,
+        bytes_rx,
+        datagrams,
     }
 }
 
@@ -353,14 +563,14 @@ pub(super) async fn forward_udp(
     payload: &[u8],
     meta: &Meta,
     shutdown: &CancellationToken,
-    bindings: &mut HashMap<SocketAddr, UdpBinding>,
+    bindings: &SharedBindings,
 ) -> UdpOutcome {
     let received = payload.len() as u64;
     if meta.seats.is_empty() || payload.len() >= MAX_DATAGRAM {
         return UdpOutcome::new(500, received);
     }
     let virt = select_seat(&meta.seats, None).virt.clone();
-    prune_idle_bindings(bindings, virt.session_timeout);
+    bindings.lock().prune(virt.session_timeout);
     let session_timeout = effective_udp_timeout(virt.session_timeout);
     let _guard = match admit(&virt, peer.ip(), &HeaderMap::new()) {
         Ok(guard) => guard,
@@ -451,7 +661,13 @@ pub(super) async fn forward_udp(
         }
     };
     let mut attempts = Vec::new();
-    let mut binding = match bindings.remove(&peer) {
+    let existing = bindings.lock().take(peer);
+    let mut checkout = BindingCheckout {
+        bindings,
+        peer,
+        armed: true,
+    };
+    let mut binding = match existing {
         Some(existing) => match existing.socket.send(payload).await {
             Ok(n) if n == payload.len() => {
                 let started = Instant::now();
@@ -595,7 +811,8 @@ pub(super) async fn forward_udp(
             let keep = binding.client_datagrams < request_limit;
             if keep {
                 binding.last_activity = tokio::time::Instant::now();
-                insert_binding(bindings, peer, binding);
+                bindings.lock().insert(peer, binding);
+                checkout.armed = false;
             }
             return outcome;
         }

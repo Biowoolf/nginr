@@ -488,17 +488,19 @@ fn decode_chunked(input: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if rest.len() < size + 2 {
+        let needed = size.checked_add(2)?;
+        if rest.len() < needed {
+            return None;
+        }
+        let total = out.len().checked_add(size)?;
+        if total > MAX_STAPLE_BYTES {
             return None;
         }
         out.extend_from_slice(&rest[..size]);
-        if out.len() > MAX_STAPLE_BYTES {
+        if &rest[size..needed] != b"\r\n" {
             return None;
         }
-        if &rest[size..size + 2] != b"\r\n" {
-            return None;
-        }
-        rest = &rest[size + 2..];
+        rest = &rest[needed..];
     }
 }
 
@@ -1474,4 +1476,15 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(i64::from(era) * 146097 + i64::from(doe) - 719468)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_chunked;
+
+    #[test]
+    fn chunked_rejects_overflowing_chunk_length() {
+        let input = format!("1\r\na\r\n{:x}\r\n", usize::MAX);
+        assert!(decode_chunked(input.as_bytes()).is_none());
+    }
 }

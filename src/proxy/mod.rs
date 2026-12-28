@@ -9,6 +9,7 @@ mod tests;
 mod transport;
 mod upstream;
 
+pub(crate) use buffer::default_temp_path;
 pub use buffer::ProxyBuffers;
 pub(crate) use cache::{
     accel_buffering_override, acquire_cache_refresh, cache_methods, cache_upstream_headers,
@@ -1593,7 +1594,41 @@ fn spawn_cache_refresh(
     });
 }
 
+/// Верхняя граница одновременных фоновых зеркальных запросов.
+const MIRROR_MAX: usize = 32;
+
+static MIRROR_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct MirrorGuard;
+
+impl Drop for MirrorGuard {
+    fn drop(&mut self) {
+        MIRROR_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn acquire_mirror_slot() -> Option<MirrorGuard> {
+    let mut current = MIRROR_ACTIVE.load(Ordering::Relaxed);
+    loop {
+        if current >= MIRROR_MAX {
+            return None;
+        }
+        match MIRROR_ACTIVE.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(MirrorGuard),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, ctx: &Ctx) {
+    let Some(guard) = acquire_mirror_slot() else {
+        return;
+    };
     let mut headers = input.headers.clone();
     let replay = if spec.pass_body {
         body
@@ -1629,8 +1664,13 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
         request_id: ctx.request_id.clone(),
         cache_refresh: ctx.cache_refresh,
     };
+    let deadline = proxy
+        .connect_timeout
+        .saturating_add(proxy.send_timeout)
+        .saturating_add(proxy.read_timeout);
     let trace_context = trace::current();
     tokio::spawn(async move {
+        let _guard = guard;
         let drive_input = Drive {
             method,
             version,
@@ -1643,10 +1683,19 @@ fn spawn_mirror(spec: &MirrorTo, dest: &MirrorDest, input: &Drive, body: Bytes, 
             empty,
             client_up: None,
         };
-        let _ = with_optional_context(
-            trace_context,
-            Box::pin(drive(drive_input, &kind, &proxy, None, ctx, &decoded)),
-        )
-        .await;
+        let attempt = async move {
+            let response = with_optional_context(
+                trace_context,
+                Box::pin(drive(drive_input, &kind, &proxy, None, ctx, &decoded)),
+            )
+            .await;
+            let mut body = response.into_body();
+            while let Some(frame) = body.frame().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(deadline, attempt).await;
     });
 }

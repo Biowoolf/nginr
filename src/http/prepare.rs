@@ -347,13 +347,53 @@ pub(super) fn bake_header(
     })
 }
 
+/// Percent-encode a decoded URI path for a request-target. Leaves `/` and
+/// RFC 3986 path characters untouched; encodes `%`, `?`, `#`, whitespace,
+/// controls and non-ASCII bytes so they cannot become delimiters.
+pub(crate) fn encode_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for &byte in path.as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            )
+        {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 pub(super) fn retarget(
     mut request: Request<Incoming>,
     path: &str,
     args: &str,
 ) -> Result<Request<Incoming>, Response<RespBody>> {
+    let path = encode_path(path);
     let next = if args.is_empty() {
-        path.to_string()
+        path
     } else {
         format!("{path}?{args}")
     };

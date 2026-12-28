@@ -69,9 +69,9 @@ async fn stage10_cache_hits_and_stays_inside_hash_files() {
     assert_eq!(hits, 1);
     assert_hash_files(&dir.path().join("cache"));
     let outside = ask(running.addr, &get_close("/../../outside")).await;
-    assert!(outside.contains("200"), "{outside}");
+    assert!(outside.contains("400"), "{outside}");
     let encoded = ask(running.addr, &get_close("/foo/%2e%2e/%2e%2e/secret")).await;
-    assert!(encoded.contains("200"), "{encoded}");
+    assert!(encoded.contains("400"), "{encoded}");
     for path in files_under(dir.path()) {
         assert!(
             path.starts_with(dir.path().join("cache")),
@@ -355,3 +355,53 @@ async fn cache_isolates_query_and_vary_and_skips_authorization() {
     mock.stop().await;
 }
 
+#[tokio::test]
+async fn cache_isolates_multiple_vary_headers() {
+    let mock = Mock::run(|mut socket, hits| async move {
+        let Some((head, _)) = read_message(&mut socket).await else {
+            return;
+        };
+        hits.lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(head.clone());
+        let lower = head.to_ascii_lowercase();
+        let body = if lower.contains("accept-language: fr") {
+            "french-body"
+        } else {
+            "english-body"
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nVary: Accept-Encoding\r\nVary: Accept-Language\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    })
+    .await;
+    let (dir, cache) = cache_root("cache");
+    let running = Running::boot(&conf(
+        &format!("proxy_cache_path {cache} keys_zone=one:1m;"),
+        &format!("proxy_cache one;\nproxy_pass http://{};", mock.addr),
+    ))
+    .await;
+    let first = ask(
+        running.addr,
+        "GET /vary2 HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nAccept-Language: en\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(first.ends_with("english-body"), "{first}");
+    let second = ask(
+        running.addr,
+        "GET /vary2 HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nAccept-Language: fr\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(second.ends_with("french-body"), "{second}");
+    let hits = mock
+        .hits
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let _ = dir;
+    running.stop().await;
+    mock.stop().await;
+}

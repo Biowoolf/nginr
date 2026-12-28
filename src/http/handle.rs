@@ -283,9 +283,9 @@ pub(super) async fn handle_inner(
             .headers_mut()
             .insert(header::HeaderName::from_static("alt-svc"), value);
     }
-    response = prepare_h1_trailers(response, &reply, &method, version).await;
+    response = prepare_h1_trailers(response, &reply, &method, version, max_response_body).await;
     if !reply.core.chunked_transfer_encoding && version == Version::HTTP_11 {
-        response = disable_chunked_framing(response, &method).await;
+        response = disable_chunked_framing(response, &method, max_response_body).await;
     }
     apply_connection(&mut response, headers, version, &reply, request_number);
     let idle_ms = if version == Version::HTTP_2 && h2_idle_ms > 0 {

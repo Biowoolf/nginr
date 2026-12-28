@@ -58,6 +58,7 @@ use screen::*;
 pub use h1::serve_connection;
 pub use http2_conn::serve_h2;
 pub(crate) use http3_conn::serve_h3;
+pub(crate) use prepare::encode_path;
 pub(crate) use prepare::select_location;
 use static_files::*;
 pub(crate) use static_files::{file_mtime, forget_small_path, static_etag};
@@ -3591,6 +3592,82 @@ mod tests {
             "простой между успешными операциями не должен расходовать write timeout"
         );
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn limited_io_header_timeout_is_absolute_and_body_timeout_is_per_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(256);
+        let mut io = LimitedIo::new(
+            server,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+            8192,
+            limited_io_pace(),
+            true,
+        );
+        let writer = tokio::spawn(async move {
+            for (i, byte) in b"GET / ".iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+                if client.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 64];
+            loop {
+                match io.read(&mut buf).await {
+                    Ok(0) => panic!("неожиданный EOF"),
+                    Ok(_) => {}
+                    Err(err) => break err,
+                }
+            }
+        })
+        .await
+        .expect("заголовок должен сам снять таймаут");
+        assert_eq!(result.kind(), ErrorKind::TimedOut);
+        writer.abort();
+        let _ = writer.await;
+
+        let request_head = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let (mut client, server) = tokio::io::duplex(256);
+        let mut io = LimitedIo::new(
+            server,
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+            Duration::from_secs(60),
+            8192,
+            limited_io_pace(),
+            true,
+        );
+        let writer = tokio::spawn(async move {
+            let _ = client.write_all(request_head).await;
+            for byte in b"body" {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if client.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let expected = request_head.len() + 4;
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut buf = [0u8; 128];
+            while received.len() < expected {
+                let n = io.read(&mut buf).await.expect("тело не должно таймаутить");
+                assert!(n > 0, "неожиданный EOF");
+                received.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("тело должно прочитаться");
+        writer.await.unwrap();
+        assert_eq!(&received[request_head.len()..], b"body");
     }
 
     /// Полный путь конфиг → сервер → HTTP/1.1: `types`/`default_type`,
@@ -8528,8 +8605,23 @@ mod tests {
             let (status, _, body) = h1_parsed(addr, &h1_request("GET", "/files//a.txt", "")).await;
             assert_eq!(status, StatusCode::OK, "merge_off={merge_off}");
             assert_eq!(body, b"FILE");
-            // Выход из корня через .. запрещён в обоих режимах.
+            // Dot-segments нормализуются до выбора location; выход из корня
+            // через `..` запрещён.
             for target in ["/files/../a.txt", "/files//../a.txt", "/files/%2e%2e/a.txt"] {
+                let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+                assert_eq!(status, StatusCode::OK, "{target} merge_off={merge_off}");
+                assert_eq!(
+                    String::from_utf8_lossy(&body),
+                    format!("root|/a.txt|{target}").as_str(),
+                    "{target} merge_off={merge_off}"
+                );
+            }
+            for target in [
+                "/../a.txt",
+                "/files/../../a.txt",
+                "/%2e%2e/a.txt",
+                "/files/%2e%2e/%2e%2e/a.txt",
+            ] {
                 let (status, _, _) = h1_parsed(addr, &h1_request("GET", target, "")).await;
                 assert_eq!(
                     status,
@@ -8552,6 +8644,65 @@ mod tests {
             shutdown.cancel();
             serve.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_dot_segments_cannot_bypass_location_or_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("www");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("public"), b"public-body").unwrap();
+        std::fs::write(root.join("admin"), b"admin-body").unwrap();
+        let root_text = slash_text(&root);
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    server {{
+                        listen 127.0.0.1:0;
+                        root "{root_text}";
+                        location /public {{ return 200 "public"; }}
+                        location /admin {{ deny all; }}
+                        location /open {{ return 200 "$uri|$args|$request_uri"; }}
+                        location / {{ return 200 "root"; }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        for target in [
+            "/public/../admin",
+            "/public/%2e%2e/admin",
+            "/public/%2E%2E/admin",
+            "/public/%2e%2e%2fadmin",
+        ] {
+            let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{target}");
+            assert_ne!(body, b"public", "{target}");
+        }
+
+        let target = "/public/%2e%2e/open?q=1&x=%2e%2e";
+        let (status, _, body) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+        assert_eq!(status, StatusCode::OK, "{target}");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            format!("/open|q=1&x=%2e%2e|{target}").as_str()
+        );
+
+        for target in ["/../admin", "/public/../../admin", "/%2e%2e/admin"] {
+            let (status, _, _) = h1_parsed(addr, &h1_request("GET", target, "")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{target}");
+        }
+
+        shutdown.cancel();
+        serve.await.unwrap();
     }
 
     #[tokio::test]
@@ -9672,5 +9823,144 @@ mod tests {
             wrote.load(Ordering::Relaxed),
             "апстрим должен дописать тело после отмены маршрута"
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_buffered_trailer_or_unchunked_response_is_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let payload = vec![b'z'; 256 * 1024];
+
+        let upstream_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&tmp[..n]);
+                    if head.windows(4).any(|part| part == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&head);
+                let path = text.split_whitespace().nth(1).unwrap_or("/");
+                let (body, trailered) = if path.contains("big") {
+                    (&payload[..], !path.starts_with("/off"))
+                } else {
+                    (&b"small"[..], !path.starts_with("/off"))
+                };
+                let mut wire =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
+                        .to_vec();
+                if trailered {
+                    wire.extend_from_slice(b"Trailer: x-check\r\n");
+                }
+                wire.extend_from_slice(b"\r\n");
+                for part in body.chunks(16 * 1024) {
+                    wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                    wire.extend_from_slice(part);
+                    wire.extend_from_slice(b"\r\n");
+                }
+                wire.extend_from_slice(b"0\r\n");
+                if trailered {
+                    wire.extend_from_slice(b"x-check: yes\r\n");
+                }
+                wire.extend_from_slice(b"\r\n");
+                let _ = socket.write_all(&wire).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("nginx.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                r#"
+                events {{ worker_connections 64; }}
+                http {{
+                    client_max_body_size 64k;
+                    proxy_connect_timeout 2s;
+                    proxy_read_timeout 5s;
+                    server {{
+                        listen 127.0.0.1:0;
+                        location /off/ {{
+                            chunked_transfer_encoding off;
+                            proxy_pass http://{upstream};
+                        }}
+                        location / {{
+                            proxy_pass_trailers on;
+                            proxy_pass http://{upstream};
+                        }}
+                    }}
+                }}
+                "#
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load(&conf).unwrap();
+        let (addr, shutdown, serve) = bind_conf_server(config).await;
+
+        let (status, _, body) = h1_parsed(
+            addr,
+            "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            matches!(
+                status,
+                StatusCode::BAD_GATEWAY | StatusCode::PAYLOAD_TOO_LARGE
+            ),
+            "огромный ответ с трейлерами должен отклоняться: {status} ({} байт)",
+            body.len()
+        );
+        assert!(body.len() < 1024, "тело не должно буферизоваться целиком");
+
+        let (status, _, body) = h1_parsed(
+            addr,
+            "GET /small HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"small");
+
+        let (status, _, body) = h1_parsed(
+            addr,
+            "GET /off/big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            matches!(
+                status,
+                StatusCode::BAD_GATEWAY | StatusCode::PAYLOAD_TOO_LARGE
+            ),
+            "огромный ответ без chunked должен отклоняться: {status} ({} байт)",
+            body.len()
+        );
+        assert!(body.len() < 1024, "тело не должно буферизоваться целиком");
+
+        let (status, _, body) = h1_parsed(
+            addr,
+            "GET /off/small HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"small");
+
+        shutdown.cancel();
+        serve.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), upstream_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

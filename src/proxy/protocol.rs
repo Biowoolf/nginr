@@ -65,9 +65,18 @@ pub(super) async fn dispatch(
         timeout: proxy.send_timeout,
         sleep: None,
     };
+    let uri = match path_uri(path) {
+        Ok(uri) => uri,
+        Err(()) => {
+            send_headers.record_error("bad_request");
+            send_headers.finish_with("error");
+            ProxyStats::add(&proxy.stats.send_failures, 1);
+            return Attempt::SendReset;
+        }
+    };
     let mut outgoing = match Request::builder()
         .method(method.clone())
-        .uri(path_uri(path))
+        .uri(uri)
         .version(if proxy.http_11 {
             Version::HTTP_11
         } else {
@@ -385,8 +394,8 @@ pub(super) fn classify(err: &hyper::Error) -> FailKind {
     }
 }
 
-pub(super) fn path_uri(path: &str) -> Uri {
-    path.parse().unwrap_or_else(|_| Uri::from_static("/"))
+pub(super) fn path_uri(path: &str) -> Result<Uri, ()> {
+    path.parse::<Uri>().map_err(|_| ())
 }
 
 pub(super) fn upstream_path(
@@ -410,7 +419,7 @@ pub(super) fn upstream_path(
         LocationKind::Prefix { path, .. } => decoded.strip_prefix(path.as_str()).unwrap_or(""),
         LocationKind::Regex { .. } => "",
     };
-    let joined = join_uri(base, rest);
+    let joined = join_uri(base, &crate::http::encode_path(rest));
     match query {
         Some(query) if !query.is_empty() && !joined.contains('?') => format!("{joined}?{query}"),
         _ => joined,

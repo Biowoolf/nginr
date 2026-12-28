@@ -61,6 +61,7 @@ pub async fn serve_connection<IO>(
     let sendfile_plan = transport.sendfile.plan.clone();
     let sendfile_done = transport.sendfile.done.clone();
     let sendfile_on = transport.sendfile.sock.is_some();
+    let sendfile_conn = transport.sendfile.clone();
     let service = service_fn(move |request| {
         let sites = Arc::clone(&sites);
         let board = board.clone();
@@ -74,8 +75,13 @@ pub async fn serve_connection<IO>(
         let sendfile_plan = sendfile_plan.clone();
         let sendfile_done = sendfile_done.clone();
         let sendfile_on = sendfile_on;
+        let sendfile_conn = sendfile_conn.clone();
         async move {
             let n = requests.fetch_add(1, Ordering::Relaxed) + 1;
+            let head_request = request.method() == hyper::Method::HEAD;
+            if sendfile_on {
+                sendfile_conn.note_request(head_request);
+            }
             let request_id = live.request();
             // Box: в debug-сборке состояние await-цепочки H1-запроса
             // (handle → route → auth_request) слишком велико для стека
