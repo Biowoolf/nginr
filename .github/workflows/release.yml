@@ -247,7 +247,7 @@ jobs:
             --gpg-home "$GNUPGHOME" \
             --key-id "$key_id" \
             --require-sign
-          sudo apt-get install -y --no-install-recommends wget
+          sudo apt-get install -y --no-install-recommends wget zstd
           mkdir -p "$RUNNER_TEMP/live-pages" "$RUNNER_TEMP/stand-inputs"
           python3 scripts/pages_stand.py \
             --out "$RUNNER_TEMP/live-pages" \

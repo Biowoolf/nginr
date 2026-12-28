@@ -13,14 +13,15 @@ use super::listener::{accept_any, accept_quic, door_listener, Accepted};
 use super::quic::{close_quic, close_retired_quic, drive_quic};
 use super::shutdown::{drain, ActiveGuard};
 use super::tcp::{drive, TcpServe};
-use super::{ServeError, Server};
+use super::{ServeError, Server, Snapshot};
 
 enum ReadyConn {
     Tcp {
         permit: tokio::sync::OwnedSemaphorePermit,
         socket: TcpStream,
         peer: std::net::SocketAddr,
-        local_addr: std::net::SocketAddr,
+        snapshot: Snapshot,
+        door: usize,
     },
     Fail(ServeError),
 }
@@ -104,8 +105,8 @@ impl Server {
                 biased;
                 Some(ready) = ready_rx.recv() => {
                     match ready {
-                        ReadyConn::Tcp { permit, socket, peer, local_addr } => {
-                            self.spawn_tcp(&mut tasks, permit, socket, peer, local_addr, &shutdown);
+                        ReadyConn::Tcp { permit, socket, peer, snapshot, door } => {
+                            self.spawn_tcp(&mut tasks, permit, socket, peer, snapshot, door, &shutdown);
                         }
                         ReadyConn::Fail(error) => {
                             serve_error = Some(error);
@@ -273,32 +274,36 @@ impl Server {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_tcp(
         &self,
         tasks: &mut JoinSet<()>,
         permit: tokio::sync::OwnedSemaphorePermit,
         socket: TcpStream,
         peer: std::net::SocketAddr,
-        local_addr: std::net::SocketAddr,
+        snapshot: Snapshot,
+        door: usize,
         shutdown: &CancellationToken,
     ) {
-        let live_now = self.snapshot();
-        let door = live_now
-            .doors
-            .iter()
-            .find(|door| door.local_addr == local_addr)
-            .or_else(|| live_now.doors.first());
-        let Some(door) = door else {
+        let Some(accepted) = snapshot.doors.get(door) else {
             return;
         };
+        let live_now = self.snapshot();
+        if !live_now
+            .doors
+            .iter()
+            .any(|live| live.local_addr == accepted.local_addr)
+        {
+            return;
+        }
         tracing::debug!(%peer, "соединение");
-        let config = Arc::clone(&live_now.config);
-        let sites = Arc::clone(&door.sites);
-        let tls = door.tls.clone();
-        let http2 = door.http2.clone();
-        let alt_svc = door.alt_svc.clone();
-        let proxy_protocol = door.proxy_protocol;
-        let so_keepalive = door.so_keepalive;
+        let config = Arc::clone(&snapshot.config);
+        let sites = Arc::clone(&accepted.sites);
+        let tls = accepted.tls.clone();
+        let http2 = accepted.http2.clone();
+        let alt_svc = accepted.alt_svc.clone();
+        let proxy_protocol = accepted.proxy_protocol;
+        let so_keepalive = accepted.so_keepalive;
         self.live.accepted();
         let live = Arc::clone(&self.live);
         let active = Arc::clone(&self.live.active);
@@ -374,13 +379,13 @@ async fn tcp_accept_worker(
                         Err(_) => break,
                     },
                 };
-                let local_addr = current.doors[index].local_addr;
                 if ready_tx
                     .send(ReadyConn::Tcp {
                         permit,
                         socket,
                         peer,
-                        local_addr,
+                        snapshot: current,
+                        door: index,
                     })
                     .is_err()
                 {

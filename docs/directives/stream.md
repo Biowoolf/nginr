@@ -45,7 +45,7 @@
 
 Группа `upstream` в `stream` принимает `server`, `zone`, `keepalive`, `hash`, `ip_hash`, `least_conn`, `least_time`, `random` и `sticky`. Во время работы поток перебирает живые адреса в порядке конфигурации: сначала обычные, затем `backup`. `resolver`, `resolve`, `service=` и `unix:` в stream `upstream` не принимаются.
 
-Один worker держит не больше 256 UDP-привязок. `proxy_timeout 0` на UDP закрывает простой через 60 с. После первого байта повтора нет. `error_log` в `stream` не принимается.
+Один worker держит не больше 256 UDP-привязок. Ожидание ответа апстрима не останавливает приём датаграмм других клиентов. `proxy_timeout 0` на UDP закрывает простой через 60 с. После первого байта повтора нет. `error_log` в `stream` не принимается.
 
 Серверный TLS и stapling/OCSP — те же директивы, что в [tls.md](tls.md).
 

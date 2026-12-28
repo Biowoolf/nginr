@@ -19,6 +19,9 @@ pub(super) fn reply_for(headers: &HeaderMap, sites: &[Site], path: &str) -> Arc<
     let Ok(decoded) = percent_decode(path) else {
         return Arc::clone(&site.reply);
     };
+    let Ok(decoded) = normalize_path(&decoded) else {
+        return Arc::clone(&site.reply);
+    };
     let decoded = if site.reply.core.merge_slashes {
         collapse_slashes(&decoded)
     } else {
@@ -144,6 +147,9 @@ pub(super) fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
     let host = host_option.clone().unwrap_or_default();
     let site = select_site(sites, host_option.as_deref());
     let mut decoded = percent_decode(path).unwrap_or_else(|_| path.to_string());
+    if let Ok(normalized) = normalize_path(&decoded) {
+        decoded = normalized;
+    }
     let (server_name, remote_ip, remote_port, secure, fastcgi, extra) = match site {
         Some(site) => {
             if site.reply.core.merge_slashes {
@@ -245,6 +251,48 @@ pub(super) fn build_log_snapshot(ctx: LogContext<'_>) -> vars::LogSnapshot {
             .unwrap_or_default(),
         auth_vars,
     }
+}
+
+/// Normalize `.` and `..` path segments after percent-decoding. Rejects paths
+/// that escape above the root. Duplicate slashes are preserved unless dot
+/// segments are present, matching the existing `merge_slashes off` behavior.
+pub(super) fn normalize_path(path: &str) -> Result<String, ()> {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut changed = false;
+    for segment in path.split(['/', '\\']) {
+        match segment {
+            "" => {}
+            "." => changed = true,
+            ".." => {
+                changed = true;
+                if segments.pop().is_none() {
+                    return Err(());
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    if !changed {
+        return Ok(path.to_string());
+    }
+    let trailing = path.ends_with('/')
+        || path.ends_with('\\')
+        || path.ends_with("/.")
+        || path.ends_with("\\.")
+        || path.ends_with("/..")
+        || path.ends_with("\\..");
+    let mut out = String::with_capacity(path.len());
+    if path.starts_with('/') {
+        out.push('/');
+    }
+    out.push_str(&segments.join("/"));
+    if trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Ok(out)
 }
 
 /// `merge_slashes on`: схлопнуть подряд идущие `/` в нормализованном URI.
@@ -385,6 +433,45 @@ pub(super) fn finalize_core_response(
     }
 }
 
+enum LimitedCollectError {
+    Limit,
+    Io,
+}
+
+async fn collect_limited(
+    mut body: RespBody,
+    limit: u64,
+) -> Result<(Bytes, HeaderMap), LimitedCollectError> {
+    let mut output = Vec::new();
+    let mut trailers = HeaderMap::new();
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => return Err(LimitedCollectError::Io),
+        };
+        match frame.into_data() {
+            Ok(data) => {
+                if data.is_empty() {
+                    continue;
+                }
+                let next = (output.len() as u64).saturating_add(data.len() as u64);
+                if next > limit {
+                    return Err(LimitedCollectError::Limit);
+                }
+                output.extend_from_slice(&data);
+            }
+            Err(frame) => {
+                if let Ok(map) = frame.into_trailers() {
+                    for (name, value) in map.iter() {
+                        trailers.append(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok((Bytes::from(output), trailers))
+}
+
 /// HTTP/1.1 отдаёт трейлеры только без `Content-Length`: иначе hyper
 /// закончит ответ по длине и кадр трейлеров не уйдёт.
 pub(super) async fn prepare_h1_trailers(
@@ -392,6 +479,7 @@ pub(super) async fn prepare_h1_trailers(
     reply: &Reply,
     method: &Method,
     version: Version,
+    max_response_body: u64,
 ) -> Response<RespBody> {
     if version != Version::HTTP_11
         || !reply.core.chunked_transfer_encoding
@@ -416,14 +504,16 @@ pub(super) async fn prepare_h1_trailers(
         return response;
     }
     // hyper пишет H1-трейлер только если его имя уже стоит в `Trailer`.
-    // Имена апстрима известны после тела, поэтому ответ собирается целиком.
+    // Имена апстрима известны после тела, поэтому ответ собирается целиком,
+    // но не больше допустимого размера тела ответа.
     let (parts, body) = response.into_parts();
-    let collected = match body.collect().await {
-        Ok(collected) => collected,
+    if body.size_hint().lower() > max_response_body {
+        return text_response(StatusCode::BAD_GATEWAY);
+    }
+    let (bytes, trailers) = match collect_limited(body, max_response_body).await {
+        Ok((bytes, trailers)) => (bytes, trailers),
         Err(_) => return text_response(StatusCode::BAD_GATEWAY),
     };
-    let trailers = collected.trailers().cloned().unwrap_or_default();
-    let bytes = collected.to_bytes();
     let rebuilt = Response::from_parts(parts, empty_full(bytes));
     reply::attach_trailer_map(rebuilt, trailers)
 }
@@ -435,6 +525,7 @@ pub(super) async fn prepare_h1_trailers(
 pub(super) async fn disable_chunked_framing(
     response: Response<RespBody>,
     method: &Method,
+    max_response_body: u64,
 ) -> Response<RespBody> {
     let status = response.status();
     if *method == Method::HEAD
@@ -454,11 +545,14 @@ pub(super) async fn disable_chunked_framing(
     if body.size_hint().exact().is_some() {
         return Response::from_parts(parts, body);
     }
-    let collected = match body.collect().await {
-        Ok(collected) => collected,
-        Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
+    if body.size_hint().lower() > max_response_body {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let bytes = match collect_limited(body, max_response_body).await {
+        Ok((bytes, _)) => bytes,
+        Err(LimitedCollectError::Limit) => return text_response(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(LimitedCollectError::Io) => return text_response(StatusCode::INTERNAL_SERVER_ERROR),
     };
-    let bytes = collected.to_bytes();
     if let Ok(value) = header::HeaderValue::from_str(&bytes.len().to_string()) {
         parts.headers.insert(header::CONTENT_LENGTH, value);
     }
@@ -661,7 +755,16 @@ pub(super) async fn route(
         ask.uri.path()
     };
     let decoded = match percent_decode(raw_path) {
-        Ok(path) if !path.as_bytes().contains(&0) => path,
+        Ok(path) if !path.as_bytes().contains(&0) => match normalize_path(&path) {
+            Ok(path) => path,
+            Err(()) => {
+                return plain(
+                    text_response(StatusCode::BAD_REQUEST),
+                    Arc::new(Reply::default()),
+                    false,
+                )
+            }
+        },
         _ => {
             return plain(
                 text_response(StatusCode::BAD_REQUEST),
@@ -1201,12 +1304,13 @@ pub(super) async fn route(
                         request_id: format!("{request_id:016x}"),
                         cache_refresh: false,
                     };
-                    // Тот же URI, что H1 получает через retarget: декодированный
+                    // Тот же URI, что H1 получает через retarget: закодированный
                     // путь после rewrite и исходные аргументы.
+                    let path = encode_path(&target_uri);
                     let path_and_query = if req.args.is_empty() {
-                        target_uri.clone()
+                        path
                     } else {
-                        format!("{target_uri}?{}", req.args)
+                        format!("{path}?{}", req.args)
                     };
                     let body = match h3_body.collect(max_body, read_timeout).await {
                         Ok(body) => body,
@@ -1574,10 +1678,11 @@ pub(super) async fn route(
                 }
             };
             let response = if version == Version::HTTP_3 {
+                let path = encode_path(&target_uri);
                 let path_and_query = if req.args.is_empty() {
-                    target_uri.clone()
+                    path
                 } else {
-                    format!("{target_uri}?{}", req.args)
+                    format!("{path}?{}", req.args)
                 };
                 let body = match h3_body.collect(max_body, read_timeout).await {
                     Ok(body) => body,

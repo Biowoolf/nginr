@@ -57,6 +57,19 @@ pub fn transmit_file(
                 windows_sys::Win32::System::Threading::WaitForSingleObject(event, 30_000)
             };
             if wait != 0 {
+                unsafe {
+                    windows_sys::Win32::System::IO::CancelIoEx(
+                        socket.as_raw_socket() as _,
+                        &overlapped,
+                    );
+                    let mut transferred = 0u32;
+                    windows_sys::Win32::System::IO::GetOverlappedResult(
+                        socket.as_raw_socket() as _,
+                        &overlapped,
+                        &mut transferred,
+                        1,
+                    );
+                }
                 Err(io::Error::new(io::ErrorKind::TimedOut, "TransmitFile"))
             } else {
                 let mut transferred = 0u32;

@@ -3469,10 +3469,9 @@ pub(super) fn build_proxy(
     // nginx `ngx_http_proxy_merge_loc_conf`: значения по умолчанию и проверки
     // buffer_size / bufs / busy_buffers_size / temp_file_write_size /
     // max_temp_file_size. Ошибки не зависят от proxy_buffering on|off.
-    let defaults = crate::proxy::ProxyBuffers::default();
-    let buffer_size = draft.buffer_size.unwrap_or(defaults.buffer_size);
-    let buffers_count = draft.buffers_count.unwrap_or(defaults.buffers);
-    let buffers_size = draft.buffers_size.unwrap_or(defaults.buffer_size);
+    let buffer_size = draft.buffer_size.unwrap_or(4096);
+    let buffers_count = draft.buffers_count.unwrap_or(8);
+    let buffers_size = draft.buffers_size.unwrap_or(4096);
     if buffers_count < 2 {
         return Err(ConfigError::Invalid(
             "there must be at least 2 \"proxy_buffers\"".into(),
@@ -3502,18 +3501,23 @@ pub(super) fn build_proxy(
             "\"proxy_temp_file_write_size\" must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"".into(),
         ));
     }
-    let max_temp_file_size = draft
-        .max_temp_file_size
-        .unwrap_or(defaults.max_temp_file_size);
+    let max_temp_file_size = draft.max_temp_file_size.unwrap_or(1024 * 1024 * 1024);
     if max_temp_file_size != 0 && max_temp_file_size < size as u64 {
         return Err(ConfigError::Invalid(
             "\"proxy_max_temp_file_size\" must be equal to zero to disable temporary files usage or must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"".into(),
         ));
     }
-    let (temp_path, temp_levels) = draft
-        .temp_path
-        .clone()
-        .unwrap_or_else(|| (defaults.temp_path.clone(), defaults.temp_levels.clone()));
+    let (temp_path, temp_levels) = match draft.temp_path.clone() {
+        Some((path, levels)) => (path, levels),
+        None => (
+            crate::proxy::default_temp_path().map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "proxy_temp_path: не удалось создать временный каталог: {error}"
+                ))
+            })?,
+            vec![1, 2],
+        ),
+    };
     // use_temp_path=on: кэш кладёт свои временные файлы записи в тот же
     // temp-каталог, что и буферизация upstream-а.
     if let Some(cache) = &cache {

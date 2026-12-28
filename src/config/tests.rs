@@ -669,3 +669,40 @@ fn ssi_request_snapshot_debug_redacts_header_values() {
     assert!(!edit_debug.contains("Bearer test-token"));
     assert!(!edit_debug.contains("session=fake"));
 }
+
+#[test]
+fn private_temp_dir_reports_creation_failure_and_avoids_fixed_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    assert!(
+        private_temp_dir_in(&blocker, "proxy").is_err(),
+        "temp directory creation failure must be reported"
+    );
+
+    let first = private_temp_dir_in(dir.path(), "proxy").unwrap();
+    let second = private_temp_dir_in(dir.path(), "proxy").unwrap();
+    assert_eq!(first.parent(), Some(dir.path()));
+    assert_eq!(second.parent(), Some(dir.path()));
+    assert_ne!(first, second, "temp directory name must be unique");
+    assert_ne!(
+        first,
+        dir.path().join("nginr-proxy-temp"),
+        "temp directory must not use a fixed shared name"
+    );
+    let name = first.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("nginr-proxy-temp-"));
+    assert!(name.len() > "nginr-proxy-temp-".len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::symlink_metadata(&first)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+}

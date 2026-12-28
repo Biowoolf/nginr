@@ -2170,7 +2170,7 @@ async fn file_response_opened_rest(
             unsatisfiable(len)
         }
         Ranges::One { start, end } => {
-            let mut response = ranged_file(file, base, &path, head, start, end, len, reply).await;
+            let mut response = ranged_file(file, &path, head, start, end, len, reply).await;
             set_static_validators(
                 response.headers_mut(),
                 reply,
@@ -2190,7 +2190,7 @@ async fn file_response_opened_rest(
                 };
                 file_headers(payload, status, content_type, len, None)
             } else {
-                stream_file(file, base, &path, head, status, len, reply).await
+                stream_file(file, &path, head, status, len, reply).await
             };
             set_static_validators(response.headers_mut(), reply, status, modified, len);
             attach_static_stream(stream, response, None, false)
@@ -2231,7 +2231,7 @@ pub(super) async fn static_gzip(
         if status == StatusCode::OK && is_not_modified(reply, request_headers, modified, len) {
             not_modified_response(reply, modified, len)
         } else {
-            let mut response = stream_file(file, base, path, head, status, len, reply).await;
+            let mut response = stream_file(file, path, head, status, len, reply).await;
             response.headers_mut().insert(
                 header::CONTENT_ENCODING,
                 header::HeaderValue::from_static("gzip"),
@@ -2248,7 +2248,6 @@ pub(super) async fn static_gzip(
 
 pub(super) async fn stream_file(
     file: std::fs::File,
-    base: &Path,
     path: &Path,
     head: bool,
     status: StatusCode,
@@ -2258,14 +2257,7 @@ pub(super) async fn stream_file(
     let content_type = content_type(path, &reply.types);
     if super::sendfile::eligible(reply, head, len) {
         let response = file_headers(empty_body(), status, content_type, len, None);
-        return super::sendfile::attach(
-            response,
-            base,
-            path,
-            0,
-            len,
-            reply.core.sendfile_max_chunk,
-        );
+        return super::sendfile::attach(response, file, 0, len, reply.core.sendfile_max_chunk);
     }
     let body = match ready_body(file, len, head).await {
         Ok(body) => body,
@@ -2310,7 +2302,6 @@ pub(super) async fn cached_root(path: &Path) -> Result<std::sync::Arc<PathBuf>, 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn ranged_file(
     mut file: std::fs::File,
-    base: &Path,
     path: &Path,
     head: bool,
     start: u64,
@@ -2335,8 +2326,7 @@ pub(super) async fn ranged_file(
         );
         return super::sendfile::attach(
             response,
-            base,
-            path,
+            file,
             start,
             count,
             reply.core.sendfile_max_chunk,

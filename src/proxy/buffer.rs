@@ -48,23 +48,6 @@ pub struct ProxyBuffers {
     pub temp_levels: Vec<usize>,
 }
 
-impl Default for ProxyBuffers {
-    fn default() -> Self {
-        Self {
-            buffering: true,
-            request_buffering: true,
-            buffer_size: 4096,
-            buffers: 8,
-            buffer_unit_size: 4096,
-            busy_buffers_size: 8192,
-            max_temp_file_size: 1024 * 1024 * 1024,
-            temp_file_write_size: 8192,
-            temp_path: default_temp_path(),
-            temp_levels: vec![1, 2],
-        }
-    }
-}
-
 impl ProxyBuffers {
     /// Предел памяти под буферы ответа/запроса: `proxy_buffers * size`.
     pub fn memory_limit(&self) -> usize {
@@ -75,7 +58,7 @@ impl ProxyBuffers {
 /// Префикс/каталог по умолчанию. В nginx это `proxy_temp` относительно
 /// префикса сервера; у нас префикса нет, поэтому берётся каталог временных
 /// файлов ОС. Явный `proxy_temp_path` всегда имеет приоритет.
-pub fn default_temp_path() -> PathBuf {
+pub fn default_temp_path() -> io::Result<PathBuf> {
     crate::config::private_temp_dir("proxy")
 }
 
@@ -485,6 +468,11 @@ async fn append_chunk(
                     active.file.write_all(&part).await?;
                     offset += take as u64;
                 }
+                // Читатель открывает тот же файл отдельным дескриптором.
+                // `write_all` у `tokio::fs::File` может вернуться до конца
+                // фоновой записи, поэтому `file_written` публикуем только
+                // после сброса: иначе читатель увидит прошлый круг файла.
+                active.file.flush().await?;
                 {
                     let mut state = shared.state.lock().unwrap_or_else(|err| err.into_inner());
                     state.file_written = offset;
@@ -502,6 +490,7 @@ async fn append_chunk(
                     write_spill(&mut file, part, write_chunk).await?;
                     written += part.len() as u64;
                 }
+                file.flush().await?;
                 let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
                 {
                     let mut state = shared.state.lock().unwrap_or_else(|err| err.into_inner());

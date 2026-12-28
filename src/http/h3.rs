@@ -269,6 +269,7 @@ pub(crate) async fn serve_h3(
                                     let _ = write_h3(
                                         stream,
                                         h3_error_response(StatusCode::BAD_REQUEST),
+                                        config.write_timeout,
                                     )
                                     .await;
                                     return;
@@ -327,7 +328,8 @@ pub(crate) async fn serve_h3(
                                     if let Some(tunnel) = tunnel {
                                         let _ = write_h3_connect(stream, response, tunnel).await;
                                     } else {
-                                        let _ = write_h3(stream, response).await;
+                                        let _ = write_h3(stream, response, config.write_timeout)
+                                            .await;
                                     }
                                 })
                                 .await;
@@ -540,7 +542,14 @@ pub(super) async fn answer_h3_inner(
     )
     .await;
     finalize_core_response(&mut response, &reply, headers, true, local, sites);
-    response = prepare_h1_trailers(response, &reply, &method, Version::HTTP_3).await;
+    response = prepare_h1_trailers(
+        response,
+        &reply,
+        &method,
+        Version::HTTP_3,
+        config.max_response_body_bytes,
+    )
+    .await;
     let status = response.status().as_u16();
     let static_stream = take_static_stream(&mut response);
     live.response(status);
@@ -611,27 +620,49 @@ pub(super) async fn answer_h3_inner(
 async fn write_h3<S>(
     mut stream: h3::server::RequestStream<S, Bytes>,
     response: Response<AccessBody>,
+    write_timeout: Duration,
 ) -> Result<(), ()>
 where
     S: h3::quic::SendStream<Bytes>,
 {
     let (out, mut body) = h3_parts(response);
-    stream.send_response(out).await.map_err(|_| ())?;
-    while let Some(next) = body.frame().await {
-        let frame = next.map_err(|_| ())?;
-        if frame.is_data() {
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            stream.send_data(data).await.map_err(|_| ())?;
-        } else if frame.is_trailers() {
-            let Ok(trailers) = frame.into_trailers() else {
-                continue;
-            };
-            stream.send_trailers(trailers).await.map_err(|_| ())?;
+    let result = async {
+        tokio::time::timeout(write_timeout, stream.send_response(out))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        while let Some(next) = body.frame().await {
+            let frame = next.map_err(|_| ())?;
+            if frame.is_data() {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                tokio::time::timeout(write_timeout, stream.send_data(data))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+            } else if frame.is_trailers() {
+                let Ok(trailers) = frame.into_trailers() else {
+                    continue;
+                };
+                tokio::time::timeout(write_timeout, stream.send_trailers(trailers))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+            }
         }
+        tokio::time::timeout(write_timeout, stream.finish())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        Ok::<(), ()>(())
     }
-    stream.finish().await.map_err(|_| ())?;
+    .await;
+    if result.is_err() {
+        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        drop(body);
+        return Err(());
+    }
     // Только успешный FIN превращает H3-ответ в complete; ошибки send_*/finish
     // и отмена задачи приводят к Drop, который пишет aborted с отданными байтами.
     body.finish(AccessOutcome::Complete);

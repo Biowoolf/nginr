@@ -84,11 +84,22 @@ pub enum Net {
 
 impl Net {
     pub fn contains(self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
         match (self, ip) {
             (Self::V4 { addr, prefix }, IpAddr::V4(ip)) => v4_match(ip, addr, prefix),
             (Self::V6 { addr, prefix }, IpAddr::V6(ip)) => v6_match(ip, addr, prefix),
             _ => false,
         }
+    }
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        ip @ IpAddr::V4(_) => ip,
     }
 }
 
@@ -672,7 +683,8 @@ fn charge_one(limit: &ReqLimit, key: &str, dry_run: bool) -> ReqOutcome {
 }
 
 pub fn client_ip(peer: IpAddr, real: &RealIp, headers: &HeaderMap) -> IpAddr {
-    if real.from.is_empty() || !real.from.iter().any(|net| net.contains(peer)) {
+    let matched_peer = canonical_ip(peer);
+    if real.from.is_empty() || !real.from.iter().any(|net| net.contains(matched_peer)) {
         return peer;
     }
     if real.header == RealHeader::ProxyProtocol {
@@ -707,7 +719,10 @@ pub fn client_ip(peer: IpAddr, real: &RealIp, headers: &HeaderMap) -> IpAddr {
 pub fn client_port(peer: SocketAddr, real: &RealIp) -> u16 {
     if real.header != RealHeader::ProxyProtocol
         || real.from.is_empty()
-        || !real.from.iter().any(|net| net.contains(peer.ip()))
+        || !real
+            .from
+            .iter()
+            .any(|net| net.contains(canonical_ip(peer.ip())))
     {
         return peer.port();
     }
@@ -755,13 +770,14 @@ fn parse_ip_token(text: &str) -> Option<IpAddr> {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(text);
-    text.parse().ok()
+    text.parse().ok().map(canonical_ip)
 }
 
 pub fn rules_allow(rules: &[Rule], ip: IpAddr) -> Option<bool> {
     if rules.is_empty() {
         return None;
     }
+    let ip = canonical_ip(ip);
     for rule in rules {
         let hit = match &rule.target {
             Target::All => true,
@@ -803,14 +819,14 @@ pub fn basic_ok(auth: &BasicAuth, headers: &HeaderMap) -> bool {
     if password.len() > MAX_PASSWORD_LEN {
         return false;
     }
-    let mut authenticated = false;
-    for item in auth.users.iter() {
-        let verified = item.credential.verify(password);
-        if item.name == user && verified {
-            authenticated = true;
+    let Some(item) = auth.users.iter().find(|item| item.name == user) else {
+        let dummy = format!("$2b$08${}", ".".repeat(53));
+        if let Ok(hash) = StoredHash::parse(&dummy) {
+            let _ = hash.verify(password);
         }
-    }
-    authenticated
+        return false;
+    };
+    item.credential.verify(password)
 }
 
 fn split_basic(text: &str) -> Option<(&str, &str)> {
@@ -1070,6 +1086,25 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_mapped_ipv6_matches_ipv4_and_real_ipv6_stays_ipv6() {
+        let v4 = parse_net("10.0.0.0/8").unwrap();
+        assert!(v4.contains(ip("::ffff:10.1.2.3")));
+        assert!(!v4.contains(ip("::ffff:11.0.0.1")));
+        let v6 = parse_net("2001:db8::/32").unwrap();
+        assert!(!v6.contains(ip("::ffff:10.1.2.3")));
+        assert!(v6.contains(ip("2001:db8::1")));
+        assert!(!v4.contains(ip("2001:db8::1")));
+
+        let rules = vec![Rule {
+            allow: false,
+            target: Target::Net(v4),
+        }];
+        assert_eq!(rules_allow(&rules, ip("::ffff:10.1.2.3")), Some(false));
+        assert_eq!(rules_allow(&rules, ip("::ffff:11.0.0.1")), Some(true));
+        assert_eq!(rules_allow(&rules, ip("2001:db8::1")), Some(true));
+    }
+
+    #[test]
     fn sha_password_matches_and_other_schemes_hide_the_secret() {
         let hash = sha1(b"password");
         let line = format!("alice:{{SHA}}{}", base64_encode(&hash));
@@ -1131,6 +1166,25 @@ mod tests {
         );
         assert!(!basic_ok(&auth, &headers));
         assert!(!basic_ok(&auth, &basic_headers("alice", &"x".repeat(1025))));
+    }
+
+    #[test]
+    fn basic_ok_verifies_only_the_requested_users_hash() {
+        let text = concat!(
+            "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n",
+            "bob:$2b$16$bg/u.WLXiP3Ges.APPpSu.3591ppTi4PWp1i9o2Z.es3tjCL/kdK6\n",
+        );
+        let auth = BasicAuth {
+            realm: "site".into(),
+            users: Arc::new(parse_users(text.as_bytes()).unwrap()),
+        };
+        let started = Instant::now();
+        assert!(basic_ok(&auth, &basic_headers("alice", "password")));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "verified other users' hashes: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -180,34 +180,67 @@ fn header_end_at(tail: [u8; 3], tail_len: usize, new_bytes: &[u8]) -> Option<usi
 /// вместе с `Transfer-Encoding` hyper сейчас принимает. Такой запрос
 /// закрывается до разбора, как у nginx.
 fn request_head_rejected(head: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(head) else {
-        return false;
+    let mut rest = head;
+    let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+        return true;
     };
-    let mut lines = text.split("\r\n");
-    let _ = lines.next();
+    rest = &rest[nl + 1..];
     let mut hosts = 0u8;
     let mut lengths = 0u8;
     let mut encodings = 0u8;
-    for line in lines {
+    let mut terminated = false;
+    while !rest.is_empty() {
+        let (raw_line, next) = match rest.iter().position(|&b| b == b'\n') {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => (rest, &rest[rest.len()..]),
+        };
+        rest = next;
+        let line = match raw_line.last() {
+            Some(b'\r') => &raw_line[..raw_line.len() - 1],
+            _ => raw_line,
+        };
         if line.is_empty() {
+            terminated = true;
             break;
         }
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if line.contains(&b'\r') {
             return true;
         }
-        let Some((name, _)) = line.split_once(':') else {
+        if line[0] == b' ' || line[0] == b'\t' {
+            return true;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             return true;
         };
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("host") {
+        let name = trim_ows(&line[..colon]);
+        if name.is_empty() {
+            return true;
+        }
+        if name.eq_ignore_ascii_case(b"host") {
             hosts = hosts.saturating_add(1);
-        } else if name.eq_ignore_ascii_case("content-length") {
+        } else if name.eq_ignore_ascii_case(b"content-length") {
             lengths = lengths.saturating_add(1);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             encodings = encodings.saturating_add(1);
+            if !trim_ows(&line[colon + 1..]).eq_ignore_ascii_case(b"chunked") {
+                return true;
+            }
         }
     }
-    hosts > 1 || lengths > 1 || (lengths > 0 && encodings > 0)
+    if !terminated {
+        return true;
+    }
+    hosts > 1 || lengths > 1 || encodings > 1 || (lengths > 0 && encodings > 0)
+}
+
+fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
+    }
+    bytes
 }
 
 impl<S> AsyncRead for LimitedIo<S>
@@ -240,20 +273,27 @@ where
                 Poll::Ready(Err(err))
             }
             Poll::Ready(Ok(())) => {
-                this.read_deadline = None;
-                this.read_sleep = None;
-                if this.idle_phase && buf.filled().len() > before {
+                let read = buf.filled().len() > before;
+                if this.idle_phase && read {
                     this.idle_phase = false;
+                    this.read_deadline = Some(tokio::time::Instant::now() + this.header_timeout);
+                    this.read_sleep = None;
                 }
                 if this.scan_headers
                     && !this.headers_done
                     && this.observe_headers(&buf.filled()[before..])
                 {
                     buf.set_filled(before);
+                    this.read_deadline = None;
+                    this.read_sleep = None;
                     return Poll::Ready(Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "заголовок отвергнут",
                     )));
+                }
+                if !(this.scan_headers && !this.headers_done && read) {
+                    this.read_deadline = None;
+                    this.read_sleep = None;
                 }
                 Poll::Ready(Ok(()))
             }
@@ -363,5 +403,22 @@ where
             }
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_head_rejected;
+
+    #[test]
+    fn rejects_non_utf8_head_with_duplicate_content_length() {
+        let head = b"POST / HTTP/1.1\r\nHost: t\r\nX-Test: \xff\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
+        assert!(request_head_rejected(head));
+    }
+
+    #[test]
+    fn rejects_bare_lf_separated_duplicate_header() {
+        let head = b"GET / HTTP/1.1\r\nHost: a\nHost: b\r\n\r\n";
+        assert!(request_head_rejected(head));
     }
 }

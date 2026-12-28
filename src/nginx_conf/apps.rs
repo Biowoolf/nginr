@@ -847,8 +847,12 @@ pub(super) const APP_DEFAULT_REPLY_BUFFER: usize = 8 * 1024 * 1024;
 
 pub(super) const APP_DEFAULT_MAX_TEMP_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
-pub(super) fn default_app_temp_path(family: &str) -> PathBuf {
-    crate::config::private_temp_dir(family)
+pub(super) fn default_app_temp_path(family: &str) -> Result<PathBuf, ConfigError> {
+    crate::config::private_temp_dir(family).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "{family}_temp_path: не удалось создать временный каталог: {error}"
+        ))
+    })
 }
 
 /// Merge buffer and temp-file directives like `ngx_http_proxy_merge_loc_conf`.
@@ -909,10 +913,10 @@ pub(super) fn merge_app_buffers(
             "\"{family}_max_temp_file_size\" must be equal to zero to disable temporary files usage or must be equal to or greater than the maximum of the value of \"{family}_buffer_size\" and one of the \"{family}_buffers\""
         )));
     }
-    let (temp_path, temp_levels) = proto
-        .temp_path
-        .clone()
-        .unwrap_or_else(|| (default_app_temp_path(family), vec![1, 2]));
+    let (temp_path, temp_levels) = match proto.temp_path.clone() {
+        Some((path, levels)) => (path, levels),
+        None => (default_app_temp_path(family)?, vec![1, 2]),
+    };
     Ok((
         buffer_size,
         reply_buffer,
@@ -1249,7 +1253,7 @@ pub(super) fn build_app(
             APP_DEFAULT_HEADER_BUFFER.saturating_mul(2),
             0,
             APP_DEFAULT_HEADER_BUFFER.saturating_mul(2),
-            default_app_temp_path("memcached"),
+            default_app_temp_path("memcached")?,
             vec![1, 2],
         ),
     };

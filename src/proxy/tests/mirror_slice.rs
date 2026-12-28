@@ -293,3 +293,42 @@ async fn stage10_slice_passes_full_200_once() {
     mock.stop().await;
 }
 
+#[tokio::test]
+async fn stage10_mirror_concurrency_is_bounded() {
+    let main = Mock::serve(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nMAIN",
+        false,
+    )
+    .await;
+    let mirror = Mock::stall().await;
+    let running = Running::boot(&format!(
+            "events {{ worker_connections 64; }}\nhttp {{\nproxy_connect_timeout 2s;\nproxy_read_timeout 2s;\nproxy_send_timeout 2s;\nserver {{\nlisten 127.0.0.1:0;\nlocation / {{\nmirror /copy;\nproxy_pass http://{};\n}}\nlocation /copy {{\nproxy_pass http://{};\n}}\n}}\n}}\n",
+            main.addr, mirror.addr
+        ))
+        .await;
+    let addr = running.addr;
+    let mut tasks = Vec::new();
+    for _ in 0..(super::MIRROR_MAX + 8) {
+        tasks.push(tokio::spawn(async move {
+            ask(addr, &get_close("/page")).await
+        }));
+    }
+    for task in tasks {
+        let response = task.await.unwrap();
+        assert!(
+            response.contains("200") && response.contains("MAIN"),
+            "{response}"
+        );
+    }
+    sleep(Duration::from_millis(500)).await;
+    let accepts = mirror.accepts.load(Ordering::SeqCst);
+    assert!(
+        accepts <= super::MIRROR_MAX as u32,
+        "зеркало запустило {accepts} задач при лимите {}",
+        super::MIRROR_MAX
+    );
+    running.stop().await;
+    main.stop().await;
+    mirror.stop().await;
+}
+
